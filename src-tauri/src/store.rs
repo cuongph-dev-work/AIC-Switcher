@@ -113,6 +113,10 @@ impl Store {
         self.root.join("api_usage.json")
     }
 
+    pub fn ops_db_path(&self) -> PathBuf {
+        self.root.join("ops.db")
+    }
+
     pub fn auto_prime_log_path(&self) -> PathBuf {
         self.root.join("auto-prime.log")
     }

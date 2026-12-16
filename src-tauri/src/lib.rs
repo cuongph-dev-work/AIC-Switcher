@@ -1,6 +1,7 @@
 pub mod app_state;
 pub mod login_watch;
 pub mod models;
+pub mod ops_store;
 pub mod prime;
 pub mod proxy;
 pub mod quota;
