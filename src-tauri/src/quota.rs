@@ -2,6 +2,7 @@ use crate::models::{
     AccountState, AntigravityBucketGroup, AntigravityBucketGroupId, AppEventSink, ErrorCode,
     ErrorPayload, FailoverReason, QuotaInfo, QuotaWindow, StoredCodexAccount, ToolId,
 };
+use crate::redact::redact_and_truncate;
 use crate::refresh::{
     read_codex_auth_info, run_isolated_refresh, IsolatedRefreshJob, IsolatedRefreshStatus,
     RefreshReason, TOKEN_PRE_EXPIRY_SKEW_SECS,
@@ -15,8 +16,8 @@ use crate::runtime::{
 use crate::store::Store;
 use crate::win_cli::{self, AgyAction, CLI_SLOW_TIMEOUT};
 use crate::win_vault::{
-    cred_delete_antigravity, cred_read_antigravity, cred_write_antigravity, redact_sensitive_text,
-    save_agy_cred_dpapi, WinCredentialRecord,
+    cred_delete_antigravity, cred_read_antigravity, cred_write_antigravity, save_agy_cred_dpapi,
+    WinCredentialRecord,
 };
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use serde_json::{json, Value};
@@ -165,15 +166,6 @@ fn try_acquire_auto_flag<'a>(
         return None;
     }
     Some(guard)
-}
-
-pub fn redact_and_truncate(text: &str, max_chars: usize) -> String {
-    let clean = redact_sensitive_text(text.trim());
-    let mut out: String = clean.chars().take(max_chars).collect();
-    if clean.chars().count() > max_chars {
-        out.push_str("...");
-    }
-    out
 }
 
 pub fn parse_agy_login_status_email(stdout: &str, stderr: &str) -> Option<String> {
@@ -1371,7 +1363,7 @@ mod tests {
     use super::*;
     use crate::models::{AntigravityAccount, AppSnapshot, WeeklyLock};
     use crate::store::StoredState;
-    use axum::{routing::get, Json, Router};
+    use axum::{response::IntoResponse, routing::get, Json, Router};
     use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
     use std::sync::Mutex as StdMutex;
     use tokio::net::TcpListener;
@@ -2032,16 +2024,32 @@ mod tests {
             get(move || {
                 let mode = Arc::clone(&mode_srv);
                 async move {
-                    if mode.load(Ordering::Acquire) == 0 {
+                    let m = mode.load(Ordering::Acquire);
+                    if m == 0 {
                         (
                             axum::http::StatusCode::OK,
                             format!(r#"{{"pad":"{}"}}"#, "a".repeat(MAX_QUOTA_RESPONSE_BYTES + 128)),
                         )
-                    } else {
+                            .into_response()
+                    } else if m == 1 {
                         (
                             axum::http::StatusCode::INTERNAL_SERVER_ERROR,
                             "e".repeat(MAX_QUOTA_ERROR_BODY_BYTES + 128),
                         )
+                            .into_response()
+                    } else {
+                        let chunks = (0..5).map(|_| {
+                            Ok::<_, std::convert::Infallible>(vec![
+                                b'e';
+                                MAX_QUOTA_ERROR_BODY_BYTES / 2
+                            ])
+                        });
+                        axum::response::Response::builder()
+                            .status(axum::http::StatusCode::INTERNAL_SERVER_ERROR)
+                            .body(axum::body::Body::from_stream(futures_util::stream::iter(
+                                chunks,
+                            )))
+                            .unwrap()
                     }
                 }
             }),
@@ -2134,6 +2142,28 @@ mod tests {
                 );
             }
             other => panic!("expected TransientError for >64 KiB 500 body, got {other:?}"),
+        }
+
+        // Case 3: Chunked 500 stream without Content-Length exceeding 64 KiB
+        mode.store(2, Ordering::Release);
+        match fetch_single_codex_quota(&ctx, &account, &acc_dir, false, QuotaTrigger::Manual).await
+        {
+            CodexFetchOutcome::TransientError {
+                message,
+                set_cooldown,
+            } => {
+                assert!(!set_cooldown);
+                assert!(
+                    message.contains("HTTP 500") && message.contains("exceeded"),
+                    "expected HTTP 500 streaming size limit error, got `{message}`"
+                );
+                assert!(
+                    message.len() <= 512,
+                    "expected concise bounded streaming error message, got len {}",
+                    message.len()
+                );
+            }
+            other => panic!("expected TransientError for chunked >64 KiB 500 stream, got {other:?}"),
         }
 
         srv.abort();

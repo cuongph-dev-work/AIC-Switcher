@@ -4,6 +4,7 @@ pub mod models;
 pub mod prime;
 pub mod proxy;
 pub mod quota;
+pub mod redact;
 pub mod refresh;
 pub mod runtime;
 pub mod store;

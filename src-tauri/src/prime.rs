@@ -2,9 +2,9 @@ use crate::models::{
     AppEventSink, ErrorCode, ErrorPayload, PrimeNowDoneEvent, PrimeNowKind, QuotaWindow, ToolId,
 };
 use crate::quota::{
-    parse_codex_wham_usage, redact_and_truncate, run_quota_tick, AgyCliBackend, QuotaTrigger,
-    WorkerQuotaTickPayload,
+    parse_codex_wham_usage, run_quota_tick, AgyCliBackend, QuotaTrigger, WorkerQuotaTickPayload,
 };
+use crate::redact::redact_and_truncate;
 use crate::refresh::{
     read_codex_auth_info, run_isolated_refresh, CodexAuthInfo, IsolatedRefreshJob,
     IsolatedRefreshStatus, RefreshReason, TOKEN_PRE_EXPIRY_SKEW_SECS,

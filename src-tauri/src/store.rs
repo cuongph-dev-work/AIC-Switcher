@@ -342,7 +342,7 @@ impl Store {
                 let _ = atomic_move_file(&log_path, &self.auto_prime_log_backup_path());
             }
         }
-        let redacted = crate::win_vault::redact_sensitive_text(line);
+        let redacted = crate::redact::redact_sensitive_text(line);
         let sanitized: String = redacted
             .chars()
             .map(|c| if c.is_control() { ' ' } else { c })
