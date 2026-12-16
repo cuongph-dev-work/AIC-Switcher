@@ -1,4 +1,6 @@
 pub use crate::runtime::ProxyRuntimeState;
+mod ops_trace;
+use ops_trace::{AttemptObserver, TraceAdmission};
 
 use crate::models::{
     sanitize_slot_name_header, AccountState, ApiUsageTokens, AppEventSink, ErrorCode, ErrorPayload,
@@ -1528,6 +1530,18 @@ async fn maybe_pre_expiry_refresh(
     }
 }
 
+async fn read_inference_error_body(
+    response: reqwest::Response,
+    observer: &mut AttemptObserver,
+) -> Result<Bytes, ErrorPayload> {
+    let result = read_response_bytes_bounded(response, MAX_SSE_BUFFER_BYTES).await;
+    match &result {
+        Ok(body) => observer.body_complete(body),
+        Err(_) => observer.network_error(),
+    }
+    result
+}
+
 async fn handle_codex_inference(
     state: ProxyRouterState,
     headers: HeaderMap,
@@ -1537,10 +1551,12 @@ async fn handle_codex_inference(
     if let Err(err) = verify_proxy_auth(&state.runtime, &headers) {
         return openai_error_response(err.code, err.message);
     }
-    let (raw_body, raw_bytes) = match read_and_decode_json_body(&state.runtime, &headers, body).await {
-        Ok(res) => res,
-        Err(err) => return openai_error_response(err.code, err.message),
-    };
+    let admission = TraceAdmission::begin(&state.runtime);
+    let (raw_body, raw_bytes) =
+        match read_and_decode_json_body(&state.runtime, &headers, body).await {
+            Ok(res) => res,
+            Err(err) => return openai_error_response(err.code, err.message),
+        };
 
     let model = raw_body
         .get("model")
@@ -1552,6 +1568,7 @@ async fn handle_codex_inference(
         .get("stream")
         .and_then(Value::as_bool)
         .unwrap_or(false);
+    let mut trace = admission.map(|admission| admission.accept(&state.runtime, &model));
     let session_id = extract_session_id(&headers, &raw_body, &raw_bytes);
 
     let mut upstream_body = match protocol {
@@ -1572,6 +1589,9 @@ async fn handle_codex_inference(
     let Ok(Ok(initial_outcome)) =
         tokio::task::spawn_blocking(move || st_init.load_state_resilient()).await
     else {
+        if let Some(trace) = &trace {
+            trace.error();
+        }
         return openai_error_response(ErrorCode::ErrUpstream, "Failed to read account state");
     };
     let initial_eligible = eligible_codex_accounts(
@@ -1581,6 +1601,9 @@ async fn handle_codex_inference(
         Utc::now(),
     );
     if initial_eligible.is_empty() {
+        if let Some(trace) = &trace {
+            trace.error();
+        }
         return openai_error_response(
             ErrorCode::ErrRateLimited,
             "No eligible Codex account available in pool",
@@ -1620,7 +1643,8 @@ async fn handle_codex_inference(
 
         tried.insert(selected.id.clone());
 
-        let Ok(config_dir) = resolve_codex_config_dir(&state.store, &stored_state, &selected) else {
+        let Ok(config_dir) = resolve_codex_config_dir(&state.store, &stored_state, &selected)
+        else {
             continue;
         };
 
@@ -1647,7 +1671,13 @@ async fn handle_codex_inference(
                 .ok()
                 .flatten()
             else {
-                persist_codex_needs_login(&state.store, &state.runtime, state.sink.as_ref(), &selected.id).await;
+                persist_codex_needs_login(
+                    &state.store,
+                    &state.runtime,
+                    state.sink.as_ref(),
+                    &selected.id,
+                )
+                .await;
                 emit_proxy_failover_fresh(
                     &state,
                     &stored_state,
@@ -1659,7 +1689,13 @@ async fn handle_codex_inference(
                 break;
             };
             let Some(access_token) = auth.access_token.clone() else {
-                persist_codex_needs_login(&state.store, &state.runtime, state.sink.as_ref(), &selected.id).await;
+                persist_codex_needs_login(
+                    &state.store,
+                    &state.runtime,
+                    state.sink.as_ref(),
+                    &selected.id,
+                )
+                .await;
                 emit_proxy_failover_fresh(
                     &state,
                     &stored_state,
@@ -1672,7 +1708,9 @@ async fn handle_codex_inference(
             };
 
             let req_builder = apply_codex_upstream_headers(
-                state.client.post(&state.runtime.endpoints.codex_responses_url),
+                state
+                    .client
+                    .post(&state.runtime.endpoints.codex_responses_url),
                 &access_token,
                 "text/event-stream",
                 auth.account_id.as_deref(),
@@ -1693,9 +1731,11 @@ async fn handle_codex_inference(
                 );
             }
 
+            let mut observer = AttemptObserver::new(trace.as_ref(), &selected.id);
             let resp = tokio::select! {
                 biased;
                 _ = cancel_rx.changed() => {
+                    observer.cancelled();
                     return openai_error_response(
                         ErrorCode::ErrUpstream,
                         "Proxy stopped while awaiting upstream response",
@@ -1704,6 +1744,7 @@ async fn handle_codex_inference(
                 res = req_builder.json(&upstream_body).send() => match res {
                     Ok(r) => r,
                     Err(_) => {
+                        observer.network_error();
                         state.runtime.set_cooldown(&selected.id, 60);
                         emit_proxy_failover_fresh(
                             &state,
@@ -1719,15 +1760,17 @@ async fn handle_codex_inference(
             };
 
             let req_status = resp.status();
+            observer.http_status(req_status.as_u16());
             let axum_status =
                 StatusCode::from_u16(req_status.as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
             let resp_headers = copy_safe_upstream_headers(resp.headers());
 
             if matches!(req_status.as_u16(), 400 | 404 | 422) {
-                let err_body = match read_response_bytes_bounded(resp, MAX_SSE_BUFFER_BYTES).await {
+                let err_body = match read_inference_error_body(resp, &mut observer).await {
                     Ok(b) => b,
                     Err(e) => return openai_error_response(e.code, e.message),
                 };
+                observer.end_response();
                 return (axum_status, resp_headers, err_body).into_response();
             }
 
@@ -1760,7 +1803,7 @@ async fn handle_codex_inference(
                         }
                         IsolatedRefreshStatus::TransientError => {
                             if let Ok(err_body) =
-                                read_response_bytes_bounded(resp, MAX_SSE_BUFFER_BYTES).await
+                                read_inference_error_body(resp, &mut observer).await
                             {
                                 last_upstream_error = Some((axum_status, resp_headers, err_body));
                             }
@@ -1775,9 +1818,10 @@ async fn handle_codex_inference(
                             .await;
                             break;
                         }
-                        IsolatedRefreshStatus::NeedsLogin | IsolatedRefreshStatus::SkippedDefault => {
+                        IsolatedRefreshStatus::NeedsLogin
+                        | IsolatedRefreshStatus::SkippedDefault => {
                             if let Ok(err_body) =
-                                read_response_bytes_bounded(resp, MAX_SSE_BUFFER_BYTES).await
+                                read_inference_error_body(resp, &mut observer).await
                             {
                                 last_upstream_error = Some((axum_status, resp_headers, err_body));
                             }
@@ -1805,10 +1849,16 @@ async fn handle_codex_inference(
                     }
                 }
 
-                if let Ok(err_body) = read_response_bytes_bounded(resp, MAX_SSE_BUFFER_BYTES).await {
+                if let Ok(err_body) = read_inference_error_body(resp, &mut observer).await {
                     last_upstream_error = Some((axum_status, resp_headers, err_body));
                 }
-                persist_codex_needs_login(&state.store, &state.runtime, state.sink.as_ref(), &selected.id).await;
+                persist_codex_needs_login(
+                    &state.store,
+                    &state.runtime,
+                    state.sink.as_ref(),
+                    &selected.id,
+                )
+                .await;
                 emit_proxy_failover_fresh(
                     &state,
                     &stored_state,
@@ -1820,7 +1870,8 @@ async fn handle_codex_inference(
                 break;
             }
 
-            if req_status == reqwest::StatusCode::TOO_MANY_REQUESTS || req_status.is_server_error() {
+            if req_status == reqwest::StatusCode::TOO_MANY_REQUESTS || req_status.is_server_error()
+            {
                 let secs = if req_status == reqwest::StatusCode::TOO_MANY_REQUESTS {
                     parse_retry_after_secs(resp.headers())
                 } else {
@@ -1831,7 +1882,7 @@ async fn handle_codex_inference(
                 } else {
                     FailoverReason::Upstream5xx
                 };
-                if let Ok(err_body) = read_response_bytes_bounded(resp, MAX_SSE_BUFFER_BYTES).await {
+                if let Ok(err_body) = read_inference_error_body(resp, &mut observer).await {
                     last_upstream_error = Some((axum_status, resp_headers, err_body));
                 }
                 state.runtime.set_cooldown(&selected.id, secs);
@@ -1840,19 +1891,18 @@ async fn handle_codex_inference(
             }
 
             if !req_status.is_success() {
-                let err_body = match read_response_bytes_bounded(resp, MAX_SSE_BUFFER_BYTES).await {
+                let err_body = match read_inference_error_body(resp, &mut observer).await {
                     Ok(b) => b,
                     Err(e) => return openai_error_response(e.code, e.message),
                 };
+                observer.end_response();
                 return (axum_status, resp_headers, err_body).into_response();
             }
 
             // 200 OK
             state.runtime.clear_errored_and_cooldown(&selected.id);
             let prev_serving = state.runtime.serving_id();
-            state
-                .runtime
-                .set_serving_id(Some(selected.id.clone()));
+            state.runtime.set_serving_id(Some(selected.id.clone()));
             state
                 .runtime
                 .record_last_used_ram(&selected.id, Utc::now().to_rfc3339());
@@ -1889,6 +1939,7 @@ async fn handle_codex_inference(
                                 Some(Ok(c)) if c.is_empty() => continue,
                                 Some(Ok(c)) => break Some(c),
                                 Some(Err(_)) => {
+                                    observer.network_error();
                                     state.runtime.set_cooldown(&selected.id, 60);
                                     emit_proxy_failover_fresh(
                                         &state,
@@ -1919,6 +1970,9 @@ async fn handle_codex_inference(
                 if first.is_some() {
                     recorder.arm();
                 }
+                if let Some(first) = first.as_ref() {
+                    observer.chunk(first);
+                }
                 let sniffer = StreamSniffer::new(protocol, model.clone(), recorder);
 
                 let state_for_stream = state.clone();
@@ -1926,23 +1980,45 @@ async fn handle_codex_inference(
                 let slot_for_stream = selected.clone();
                 let tried_for_stream = tried.clone();
                 let stream = futures_util::stream::unfold(
-                    (upstream_stream, sniffer, first, false, cancel_rx),
-                    move |(mut upstream, mut sniffer, mut pending, finished, mut cancel_rx)| {
+                    (
+                        upstream_stream,
+                        sniffer,
+                        first,
+                        false,
+                        cancel_rx,
+                        observer,
+                        trace.take(),
+                    ),
+                    move |(
+                        mut upstream,
+                        mut sniffer,
+                        mut pending,
+                        finished,
+                        mut cancel_rx,
+                        mut observer,
+                        trace,
+                    )| {
                         let st = state_for_stream.clone();
                         let stored_st = stored_for_stream.clone();
                         let slot = slot_for_stream.clone();
                         let tried_set = tried_for_stream.clone();
                         async move {
                             loop {
-                                if finished || *cancel_rx.borrow() {
+                                if finished {
                                     return None;
                                 }
+                                if *cancel_rx.borrow() {
+                                    observer.cancelled();
+                                    return None;
+                                }
+                                let was_pending = pending.is_some();
                                 let next_item = if let Some(chunk) = pending.take() {
                                     Some(Ok(chunk))
                                 } else {
                                     tokio::select! {
                                         biased;
                                         _ = cancel_rx.changed() => {
+                                            observer.cancelled();
                                             return None;
                                         }
                                         item = upstream.next() => item,
@@ -1950,6 +2026,9 @@ async fn handle_codex_inference(
                                 };
                                 match next_item {
                                     Some(Ok(chunk)) => {
+                                        if !was_pending {
+                                            observer.chunk(&chunk);
+                                        }
                                         match sniffer.process_chunk(&chunk) {
                                             Ok(out) => {
                                                 if out.is_empty() {
@@ -1957,10 +2036,14 @@ async fn handle_codex_inference(
                                                 }
                                                 return Some((
                                                     Ok::<Bytes, std::io::Error>(out),
-                                                    (upstream, sniffer, None, false, cancel_rx),
+                                                    (
+                                                        upstream, sniffer, None, false, cancel_rx,
+                                                        observer, trace,
+                                                    ),
                                                 ));
                                             }
                                             Err(err) => {
+                                                observer.network_error();
                                                 st.runtime.set_cooldown(&slot.id, 60);
                                                 emit_proxy_failover_fresh(
                                                     &st,
@@ -1972,12 +2055,16 @@ async fn handle_codex_inference(
                                                 .await;
                                                 return Some((
                                                     Err(std::io::Error::other(err.message)),
-                                                    (upstream, sniffer, None, true, cancel_rx),
+                                                    (
+                                                        upstream, sniffer, None, true, cancel_rx,
+                                                        observer, trace,
+                                                    ),
                                                 ));
                                             }
                                         }
                                     }
                                     Some(Err(_)) => {
+                                        observer.network_error();
                                         st.runtime.set_cooldown(&slot.id, 60);
                                         emit_proxy_failover_fresh(
                                             &st,
@@ -1990,13 +2077,17 @@ async fn handle_codex_inference(
                                         return None;
                                     }
                                     None => {
+                                        observer.eof();
                                         let tail = sniffer.flush_trailing();
                                         if tail.is_empty() {
                                             return None;
                                         }
                                         return Some((
                                             Ok::<Bytes, std::io::Error>(tail),
-                                            (upstream, sniffer, None, true, cancel_rx),
+                                            (
+                                                upstream, sniffer, None, true, cancel_rx, observer,
+                                                trace,
+                                            ),
                                         ));
                                     }
                                 }
@@ -2030,6 +2121,7 @@ async fn handle_codex_inference(
                 let chunk_opt = tokio::select! {
                     biased;
                     _ = cancel_rx.changed() => {
+                        observer.cancelled();
                         return openai_error_response(
                             ErrorCode::ErrUpstream,
                             "Proxy stopped while reading upstream response",
@@ -2044,11 +2136,13 @@ async fn handle_codex_inference(
                     Ok(chunk) => {
                         if collected.len().saturating_add(chunk.len()) > MAX_NON_STREAM_BUFFER_BYTES
                         {
+                            observer.network_error();
                             return openai_error_response(
                                 ErrorCode::ErrUpstream,
                                 "Upstream response exceeded 64 MB limit",
                             );
                         }
+                        observer.chunk(&chunk);
                         collected.extend_from_slice(&chunk);
                     }
                     Err(_) => {
@@ -2059,6 +2153,7 @@ async fn handle_codex_inference(
             }
 
             if stream_cut {
+                observer.network_error();
                 state.runtime.set_cooldown(&selected.id, 60);
                 emit_proxy_failover_fresh(
                     &state,
@@ -2076,12 +2171,16 @@ async fn handle_codex_inference(
             let looks_like_sse = content_type.contains("text/event-stream")
                 || head_trimmed.starts_with("event:")
                 || head_trimmed.starts_with("data:");
+            if looks_like_sse {
+                observer.eof();
+            }
 
             let final_json = if looks_like_sse {
                 match aggregate_sse_responses_json(&collected) {
                     Some(v) => v,
                     None => {
                         // Premature SSE termination before completion -> cooldown & failover
+                        observer.network_error();
                         state.runtime.set_cooldown(&selected.id, 60);
                         emit_proxy_failover_fresh(
                             &state,
@@ -2098,6 +2197,7 @@ async fn handle_codex_inference(
                 match serde_json::from_slice::<Value>(&collected) {
                     Ok(v) => v,
                     Err(_) => {
+                        observer.network_error();
                         state.runtime.set_cooldown(&selected.id, 60);
                         emit_proxy_failover_fresh(
                             &state,
@@ -2111,6 +2211,13 @@ async fn handle_codex_inference(
                     }
                 }
             };
+
+            if looks_like_sse {
+                observer.success();
+            } else {
+                observer.json(&final_json);
+            }
+            observer.end_response();
 
             let mut recorder = UsageRecorder::new(
                 state.store.clone(),
@@ -2130,6 +2237,9 @@ async fn handle_codex_inference(
         }
     }
 
+    if let Some(trace) = &trace {
+        trace.error();
+    }
     if let Some((status, resp_headers, err_body)) = last_upstream_error {
         return (status, resp_headers, err_body).into_response();
     }
@@ -2447,6 +2557,7 @@ async fn handle_wham_metadata(
 
 #[cfg(test)]
 mod tests {
+    mod ops_tests;
     use super::*;
     use crate::models::{AppSettings, AppSnapshot, QuotaInfo, QuotaWindow, ToolId};
     use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};

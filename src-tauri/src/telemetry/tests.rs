@@ -103,19 +103,62 @@ async fn telemetry_full_queue_is_bounded_and_marks_loss_on_flush() {
 
 #[tokio::test]
 async fn telemetry_clear_rejects_queued_and_in_flight_old_epoch() {
+    use crate::models::ops::{Switch, SwitchKind, SwitchReason};
     let (_store, db, at) = fixture();
-    let (producer, worker) = Telemetry::with_capacity(db.clone(), 4);
+    let (producer, worker) = Telemetry::with_capacity(db.clone(), 8);
+    let serving = |epoch| TelemetryRecord::Serving {
+        epoch,
+        event: Switch {
+            id: Uuid::new_v4().to_string(),
+            at,
+            kind: SwitchKind::Serving,
+            from_slot: Some("cdx_a".into()),
+            to_slot: None,
+            reason: SwitchReason::PoolDisabled,
+            model: None,
+            before_id: None,
+            after_id: None,
+        },
+    };
+    let quota = |epoch| TelemetryRecord::Quota {
+        epoch,
+        sample: crate::ops_store::QuotaSample {
+            account_id: "cdx_a".into(),
+            observed_at: at + ChronoDuration::milliseconds(epoch as i64),
+            five_hour: crate::models::QuotaWindow::default(),
+            weekly: crate::models::QuotaWindow::default(),
+        },
+    };
     let old_job = producer.begin().unwrap();
     assert!(producer.submit(record(at, 0)));
+    assert!(producer.submit(serving(0)));
+    assert!(producer.submit(quota(0)));
     db.clear_telemetry(at).unwrap();
     producer.on_clear(1);
     assert!(!old_job.submit(record(at, 0)));
     drop(old_job);
     assert!(producer.submit(record(at, 1)));
+    assert!(producer.submit(serving(1)));
+    assert!(producer.submit(quota(1)));
     let task = tokio::spawn(worker.run(Arc::new(HashSet::new), Arc::new(|| {})));
     assert!(producer.shutdown().await);
     task.await.unwrap();
     assert_eq!(request_count(&db), 1);
+    let connection = db.connection().unwrap();
+    assert_eq!(
+        connection
+            .query_row("SELECT count(*) FROM switches", [], |r| r.get::<_, i64>(0))
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        connection
+            .query_row("SELECT count(*) FROM quota_samples", [], |r| r
+                .get::<_, i64>(0))
+            .unwrap(),
+        1
+    );
+    drop(connection);
     assert!(!partial(&db));
 }
 
