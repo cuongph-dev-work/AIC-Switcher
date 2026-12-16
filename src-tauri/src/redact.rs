@@ -326,6 +326,9 @@ fn quote_depth_from_backslashes(q: u8, bs: usize) -> Option<usize> {
 
 fn classify_quote_ending_at(bytes: &[u8], quote_pos: usize) -> Option<(u8, usize)> {
     let q = *bytes.get(quote_pos)?;
+    if !matches!(q, b'"' | b'\'' | b'`') {
+        return None;
+    }
     let depth = quote_depth_from_backslashes(q, count_trailing_backslashes(bytes, quote_pos))?;
     Some((q, depth))
 }
@@ -343,20 +346,20 @@ fn detect_quote_opener_at(bytes: &[u8], pos: usize) -> Option<(usize, u8, usize)
 }
 
 fn contains_json_kv_separator(slice: &[u8]) -> bool {
-    let mut i = 0usize;
     let len = slice.len();
-    while i < len {
-        if matches!(slice[i], b'"' | b'\'') {
-            let q_bs = count_trailing_backslashes(slice, i);
-            // Escaped or unescaped JSON key closing quote (`"` / `\"` / `\\\"`), not literal `\\"`.
-            if !matches!(q_bs % 4, 2) {
-                let next = skip_horiz_ws(slice, i + 1);
-                if next < len && slice[next] == b':' {
-                    return true;
-                }
-            }
+    for (i, &b) in slice.iter().enumerate() {
+        if !matches!(b, b'"' | b'\'') {
+            continue;
         }
-        i += 1;
+        let q_bs = count_trailing_backslashes(slice, i);
+        // Escaped or unescaped JSON key closing quote (`"` / `\"` / `\\\"`), not literal `\\"`.
+        if matches!(q_bs % 4, 2) {
+            continue;
+        }
+        let next = skip_horiz_ws(slice, i + 1);
+        if next < len && slice[next] == b':' {
+            return true;
+        }
     }
     false
 }
@@ -558,12 +561,20 @@ fn starts_scheme_auth_ci(bytes: &[u8], pos: usize) -> bool {
     match_standalone_auth_scheme(bytes, pos).is_some()
 }
 
-fn starts_aisw_token_or_marker(input: &str, pos: usize) -> bool {
-    let Some(rest) = input[pos..].strip_prefix(AISW_PREFIX) else {
+fn is_unquoted_delimiter(b: u8) -> bool {
+    b.is_ascii_whitespace()
+        || matches!(
+            b,
+            b'&' | b',' | b';' | b'"' | b'\'' | b'`' | b')' | b'}' | b']'
+        )
+}
+
+fn starts_aisw_token_or_marker(bytes: &[u8], pos: usize) -> bool {
+    let Some(rest) = bytes[pos..].strip_prefix(AISW_PREFIX.as_bytes()) else {
         return false;
     };
-    rest.starts_with(REDACTED_MARKER)
-        || rest.as_bytes().first().is_some_and(|&b| !is_key_boundary(b))
+    rest.starts_with(REDACTED_MARKER.as_bytes())
+        || rest.first().is_some_and(|&b| !is_key_boundary(b))
 }
 
 fn starts_next_line_redaction(input: &str, bytes: &[u8], pos: usize) -> bool {
@@ -577,15 +588,10 @@ fn starts_next_line_redaction(input: &str, bytes: &[u8], pos: usize) -> bool {
         (q, depth)
     });
     while p < len {
-        if starts_aisw_token_or_marker(input, p) || starts_scheme_auth_ci(bytes, p) {
+        if starts_aisw_token_or_marker(bytes, p) || starts_scheme_auth_ci(bytes, p) {
             return true;
         }
-        if bytes[p].is_ascii_whitespace()
-            || matches!(
-                bytes[p],
-                b'\\' | b'"' | b'\'' | b'`' | b'&' | b',' | b';' | b')' | b'}' | b']'
-            )
-        {
+        if bytes[p] == b'\\' || is_unquoted_delimiter(bytes[p]) {
             break;
         }
         if !is_key_boundary(bytes[p]) {
@@ -600,10 +606,14 @@ fn starts_next_line_redaction(input: &str, bytes: &[u8], pos: usize) -> bool {
             }
             continue;
         }
-        if !matches!(bytes[p], b'.' | b'/' | b':') {
+        if !is_key_namespace_byte(bytes[p]) {
             key_quote = None;
         }
-        p += 1;
+        p += if bytes[p].is_ascii() {
+            1
+        } else {
+            input[p..].chars().next().map_or(1, char::len_utf8)
+        };
     }
     false
 }
@@ -650,12 +660,7 @@ fn scan_unquoted_token_end(input: &str, bytes: &[u8], start: usize) -> usize {
                 Err(cut) => return cut,
             }
         }
-        if bytes[end].is_ascii_whitespace()
-            || matches!(
-                bytes[end],
-                b'&' | b',' | b';' | b'"' | b'\'' | b'`' | b')' | b'}' | b']'
-            )
-        {
+        if is_unquoted_delimiter(bytes[end]) {
             break;
         }
         end += 1;
@@ -1377,6 +1382,16 @@ mod tests {
         assert!(start.elapsed() < std::time::Duration::from_millis(500));
         assert!(!next_line_redacted.contains("sk-tail"));
         assert!(next_line_redacted.contains("Bearer [REDACTED]"));
+
+        let repeated_backslashes = format!(
+            r#"{{"error":"api_key={{{}}}","access_token":"eyJ.tail"}}"#,
+            "\\".repeat(10_000)
+        );
+        let start = std::time::Instant::now();
+        let bs_redacted = redact_sensitive_text(&repeated_backslashes);
+        assert!(start.elapsed() < std::time::Duration::from_millis(500));
+        assert!(!bs_redacted.contains("eyJ.tail"));
+        assert!(bs_redacted.ends_with(r#""access_token":"[REDACTED]"}"#));
     }
 
     #[test]
@@ -1842,6 +1857,21 @@ mod tests {
                 r#"'foo'api_key':'sk-1'"#,
                 r#"'foo'api_key':'[REDACTED]'"#,
                 &["sk-1"][..],
+            ),
+            (
+                r#"{"error":"token=abc\\nLỗi kết nối"}"#,
+                r#"{"error":"token=[REDACTED] kết nối"}"#,
+                &["abc", "Lỗi"][..],
+            ),
+            (
+                r#"{"error":"token=abc\\n—Bearer sk-1"}"#,
+                r#"{"error":"token=[REDACTED]\\n—Bearer [REDACTED]"}"#,
+                &["abc", "sk-1"][..],
+            ),
+            (
+                r#"{"error":"{\"msg\":\"token=abc\\nLỗi kết nối\"}"}"#,
+                r#"{"error":"{\"msg\":\"token=[REDACTED] kết nối\"}"}"#,
+                &["abc", "Lỗi"][..],
             ),
         ];
         for (input, expected, forbidden) in secret_cases {
