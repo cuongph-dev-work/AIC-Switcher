@@ -51,6 +51,9 @@ const EMPTY_SNAPSHOT: AppSnapshot = {
       detected: false,
       version: null,
       source: "default",
+      latestVersion: null,
+      updateAvailable: false,
+      versionCheckedAt: null,
     },
     antigravity: {
       toolId: "antigravity",
@@ -59,6 +62,9 @@ const EMPTY_SNAPSHOT: AppSnapshot = {
       detected: false,
       version: null,
       source: "default",
+      latestVersion: null,
+      updateAvailable: false,
+      versionCheckedAt: null,
     },
   },
   orphanSummary: {

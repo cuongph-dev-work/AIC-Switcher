@@ -1,5 +1,6 @@
 import type { ReactNode } from "react";
-import { Cpu, Layers, Minus, Settings, Square, X, AlertCircle, CheckCircle2, Info, AlertTriangle } from "lucide-react";
+import { ArrowDownToLine, Cpu, Layers, Minus, Settings, Square, X, AlertCircle, CheckCircle2, Info, AlertTriangle } from "lucide-react";
+import appIconUrl from "../assets/app-icon.svg";
 import type { AppSnapshot, AppTab, WindowControlAction } from "../types";
 import { getProxyStatusMeta } from "../utils/messages";
 
@@ -69,6 +70,9 @@ export function AppShell({
   const proxyMeta = getProxyStatusMeta(proxyStatus, proxyConfig.port);
   const proxyStateLabel = proxyMeta.label;
   const proxySubline = proxyMeta.shellSubline;
+  const hasCliUpdate =
+    snapshot.toolSetups.codex.updateAvailable ||
+    snapshot.toolSetups.antigravity.updateAvailable;
 
   const primaryWarning = !activeAlert && visibleWarnings.length > 0 ? visibleWarnings[0] : null;
   const secondaryWarnings = activeAlert
@@ -79,15 +83,30 @@ export function AppShell({
     <div className="app-shell">
       <header className="titlebar">
         <div className="titlebar-brand" data-tauri-drag-region>
-          <span className="brand-badge" aria-hidden="true">
-            <Layers size={13} />
-          </span>
+          <img
+            src={appIconUrl}
+            alt=""
+            aria-hidden="true"
+            className="brand-icon-img"
+            width={20}
+            height={20}
+          />
           <span className="brand-name" data-tauri-drag-region>
             AI Switcher
           </span>
         </div>
         <div className="titlebar-drag-spacer" data-tauri-drag-region />
         <div className="titlebar-controls">
+          <button
+            type="button"
+            className="win-btn win-btn--tray"
+            data-testid="win-hide-tray-btn"
+            title="Minimize to tray"
+            aria-label="Minimize to tray"
+            onClick={() => onWindowControl("hide_to_tray")}
+          >
+            <ArrowDownToLine size={13} />
+          </button>
           <button
             type="button"
             className="win-btn"
@@ -190,7 +209,17 @@ export function AppShell({
                 <Settings size={16} />
               </span>
               <span className="nav-item-text">
-                <span className="nav-item-title">Settings</span>
+                <span className="nav-item-title-row">
+                  <span className="nav-item-title">Settings</span>
+                  {hasCliUpdate ? (
+                    <span
+                      className="status-dot status-dot--update"
+                      data-testid="nav-settings-update-dot"
+                      aria-label="CLI update available"
+                      title="CLI update available"
+                    />
+                  ) : null}
+                </span>
                 <span className="nav-item-subtitle">CLI &amp; Windows</span>
               </span>
             </button>

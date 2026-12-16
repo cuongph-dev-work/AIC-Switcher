@@ -145,6 +145,14 @@ pub struct AgyAuthLockGuard {
 
 impl AgyAuthLockGuard {
     pub fn try_acquire_swap(locks: Arc<AppLocks>) -> Result<Self, ErrorPayload> {
+        Self::try_acquire_kind(locks, AgyAuthKind::Swap)
+    }
+
+    pub fn try_acquire_cli_update(locks: Arc<AppLocks>) -> Result<Self, ErrorPayload> {
+        Self::try_acquire_kind(locks, AgyAuthKind::CliUpdate)
+    }
+
+    fn try_acquire_kind(locks: Arc<AppLocks>, kind: AgyAuthKind) -> Result<Self, ErrorPayload> {
         let mut slot = locks
             .agy_auth_lock
             .lock()
@@ -156,9 +164,7 @@ impl AgyAuthLockGuard {
             ));
         }
         locks.bump_agy_auth_epoch();
-        *slot = Some(ActiveAgyAuth {
-            kind: AgyAuthKind::Swap,
-        });
+        *slot = Some(ActiveAgyAuth { kind });
         drop(slot);
         Ok(Self {
             locks,

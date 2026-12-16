@@ -57,6 +57,7 @@ export type WindowControlAction =
   | "close"
   | "open_main"
   | "hide_tray"
+  | "hide_to_tray"
   | "quit_app";
 
 export type BinaryPathPatch =
@@ -153,6 +154,9 @@ export interface CliSetupInfo {
   detected: boolean;
   version: string | null;
   source: CliSetupSource;
+  latestVersion: string | null;
+  updateAvailable: boolean;
+  versionCheckedAt: string | null;
 }
 
 export interface ToolSetupsSnapshot {
@@ -349,4 +353,17 @@ export interface WindowControlRequest {
   action: WindowControlAction;
   initialTab?: AppTab;
   focusAccountId?: string;
+}
+
+export interface UpdateCliRequest {
+  toolId: ToolId;
+}
+
+export interface UpdateCliResponse {
+  snapshot: AppSnapshot;
+  toolId: ToolId;
+  previousVersion: string | null;
+  currentVersion: string | null;
+  updated: boolean;
+  message: string;
 }

@@ -5,30 +5,31 @@ use crate::login_watch::{
     DEFAULT_LOGIN_WATCH_TIMEOUT,
 };
 use crate::models::{
-    compute_initials, validate_account_id, validate_account_name, validate_failover_pct,
-    validate_max_body_mb, validate_proxy_port, validate_weekly_threshold, AccountState,
-    AppEventSink, AppSnapshot, AppTab, BinaryPathPatch, CliSetupInfo, CliSetupSource,
-    DeleteAccountRequest, DeleteOrphanRequest, EmptyResponse, ErrorCode, ErrorPayload,
-    FailoverReason, ImportDefaultCodexRequest, LoginStartedResponse, NavigateTabEvent,
-    OrphanScanResponse, PrimeNowAcceptedResponse, ProxyServerState, RefreshAccountRequest,
-    RefreshAllRequest, RenameAccountRequest, RevealProxyKeyResponse, RotateProxyKeyResponse,
-    SetFailoverRequest, SetPoolEnabledRequest, SetWeeklyLockRequest, StartAgyLoginMode,
-    StartAgyLoginRequest, StartCodexLoginMode, StartCodexLoginRequest, StoredCodexAccount,
-    SwapAntigravityRequest, SwapAntigravityResponse, ToolId, ToolSetupsSnapshot,
-    UpdateSettingsRequest, WeeklyLock, WindowControlAction, WindowControlRequest,
-    MSG17_CREDENTIAL_STORE, MSG20_NOT_FOUND,
+    compute_initials, extract_semver_string, is_version_outdated, validate_account_id,
+    validate_account_name, validate_failover_pct, validate_max_body_mb, validate_proxy_port,
+    validate_weekly_threshold, AccountState, AppEventSink, AppSnapshot, AppTab, BinaryPathPatch,
+    CliSetupInfo, CliSetupSource, DeleteAccountRequest, DeleteOrphanRequest, EmptyResponse,
+    ErrorCode, ErrorPayload, FailoverReason, ImportDefaultCodexRequest, LoginStartedResponse,
+    NavigateTabEvent, OrphanScanResponse, PrimeNowAcceptedResponse, ProxyServerState,
+    RefreshAccountRequest, RefreshAllRequest, RenameAccountRequest, RevealProxyKeyResponse,
+    RotateProxyKeyResponse, SetFailoverRequest, SetPoolEnabledRequest, SetWeeklyLockRequest,
+    StartAgyLoginMode, StartAgyLoginRequest, StartCodexLoginMode, StartCodexLoginRequest,
+    StoredCodexAccount, SwapAntigravityRequest, SwapAntigravityResponse, ToolId,
+    ToolSetupsSnapshot, UpdateCliRequest, UpdateCliResponse, UpdateSettingsRequest, WeeklyLock,
+    WindowControlAction, WindowControlRequest, MSG17_CREDENTIAL_STORE, MSG20_NOT_FOUND,
+    MSG30_CLI_UPDATE_BUSY,
 };
 use crate::prime::{run_prime_now_job, PrimeJobDeps, PrimeLockGuard, PrimeNowJob, PrimeTimingConfig};
 use crate::proxy::{ProxyRouterState, ProxyServerHandle};
 use crate::quota::{
-    run_quota_tick, AgyCliBackend, QuotaTrigger, RealAgyCliBackend, SingleRefreshStatus,
-    WorkerQuotaTickPayload,
+    discover_codex_models_sync, fetch_codex_latest_version, run_quota_tick, AgyCliBackend,
+    QuotaTrigger, RealAgyCliBackend, SingleRefreshStatus, WorkerQuotaTickPayload,
 };
 use crate::refresh::read_codex_auth_info;
 use crate::runtime::{
-    build_app_snapshot, default_codex_config_path, emit_snapshot_and_tray,
-    resolve_codex_config_dir, sync_serving_account, upsert_antigravity_account, ActiveAgyAuth,
-    AgyAuthKind, AppLocks, ProxyRuntimeState,
+    build_app_snapshot, build_no_redirect_http_client, default_codex_config_path,
+    emit_snapshot_and_tray, resolve_codex_config_dir, sync_serving_account,
+    upsert_antigravity_account, ActiveAgyAuth, AgyAuthKind, AppLocks, ProxyRuntimeState,
 };
 use crate::store::{Store, StoredState};
 use crate::win_cli;
@@ -60,6 +61,55 @@ pub struct RealCliDetectBackend;
 impl CliDetectBackend for RealCliDetectBackend {
     fn detect(&self, existing: Option<&ToolSetupsSnapshot>) -> ToolSetupsSnapshot {
         win_cli::detect_cli_setups(existing)
+    }
+}
+
+pub trait CliUpdateBackend: Send + Sync {
+    fn update_codex(&self, codex_binary_path: Option<&Path>) -> Result<(), ErrorPayload>;
+    fn update_agy(&self, agy_binary_path: &Path) -> Result<(), ErrorPayload>;
+    fn discover_codex_models(&self, codex_binary_path: &Path) -> Option<Vec<String>>;
+}
+
+#[derive(Default)]
+pub struct RealCliUpdateBackend;
+
+impl CliUpdateBackend for RealCliUpdateBackend {
+    fn update_codex(&self, codex_binary_path: Option<&Path>) -> Result<(), ErrorPayload> {
+        win_cli::run_codex_npm_update(codex_binary_path, win_cli::CLI_UPDATE_TIMEOUT)
+    }
+
+    fn update_agy(&self, agy_binary_path: &Path) -> Result<(), ErrorPayload> {
+        win_cli::run_agy_cli_update(agy_binary_path, win_cli::CLI_UPDATE_TIMEOUT)
+    }
+
+    fn discover_codex_models(&self, codex_binary_path: &Path) -> Option<Vec<String>> {
+        discover_codex_models_sync(codex_binary_path)
+    }
+}
+
+struct CliUpdateLockGuard<'a> {
+    flag: &'a std::sync::atomic::AtomicBool,
+}
+
+impl<'a> CliUpdateLockGuard<'a> {
+    fn try_acquire(locks: &'a AppLocks, tool_id: ToolId) -> Result<Self, ErrorPayload> {
+        let flag = &locks.cli_update_in_flight[AppLocks::tool_index(tool_id)];
+        if flag
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return Err(ErrorPayload::new(
+                ErrorCode::ErrConflict,
+                MSG30_CLI_UPDATE_BUSY,
+            ));
+        }
+        Ok(Self { flag })
+    }
+}
+
+impl Drop for CliUpdateLockGuard<'_> {
+    fn drop(&mut self) {
+        self.flag.store(false, Ordering::Release);
     }
 }
 
@@ -151,6 +201,31 @@ fn is_safe_codex_junction_source(
     Ok(!(p_src.starts_with(p_accounts) || p_prep.starts_with(p_src) || p_src.starts_with(p_prep)))
 }
 
+fn sync_runtime_config_from_state(
+    runtime: &ProxyRuntimeState,
+    state: &StoredState,
+    warnings: &[String],
+) {
+    runtime.port.store(state.proxy_config.port, Ordering::Release);
+    runtime
+        .max_body_bytes
+        .store(state.proxy_config.max_body_bytes as usize, Ordering::Release);
+    runtime
+        .failover_remaining_pct
+        .store(state.proxy_config.failover_remaining_pct, Ordering::Release);
+    runtime
+        .minimize_to_tray_on_close
+        .store(state.settings.minimize_to_tray_on_close, Ordering::Release);
+    *runtime
+        .model_registry
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = state.model_registry.models.clone();
+    *runtime
+        .startup_warnings
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = warnings.to_vec();
+}
+
 pub struct AppController {
     pub store: Store,
     pub runtime: Arc<ProxyRuntimeState>,
@@ -164,6 +239,7 @@ pub struct AppController {
     pub startup_backend: Arc<dyn StartupRegistryBackend>,
     pub vault_backend: Arc<dyn ProxyKeyVaultBackend>,
     pub cli_detect_backend: Arc<dyn CliDetectBackend>,
+    pub cli_update_backend: Arc<dyn CliUpdateBackend>,
 }
 
 impl AppController {
@@ -186,6 +262,7 @@ impl AppController {
             startup_backend: Arc::new(RealStartupRegistryBackend),
             vault_backend: Arc::new(RealProxyKeyVaultBackend),
             cli_detect_backend: Arc::new(RealCliDetectBackend),
+            cli_update_backend: Arc::new(RealCliUpdateBackend),
         }
     }
 
@@ -275,6 +352,8 @@ impl AppController {
                     }
                 };
 
+                sync_runtime_config_from_state(&runtime, &state, &warnings);
+
                 Ok::<(StoredState, Vec<String>, bool), ErrorPayload>((
                     state,
                     warnings,
@@ -284,6 +363,17 @@ impl AppController {
             .await
             .map_err(|e| ErrorPayload::new(ErrorCode::ErrUpstream, e.to_string()))??
         };
+
+        if state.settings.auto_start_proxy && proxy_key_ok && !self.runtime.is_running() {
+            if let Err(err) = self.start_proxy_internal(&state).await {
+                self.runtime
+                    .set_status(ProxyServerState::Errored, Some(err.message));
+            }
+        }
+
+        let early_snap = build_app_snapshot(&state, &self.runtime, warnings.clone());
+        self.sink.emit_snapshot_changed(&early_snap);
+        self.sink.rebuild_tray();
 
         let store = self.store.clone();
         let runtime = Arc::clone(&self.runtime);
@@ -396,24 +486,7 @@ impl AppController {
                 }
             }
 
-            runtime.port.store(state.proxy_config.port, Ordering::Release);
-            runtime
-                .max_body_bytes
-                .store(state.proxy_config.max_body_bytes as usize, Ordering::Release);
-            runtime
-                .failover_remaining_pct
-                .store(state.proxy_config.failover_remaining_pct, Ordering::Release);
-            runtime
-                .minimize_to_tray_on_close
-                .store(state.settings.minimize_to_tray_on_close, Ordering::Release);
-            *runtime
-                .model_registry
-                .lock()
-                .unwrap_or_else(|e| e.into_inner()) = state.model_registry.models.clone();
-            *runtime
-                .startup_warnings
-                .lock()
-                .unwrap_or_else(|e| e.into_inner()) = warnings.clone();
+            sync_runtime_config_from_state(&runtime, &state, &warnings);
 
             let _ = scan_orphan_profile_dirs(&store, &runtime, &locks);
             Ok::<(StoredState, Vec<String>), ErrorPayload>((state, warnings))
@@ -421,14 +494,9 @@ impl AppController {
         .await
         .map_err(|e| ErrorPayload::new(ErrorCode::ErrUpstream, e.to_string()))??;
 
-        if loaded_state.settings.auto_start_proxy && proxy_key_ok && !self.runtime.is_running() {
-            if let Err(err) = self.start_proxy_internal(&loaded_state).await {
-                self.runtime
-                    .set_status(ProxyServerState::Errored, Some(err.message));
-            }
-        }
-
-        let snap = build_app_snapshot(&loaded_state, &self.runtime, warnings);
+        let latest_state = self.load_state_async().await.unwrap_or(loaded_state);
+        let snap = build_app_snapshot(&latest_state, &self.runtime, warnings);
+        self.sink.emit_snapshot_changed(&snap);
         self.sink.rebuild_tray();
         Ok(snap)
     }
@@ -1697,7 +1765,7 @@ impl AppController {
     pub async fn detect_cli_setups(&self) -> Result<AppSnapshot, ErrorPayload> {
         let store = self.store.clone();
         let cli_detect_backend = Arc::clone(&self.cli_detect_backend);
-        let updated = tokio::task::spawn_blocking(move || {
+        let mut updated = tokio::task::spawn_blocking(move || {
             store
                 .update_state(|st| {
                     st.tool_setups = cli_detect_backend.detect(Some(&st.tool_setups));
@@ -1707,6 +1775,37 @@ impl AppController {
         })
         .await
         .map_err(|e| ErrorPayload::new(ErrorCode::ErrUpstream, e.to_string()))??;
+
+        if updated.tool_setups.codex.detected {
+            if let Ok(ver_client) =
+                build_no_redirect_http_client(Duration::from_secs(5), Duration::from_secs(8))
+            {
+                if let Some(latest_ver) = fetch_codex_latest_version(
+                    &ver_client,
+                    &self.runtime.endpoints.codex_npm_latest_url,
+                )
+                .await
+                {
+                    let store_ver = self.store.clone();
+                    let checked_at = Utc::now().to_rfc3339();
+                    if let Ok(Ok(next_st)) = tokio::task::spawn_blocking(move || {
+                        store_ver.update_state(|st| {
+                            st.tool_setups.codex.latest_version = Some(latest_ver.clone());
+                            st.tool_setups.codex.version_checked_at = Some(checked_at);
+                            st.tool_setups.codex.update_available = is_version_outdated(
+                                st.tool_setups.codex.version.as_deref(),
+                                Some(latest_ver.as_str()),
+                            );
+                            Ok(st.clone())
+                        })
+                    })
+                    .await
+                    {
+                        updated = next_st;
+                    }
+                }
+            }
+        }
 
         let snap = build_app_snapshot(&updated, &self.runtime, Vec::new());
         emit_snapshot_and_tray(&updated, &self.runtime, self.sink.as_ref());
@@ -1741,10 +1840,31 @@ impl AppController {
              -> Result<CliSetupInfo, ErrorPayload> {
                 match patch {
                     None | Some(BinaryPathPatch::Keep) => Ok(existing.clone()),
-                    Some(BinaryPathPatch::Auto) => Ok(win_cli::detect_single_tool_auto(tool_id)),
+                    Some(BinaryPathPatch::Auto) => {
+                        let mut setup = win_cli::detect_single_tool_auto(tool_id);
+                        if tool_id == ToolId::Codex && setup.detected {
+                            setup.latest_version = existing.latest_version.clone();
+                            setup.version_checked_at = existing.version_checked_at.clone();
+                            setup.update_available = is_version_outdated(
+                                setup.version.as_deref(),
+                                setup.latest_version.as_deref(),
+                            );
+                        }
+                        Ok(setup)
+                    }
                     Some(BinaryPathPatch::Manual { path }) => {
                         let validated = win_cli::validate_manual_cli_path(&path)?;
                         let version = win_cli::probe_cli_version(tool_id, &validated)?;
+                        let (latest_version, version_checked_at) = if tool_id == ToolId::Codex {
+                            (
+                                existing.latest_version.clone(),
+                                existing.version_checked_at.clone(),
+                            )
+                        } else {
+                            (None, None)
+                        };
+                        let update_available =
+                            is_version_outdated(Some(&version), latest_version.as_deref());
                         Ok(CliSetupInfo {
                             tool_id,
                             binary_path: Some(validated.to_string_lossy().to_string()),
@@ -1758,6 +1878,9 @@ impl AppController {
                             detected: true,
                             version: Some(version),
                             source: CliSetupSource::Manual,
+                            latest_version,
+                            update_available,
+                            version_checked_at,
                         })
                     }
                 }
@@ -2056,9 +2179,217 @@ impl AppController {
             }
             WindowControlAction::Minimize
             | WindowControlAction::MaximizeToggle
-            | WindowControlAction::HideTray => {}
+            | WindowControlAction::HideTray
+            | WindowControlAction::HideToTray => {}
         }
         Ok(EmptyResponse {})
+    }
+
+    /// CMD-27: update_cli_tool
+    pub async fn update_cli_tool(
+        &self,
+        req: UpdateCliRequest,
+    ) -> Result<UpdateCliResponse, ErrorPayload> {
+        let _update_guard = CliUpdateLockGuard::try_acquire(&self.locks, req.tool_id)?;
+        let initial_state = self.load_state_async().await?;
+
+        match req.tool_id {
+            ToolId::Codex => {
+                if self
+                    .locks
+                    .codex_login_lock
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .is_some()
+                {
+                    return Err(ErrorPayload::new(
+                        ErrorCode::ErrConflict,
+                        "Đang có tiến trình đăng nhập Codex khác đang mở, vui lòng hoàn tất hoặc hủy trước.",
+                    ));
+                }
+
+                let previous_version = initial_state.tool_setups.codex.version.clone();
+                let prev_latest = initial_state.tool_setups.codex.latest_version.clone();
+                let prev_checked_at = initial_state.tool_setups.codex.version_checked_at.clone();
+                let codex_bin = initial_state
+                    .tool_setups
+                    .codex
+                    .binary_path
+                    .as_deref()
+                    .map(PathBuf::from);
+
+                let update_backend = Arc::clone(&self.cli_update_backend);
+                tokio::task::spawn_blocking(move || {
+                    update_backend.update_codex(codex_bin.as_deref())
+                })
+                .await
+                .map_err(|e| ErrorPayload::new(ErrorCode::ErrUpstream, e.to_string()))??;
+
+                let detect_backend = Arc::clone(&self.cli_detect_backend);
+                let setups_snapshot = initial_state.tool_setups.clone();
+                let re_detected = tokio::task::spawn_blocking(move || {
+                    detect_backend.detect(Some(&setups_snapshot))
+                })
+                .await
+                .map_err(|e| ErrorPayload::new(ErrorCode::ErrUpstream, e.to_string()))?;
+
+                let fetched_latest = match build_no_redirect_http_client(
+                    Duration::from_secs(5),
+                    Duration::from_secs(8),
+                ) {
+                    Ok(client) => fetch_codex_latest_version(
+                        &client,
+                        &self.runtime.endpoints.codex_npm_latest_url,
+                    )
+                    .await,
+                    Err(_) => None,
+                };
+                let checked_at = if fetched_latest.is_some() {
+                    Some(Utc::now().to_rfc3339())
+                } else {
+                    prev_checked_at
+                };
+                let effective_latest = fetched_latest.or(prev_latest);
+
+                let discovered_models = if let Some(ref bin_str) = re_detected.codex.binary_path {
+                    let bin_path = PathBuf::from(bin_str);
+                    let upd_backend = Arc::clone(&self.cli_update_backend);
+                    tokio::task::spawn_blocking(move || upd_backend.discover_codex_models(&bin_path))
+                        .await
+                        .ok()
+                        .flatten()
+                } else {
+                    None
+                };
+
+                let mut next_codex = re_detected.codex;
+                if next_codex.detected {
+                    next_codex.latest_version = effective_latest;
+                    next_codex.version_checked_at = checked_at;
+                    next_codex.update_available = is_version_outdated(
+                        next_codex.version.as_deref(),
+                        next_codex.latest_version.as_deref(),
+                    );
+                }
+                let current_version = next_codex.version.clone();
+
+                let store_save = self.store.clone();
+                let models_for_disk = discovered_models.clone();
+                let save_now = Utc::now().to_rfc3339();
+                let updated_state = tokio::task::spawn_blocking(move || {
+                    store_save
+                        .update_state(|st| {
+                            st.tool_setups.codex = next_codex;
+                            if let Some(ref models) = models_for_disk {
+                                st.model_registry.tool_id = ToolId::Codex;
+                                st.model_registry.models = models.clone();
+                                st.model_registry.updated_at = Some(save_now);
+                            }
+                            Ok(st.clone())
+                        })
+                        .map_err(|e| ErrorPayload::new(ErrorCode::ErrUpstream, e.to_string()))
+                })
+                .await
+                .map_err(|e| ErrorPayload::new(ErrorCode::ErrUpstream, e.to_string()))??;
+
+                if let Some(models) = discovered_models {
+                    *self
+                        .runtime
+                        .model_registry
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner()) = models;
+                }
+
+                let updated = previous_version != current_version;
+                let ver_label = current_version
+                    .as_deref()
+                    .and_then(extract_semver_string)
+                    .or_else(|| current_version.clone())
+                    .unwrap_or_else(|| "latest".to_string());
+                let message = if updated {
+                    format!("Đã cập nhật Codex CLI thành công ({ver_label}).")
+                } else {
+                    format!("Codex CLI đã ở phiên bản mới nhất ({ver_label}).")
+                };
+
+                let snap = build_app_snapshot(&updated_state, &self.runtime, Vec::new());
+                emit_snapshot_and_tray(&updated_state, &self.runtime, self.sink.as_ref());
+                Ok(UpdateCliResponse {
+                    snapshot: snap,
+                    tool_id: ToolId::Codex,
+                    previous_version,
+                    current_version,
+                    updated,
+                    message,
+                })
+            }
+            ToolId::Antigravity => {
+                let agy_setup = &initial_state.tool_setups.antigravity;
+                let Some(bin_str) = agy_setup.binary_path.as_deref().filter(|_| agy_setup.detected) else {
+                    return Err(ErrorPayload::new(
+                        ErrorCode::ErrCliMissing,
+                        "Không tìm thấy CLI thực thi hợp lệ. Vui lòng kiểm tra đường dẫn trong Settings.",
+                    ));
+                };
+
+                let agy_guard = AgyAuthLockGuard::try_acquire_cli_update(Arc::clone(&self.locks))?;
+                let previous_version = agy_setup.version.clone();
+                let agy_bin = PathBuf::from(bin_str);
+
+                let update_backend = Arc::clone(&self.cli_update_backend);
+                tokio::task::spawn_blocking(move || update_backend.update_agy(&agy_bin))
+                    .await
+                    .map_err(|e| ErrorPayload::new(ErrorCode::ErrUpstream, e.to_string()))??;
+
+                let detect_backend = Arc::clone(&self.cli_detect_backend);
+                let setups_snapshot = initial_state.tool_setups.clone();
+                let re_detected = tokio::task::spawn_blocking(move || {
+                    detect_backend.detect(Some(&setups_snapshot))
+                })
+                .await
+                .map_err(|e| ErrorPayload::new(ErrorCode::ErrUpstream, e.to_string()))?;
+
+                let next_agy = re_detected.antigravity;
+                let current_version = next_agy.version.clone();
+
+                let store_save = self.store.clone();
+                let updated_state = tokio::task::spawn_blocking(move || {
+                    store_save
+                        .update_state(|st| {
+                            st.tool_setups.antigravity = next_agy;
+                            Ok(st.clone())
+                        })
+                        .map_err(|e| ErrorPayload::new(ErrorCode::ErrUpstream, e.to_string()))
+                })
+                .await
+                .map_err(|e| ErrorPayload::new(ErrorCode::ErrUpstream, e.to_string()))??;
+
+                drop(agy_guard);
+
+                let updated = previous_version != current_version;
+                let ver_label = current_version
+                    .as_deref()
+                    .and_then(extract_semver_string)
+                    .or_else(|| current_version.clone())
+                    .unwrap_or_else(|| "latest".to_string());
+                let message = if updated {
+                    format!("Đã cập nhật Antigravity CLI thành công ({ver_label}).")
+                } else {
+                    format!("Antigravity CLI đã ở phiên bản mới nhất ({ver_label}).")
+                };
+
+                let snap = build_app_snapshot(&updated_state, &self.runtime, Vec::new());
+                emit_snapshot_and_tray(&updated_state, &self.runtime, self.sink.as_ref());
+                Ok(UpdateCliResponse {
+                    snapshot: snap,
+                    tool_id: ToolId::Antigravity,
+                    previous_version,
+                    current_version,
+                    updated,
+                    message,
+                })
+            }
+        }
     }
 }
 
@@ -2271,6 +2602,67 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn cmd01_emits_snapshot_and_reflects_concurrent_store_updates() {
+        struct ConcurrentCliDetect {
+            store: Store,
+        }
+
+        impl CliDetectBackend for ConcurrentCliDetect {
+            fn detect(&self, existing: Option<&ToolSetupsSnapshot>) -> ToolSetupsSnapshot {
+                let _ = self.store.update_state(|st| {
+                    if let Some(acc) = st.codex_accounts.get_mut(0) {
+                        acc.name = "After Concurrent Tick".to_string();
+                    }
+                    Ok(())
+                });
+                existing.cloned().unwrap_or_default()
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!("aisw-cmd01-sync-{}", Uuid::new_v4()));
+        let store = Store::for_test(dir.clone()).unwrap();
+        let mut state = StoredState::default();
+        state.settings.auto_start_proxy = false;
+        state.codex_accounts.push(StoredCodexAccount {
+            id: "cdx_sync1".into(),
+            name: "Before Tick".into(),
+            plan: None,
+            is_default: false,
+            order: 1,
+            state: AccountState::Idle,
+            pool_enabled: true,
+            weekly_lock: None,
+            quota: None,
+            last_used_at: None,
+        });
+        store.save_state(&state).unwrap();
+
+        let sink = Arc::new(TestSink::default());
+        let mut ctrl = AppController::new(store.clone(), Arc::clone(&sink) as Arc<dyn AppEventSink>);
+        ctrl.agy_backend = Arc::new(MockAgy::with_emails(vec![], None));
+        ctrl.cli_detect_backend = Arc::new(ConcurrentCliDetect {
+            store: store.clone(),
+        });
+
+        let snap = ctrl.load_snapshot().await.unwrap();
+        assert_eq!(snap.codex_accounts.len(), 1);
+        assert_eq!(snap.codex_accounts[0].name, "After Concurrent Tick");
+
+        {
+            let emitted = sink.snapshots.lock().unwrap();
+            assert!(
+                emitted.len() >= 2,
+                "expected early and final snapshot-changed emissions, got {}",
+                emitted.len()
+            );
+            assert_eq!(emitted.last(), Some(&snap));
+        }
+
+        ctrl.shutdown_gracefully().await;
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
     async fn cmd18_rotate_key_rolls_back_proxy_key_when_state_write_fails() {
         let dir = std::env::temp_dir().join(format!("aisw-cmd18-rb-{}", Uuid::new_v4()));
         let store = Store::for_test(dir.clone()).unwrap();
@@ -2330,6 +2722,7 @@ mod tests {
                 detected: true,
                 version: Some("1.5.30".into()),
                 source: CliSetupSource::Default,
+                ..CliSetupInfo::empty(ToolId::Antigravity)
             },
             ..Default::default()
         };
@@ -2440,6 +2833,7 @@ mod tests {
             detected: true,
             version: Some("1.5.30".into()),
             source: CliSetupSource::Default,
+            ..CliSetupInfo::empty(ToolId::Antigravity)
         };
         state.antigravity_accounts = vec![
             AntigravityAccount {
@@ -2528,6 +2922,7 @@ mod tests {
             detected: true,
             version: Some("1.5.30".into()),
             source: CliSetupSource::Default,
+            ..CliSetupInfo::empty(ToolId::Antigravity)
         };
         state.antigravity_accounts = vec![
             AntigravityAccount {
@@ -2809,6 +3204,7 @@ mod tests {
             detected: true,
             version: Some("1.5.30".into()),
             source: CliSetupSource::Default,
+            ..CliSetupInfo::empty(ToolId::Antigravity)
         };
         state.antigravity_accounts = vec![
             AntigravityAccount {
@@ -2888,6 +3284,261 @@ mod tests {
         let revealed = task.await.unwrap().unwrap();
         assert_eq!(revealed.secret, init.secret);
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn cmd22_detect_cli_setups_populates_codex_latest_version_and_update_available() {
+        use axum::{routing::get, Json, Router};
+        use tokio::net::TcpListener;
+
+        let dir = std::env::temp_dir().join(format!("aisw-cmd22-ver-{}", Uuid::new_v4()));
+        let store = Store::for_test(dir.clone()).unwrap();
+
+        let mock_app = Router::new().route(
+            "/@openai/codex/latest",
+            get(|| async {
+                Json(serde_json::json!({
+                    "name": "@openai/codex",
+                    "version": "0.178.0"
+                }))
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, mock_app).await;
+        });
+
+        struct FixedDetect;
+        impl CliDetectBackend for FixedDetect {
+            fn detect(&self, existing: Option<&ToolSetupsSnapshot>) -> ToolSetupsSnapshot {
+                let mut next = existing.cloned().unwrap_or_default();
+                next.codex.tool_id = ToolId::Codex;
+                next.codex.binary_path = Some(r"C:\fake\codex.cmd".into());
+                next.codex.detected = true;
+                next.codex.version = Some("codex-cli 0.175.0".into());
+                next.codex.source = CliSetupSource::Default;
+                next
+            }
+        }
+
+        let sink = Arc::new(TestSink::default());
+        let mut ctrl = AppController::new(store.clone(), sink);
+        ctrl.cli_detect_backend = Arc::new(FixedDetect);
+        Arc::get_mut(&mut ctrl.runtime)
+            .unwrap()
+            .endpoints
+            .codex_npm_latest_url = format!("http://127.0.0.1:{port}/@openai/codex/latest");
+
+        let snap = ctrl.detect_cli_setups().await.unwrap();
+        assert!(snap.tool_setups.codex.detected);
+        assert_eq!(
+            snap.tool_setups.codex.latest_version.as_deref(),
+            Some("0.178.0")
+        );
+        assert!(snap.tool_setups.codex.update_available);
+        assert!(snap.tool_setups.codex.version_checked_at.is_some());
+
+        srv.abort();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn cmd27_update_cli_tool_updates_codex_models_and_guards_conflicts() {
+        use axum::{routing::get, Json, Router};
+        use tokio::net::TcpListener;
+
+        let dir = std::env::temp_dir().join(format!("aisw-cmd27-codex-{}", Uuid::new_v4()));
+        let store = Store::for_test(dir.clone()).unwrap();
+
+        let mock_app = Router::new().route(
+            "/@openai/codex/latest",
+            get(|| async {
+                Json(serde_json::json!({
+                    "name": "@openai/codex",
+                    "version": "0.178.0"
+                }))
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, mock_app).await;
+        });
+
+        let mut init_state = StoredState::default();
+        init_state.tool_setups.codex = CliSetupInfo {
+            tool_id: ToolId::Codex,
+            binary_path: Some(r"C:\fake\codex.cmd".into()),
+            default_config_dir: None,
+            detected: true,
+            version: Some("codex-cli 0.175.0".into()),
+            source: CliSetupSource::Default,
+            latest_version: Some("0.178.0".into()),
+            update_available: true,
+            version_checked_at: None,
+        };
+        init_state.tool_setups.antigravity = CliSetupInfo {
+            tool_id: ToolId::Antigravity,
+            binary_path: Some(r"C:\fake\agy.exe".into()),
+            default_config_dir: None,
+            detected: true,
+            version: Some("1.5.30".into()),
+            source: CliSetupSource::Default,
+            ..CliSetupInfo::empty(ToolId::Antigravity)
+        };
+        store.save_state(&init_state).unwrap();
+
+        struct UpgradableDetect {
+            codex_upgraded: Arc<std::sync::atomic::AtomicBool>,
+            agy_upgraded: Arc<std::sync::atomic::AtomicBool>,
+        }
+        impl CliDetectBackend for UpgradableDetect {
+            fn detect(&self, existing: Option<&ToolSetupsSnapshot>) -> ToolSetupsSnapshot {
+                let mut next = existing.cloned().unwrap_or_default();
+                if self.codex_upgraded.load(Ordering::Acquire) {
+                    next.codex.version = Some("codex-cli 0.178.0".into());
+                }
+                if self.agy_upgraded.load(Ordering::Acquire) {
+                    next.antigravity.version = Some("1.5.31".into());
+                }
+                next
+            }
+        }
+
+        struct MockCliUpdate {
+            codex_upgraded: Arc<std::sync::atomic::AtomicBool>,
+            agy_upgraded: Arc<std::sync::atomic::AtomicBool>,
+        }
+        impl CliUpdateBackend for MockCliUpdate {
+            fn update_codex(&self, _codex_binary_path: Option<&Path>) -> Result<(), ErrorPayload> {
+                self.codex_upgraded.store(true, Ordering::Release);
+                Ok(())
+            }
+            fn update_agy(&self, _agy_binary_path: &Path) -> Result<(), ErrorPayload> {
+                self.agy_upgraded.store(true, Ordering::Release);
+                Ok(())
+            }
+            fn discover_codex_models(&self, _codex_binary_path: &Path) -> Option<Vec<String>> {
+                Some(vec!["gpt-6.3-astra".into(), "gpt-6.2-sol".into()])
+            }
+        }
+
+        let codex_upgraded = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let agy_upgraded = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let sink = Arc::new(TestSink::default());
+        let mut ctrl = AppController::new(store.clone(), sink);
+        ctrl.cli_detect_backend = Arc::new(UpgradableDetect {
+            codex_upgraded: Arc::clone(&codex_upgraded),
+            agy_upgraded: Arc::clone(&agy_upgraded),
+        });
+        ctrl.cli_update_backend = Arc::new(MockCliUpdate {
+            codex_upgraded: Arc::clone(&codex_upgraded),
+            agy_upgraded: Arc::clone(&agy_upgraded),
+        });
+        Arc::get_mut(&mut ctrl.runtime)
+            .unwrap()
+            .endpoints
+            .codex_npm_latest_url = format!("http://127.0.0.1:{port}/@openai/codex/latest");
+
+        // 1. Concurrent update flag conflict returns ERR_CONFLICT (MSG30)
+        ctrl.locks.cli_update_in_flight[AppLocks::tool_index(ToolId::Codex)]
+            .store(true, Ordering::Release);
+        let busy_err = ctrl
+            .update_cli_tool(UpdateCliRequest {
+                tool_id: ToolId::Codex,
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(busy_err.code, ErrorCode::ErrConflict);
+        assert_eq!(busy_err.message, MSG30_CLI_UPDATE_BUSY);
+        ctrl.locks.cli_update_in_flight[AppLocks::tool_index(ToolId::Codex)]
+            .store(false, Ordering::Release);
+
+        // 2. CodexLoginLock active blocks Codex update with ERR_CONFLICT
+        let (login_guard, _rx) = CodexLoginLockGuard::try_acquire(
+            Arc::clone(&ctrl.locks),
+            "pend_u".into(),
+            StartCodexLoginMode::NewProfile,
+            "cdx_u".into(),
+        )
+        .unwrap();
+        let login_err = ctrl
+            .update_cli_tool(UpdateCliRequest {
+                tool_id: ToolId::Codex,
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(login_err.code, ErrorCode::ErrConflict);
+        drop(login_guard);
+
+        // 3. Successful Codex update bumps version, clears update_available, and updates model_registry
+        let res = ctrl
+            .update_cli_tool(UpdateCliRequest {
+                tool_id: ToolId::Codex,
+            })
+            .await
+            .unwrap();
+        assert!(res.updated);
+        assert_eq!(res.previous_version.as_deref(), Some("codex-cli 0.175.0"));
+        assert_eq!(res.current_version.as_deref(), Some("codex-cli 0.178.0"));
+        assert!(!res.snapshot.tool_setups.codex.update_available);
+        assert_eq!(
+            res.snapshot.tool_setups.codex.latest_version.as_deref(),
+            Some("0.178.0")
+        );
+        assert_eq!(
+            *ctrl.runtime.model_registry.lock().unwrap(),
+            vec!["gpt-6.3-astra".to_string(), "gpt-6.2-sol".to_string()]
+        );
+        let persisted = store.load_state_resilient().unwrap().state;
+        assert_eq!(
+            persisted.model_registry.models,
+            vec!["gpt-6.3-astra".to_string(), "gpt-6.2-sol".to_string()]
+        );
+
+        // 4. AgyAuthLock active blocks Antigravity update with ERR_CONFLICT
+        let agy_swap_guard = AgyAuthLockGuard::try_acquire_swap(Arc::clone(&ctrl.locks)).unwrap();
+        let agy_busy_err = ctrl
+            .update_cli_tool(UpdateCliRequest {
+                tool_id: ToolId::Antigravity,
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(agy_busy_err.code, ErrorCode::ErrConflict);
+        drop(agy_swap_guard);
+
+        // 5. Successful Antigravity update bumps version and agy_auth_epoch
+        let epoch_before = ctrl.locks.current_agy_auth_epoch();
+        let agy_res = ctrl
+            .update_cli_tool(UpdateCliRequest {
+                tool_id: ToolId::Antigravity,
+            })
+            .await
+            .unwrap();
+        assert!(agy_res.updated);
+        assert_eq!(agy_res.previous_version.as_deref(), Some("1.5.30"));
+        assert_eq!(agy_res.current_version.as_deref(), Some("1.5.31"));
+        assert!(ctrl.locks.current_agy_auth_epoch() > epoch_before);
+
+        // 6. Missing Antigravity CLI returns ERR_CLI_MISSING
+        store
+            .update_state(|st| {
+                st.tool_setups.antigravity.detected = false;
+                st.tool_setups.antigravity.binary_path = None;
+                Ok(())
+            })
+            .unwrap();
+        let missing_err = ctrl
+            .update_cli_tool(UpdateCliRequest {
+                tool_id: ToolId::Antigravity,
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(missing_err.code, ErrorCode::ErrCliMissing);
+
+        srv.abort();
         let _ = fs::remove_dir_all(&dir);
     }
 }

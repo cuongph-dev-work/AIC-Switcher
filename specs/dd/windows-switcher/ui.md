@@ -47,7 +47,7 @@ Tài liệu đặc tả 4 màn hình chính của ứng dụng desktop **AI Swit
 
 ### 0.2. Khung Cửa Sổ Chung (Shared Window Shell — áp dụng cho `UI-WIN-01`..`03`)
 
-1. **Custom Titlebar (`36px`):** Logo + `AI Switcher` (`194px`); bên phải có 3 nút Win32 (`CMD-26`): `win-minimize-btn`, `win-maximize-btn`, `win-close-btn`.
+1. **Custom Titlebar (`36px`):** Logo + `AI Switcher` (`194px`); bên phải có 4 nút Win32 (`CMD-26`): `win-hide-tray-btn` (`hide_to_tray`, thu thẳng xuống System Tray), `win-minimize-btn`, `win-maximize-btn`, `win-close-btn`.
 2. **Left Navigation Rail (`208px`, `#ECEEF1`):**
    - `Codex` (`nav-codex-btn`): phụ đề động `{enabledPoolCount} of {totalCodexCount} in pool`, chấm xanh `#148568` khi `proxyStatus.state == "running"`.
    - `Antigravity` (`nav-agy-btn`): phụ đề lấy tên tài khoản đang active (`activeAccount.email.split("@")[0]` nếu chưa đặt alias khác email, hoặc `activeAccount.name`; `Not signed in` khi `activeAntigravityAccountId == null`).

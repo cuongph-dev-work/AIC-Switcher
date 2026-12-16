@@ -1,6 +1,7 @@
 use crate::models::{
-    AccountState, AntigravityBucketGroup, AntigravityBucketGroupId, AppEventSink, ErrorCode,
-    ErrorPayload, FailoverReason, QuotaInfo, QuotaWindow, StoredCodexAccount, ToolId,
+    extract_semver_string, is_version_outdated, AccountState, AntigravityBucketGroup,
+    AntigravityBucketGroupId, AppEventSink, ErrorCode, ErrorPayload, FailoverReason, QuotaInfo,
+    QuotaWindow, StoredCodexAccount, ToolId,
 };
 use crate::redact::redact_and_truncate;
 use crate::refresh::{
@@ -40,6 +41,8 @@ const CODEX_FIVE_HOUR_SECS: i64 = 18_000;
 const CODEX_ROLLING_TOLERANCE_SECS: i64 = 90;
 const MAX_QUOTA_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
 const MAX_QUOTA_ERROR_BODY_BYTES: usize = 64 * 1024;
+const MAX_NPM_REGISTRY_BYTES: usize = 512 * 1024;
+const CODEX_VERSION_CHECK_INTERVAL_HOURS: i64 = 6;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum QuotaTrigger {
@@ -510,58 +513,127 @@ pub fn preserve_quota_on_error(
     base
 }
 
+pub async fn fetch_codex_latest_version(client: &reqwest::Client, url: &str) -> Option<String> {
+    let resp = client
+        .get(url)
+        .header("Accept", "application/json")
+        .send()
+        .await
+        .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let bytes = read_response_bytes_bounded(resp, MAX_NPM_REGISTRY_BYTES)
+        .await
+        .ok()?;
+    let val: Value = serde_json::from_slice(&bytes).ok()?;
+    val.get("version")
+        .and_then(Value::as_str)
+        .and_then(extract_semver_string)
+}
+
+fn should_check_codex_version(
+    trigger: QuotaTrigger,
+    codex_setup: &crate::models::CliSetupInfo,
+    now: DateTime<Utc>,
+) -> bool {
+    if !codex_setup.detected {
+        return false;
+    }
+    match trigger {
+        QuotaTrigger::Startup => true,
+        QuotaTrigger::Timer => codex_setup
+            .version_checked_at
+            .as_deref()
+            .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+            .is_none_or(|dt| {
+                now.signed_duration_since(dt.with_timezone(&Utc))
+                    >= ChronoDuration::hours(CODEX_VERSION_CHECK_INTERVAL_HOURS)
+            }),
+        QuotaTrigger::Manual | QuotaTrigger::AccountAdded | QuotaTrigger::PrimeConfirm => false,
+    }
+}
+
 pub fn discover_codex_models_sync(binary_path: &Path) -> Option<Vec<String>> {
     let mut child = win_cli::spawn_codex_app_server(binary_path, None).ok()?;
     let mut job = win_cli::ProcessJob::attach(&child);
-    {
-        let mut stdin = child.stdin.take()?;
-        let init_msg = json!({
-            "jsonrpc": "2.0",
-            "id": 1,
-            "method": "initialize",
-            "params": {
-                "clientInfo": {
-                    "name": "ai-switcher",
-                    "title": "AI Switcher",
-                    "version": env!("CARGO_PKG_VERSION")
-                },
-                "capabilities": {}
-            }
-        });
-        let list_msg = json!({
-            "jsonrpc": "2.0",
-            "id": 2,
-            "method": "model/list",
-            "params": { "limit": 100 }
-        });
-        let _ = writeln!(stdin, "{init_msg}");
-        let _ = writeln!(stdin, "{list_msg}");
-        let _ = stdin.flush();
+
+    let (Some(mut stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
+        win_cli::kill_process_tree(&mut child, job.as_ref());
+        drop(job.take());
+        return None;
+    };
+
+    let init_msg = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": {
+            "clientInfo": {
+                "name": "ai-switcher",
+                "title": "AI Switcher",
+                "version": env!("CARGO_PKG_VERSION")
+            },
+            "capabilities": {}
+        }
+    });
+    if writeln!(stdin, "{init_msg}").is_err() || stdin.flush().is_err() {
+        drop(stdin);
+        win_cli::kill_process_tree(&mut child, job.as_ref());
+        drop(job.take());
+        return None;
     }
 
-    let stdout = child.stdout.take()?;
     let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<String>>(1);
     std::thread::spawn(move || {
+        // Keep `stdin` alive in this thread until `model/list` succeeds or the child exits.
         let reader = BufReader::new(stdout);
+        let mut list_requested = false;
         for line in reader.lines().map_while(Result::ok) {
             let Ok(val) = serde_json::from_str::<Value>(&line) else {
                 continue;
             };
-            if val.get("id").and_then(Value::as_i64) == Some(2) {
-                if val.get("error").is_some_and(|e| !e.is_null()) {
+            match val.get("id").and_then(Value::as_i64) {
+                Some(1) if !list_requested => {
+                    if val.get("error").is_some_and(|e| !e.is_null()) {
+                        return;
+                    }
+                    list_requested = true;
+                    let initialized_msg = json!({
+                        "jsonrpc": "2.0",
+                        "method": "initialized",
+                        "params": {}
+                    });
+                    let list_msg = json!({
+                        "jsonrpc": "2.0",
+                        "id": 2,
+                        "method": "model/list",
+                        "params": { "limit": 100 }
+                    });
+                    if writeln!(stdin, "{initialized_msg}").is_err()
+                        || writeln!(stdin, "{list_msg}").is_err()
+                        || stdin.flush().is_err()
+                    {
+                        return;
+                    }
+                }
+                Some(2) => {
+                    if val.get("error").is_some_and(|e| !e.is_null()) {
+                        return;
+                    }
+                    let models: Vec<String> = val
+                        .pointer("/result/data")
+                        .and_then(Value::as_array)
+                        .into_iter()
+                        .flatten()
+                        .filter(|m| !m.get("hidden").and_then(Value::as_bool).unwrap_or(false))
+                        .filter_map(|m| m.get("id").or_else(|| m.get("model")).and_then(Value::as_str))
+                        .map(ToString::to_string)
+                        .collect();
+                    let _ = tx.send(models);
                     return;
                 }
-                let models: Vec<String> = val
-                    .pointer("/result/data")
-                    .and_then(Value::as_array)
-                    .into_iter()
-                    .flatten()
-                    .filter(|m| !m.get("hidden").and_then(Value::as_bool).unwrap_or(false))
-                    .filter_map(|m| m.get("id").or_else(|| m.get("model")).and_then(Value::as_str))
-                    .map(ToString::to_string)
-                    .collect();
-                let _ = tx.send(models);
-                return;
+                _ => {}
             }
         }
     });
@@ -1012,6 +1084,21 @@ pub async fn run_quota_tick(
         }
     };
 
+    let codex_version_fut = async {
+        if run_codex && should_check_codex_version(payload.trigger, &initial_state.tool_setups.codex, now) {
+            if let Ok(ver_client) =
+                build_no_redirect_http_client(Duration::from_secs(5), Duration::from_secs(8))
+            {
+                fetch_codex_latest_version(&ver_client, &runtime.endpoints.codex_npm_latest_url)
+                    .await
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    };
+
     let agy_fut = async {
         if !run_agy {
             return None;
@@ -1060,8 +1147,8 @@ pub async fn run_quota_tick(
         .flatten()
     };
 
-    let (codex_results, discovered_models, agy_outcome) =
-        tokio::join!(codex_fut, models_fut, agy_fut);
+    let (codex_results, discovered_models, codex_latest_version, agy_outcome) =
+        tokio::join!(codex_fut, models_fut, codex_version_fut, agy_fut);
 
     // 4. Merge-Under-Lock
     let merge_now = Utc::now();
@@ -1190,6 +1277,15 @@ pub async fn run_quota_tick(
                 state.model_registry.tool_id = ToolId::Codex;
                 state.model_registry.models = models.clone();
                 state.model_registry.updated_at = Some(merge_now.to_rfc3339());
+            }
+
+            if let Some(ref latest_ver) = codex_latest_version {
+                state.tool_setups.codex.latest_version = Some(latest_ver.clone());
+                state.tool_setups.codex.version_checked_at = Some(merge_now.to_rfc3339());
+                state.tool_setups.codex.update_available = is_version_outdated(
+                    state.tool_setups.codex.version.as_deref(),
+                    Some(latest_ver.as_str()),
+                );
             }
 
             if let Some(ref agy_res) = agy_outcome_merge {
@@ -1706,6 +1802,7 @@ mod tests {
             detected: true,
             version: Some("1.5.30".into()),
             source: crate::models::CliSetupSource::Default,
+            ..crate::models::CliSetupInfo::empty(ToolId::Antigravity)
         };
         state.codex_accounts = vec![StoredCodexAccount {
             id: "cdx_victim".into(),
@@ -1896,6 +1993,7 @@ mod tests {
             detected: true,
             version: Some("1.5.30".into()),
             source: crate::models::CliSetupSource::Default,
+            ..crate::models::CliSetupInfo::empty(ToolId::Antigravity)
         };
         state.antigravity_accounts = vec![
             AntigravityAccount {
@@ -2165,6 +2263,176 @@ mod tests {
             }
             other => panic!("expected TransientError for chunked >64 KiB 500 stream, got {other:?}"),
         }
+
+        srv.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn discover_codex_models_sync_performs_initialize_initialized_and_keeps_stdin_open() {
+        let dir = std::env::temp_dir().join(format!("aisw-model-disc-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let fake_bat = dir.join("fake_codex.bat");
+        // Verify sequential JSON-RPC line 1 (`initialize`), then line 2 (`initialized`), then line 3 (`model/list`).
+        let ps_script = dir.join("fake_server.ps1");
+        std::fs::write(
+            &ps_script,
+            r#"
+$l1 = [Console]::In.ReadLine()
+if (-not $l1 -or $l1 -notmatch '"initialize"') { exit 2 }
+[Console]::Out.WriteLine('{"id":1,"result":{"userAgent":"test"}}')
+[Console]::Out.Flush()
+$l2 = [Console]::In.ReadLine()
+if (-not $l2 -or $l2 -notmatch '"initialized"') { exit 3 }
+$l3 = [Console]::In.ReadLine()
+if (-not $l3 -or $l3 -notmatch '"model/list"') { exit 4 }
+[Console]::Out.WriteLine('{"id":2,"result":{"data":[{"id":"gpt-6.3-astra","hidden":false},{"model":"gpt-6.2-sol","hidden":false},{"id":"secret-hidden","hidden":true}]}}')
+[Console]::Out.Flush()
+Start-Sleep -Milliseconds 150
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            &fake_bat,
+            format!(
+                "@echo off\r\npowershell -NoProfile -ExecutionPolicy Bypass -File \"{}\" %*\r\n",
+                ps_script.display()
+            ),
+        )
+        .unwrap();
+
+        let models = discover_codex_models_sync(&fake_bat).unwrap();
+        assert_eq!(
+            models,
+            vec!["gpt-6.3-astra".to_string(), "gpt-6.2-sol".to_string()]
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn wrk01_checks_codex_latest_version_on_startup_and_respects_6h_timer_throttle() {
+        let dir = std::env::temp_dir().join(format!("aisw-wrk01-ver-{}", Uuid::new_v4()));
+        let store = Store::for_test(dir.clone()).unwrap();
+        let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let hits_srv = Arc::clone(&hits);
+        let payload_mode = Arc::new(std::sync::atomic::AtomicU8::new(0));
+        let mode_srv = Arc::clone(&payload_mode);
+
+        let mock_app = Router::new().route(
+            "/@openai/codex/latest",
+            get(move || {
+                let h = Arc::clone(&hits_srv);
+                let m = Arc::clone(&mode_srv);
+                async move {
+                    h.fetch_add(1, Ordering::AcqRel);
+                    if m.load(Ordering::Acquire) == 0 {
+                        Json(json!({ "name": "@openai/codex", "version": "0.178.0" })).into_response()
+                    } else {
+                        Json(json!({ "name": "@openai/codex", "version": "not-semver" })).into_response()
+                    }
+                }
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, mock_app).await;
+        });
+
+        let mut state = StoredState::default();
+        state.tool_setups.codex = crate::models::CliSetupInfo {
+            tool_id: ToolId::Codex,
+            binary_path: None,
+            default_config_dir: None,
+            detected: true,
+            version: Some("codex-cli 0.175.0".into()),
+            source: crate::models::CliSetupSource::Default,
+            ..crate::models::CliSetupInfo::empty(ToolId::Codex)
+        };
+        store.save_state(&state).unwrap();
+
+        let mut runtime = ProxyRuntimeState::from_stored(&state, "aisw_test123456".into());
+        runtime.endpoints.codex_npm_latest_url =
+            format!("http://127.0.0.1:{port}/@openai/codex/latest");
+        let locks = Arc::new(AppLocks::default());
+        let sink = TestSink::default();
+        let agy_backend: Arc<dyn AgyCliBackend> = Arc::new(MockAgy {
+            status_email: StdMutex::new(None),
+            usage_payload: StdMutex::new(Ok(json!({}))),
+            cred: StdMutex::new(None),
+        });
+
+        // 1. Startup always checks version and marks update_available = true
+        run_quota_tick(
+            &store,
+            &runtime,
+            &locks,
+            &sink,
+            &agy_backend,
+            WorkerQuotaTickPayload {
+                tool_id: Some(ToolId::Codex),
+                account_id: None,
+                trigger: QuotaTrigger::Startup,
+                force: false,
+                discover_models: false,
+            },
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(hits.load(Ordering::Acquire), 1);
+        let after_startup = store.load_state_resilient().unwrap().state;
+        assert_eq!(
+            after_startup.tool_setups.codex.latest_version.as_deref(),
+            Some("0.178.0")
+        );
+        assert!(after_startup.tool_setups.codex.update_available);
+        assert!(after_startup.tool_setups.codex.version_checked_at.is_some());
+
+        // 2. Timer within 6h must skip the registry check
+        run_quota_tick(
+            &store,
+            &runtime,
+            &locks,
+            &sink,
+            &agy_backend,
+            WorkerQuotaTickPayload {
+                tool_id: Some(ToolId::Codex),
+                account_id: None,
+                trigger: QuotaTrigger::Timer,
+                force: false,
+                discover_models: false,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(hits.load(Ordering::Acquire), 1);
+
+        // 3. Invalid semver payload is ignored cleanly without wiping cached version
+        payload_mode.store(1, Ordering::Release);
+        run_quota_tick(
+            &store,
+            &runtime,
+            &locks,
+            &sink,
+            &agy_backend,
+            WorkerQuotaTickPayload {
+                tool_id: Some(ToolId::Codex),
+                account_id: None,
+                trigger: QuotaTrigger::Startup,
+                force: false,
+                discover_models: false,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(hits.load(Ordering::Acquire), 2);
+        let after_bad = store.load_state_resilient().unwrap().state;
+        assert_eq!(
+            after_bad.tool_setups.codex.latest_version.as_deref(),
+            Some("0.178.0")
+        );
 
         srv.abort();
         let _ = std::fs::remove_dir_all(&dir);

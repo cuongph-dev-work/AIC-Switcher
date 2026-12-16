@@ -4,12 +4,12 @@ import {
   AlertTriangle,
   Check,
   ExternalLink,
-  Layers,
   Lock,
   Power,
   RefreshCw,
   X,
 } from "lucide-react";
+import appIconUrl from "../assets/app-icon.svg";
 import { api, extractErrorPayload, listenEvent } from "../tauri";
 import type { AppSnapshot, WindowControlRequest } from "../types";
 import {
@@ -364,9 +364,14 @@ export function TrayPopover() {
     >
       <header className="tray-header">
         <div className="tray-brand">
-          <span className="brand-badge" aria-hidden="true">
-            <Layers size={12} />
-          </span>
+          <img
+            src={appIconUrl}
+            alt=""
+            aria-hidden="true"
+            className="brand-icon-img"
+            width={20}
+            height={20}
+          />
           <span>AI Switcher</span>
         </div>
         <span

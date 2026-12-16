@@ -11,7 +11,7 @@ Tài liệu đặc tả 4 worker nền (`WRK-01..WRK-04`) chịu trách nhiệm 
 | Công thức chuẩn hóa Quota | • **Codex:** `remainingPct = clamp(100.0 - used_percent, 0.0, 100.0)`; **Antigravity:** `remainingPct = clamp(remaining_fraction * 100.0, 0.0, 100.0)` | `QuotaWindow` (`remainingPct`, `resetAt`) tại `api.md` Mục 0.2 |
 | Ngưỡng & Biên So sánh | • **Hết quota (`Exhausted`):** `fiveHour.remainingPct <= 0.0 \|\| weekly.remainingPct <= 0.0`; **Proxy Failover:** giữ khi `fiveHour.remainingPct > failoverRemainingPct` (hoặc `None`) và `weekly.remainingPct > 0.0` (hoặc `None`); **Weekly Lock:** khóa khi `weekly.remainingPct <= remainingThreshold`, mở khi `> remainingThreshold` | Khớp 1-1 giữa `UI-WIN-01`, `API-PROXY-03..05`, `WRK-01` |
 | Kênh Sự kiện Frontend | • `snapshot-changed` → `AppSnapshot`; `prime-now-done` → `PrimeNowDoneEvent`; `auto-switched` → `FailoverEvent`; `codex-login-done` → `LoginDoneEvent` (kèm `previousAccountId`); `agy-login-done` → `LoginDoneEvent` (kèm `previousAccountId`); `navigate-tab` → `{ tab, focusAccountId }` | Khớp Schema Mục 0.2 trong `api.md` |
-| Mã Lỗi Dùng chung | `ERR_VALIDATION`, `ERR_NOT_FOUND`, `ERR_CLI_MISSING`, `ERR_CREDENTIAL_STORE`, `ERR_UPSTREAM`, `ERR_RATE_LIMITED`, `ERR_CONFLICT`, `ERR_INVALID_STATE` | Ánh xạ đúng với `api.md` Mục 0.4 & `MSG01..MSG29` |
+| Mã Lỗi Dùng chung | `ERR_VALIDATION`, `ERR_NOT_FOUND`, `ERR_CLI_MISSING`, `ERR_CREDENTIAL_STORE`, `ERR_UPSTREAM`, `ERR_RATE_LIMITED`, `ERR_CONFLICT`, `ERR_INVALID_STATE` | Ánh xạ đúng với `api.md` Mục 0.4 & `MSG01..MSG32` |
 | Thực thi CLI trên Windows | Tác vụ nền chạy với `CREATE_NO_WINDOW`, ưu tiên `.exe` hoặc phân giải `.cmd` → `node.exe`, chỉ dùng `%SystemRoot%\System32\cmd.exe /d /s /c` với tập động tác tĩnh cho `.cmd`, không ghép chuỗi nhập từ người dùng | Tuân thủ quy tắc an toàn Windows tại `api.md` Phần C |
 
 ---
@@ -54,13 +54,15 @@ Tài liệu đặc tả 4 worker nền (`WRK-01..WRK-04`) chịu trách nhiệm 
      - Tính `primeAvailable`: `true` nếu `fiveHour.remainingPct == 100.0`, hoặc `resetAt == null`, hoặc `resetAt <= now + 90s`, hoặc `|resetAt - (now + 18000s)| <= 90s`; ngược lại `false`.
      - Nếu nhận `429`: đọc `Retry-After` (clamp `[1, 3600]s`; mặc định `60s`), đặt `rateLimitedUntil = now + secs` và đặt `runtime.cooldowns[id] = now + secs` (`coolingDown`) kèm lỗi `ERR_RATE_LIMITED`. Nếu lỗi mạng hoặc `5xx`: ghi lỗi `ERR_UPSTREAM` (cắt ngắn và lọc bỏ chuỗi nhạy cảm trước khi lưu `quota.error`, không đặt `rateLimitedUntil` hay `coolingDown`).
    - **Khám phá Model Codex (`discover_codex_models`):**
-     - Khi `trigger == "startup"` hoặc `discoverModels == true` (từ `CMD-05` / `WRK-04`), chạy bất đồng bộ `codex app-server --stdio` gửi `model/list` (`timeout 5s`, `CREATE_NO_WINDOW`) để cập nhật `modelRegistry` trong `state.json`. Nếu `codex CLI` chưa cài hoặc lệnh thất bại/timeout thì bỏ qua âm thầm (giữ cache cũ), không làm hỏng lượt đọc quota.
+     - Khi `trigger == "startup"` hoặc `discoverModels == true` (từ `CMD-05` / `WRK-04`), chạy bất đồng bộ `codex app-server --stdio` theo thứ tự handshake `initialize` → chờ phản hồi `id=1` → gửi notification `initialized` + `model/list` (`limit: 100`, giữ mở `stdin` đến khi nhận `id=2`, `timeout 5s`, `CREATE_NO_WINDOW`) để cập nhật `modelRegistry` trong `state.json`. Nếu `codex CLI` chưa cài hoặc lệnh thất bại/timeout thì bỏ qua âm thầm (giữ cache cũ), không làm hỏng lượt đọc quota.
+   - **Kiểm tra phiên bản Codex CLI (`check_codex_cli_version`):**
+     - Khi `codex.detected == true` và (`trigger == "startup"` HOẶC (`trigger == "timer"` và `versionCheckedAt` rỗng/lỗi định dạng/quá `6 giờ`)), chạy bất đồng bộ `GET https://registry.npmjs.org/@openai/codex/latest` (`Policy::none()`, timeout `5s`, giới hạn `512 KB`, non-fatal) trích và kiểm tra SemVer để tính `latestVersion` + `updateAvailable`.
    - **Antigravity (`timeout 15s`):**
      - Chạy `agy login --status`: nếu exit `!= 0` → đặt `activeAntigravityAccountId = null`, kết thúc lượt Antigravity mà không xóa dữ liệu đã lưu.
      - Nếu trả về `{email}`: chuẩn hóa lowercase + trim; nếu **chưa có** trong `state.json` → auto-capture bằng `CredReadW` + DPAPI tạo mới `AntigravityAccount` (`id: agy_{8hex}`, đặt `lastUsedAt = now`) và gán `activeAntigravityAccountId`; nếu **đã có** trong `state.json` → cập nhật ngay `activeAntigravityAccountId` khớp với tài khoản đó (và bổ sung `cred.dpapi` nếu thiếu/`needs-login`).
      - Chạy `agy usage --json` parse `command.data.groups[]` sang `AntigravityBucketGroup` (`gemini` & `claude_gpt`). Nếu thiếu một trong hai bucket (`5h` hoặc `weekly`), gán `remainingPct: null, resetAt: null` cho phần thiếu. Gán `fiveHour` tổng hợp theo bucket `5h` có `remainingPct` nhỏ nhất (`min`, giữ luôn `resetAt` của bucket nhỏ nhất đó; nếu bằng nhau chọn `resetAt` sớm hơn) và tương tự cho `weekly` vào đúng tài khoản khớp email đang active.
 3. **Hợp nhất Trạng thái, Weekly Lock & Đồng bộ Proxy Serving (Dưới Lock ngắn — `Merge-Under-Lock`):**
-   - **Đọc lại & Chống hồi sinh:** Dưới lock ngắn, đọc bản `state.json` mới nhất, kiểm tra bản ghi tài khoản vẫn còn tồn tại (nếu vừa bị `CMD-13` xóa trong lúc gọi I/O thì bỏ qua ghi lại) và **chỉ vá cục bộ** các trường do worker quản lý (`quota`, `state`, `weeklyLock.locked`, tài khoản AGY auto-capture mới, `activeAntigravityAccountId`, `modelRegistry`), bảo toàn nguyên vẹn mọi thay đổi song song của user lên `name`, `order`, `poolEnabled`, `weeklyLock.enabled`/`remainingThreshold`. Mọi `quota.error` trước khi lưu đều được cắt ngắn và lọc bỏ chuỗi nhạy cảm.
+   - **Đọc lại & Chống hồi sinh:** Dưới lock ngắn, đọc bản `state.json` mới nhất, kiểm tra bản ghi tài khoản vẫn còn tồn tại (nếu vừa bị `CMD-13` xóa trong lúc gọi I/O thì bỏ qua ghi lại) và **chỉ vá cục bộ** các trường do worker quản lý (`quota`, `state`, `weeklyLock.locked`, tài khoản AGY auto-capture mới, `activeAntigravityAccountId`, `modelRegistry`, và `toolSetups.codex.{latestVersion, updateAvailable, versionCheckedAt}`), bảo toàn nguyên vẹn mọi thay đổi song song của user lên `name`, `order`, `poolEnabled`, `weeklyLock.enabled`/`remainingThreshold`. Mọi `quota.error` trước khi lưu đều được cắt ngắn và lọc bỏ chuỗi nhạy cảm.
    - **Preserve-on-error:** Nếu đọc thất bại, `429`, hoặc `WRK-02` trả `transient_error`: giữ nguyên từng cửa sổ có **`resetAt == null || resetAt > now`** kèm gán `error = message`; chỉ xóa về `{ remainingPct: null, resetAt: null }` khi `resetAt != null && resetAt <= now`. Với **Antigravity**, sau khi xóa từng cửa sổ hết hạn trong `antigravityBuckets[]`, tính lại `quota.fiveHour` và `quota.weekly` tổng hợp từ các bucket còn hạn (về `null` nếu không còn bucket nào).
    - **Chuyển/Phục hồi `AccountState`:**
      - Nếu `200 OK` (`quota.error == null`): gỡ `needs-login` và xóa RAM `errored`/`coolingDown`; nếu `fiveHour.remainingPct <= 0.0 || weekly.remainingPct <= 0.0` → `exhausted`; ngược lại phục hồi `active` (suy diễn động khi dựng snapshot nếu là `servingAccountId`) hoặc `idle`.
@@ -126,7 +128,10 @@ sequenceDiagram
             end
         end
         opt trigger == startup hoặc discoverModels == true
-            W1->>Up: discover_codex_models (codex app-server --stdio model/list, 5s)
+            W1->>Up: discover_codex_models (codex app-server --stdio initialize->initialized->model/list, 5s)
+        end
+        opt codex.detected & (startup hoặc timer >= 6h)
+            W1->>Up: GET registry.npmjs.org/@openai/codex/latest (5s, non-fatal)
         end
         opt Antigravity khả dụng & !AgyAuthLock
             W1->>Up: agy login --status -> sync/auto-capture (lastUsedAt=now chỉ khi auto-capture mới) -> agy usage --json

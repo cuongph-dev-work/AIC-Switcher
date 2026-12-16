@@ -2998,6 +2998,7 @@ mod tests {
             ),
             oauth_token_url: format!("http://127.0.0.1:{mock_port}/oauth/token"),
             allow_test_oauth_origin: true,
+            ..crate::runtime::EndpointConfig::default()
         };
 
         let secret = "aisw_FailoverSecret1234567890ab";

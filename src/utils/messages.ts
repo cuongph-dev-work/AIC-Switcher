@@ -48,6 +48,9 @@ export const MESSAGES = {
   MSG28:
     "Tài khoản Google vừa đăng nhập khác với tài khoản cần xác thực lại (phiên mới đã được lưu riêng).",
   MSG29: "Giới hạn kích thước request body phải là số nguyên từ 2 MB đến 256 MB.",
+  MSG30: "Đang có tác vụ cập nhật CLI khác cho công cụ này, vui lòng đợi hoàn tất.",
+  MSG31: "Đã cập nhật {toolName} CLI thành công ({version}).",
+  MSG32: "Không thể cập nhật CLI ({detail}).",
 } as const;
 
 export type MessageId = keyof typeof MESSAGES;
@@ -71,6 +74,7 @@ export type OperationContext =
   | "agy_login"
   | "agy_login_done"
   | "settings_cli"
+  | "settings_cli_update"
   | "settings_proxy_port"
   | "settings_proxy_max_body"
   | "settings_general"
@@ -82,6 +86,8 @@ export interface MessageParams {
   accountName?: string;
   email?: string;
   detail?: string;
+  toolName?: string;
+  version?: string;
 }
 
 const PRIME_ERROR_PREFIX = "Không thể Prime now:";
@@ -107,6 +113,14 @@ export function formatMsg(id: MessageId, params?: MessageParams): string {
     const detailText =
       redactSensitiveUiText(params.detail).trim() || DEFAULT_ERROR_DETAIL;
     text = text.replace("{detail}", () => detailText);
+  }
+  if (params.toolName !== undefined) {
+    const toolText = redactSensitiveUiText(params.toolName).trim() || "CLI";
+    text = text.replace("{toolName}", () => toolText);
+  }
+  if (params.version !== undefined) {
+    const versionText = redactSensitiveUiText(params.version).trim() || "latest";
+    text = text.replace("{version}", () => versionText);
   }
   return text;
 }
@@ -276,6 +290,23 @@ export function mapErrorToMessage(
     case "settings_cli":
       if (err.code === "ERR_VALIDATION" || err.code === "ERR_CLI_MISSING") {
         return MESSAGES.MSG15;
+      }
+      break;
+
+    case "settings_cli_update":
+      if (err.code === "ERR_CLI_MISSING") {
+        return safeMessage || MESSAGES.MSG11;
+      }
+      if (err.code === "ERR_CONFLICT") {
+        const lower = err.message.toLowerCase();
+        if (isAgyBusyMessage(err.message)) return MESSAGES.MSG18;
+        if (lower.includes("đăng nhập") || lower.includes("login")) {
+          return MESSAGES.MSG21;
+        }
+        return MESSAGES.MSG30;
+      }
+      if (err.code === "ERR_UPSTREAM") {
+        return formatMsg("MSG32", { detail });
       }
       break;
 

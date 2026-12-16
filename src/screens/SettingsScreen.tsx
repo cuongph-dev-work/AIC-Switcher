@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, type KeyboardEvent } from "react";
-import { AlertCircle, FolderOpen, RefreshCw, RotateCcw, Trash2 } from "lucide-react";
+import { AlertCircle, ArrowUpCircle, FolderOpen, RefreshCw, RotateCcw, Trash2 } from "lucide-react";
 import type { AlertBannerKind } from "../components/AppShell";
 import { OrphanModal } from "../components/OrphanModal";
 import { api, extractErrorPayload } from "../tauri";
@@ -37,6 +37,7 @@ export function SettingsScreen({
 
   const [redetecting, setRedetecting] = useState(false);
   const [busyCliTools, setBusyCliTools] = useState<Set<ToolId>>(() => new Set());
+  const [updatingCliTools, setUpdatingCliTools] = useState<Set<ToolId>>(() => new Set());
   const [cliError, setCliError] = useState<string | null>(null);
 
   const [portInput, setPortInput] = useState(String(snapshot.proxyConfig.port));
@@ -63,6 +64,7 @@ export function SettingsScreen({
   const mountedRef = useRef(true);
   const redetectingRef = useRef(false);
   const busyCliToolsRef = useRef(new Set<ToolId>());
+  const updatingCliToolsRef = useRef(new Set<ToolId>());
   const applyingPortRef = useRef(false);
   const applyingMaxBodyRef = useRef(false);
   const togglingKeysRef = useRef(new Set<string>());
@@ -122,8 +124,33 @@ export function SettingsScreen({
     }
   };
 
+  const setCliToolUpdating = (toolId: ToolId, updating: boolean) => {
+    if (updating) {
+      updatingCliToolsRef.current.add(toolId);
+    } else {
+      updatingCliToolsRef.current.delete(toolId);
+    }
+    if (mountedRef.current) {
+      setUpdatingCliTools((prev) => {
+        const next = new Set(prev);
+        if (updating) {
+          next.add(toolId);
+        } else {
+          next.delete(toolId);
+        }
+        return next;
+      });
+    }
+  };
+
   const handleRedetectCli = async () => {
-    if (redetectingRef.current || busyCliToolsRef.current.size > 0) return;
+    if (
+      redetectingRef.current ||
+      busyCliToolsRef.current.size > 0 ||
+      updatingCliToolsRef.current.size > 0
+    ) {
+      return;
+    }
     redetectingRef.current = true;
     setRedetecting(true);
     setCliError(null);
@@ -146,7 +173,13 @@ export function SettingsScreen({
   };
 
   const handleBrowseCli = async (toolId: ToolId, setup: CliSetupInfo) => {
-    if (busyCliToolsRef.current.has(toolId) || redetectingRef.current) return;
+    if (
+      busyCliToolsRef.current.has(toolId) ||
+      updatingCliToolsRef.current.has(toolId) ||
+      redetectingRef.current
+    ) {
+      return;
+    }
     setCliToolBusy(toolId, true);
     setCliError(null);
 
@@ -183,7 +216,13 @@ export function SettingsScreen({
   };
 
   const handleResetCliAuto = async (toolId: ToolId) => {
-    if (busyCliToolsRef.current.has(toolId) || redetectingRef.current) return;
+    if (
+      busyCliToolsRef.current.has(toolId) ||
+      updatingCliToolsRef.current.has(toolId) ||
+      redetectingRef.current
+    ) {
+      return;
+    }
     setCliToolBusy(toolId, true);
     setCliError(null);
     try {
@@ -201,6 +240,31 @@ export function SettingsScreen({
       onShowAlert(msg, "error", true);
     } finally {
       setCliToolBusy(toolId, false);
+    }
+  };
+
+  const handleUpdateCli = async (toolId: ToolId) => {
+    if (
+      updatingCliToolsRef.current.has(toolId) ||
+      busyCliToolsRef.current.has(toolId) ||
+      redetectingRef.current
+    ) {
+      return;
+    }
+    setCliToolUpdating(toolId, true);
+    setCliError(null);
+    try {
+      const res = await api.updateCliTool({ toolId });
+      onCommitSnapshot(res.snapshot);
+      onShowAlert(res.message, "success", false);
+    } catch (err: unknown) {
+      const msg = mapErrorToMessage("settings_cli_update", extractErrorPayload(err));
+      if (mountedRef.current) {
+        setCliError(msg);
+      }
+      onShowAlert(msg, "error", true);
+    } finally {
+      setCliToolUpdating(toolId, false);
     }
   };
 
@@ -388,10 +452,13 @@ export function SettingsScreen({
     label: string,
     toolId: ToolId,
     setup: CliSetupInfo,
+    updateTestId: string,
+    outdatedBadgeTestId: string,
     browseTestId: string,
     resetTestId: string,
   ) => {
-    const rowBusy = busyCliTools.has(toolId) || redetecting;
+    const isUpdating = updatingCliTools.has(toolId);
+    const rowBusy = busyCliTools.has(toolId) || isUpdating || redetecting;
     return (
       <div className="settings-row">
         <div className="settings-row-info">
@@ -400,6 +467,14 @@ export function SettingsScreen({
             <span className="plan-pill">
               {setup.detected ? `${setup.source} · ${setup.version ?? "ok"}` : "Not found"}
             </span>
+            {setup.detected && setup.updateAvailable && setup.latestVersion ? (
+              <span
+                className="plan-pill plan-pill--update mono tabular"
+                data-testid={outdatedBadgeTestId}
+              >
+                Update v{setup.latestVersion}
+              </span>
+            ) : null}
           </div>
           <div
             className="settings-path-line mono"
@@ -409,6 +484,20 @@ export function SettingsScreen({
           </div>
         </div>
         <div className="settings-row-controls">
+          <button
+            type="button"
+            className={`btn btn--sm${setup.updateAvailable ? " btn--primary" : ""}`}
+            data-testid={updateTestId}
+            disabled={!setup.detected || rowBusy}
+            onClick={() => void handleUpdateCli(toolId)}
+          >
+            {isUpdating ? (
+              <RefreshCw size={12} className="spin" />
+            ) : (
+              <ArrowUpCircle size={12} />
+            )}
+            <span>{isUpdating ? "Updating..." : "Update"}</span>
+          </button>
           <button
             type="button"
             className="btn btn--sm"
@@ -453,7 +542,7 @@ export function SettingsScreen({
             type="button"
             className="btn btn--sm"
             data-testid="settings-redetect-cli-btn"
-            disabled={redetecting || busyCliTools.size > 0}
+            disabled={redetecting || busyCliTools.size > 0 || updatingCliTools.size > 0}
             onClick={() => void handleRedetectCli()}
           >
             <RefreshCw size={12} className={redetecting ? "spin" : undefined} />
@@ -465,6 +554,8 @@ export function SettingsScreen({
           "Codex CLI",
           "codex",
           snapshot.toolSetups.codex,
+          "settings-update-codex-btn",
+          "settings-codex-outdated-badge",
           "settings-browse-codex-btn",
           "settings-reset-codex-btn",
         )}
@@ -473,6 +564,8 @@ export function SettingsScreen({
           "Antigravity CLI (agy)",
           "antigravity",
           snapshot.toolSetups.antigravity,
+          "settings-update-agy-btn",
+          "settings-agy-outdated-badge",
           "settings-browse-agy-btn",
           "settings-reset-agy-btn",
         )}

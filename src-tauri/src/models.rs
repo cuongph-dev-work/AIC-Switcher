@@ -35,6 +35,8 @@ pub const MSG22_CORRUPT_STATE: &str =
     "Tệp cấu hình cũ bị hỏng đã được sao lưu dự phòng và đặt lại về mặc định an toàn.";
 pub const MSG29_INVALID_MAX_BODY_MB: &str =
     "Giới hạn kích thước request body phải là số nguyên từ 2 MB đến 256 MB.";
+pub const MSG30_CLI_UPDATE_BUSY: &str =
+    "Đang có tác vụ cập nhật CLI khác cho công cụ này, vui lòng đợi hoàn tất.";
 
 fn default_true() -> bool {
     true
@@ -238,6 +240,7 @@ pub enum WindowControlAction {
     Close,
     OpenMain,
     HideTray,
+    HideToTray,
     QuitApp,
 }
 
@@ -522,6 +525,12 @@ pub struct CliSetupInfo {
     pub version: Option<String>,
     #[serde(default = "default_cli_source_default")]
     pub source: CliSetupSource,
+    #[serde(default)]
+    pub latest_version: Option<String>,
+    #[serde(default)]
+    pub update_available: bool,
+    #[serde(default)]
+    pub version_checked_at: Option<String>,
 }
 
 impl CliSetupInfo {
@@ -533,6 +542,9 @@ impl CliSetupInfo {
             detected: false,
             version: None,
             source: CliSetupSource::Default,
+            latest_version: None,
+            update_available: false,
+            version_checked_at: None,
         }
     }
 }
@@ -1018,6 +1030,23 @@ pub struct WindowControlRequest {
     pub focus_account_id: Option<String>,
 }
 
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateCliRequest {
+    pub tool_id: ToolId,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateCliResponse {
+    pub snapshot: AppSnapshot,
+    pub tool_id: ToolId,
+    pub previous_version: Option<String>,
+    pub current_version: Option<String>,
+    pub updated: bool,
+    pub message: String,
+}
+
 // ---------------------------------------------------------------------------
 // Shared Validators, Normalizers & Dynamic State Derivation
 // ---------------------------------------------------------------------------
@@ -1284,6 +1313,147 @@ pub fn compute_enabled_pool_count(accounts: &[CodexAccount]) -> usize {
         .count()
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum PreIdent {
+    Num(u64),
+    Alpha(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ParsedSemver {
+    major: u64,
+    minor: u64,
+    patch: u64,
+    prerelease: Option<Vec<PreIdent>>,
+    normalized: String,
+}
+
+fn is_valid_semver_ident(s: &str, allow_hyphen: bool) -> bool {
+    !s.is_empty()
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || (allow_hyphen && b == b'-'))
+}
+
+fn parse_core_u64(part: &str) -> Option<u64> {
+    if part.is_empty() || !part.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    if part.len() > 1 && part.starts_with('0') {
+        return None;
+    }
+    part.parse::<u64>().ok()
+}
+
+fn parse_semver_token(token: &str) -> Option<ParsedSemver> {
+    let stripped = token
+        .trim()
+        .strip_prefix('v')
+        .or_else(|| token.trim().strip_prefix('V'))
+        .unwrap_or(token.trim());
+    if stripped.is_empty() || stripped.len() > 64 {
+        return None;
+    }
+
+    let (without_build, build) = match stripped.split_once('+') {
+        Some((before, b)) => (before, Some(b)),
+        None => (stripped, None),
+    };
+    if let Some(b) = build {
+        if b.is_empty() || !b.split('.').all(|seg| is_valid_semver_ident(seg, true)) {
+            return None;
+        }
+    }
+
+    let (core, pre_raw) = match without_build.split_once('-') {
+        Some((c, p)) => (c, Some(p)),
+        None => (without_build, None),
+    };
+
+    let mut core_parts = core.split('.');
+    let major = parse_core_u64(core_parts.next()?)?;
+    let minor = parse_core_u64(core_parts.next()?)?;
+    let patch = parse_core_u64(core_parts.next()?)?;
+    if core_parts.next().is_some() {
+        return None;
+    }
+
+    let prerelease = if let Some(pre) = pre_raw {
+        if pre.is_empty() {
+            return None;
+        }
+        let mut idents = Vec::new();
+        for seg in pre.split('.') {
+            if !is_valid_semver_ident(seg, true) {
+                return None;
+            }
+            if seg.bytes().all(|b| b.is_ascii_digit()) {
+                if seg.len() > 1 && seg.starts_with('0') {
+                    return None;
+                }
+                match seg.parse::<u64>() {
+                    Ok(num) => idents.push(PreIdent::Num(num)),
+                    Err(_) => idents.push(PreIdent::Alpha(seg.to_string())),
+                }
+            } else {
+                idents.push(PreIdent::Alpha(seg.to_string()));
+            }
+        }
+        Some(idents)
+    } else {
+        None
+    };
+
+    Some(ParsedSemver {
+        major,
+        minor,
+        patch,
+        prerelease,
+        normalized: without_build.to_string(),
+    })
+}
+
+fn cmp_semver(a: &ParsedSemver, b: &ParsedSemver) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    match (a.major, a.minor, a.patch).cmp(&(b.major, b.minor, b.patch)) {
+        Ordering::Equal => {}
+        non_eq => return non_eq,
+    }
+    match (&a.prerelease, &b.prerelease) {
+        (None, None) => Ordering::Equal,
+        (None, Some(_)) => Ordering::Greater,
+        (Some(_), None) => Ordering::Less,
+        (Some(pa), Some(pb)) => {
+            for (ia, ib) in pa.iter().zip(pb.iter()) {
+                let ord = match (ia, ib) {
+                    (PreIdent::Num(na), PreIdent::Num(nb)) => na.cmp(nb),
+                    (PreIdent::Num(_), PreIdent::Alpha(_)) => Ordering::Less,
+                    (PreIdent::Alpha(_), PreIdent::Num(_)) => Ordering::Greater,
+                    (PreIdent::Alpha(sa), PreIdent::Alpha(sb)) => sa.cmp(sb),
+                };
+                if ord != Ordering::Equal {
+                    return ord;
+                }
+            }
+            pa.len().cmp(&pb.len())
+        }
+    }
+}
+
+pub fn extract_semver_string(raw: &str) -> Option<String> {
+    raw.split_whitespace()
+        .find_map(|tok| parse_semver_token(tok).map(|p| p.normalized))
+}
+
+pub fn is_version_outdated(installed: Option<&str>, latest: Option<&str>) -> bool {
+    let Some(inst) = installed.and_then(|s| s.split_whitespace().find_map(parse_semver_token)) else {
+        return false;
+    };
+    let Some(lat) = latest.and_then(|s| s.split_whitespace().find_map(parse_semver_token)) else {
+        return false;
+    };
+    cmp_semver(&inst, &lat) == std::cmp::Ordering::Less
+}
+
 pub trait AppEventSink: Send + Sync {
     fn emit_snapshot_changed(&self, snapshot: &AppSnapshot);
     fn emit_auto_switched(&self, event: &FailoverEvent);
@@ -1346,6 +1516,10 @@ mod tests {
         assert_eq!(
             serde_json::to_string(&ErrorCode::ErrPayloadTooLarge).unwrap(),
             "\"ERR_PAYLOAD_TOO_LARGE\""
+        );
+        assert_eq!(
+            serde_json::to_string(&WindowControlAction::HideToTray).unwrap(),
+            "\"hide_to_tray\""
         );
 
         let patch = BinaryPathPatch::Manual {
@@ -1838,5 +2012,48 @@ mod tests {
             ),
             AccountState::Idle
         );
+    }
+
+    #[test]
+    fn semver_extraction_and_outdated_comparison_follow_semver_precedence() {
+        assert_eq!(
+            extract_semver_string("codex-cli 0.175.0"),
+            Some("0.175.0".to_string())
+        );
+        assert_eq!(
+            extract_semver_string("  v0.178.0-alpha.1+build.7  "),
+            Some("0.178.0-alpha.1".to_string())
+        );
+        assert_eq!(extract_semver_string("not-a-version"), None);
+        assert_eq!(extract_semver_string("0.01.0"), None);
+        assert_eq!(extract_semver_string("1.2.3-"), None);
+        assert_eq!(extract_semver_string("1.2.3+"), None);
+
+        assert!(is_version_outdated(Some("codex-cli 0.175.0"), Some("0.178.0")));
+        assert!(!is_version_outdated(Some("codex-cli 0.178.0"), Some("0.178.0")));
+        assert!(!is_version_outdated(Some("codex-cli 0.179.0"), Some("0.178.0")));
+        assert!(is_version_outdated(
+            Some("0.178.0-alpha.1"),
+            Some("0.178.0-alpha.2")
+        ));
+        assert!(is_version_outdated(
+            Some("0.178.0-alpha.1"),
+            Some("0.178.0")
+        ));
+        assert!(!is_version_outdated(
+            Some("0.178.0"),
+            Some("0.178.0-alpha.1")
+        ));
+        assert!(!is_version_outdated(None, Some("0.178.0")));
+        assert!(!is_version_outdated(Some("codex-cli 0.175.0"), None));
+
+        // Schema evolution: old CliSetupInfo JSON without new fields must deserialize cleanly.
+        let legacy: CliSetupInfo = serde_json::from_str(
+            r#"{"toolId":"codex","binaryPath":"C:\\codex.cmd","detected":true,"version":"codex-cli 0.175.0","source":"default"}"#,
+        )
+        .unwrap();
+        assert_eq!(legacy.latest_version, None);
+        assert!(!legacy.update_available);
+        assert_eq!(legacy.version_checked_at, None);
     }
 }

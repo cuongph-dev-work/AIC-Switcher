@@ -15,8 +15,8 @@ import {
 import { getAgyRowStatus } from "./quota";
 
 describe("message catalog, error mapping, and edge helpers", () => {
-  it("contains all MSG01..MSG29 messages and interpolates placeholders", () => {
-    expect(Object.keys(MESSAGES)).toHaveLength(29);
+  it("contains all MSG01..MSG32 messages and interpolates placeholders", () => {
+    expect(Object.keys(MESSAGES)).toHaveLength(32);
     expect(formatMsg("MSG07", { port: 8783 })).toBe(
       "Cổng 8783 đang được tiến trình khác sử dụng. Hãy chọn cổng khác trong Settings.",
     );
@@ -28,6 +28,12 @@ describe("message catalog, error mapping, and edge helpers", () => {
     );
     expect(formatMsg("MSG19", { detail: "HTTP 502" })).toBe(
       "Không thể làm mới quota hoặc kết nối upstream (HTTP 502). Dữ liệu còn hạn được giữ tạm nếu có.",
+    );
+    expect(formatMsg("MSG31", { toolName: "Codex", version: "0.178.0" })).toBe(
+      "Đã cập nhật Codex CLI thành công (0.178.0).",
+    );
+    expect(formatMsg("MSG32", { detail: "EACCES" })).toBe(
+      "Không thể cập nhật CLI (EACCES).",
     );
   });
 
@@ -422,5 +428,29 @@ describe("message catalog, error mapping, and edge helpers", () => {
         { port: 9100 },
       ),
     ).toBe("Cổng 9100 đang được tiến trình khác sử dụng. Hãy chọn cổng khác trong Settings.");
+    expect(
+      mapErrorToMessage("settings_cli_update", {
+        code: "ERR_CONFLICT",
+        message: "update busy",
+      }),
+    ).toBe(MESSAGES.MSG30);
+    expect(
+      mapErrorToMessage("settings_cli_update", {
+        code: "ERR_CONFLICT",
+        message: "Đang có tiến trình đăng nhập Codex khác đang mở",
+      }),
+    ).toBe(MESSAGES.MSG21);
+    expect(
+      mapErrorToMessage("settings_cli_update", {
+        code: "ERR_CONFLICT",
+        message: "Đang có thao tác đăng nhập hoặc swap Antigravity khác",
+      }),
+    ).toBe(MESSAGES.MSG18);
+    expect(
+      mapErrorToMessage("settings_cli_update", {
+        code: "ERR_UPSTREAM",
+        message: "npm install exited with status 1",
+      }),
+    ).toBe("Không thể cập nhật CLI (npm install exited with status 1).");
   });
 });

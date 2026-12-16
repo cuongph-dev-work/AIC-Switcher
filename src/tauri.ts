@@ -33,6 +33,8 @@ import type {
   StartCodexLoginRequest,
   SwapAntigravityRequest,
   SwapAntigravityResponse,
+  UpdateCliRequest,
+  UpdateCliResponse,
   UpdateSettingsRequest,
   WindowControlRequest,
 } from "./types";
@@ -233,6 +235,9 @@ const tauriApi = {
   // CMD-26
   windowControl: (req: WindowControlRequest): Promise<EmptyResponse> =>
     invokeTauri<EmptyResponse>("window_control", { ...req }),
+  // CMD-27
+  updateCliTool: (req: UpdateCliRequest): Promise<UpdateCliResponse> =>
+    invokeTauri<UpdateCliResponse>("update_cli_tool", { ...req }),
 };
 
 type ApiClient = typeof tauriApi;
@@ -595,6 +600,9 @@ function createBrowserDevMock(): { api: ApiClient; listenEvent: ListenEventFn } 
         detected: true,
         version: "codex-cli 0.175.0",
         source: "default",
+        latestVersion: "0.178.0",
+        updateAvailable: true,
+        versionCheckedAt: new Date(Date.now() - 300_000).toISOString(),
       },
       antigravity: {
         toolId: "antigravity",
@@ -603,6 +611,9 @@ function createBrowserDevMock(): { api: ApiClient; listenEvent: ListenEventFn } 
         detected: true,
         version: "1.5.30",
         source: "default",
+        latestVersion: null,
+        updateAvailable: false,
+        versionCheckedAt: null,
       },
     },
     orphanSummary: {
@@ -1196,6 +1207,65 @@ function createBrowserDevMock(): { api: ApiClient; listenEvent: ListenEventFn } 
       }
       return {};
     },
+
+    async updateCliTool(req: UpdateCliRequest): Promise<UpdateCliResponse> {
+      if (req.toolId === "codex") {
+        const prev = mockState.toolSetups.codex.version;
+        const nextVer = "codex-cli 0.178.0";
+        const nextSnapshot = commitMock({
+          ...mockState,
+          toolSetups: {
+            ...mockState.toolSetups,
+            codex: {
+              ...mockState.toolSetups.codex,
+              detected: true,
+              version: nextVer,
+              latestVersion: "0.178.0",
+              updateAvailable: false,
+              versionCheckedAt: new Date().toISOString(),
+            },
+          },
+        });
+        const updated = prev !== nextVer;
+        return {
+          snapshot: nextSnapshot,
+          toolId: "codex",
+          previousVersion: prev,
+          currentVersion: nextVer,
+          updated,
+          message: updated
+            ? formatMsg("MSG31", { toolName: "Codex", version: "0.178.0" })
+            : "Codex CLI đã ở phiên bản mới nhất (0.178.0).",
+        };
+      }
+      const prev = mockState.toolSetups.antigravity.version;
+      const nextVer = "1.5.31";
+      const nextSnapshot = commitMock({
+        ...mockState,
+        toolSetups: {
+          ...mockState.toolSetups,
+          antigravity: {
+            ...mockState.toolSetups.antigravity,
+            detected: true,
+            version: nextVer,
+            latestVersion: null,
+            updateAvailable: false,
+            versionCheckedAt: null,
+          },
+        },
+      });
+      const updated = prev !== nextVer;
+      return {
+        snapshot: nextSnapshot,
+        toolId: "antigravity",
+        previousVersion: prev,
+        currentVersion: nextVer,
+        updated,
+        message: updated
+          ? formatMsg("MSG31", { toolName: "Antigravity", version: nextVer })
+          : `Antigravity CLI đã ở phiên bản mới nhất (${nextVer}).`,
+      };
+    },
   };
 
   return {
@@ -1255,6 +1325,7 @@ export const api: ApiClient = {
   scanOrphanProfileDirs: () => getClient().scanOrphanProfileDirs(),
   deleteOrphanProfileDir: (req) => getClient().deleteOrphanProfileDir(req),
   windowControl: (req) => getClient().windowControl(req),
+  updateCliTool: (req) => getClient().updateCliTool(req),
 };
 
 export async function listenEvent<K extends keyof AppEventMap>(

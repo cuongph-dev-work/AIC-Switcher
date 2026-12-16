@@ -22,8 +22,8 @@ use models::{
     PrimeNowAcceptedResponse, PrimeNowDoneEvent, RefreshAccountRequest, RefreshAllRequest,
     RenameAccountRequest, ReorderCodexRequest, RevealProxyKeyResponse, RotateProxyKeyResponse,
     SetFailoverRequest, SetPoolEnabledRequest, SetWeeklyLockRequest, StartAgyLoginRequest,
-    StartCodexLoginRequest, SwapAntigravityRequest, SwapAntigravityResponse, UpdateSettingsRequest,
-    WindowControlAction, WindowControlRequest,
+    StartCodexLoginRequest, SwapAntigravityRequest, SwapAntigravityResponse, UpdateCliRequest,
+    UpdateCliResponse, UpdateSettingsRequest, WindowControlAction, WindowControlRequest,
 };
 use quota::{run_quota_tick, QuotaTrigger, RealAgyCliBackend, WorkerQuotaTickPayload};
 use serde::de::DeserializeOwned;
@@ -321,6 +321,15 @@ async fn delete_orphan_profile_dir(
 }
 
 #[tauri::command]
+async fn update_cli_tool(
+    ctrl: State<'_, Arc<AppController>>,
+    req: tauri::ipc::Request<'_>,
+) -> Result<UpdateCliResponse, ErrorPayload> {
+    let payload: UpdateCliRequest = parse_ipc_arg(req)?;
+    ctrl.update_cli_tool(payload).await
+}
+
+#[tauri::command]
 async fn window_control(
     app: AppHandle,
     ctrl: State<'_, Arc<AppController>>,
@@ -352,6 +361,11 @@ async fn window_control(
                 app.exit(0);
             }
         }
+        WindowControlAction::HideToTray => {
+            if let Some(w) = app.get_webview_window("main") {
+                let _ = w.hide();
+            }
+        }
         WindowControlAction::OpenMain => {
             tray::show_main_window(&app);
             if let Some(ev) =
@@ -380,19 +394,28 @@ pub fn run() {
                 tray::show_main_window(app);
             }
         }))
+        .plugin(
+            tauri::plugin::Builder::<tauri::Wry, ()>::new("ai-switcher-state")
+                .setup(|app, _api| {
+                    let store = Store::new()?;
+                    let sink: Arc<dyn AppEventSink> = Arc::new(TauriEventSink { app: app.clone() });
+                    let controller = Arc::new(AppController::new(store, sink));
+                    app.manage(controller);
+                    app.manage(tray::TrayVisibilityState::default());
+                    Ok(())
+                })
+                .build(),
+        )
         .plugin(tauri_plugin_clipboard_manager::init())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_notification::init())
         .setup(|app| {
-            let store = Store::new()?;
-            let sink = Arc::new(TauriEventSink {
-                app: app.handle().clone(),
-            });
-            let controller = Arc::new(AppController::new(store.clone(), sink.clone()));
-            app.manage(Arc::clone(&controller));
-            app.manage(tray::TrayVisibilityState::default());
+            let controller = Arc::clone(&*app.state::<Arc<AppController>>());
+            let store = controller.store.clone();
+            let sink = Arc::clone(&controller.sink);
 
             tray::create(app.handle())?;
+            tray::rebuild(app.handle());
 
             if std::env::args().any(|a| a == "--minimized") {
                 if let Some(window) = app.get_webview_window("main") {
@@ -532,6 +555,7 @@ pub fn run() {
             scan_orphan_profile_dirs,
             delete_orphan_profile_dir,
             window_control,
+            update_cli_tool,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

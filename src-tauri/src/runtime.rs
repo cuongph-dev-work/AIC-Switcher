@@ -24,6 +24,7 @@ pub const WHAM_ACCOUNTS_CHECK_URL: &str = "https://chatgpt.com/backend-api/wham/
 pub const WHAM_RESET_CREDITS_URL: &str =
     "https://chatgpt.com/backend-api/wham/rate-limit-reset-credits";
 pub const OPENAI_OAUTH_TOKEN_URL: &str = "https://auth.openai.com/oauth/token";
+pub const CODEX_NPM_LATEST_URL: &str = "https://registry.npmjs.org/@openai/codex/latest";
 
 #[derive(Clone, Debug)]
 pub struct EndpointConfig {
@@ -32,6 +33,7 @@ pub struct EndpointConfig {
     pub wham_accounts_check_url: String,
     pub wham_reset_credits_url: String,
     pub oauth_token_url: String,
+    pub codex_npm_latest_url: String,
     #[cfg(test)]
     pub allow_test_oauth_origin: bool,
 }
@@ -44,6 +46,7 @@ impl Default for EndpointConfig {
             wham_accounts_check_url: WHAM_ACCOUNTS_CHECK_URL.to_string(),
             wham_reset_credits_url: WHAM_RESET_CREDITS_URL.to_string(),
             oauth_token_url: OPENAI_OAUTH_TOKEN_URL.to_string(),
+            codex_npm_latest_url: CODEX_NPM_LATEST_URL.to_string(),
             #[cfg(test)]
             allow_test_oauth_origin: false,
         }
@@ -287,6 +290,7 @@ pub struct ActiveCodexLogin {
 
 pub enum AgyAuthKind {
     Swap,
+    CliUpdate,
     Login {
         pending_id: String,
         target_account_id: Option<String>,
@@ -303,6 +307,7 @@ pub struct ActiveAgyAuth {
 pub struct AppLocks {
     pub manual_refresh_in_flight: [AtomicBool; 2],
     pub auto_refresh_in_flight: [AtomicBool; 2],
+    pub cli_update_in_flight: [AtomicBool; 2],
     pub prime_in_flight_account: Mutex<Option<String>>,
     pub codex_login_lock: Mutex<Option<ActiveCodexLogin>>,
     pub agy_auth_lock: Mutex<Option<ActiveAgyAuth>>,
@@ -315,6 +320,7 @@ impl Default for AppLocks {
         Self {
             manual_refresh_in_flight: [AtomicBool::new(false), AtomicBool::new(false)],
             auto_refresh_in_flight: [AtomicBool::new(false), AtomicBool::new(false)],
+            cli_update_in_flight: [AtomicBool::new(false), AtomicBool::new(false)],
             prime_in_flight_account: Mutex::new(None),
             codex_login_lock: Mutex::new(None),
             agy_auth_lock: Mutex::new(None),

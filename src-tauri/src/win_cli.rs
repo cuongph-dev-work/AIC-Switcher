@@ -1,7 +1,8 @@
 use crate::models::{
-    CliSetupInfo, CliSetupSource, ErrorCode, ErrorPayload, ToolId, ToolSetupsSnapshot,
-    MSG15_INVALID_CLI_PATH,
+    is_version_outdated, CliSetupInfo, CliSetupSource, ErrorCode, ErrorPayload, ToolId,
+    ToolSetupsSnapshot, MSG15_INVALID_CLI_PATH,
 };
+use crate::redact::redact_and_truncate;
 use std::env;
 use std::ffi::OsStr;
 use std::fs;
@@ -24,6 +25,7 @@ use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
 
 pub const CLI_FAST_TIMEOUT: Duration = Duration::from_secs(5);
 pub const CLI_SLOW_TIMEOUT: Duration = Duration::from_secs(15);
+pub const CLI_UPDATE_TIMEOUT: Duration = Duration::from_secs(180);
 pub const MAX_CLI_OUTPUT_BYTES: usize = 4 * 1024 * 1024;
 
 pub struct ProcessJob(HANDLE);
@@ -128,6 +130,7 @@ pub enum AgyAction {
     LoginStatus,
     Logout,
     UsageJson,
+    Update,
 }
 
 impl AgyAction {
@@ -138,6 +141,7 @@ impl AgyAction {
             AgyAction::LoginStatus => &["login", "--status"],
             AgyAction::Logout => &["logout"],
             AgyAction::UsageJson => &["usage", "--json"],
+            AgyAction::Update => &["update"],
         }
     }
 
@@ -364,6 +368,81 @@ pub fn resolve_cmd_shim_to_node(cmd_path: &Path) -> Option<ResolvedNodeShim> {
     })
 }
 
+fn validate_contained_exe(candidate: PathBuf, expected_root: &Path) -> Option<PathBuf> {
+    let norm = normalize_lexical_path(&candidate);
+    if !norm.starts_with(expected_root) {
+        return None;
+    }
+    let norm_str = norm.to_str()?;
+    if has_unsafe_cli_chars(norm_str) || !is_safe_local_drive_path(norm_str) {
+        return None;
+    }
+    norm.is_file().then_some(norm)
+}
+
+pub fn resolve_codex_native_exe(script_js: &Path) -> Option<PathBuf> {
+    let file_name = script_js.file_name()?.to_str()?;
+    if !file_name.eq_ignore_ascii_case("codex.js") {
+        return None;
+    }
+    let bin_dir = script_js.parent()?;
+    let bin_name = bin_dir.file_name()?.to_str()?;
+    if !bin_name.eq_ignore_ascii_case("bin") {
+        return None;
+    }
+    let pkg_root = bin_dir.parent()?;
+    let norm_pkg_root = normalize_lexical_path(pkg_root);
+    if !norm_pkg_root.to_str().is_some_and(is_safe_local_drive_path) {
+        return None;
+    }
+
+    let (pkg_dir, triple) = if cfg!(target_arch = "aarch64") {
+        ("codex-win32-arm64", "aarch64-pc-windows-msvc")
+    } else {
+        ("codex-win32-x64", "x86_64-pc-windows-msvc")
+    };
+
+    let nested = norm_pkg_root
+        .join("node_modules")
+        .join("@openai")
+        .join(pkg_dir)
+        .join("vendor")
+        .join(triple)
+        .join("bin")
+        .join("codex.exe");
+    if let Some(found) = validate_contained_exe(nested, &norm_pkg_root) {
+        return Some(found);
+    }
+
+    if let (Some(pkg_name), Some(parent_scope)) = (norm_pkg_root.file_name(), norm_pkg_root.parent())
+    {
+        if pkg_name.to_str().is_some_and(|s| s.eq_ignore_ascii_case("codex"))
+            && parent_scope
+                .file_name()
+                .and_then(|s| s.to_str())
+                .is_some_and(|s| s.eq_ignore_ascii_case("@openai"))
+        {
+            let norm_parent = normalize_lexical_path(parent_scope);
+            let hoisted = norm_parent
+                .join(pkg_dir)
+                .join("vendor")
+                .join(triple)
+                .join("bin")
+                .join("codex.exe");
+            if let Some(found) = validate_contained_exe(hoisted, &norm_parent) {
+                return Some(found);
+            }
+        }
+    }
+
+    let vendor = norm_pkg_root
+        .join("vendor")
+        .join(triple)
+        .join("bin")
+        .join("codex.exe");
+    validate_contained_exe(vendor, &norm_pkg_root)
+}
+
 fn system_tool_exe(exe_name: &str) -> Option<PathBuf> {
     let mut buf = [0u16; 260];
     let len = unsafe { GetSystemDirectoryW(buf.as_mut_ptr(), buf.len() as u32) };
@@ -492,10 +571,19 @@ fn build_cli_command(
         c.args(static_args);
         c
     } else if let Some(shim) = resolve_cmd_shim_to_node(&validated) {
-        let mut c = Command::new(&shim.node_exe);
-        c.arg(&shim.script_js);
-        c.args(static_args);
-        c
+        if let Some(native_codex) = background
+            .then(|| resolve_codex_native_exe(&shim.script_js))
+            .flatten()
+        {
+            let mut c = Command::new(&native_codex);
+            c.args(static_args);
+            c
+        } else {
+            let mut c = Command::new(&shim.node_exe);
+            c.arg(&shim.script_js);
+            c.args(static_args);
+            c
+        }
     } else {
         let cmd_exe = system_cmd_exe().ok_or_else(|| {
             ErrorPayload::new(ErrorCode::ErrCliMissing, "Windows cmd.exe was not found")
@@ -616,6 +704,166 @@ pub fn run_agy_action(
 ) -> Result<Output, ErrorPayload> {
     let cmd = build_cli_command(binary_path, action.args(), action.is_background(), None)?;
     run_command_with_timeout(cmd, timeout)
+}
+
+fn collect_npm_candidates(
+    codex_binary_path: Option<&Path>,
+    appdata: Option<&OsStr>,
+    path_var: Option<&OsStr>,
+) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    if let Some(codex_bin) = codex_binary_path {
+        if let Some(parent) = codex_bin.parent() {
+            if parent.to_str().is_some_and(is_safe_local_drive_path) {
+                for ext in ["cmd", "exe"] {
+                    out.push(parent.join(format!("npm.{ext}")));
+                }
+            }
+        }
+    }
+    if let Some(appdata_dir) = appdata.map(PathBuf::from) {
+        if appdata_dir.to_str().is_some_and(is_safe_local_drive_path) {
+            let fnm_dir = appdata_dir.join("fnm").join("aliases").join("default");
+            for ext in ["cmd", "exe"] {
+                out.push(fnm_dir.join(format!("npm.{ext}")));
+            }
+            let npm_dir = appdata_dir.join("npm");
+            for ext in ["cmd", "exe"] {
+                out.push(npm_dir.join(format!("npm.{ext}")));
+            }
+        }
+    }
+    if let Some(pv) = path_var {
+        for dir in env::split_paths(pv) {
+            if !dir.to_str().is_some_and(is_safe_local_drive_path) {
+                continue;
+            }
+            for ext in ["cmd", "exe"] {
+                out.push(dir.join(format!("npm.{ext}")));
+            }
+        }
+    }
+    out
+}
+
+fn find_npm_cli_from(
+    codex_binary_path: Option<&Path>,
+    appdata: Option<&OsStr>,
+    path_var: Option<&OsStr>,
+) -> Option<PathBuf> {
+    let mut seen = Vec::new();
+    for candidate in collect_npm_candidates(codex_binary_path, appdata, path_var) {
+        let key = candidate.to_string_lossy().to_ascii_lowercase();
+        if seen.contains(&key) {
+            continue;
+        }
+        seen.push(key);
+        let Some(cand_str) = candidate.to_str() else {
+            continue;
+        };
+        if validate_manual_cli_path(cand_str).is_ok() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+pub fn find_npm_cli(codex_binary_path: Option<&Path>) -> Option<PathBuf> {
+    let appdata = env::var_os("APPDATA");
+    let path_var = env::var_os("PATH");
+    find_npm_cli_from(codex_binary_path, appdata.as_deref(), path_var.as_deref())
+}
+
+pub fn resolve_npm_cli_js(npm_path: &Path) -> Option<ResolvedNodeShim> {
+    let npm_dir = npm_path.parent()?;
+    if !npm_dir.to_str().is_some_and(is_safe_local_drive_path) {
+        return None;
+    }
+    let script_js = npm_dir
+        .join("node_modules")
+        .join("npm")
+        .join("bin")
+        .join("npm-cli.js");
+    if !script_js.to_str().is_some_and(is_safe_local_drive_path) || !script_js.is_file() {
+        return None;
+    }
+    let node_exe = find_node_exe(npm_dir)?;
+    Some(ResolvedNodeShim {
+        node_exe,
+        script_js,
+    })
+}
+
+fn extract_cli_failure_detail(output: &Output, fallback: &str) -> String {
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let line = stderr
+        .lines()
+        .rev()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .or_else(|| stdout.lines().rev().map(str::trim).find(|l| !l.is_empty()))
+        .unwrap_or(fallback);
+    redact_and_truncate(line, 240)
+}
+
+pub fn run_codex_npm_update(
+    codex_binary_path: Option<&Path>,
+    timeout: Duration,
+) -> Result<(), ErrorPayload> {
+    let npm_path = find_npm_cli(codex_binary_path).ok_or_else(|| {
+        ErrorPayload::new(
+            ErrorCode::ErrCliMissing,
+            "Không tìm thấy npm hợp lệ để cập nhật Codex CLI.",
+        )
+    })?;
+    let path_str = npm_path
+        .to_str()
+        .ok_or_else(|| ErrorPayload::new(ErrorCode::ErrValidation, MSG15_INVALID_CLI_PATH))?;
+    let validated = validate_manual_cli_path(path_str)?;
+    let ext = validated
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_default();
+
+    const STATIC_NPM_ARGS: &[&str] = &["install", "-g", "@openai/codex@latest"];
+    let mut cmd = if ext == "exe" {
+        let mut c = Command::new(&validated);
+        c.args(STATIC_NPM_ARGS);
+        c
+    } else if let Some(shim) = resolve_npm_cli_js(&validated) {
+        let mut c = Command::new(&shim.node_exe);
+        c.arg(&shim.script_js);
+        c.args(STATIC_NPM_ARGS);
+        c
+    } else {
+        let cmd_exe = system_cmd_exe().ok_or_else(|| {
+            ErrorPayload::new(ErrorCode::ErrCliMissing, "Windows cmd.exe was not found")
+        })?;
+        let validated_str = validated.to_string_lossy();
+        let raw = format!("/d /s /c \"\"{validated_str}\" install -g @openai/codex@latest\"");
+        let mut c = Command::new(&cmd_exe);
+        c.raw_arg(raw);
+        c
+    };
+    cmd.creation_flags(CREATE_NO_WINDOW);
+
+    let output = run_command_with_timeout(cmd, timeout)?;
+    if !output.status.success() {
+        let detail = extract_cli_failure_detail(&output, "npm install -g @openai/codex@latest failed");
+        return Err(ErrorPayload::new(ErrorCode::ErrUpstream, detail));
+    }
+    Ok(())
+}
+
+pub fn run_agy_cli_update(agy_binary_path: &Path, timeout: Duration) -> Result<(), ErrorPayload> {
+    let output = run_agy_action(agy_binary_path, AgyAction::Update, timeout)?;
+    if !output.status.success() {
+        let detail = extract_cli_failure_detail(&output, "agy update failed");
+        return Err(ErrorPayload::new(ErrorCode::ErrUpstream, detail));
+    }
+    Ok(())
 }
 
 pub fn spawn_codex_login(
@@ -776,11 +1024,22 @@ fn detect_single_tool(
     default_config_dir: Option<String>,
     candidates: Vec<(PathBuf, CliSetupSource)>,
 ) -> CliSetupInfo {
+    let (latest_version, version_checked_at) = if tool_id == ToolId::Codex {
+        (
+            existing.and_then(|prev| prev.latest_version.clone()),
+            existing.and_then(|prev| prev.version_checked_at.clone()),
+        )
+    } else {
+        (None, None)
+    };
+
     if let Some(prev) = existing {
         if prev.source == CliSetupSource::Manual {
             if let Some(ref manual_path) = prev.binary_path {
                 if let Ok(validated) = validate_manual_cli_path(manual_path) {
                     if let Ok(version) = probe_cli_version(tool_id, &validated) {
+                        let update_available =
+                            is_version_outdated(Some(&version), latest_version.as_deref());
                         return CliSetupInfo {
                             tool_id,
                             binary_path: Some(validated.to_string_lossy().to_string()),
@@ -788,6 +1047,9 @@ fn detect_single_tool(
                             detected: true,
                             version: Some(version),
                             source: CliSetupSource::Manual,
+                            latest_version,
+                            update_available,
+                            version_checked_at,
                         };
                     }
                 }
@@ -809,6 +1071,7 @@ fn detect_single_tool(
             continue;
         };
         if let Ok(version) = probe_cli_version(tool_id, &validated) {
+            let update_available = is_version_outdated(Some(&version), latest_version.as_deref());
             return CliSetupInfo {
                 tool_id,
                 binary_path: Some(validated.to_string_lossy().to_string()),
@@ -816,6 +1079,9 @@ fn detect_single_tool(
                 detected: true,
                 version: Some(version),
                 source,
+                latest_version,
+                update_available,
+                version_checked_at,
             };
         }
     }
@@ -827,6 +1093,9 @@ fn detect_single_tool(
         detected: false,
         version: None,
         source: CliSetupSource::Default,
+        latest_version: None,
+        update_available: false,
+        version_checked_at: None,
     }
 }
 
@@ -988,6 +1257,9 @@ endLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & "%_prog%"  "%dp0%\node_
             detected: true,
             version: None,
             source: CliSetupSource::Manual,
+            latest_version: Some("0.178.0".to_string()),
+            update_available: false,
+            version_checked_at: Some("2026-12-16T00:00:00Z".to_string()),
         };
         let kept = detect_single_tool(
             ToolId::Codex,
@@ -998,6 +1270,8 @@ endLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & "%_prog%"  "%dp0%\node_
         assert!(kept.detected);
         assert_eq!(kept.source, CliSetupSource::Manual);
         assert_eq!(kept.version.as_deref(), Some("codex-cli 0.99.0-manual"));
+        assert!(kept.update_available);
+        assert_eq!(kept.latest_version.as_deref(), Some("0.178.0"));
 
         let existing_missing = CliSetupInfo {
             tool_id: ToolId::Codex,
@@ -1006,6 +1280,9 @@ endLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & "%_prog%"  "%dp0%\node_
             detected: true,
             version: None,
             source: CliSetupSource::Manual,
+            latest_version: None,
+            update_available: false,
+            version_checked_at: None,
         };
         let recovered = detect_single_tool(
             ToolId::Codex,
@@ -1158,6 +1435,105 @@ REM ignore "%~dp0..\escape.js"
         let large = vec![b'A'; MAX_CLI_OUTPUT_BYTES + 1024];
         let bounded = read_pipe_bounded(std::io::Cursor::new(large), MAX_CLI_OUTPUT_BYTES);
         assert_eq!(bounded.len(), MAX_CLI_OUTPUT_BYTES);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn resolve_npm_cli_js_and_find_npm_cli_prefer_sibling_npm_cli_js() {
+        let root = temp_dir("npm-shim");
+        let codex_dir = root.join("fnm_alias");
+        let npm_bin_dir = codex_dir.join("node_modules/npm/bin");
+        fs::create_dir_all(&npm_bin_dir).unwrap();
+
+        let fake_node = codex_dir.join("node.exe");
+        fs::write(&fake_node, b"").unwrap();
+        let fake_codex = codex_dir.join("codex.cmd");
+        fs::write(&fake_codex, "@echo off\n").unwrap();
+        let fake_npm = codex_dir.join("npm.cmd");
+        fs::write(
+            &fake_npm,
+            "\"%NODE_EXE%\" \"%~dp0\\node_modules\\npm\\bin\\npm-prefix.js\"\n\"%NODE_EXE%\" \"%~dp0\\node_modules\\npm\\bin\\npm-cli.js\" %*\n",
+        )
+        .unwrap();
+        let prefix_js = npm_bin_dir.join("npm-prefix.js");
+        fs::write(&prefix_js, "// prefix helper\n").unwrap();
+        let cli_js = npm_bin_dir.join("npm-cli.js");
+        fs::write(&cli_js, "// npm cli\n").unwrap();
+
+        let fallback_dir = root.join("fallback_path");
+        fs::create_dir_all(&fallback_dir).unwrap();
+        let fallback_npm = fallback_dir.join("npm.cmd");
+        fs::write(&fallback_npm, "@echo off\n").unwrap();
+
+        let unsafe_paths = env::join_paths([
+            PathBuf::from("."),
+            PathBuf::from(r"\\attacker\share"),
+            fallback_dir.clone(),
+        ])
+        .unwrap();
+
+        let found_sibling =
+            find_npm_cli_from(Some(&fake_codex), None, Some(unsafe_paths.as_os_str())).unwrap();
+        assert_eq!(found_sibling, fake_npm);
+
+        let found_path =
+            find_npm_cli_from(None, None, Some(unsafe_paths.as_os_str())).unwrap();
+        assert_eq!(found_path, fallback_npm);
+
+        let resolved = resolve_npm_cli_js(&fake_npm).unwrap();
+        assert_eq!(resolved.node_exe, fake_node);
+        assert_eq!(resolved.script_js, cli_js);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn resolve_codex_native_exe_finds_nested_hoisted_and_vendor_binaries() {
+        let root = temp_dir("codex-native");
+        let (pkg_dir, triple) = if cfg!(target_arch = "aarch64") {
+            ("codex-win32-arm64", "aarch64-pc-windows-msvc")
+        } else {
+            ("codex-win32-x64", "x86_64-pc-windows-msvc")
+        };
+
+        let openai_dir = root.join("node_modules/@openai");
+        let codex_pkg = openai_dir.join("codex");
+        let codex_js = codex_pkg.join("bin/codex.js");
+        let other_js = codex_pkg.join("bin/other.js");
+        fs::create_dir_all(codex_js.parent().unwrap()).unwrap();
+        fs::write(&codex_js, "// codex\n").unwrap();
+        fs::write(&other_js, "// other\n").unwrap();
+
+        assert_eq!(resolve_codex_native_exe(&other_js), None);
+        assert_eq!(resolve_codex_native_exe(&codex_js), None);
+
+        // 3. Fallback: vendor directory inside @openai/codex
+        let vendor_exe = codex_pkg.join("vendor").join(triple).join("bin/codex.exe");
+        fs::create_dir_all(vendor_exe.parent().unwrap()).unwrap();
+        fs::write(&vendor_exe, b"").unwrap();
+        assert_eq!(resolve_codex_native_exe(&codex_js), Some(vendor_exe));
+
+        // 2. Higher precedence: hoisted sibling @openai/codex-win32-*
+        let hoisted_exe = openai_dir
+            .join(pkg_dir)
+            .join("vendor")
+            .join(triple)
+            .join("bin/codex.exe");
+        fs::create_dir_all(hoisted_exe.parent().unwrap()).unwrap();
+        fs::write(&hoisted_exe, b"").unwrap();
+        assert_eq!(resolve_codex_native_exe(&codex_js), Some(hoisted_exe));
+
+        // 1. Highest precedence: nested node_modules/@openai/codex-win32-*
+        let nested_exe = codex_pkg
+            .join("node_modules/@openai")
+            .join(pkg_dir)
+            .join("vendor")
+            .join(triple)
+            .join("bin/codex.exe");
+        fs::create_dir_all(nested_exe.parent().unwrap()).unwrap();
+        fs::write(&nested_exe, b"").unwrap();
+        assert_eq!(resolve_codex_native_exe(&codex_js), Some(nested_exe));
 
         let _ = fs::remove_dir_all(&root);
     }
