@@ -559,8 +559,15 @@ fn strip_trailing_container_openers(slice: &[u8]) -> Option<&[u8]> {
     cut_at.map(|pos| &slice[..pos])
 }
 
+fn ends_with_bridge_delim(bytes: &[u8], start: usize, end: usize) -> bool {
+    end > start
+        && (matches!(bytes[end - 1], b' ' | b'\t' | b',' | b'{' | b'[' | b';')
+            || has_escaped_ws_before(bytes, end)
+            || has_double_escaped_ws_before(bytes, end))
+}
+
 fn starts_same_depth_json_key_at(bytes: &[u8], pos: usize, bs_depth: usize, q: u8) -> bool {
-    const MAX_JSON_KEY_SCAN_LEN: usize = 64;
+    const MAX_JSON_KEY_SCAN_LEN: usize = 128;
     let Some((od, oq, olen)) = detect_quote_opener_at(bytes, pos) else {
         return false;
     };
@@ -570,37 +577,240 @@ fn starts_same_depth_json_key_at(bytes: &[u8], pos: usize, bs_depth: usize, q: u
     let key_start = pos + olen;
     let mut k = key_start;
     let limit = bytes.len().min(key_start + MAX_JSON_KEY_SCAN_LEN);
-    while k < limit && is_key_namespace_byte(bytes[k]) {
+    while k < limit && !matches!(bytes[k], b'\r' | b'\n') {
+        if bs_depth == 0 && bytes[k] == b'\\' && k + 1 < limit {
+            k += 2;
+            continue;
+        }
+        if let Some((cd, cq, clen)) = detect_quote_opener_at(bytes, k) {
+            if cd == bs_depth && cq == q {
+                return k > key_start
+                    && bytes.get(skip_horiz_ws(bytes, k + clen)) == Some(&b':');
+            }
+        }
         k += 1;
     }
-    if k == key_start {
+    false
+}
+
+fn skip_json_comma_ws(bytes: &[u8], mut pos: usize) -> usize {
+    while pos < bytes.len() {
+        if matches!(bytes[pos], b' ' | b'\t' | b'\r' | b'\n') {
+            pos += 1;
+            continue;
+        }
+        if is_escaped_ws_seq_at(bytes, pos, b"nrt") {
+            pos += 2;
+            continue;
+        }
+        if let Some(tab_len) = even_escaped_tab_len(bytes, pos) {
+            pos += tab_len;
+            continue;
+        }
+        break;
+    }
+    pos
+}
+
+fn is_json_value_end(bytes: &[u8], pos: usize, depth: usize) -> bool {
+    if pos >= bytes.len() || matches!(bytes[pos], b',' | b']' | b'}' | b' ' | b'\t' | b'\r' | b'\n') {
+        return true;
+    }
+    depth > 0
+        && detect_quote_opener_at(bytes, pos)
+            .is_some_and(|(od, oq, _)| od < depth && (oq == b'"' || oq == b'\''))
+}
+
+fn scan_json_number_end(bytes: &[u8], pos: usize) -> Option<usize> {
+    const MAX_JSON_NUMBER_LEN: usize = 32;
+    let limit = bytes.len().min(pos + MAX_JSON_NUMBER_LEN);
+    let mut p = pos;
+    if p < limit && bytes[p] == b'-' {
+        p += 1;
+    }
+    let int_start = p;
+    while p < limit && bytes[p].is_ascii_digit() {
+        p += 1;
+    }
+    if p == int_start {
+        return None;
+    }
+    if p < limit && bytes[p] == b'.' {
+        p += 1;
+        let frac_start = p;
+        while p < limit && bytes[p].is_ascii_digit() {
+            p += 1;
+        }
+        if p == frac_start {
+            return None;
+        }
+    }
+    if p < limit && matches!(bytes[p], b'e' | b'E') {
+        p += 1;
+        if p < limit && matches!(bytes[p], b'+' | b'-') {
+            p += 1;
+        }
+        let exp_start = p;
+        while p < limit && bytes[p].is_ascii_digit() {
+            p += 1;
+        }
+        if p == exp_start {
+            return None;
+        }
+    }
+    Some(p)
+}
+
+fn starts_json_primitive_at(bytes: &[u8], pos: usize, depth: usize) -> bool {
+    if pos >= bytes.len() {
         return false;
     }
-    let Some((cd, cq, clen)) = detect_quote_opener_at(bytes, k) else {
-        return false;
-    };
-    cd == bs_depth && cq == q && bytes.get(skip_horiz_ws(bytes, k + clen)) == Some(&b':')
+    if matches!(bytes[pos], b'{' | b'[') {
+        return true;
+    }
+    for kw in [b"true".as_slice(), b"false".as_slice(), b"null".as_slice()] {
+        if bytes[pos..].starts_with(kw) && is_json_value_end(bytes, pos + kw.len(), depth) {
+            return true;
+        }
+    }
+    scan_json_number_end(bytes, pos).is_some_and(|end| is_json_value_end(bytes, end, depth))
 }
 
 fn is_closed_json_value_tail(bytes: &[u8], next_i: usize, bs_depth: usize, q: u8) -> bool {
-    const MAX_JSON_TAIL_CLOSURES: usize = 16;
+    const MAX_JSON_TAIL_STEPS: usize = 16;
+    let mut depth = bs_depth;
     let mut p = skip_horiz_ws(bytes, next_i);
-    let mut closures = 0usize;
-    while p < bytes.len() && closures < MAX_JSON_TAIL_CLOSURES && matches!(bytes[p], b'}' | b']') {
-        p = skip_horiz_ws(bytes, p + 1);
-        closures += 1;
+    let mut saw_closure = false;
+    for _ in 0..MAX_JSON_TAIL_STEPS {
+        if p >= bytes.len() || matches!(bytes[p], b'\r' | b'\n') {
+            return true;
+        }
+        if matches!(bytes[p], b'}' | b']') {
+            saw_closure = true;
+            p = skip_horiz_ws(bytes, p + 1);
+            continue;
+        }
+        if depth > 0 {
+            if let Some((od, oq, olen)) = detect_quote_opener_at(bytes, p) {
+                if od < depth && (oq == q || oq == b'"') {
+                    depth = od;
+                    p = skip_horiz_ws(bytes, p + olen);
+                    continue;
+                }
+            }
+        }
+        if bytes[p] == b',' {
+            let after_comma = skip_json_comma_ws(bytes, p + 1);
+            return starts_same_depth_json_key_at(bytes, after_comma, depth, q)
+                || (saw_closure && starts_json_primitive_at(bytes, after_comma, depth));
+        }
+        return false;
     }
-    if p >= bytes.len() || matches!(bytes[p], b'\r' | b'\n') {
-        return true;
+    false
+}
+
+fn resolve_container_span_bridge(
+    bytes: &[u8],
+    span: (usize, usize, usize),
+    quote: (usize, u8),
+    same_in_enclosing: bool,
+) -> Option<(usize, usize, usize)> {
+    let (start, end, next_i) = span;
+    if !same_in_enclosing {
+        return Some(span);
     }
-    if bs_depth > 0
-        && detect_quote_opener_at(bytes, p)
-            .is_some_and(|(od, oq, _)| od < bs_depth && (oq == q || oq == b'"'))
+    let slice = &bytes[start..end];
+    if is_structural_ws_only(slice) {
+        return None;
+    }
+    let at_container_delim = bytes
+        .get(skip_horiz_ws(bytes, next_i))
+        .is_none_or(|&b| matches!(b, b',' | b']' | b'}' | b':' | b';' | b'\r' | b'\n'));
+    if at_container_delim {
+        return Some(span);
+    }
+    if next_i > end && next_i < bytes.len() {
+        if dangling_secret_bridge_start(slice)
+            .is_some_and(|rel| is_only_ws_or_escaped_ws(&slice[..rel]))
+        {
+            return None;
+        }
+        let (bs_depth, q) = quote;
+        if ends_with_bridge_delim(bytes, start, end)
+            && starts_with_sensitive_quoted_key(bytes, next_i, bs_depth, q)
+        {
+            return None;
+        }
+    }
+    Some(span)
+}
+
+fn resolve_quoted_span_bridge(
+    bytes: &[u8],
+    span: (usize, usize, usize),
+    quote: (usize, u8),
+    same_in_enclosing: bool,
+    in_container: bool,
+) -> Option<(usize, usize, usize)> {
+    if in_container {
+        return resolve_container_span_bridge(bytes, span, quote, same_in_enclosing);
+    }
+    let (start, end, next_i) = span;
+    let slice = &bytes[start..end];
+    if same_in_enclosing && is_structural_ws_only(slice) {
+        return None;
+    }
+    let trimmed_slice = trim_horiz_bridge_ws_end(slice);
+    if PRESERVED_MARKERS
+        .iter()
+        .filter_map(|&m| trimmed_slice.strip_suffix(m))
+        .any(|before| {
+            dangling_secret_bridge_core_start(before)
+                .is_some_and(|rel| is_only_ws_or_escaped_ws(&before[..rel]))
+        })
     {
-        return true;
+        return None;
     }
-    bytes[p] == b','
-        && starts_same_depth_json_key_at(bytes, skip_horiz_ws(bytes, p + 1), bs_depth, q)
+    let (bs_depth, q) = quote;
+    if next_i > end && next_i < bytes.len() && !is_closed_json_value_tail(bytes, next_i, bs_depth, q)
+    {
+        if let Some(bridge_rel) = dangling_secret_bridge_start(slice) {
+            let bridge_prefix = &slice[..bridge_rel];
+            if is_only_ws_or_escaped_ws(bridge_prefix) {
+                return None;
+            }
+            let delim_trimmed = trim_trailing_with_escaped_ws(bridge_prefix, |b| {
+                matches!(b, b' ' | b'\t' | b',' | b';')
+            });
+            let cut = start + delim_trimmed.len();
+            return Some((start, cut, cut));
+        }
+        if ends_with_bridge_delim(bytes, start, end)
+            && starts_with_sensitive_quoted_key(bytes, next_i, bs_depth, q)
+        {
+            return None;
+        }
+    }
+    Some(span)
+}
+
+fn parse_escaped_then_plain_quoted_span(
+    bytes: &[u8],
+    val_pos: usize,
+) -> Option<(usize, usize, usize)> {
+    let (bs_depth, q, open_len) = detect_quote_opener_at(bytes, val_pos)?;
+    if bs_depth == 0 {
+        return None;
+    }
+    let next_pos = val_pos + open_len;
+    let (outer_depth, outer_q, outer_len) = detect_quote_opener_at(bytes, next_pos)?;
+    if outer_depth >= bs_depth || !(outer_q == b'"' || outer_q == q) {
+        return None;
+    }
+    if is_closed_json_value_tail(bytes, next_pos + outer_len, outer_depth, outer_q) {
+        return None;
+    }
+    parse_quoted_value_span(bytes, next_pos, &[])
 }
 
 fn dangling_secret_bridge_start(slice: &[u8]) -> Option<usize> {
@@ -721,45 +931,13 @@ fn parse_quoted_value_span_inner(
         }
     };
 
-    let slice = &bytes[start..end];
-    if same_in_enclosing && is_structural_ws_only(slice) {
-        return None;
-    }
-    let trimmed_slice = trim_horiz_bridge_ws_end(slice);
-    if PRESERVED_MARKERS
-        .iter()
-        .filter_map(|&m| trimmed_slice.strip_suffix(m))
-        .any(|before| {
-            dangling_secret_bridge_core_start(before)
-                .is_some_and(|rel| is_only_ws_or_escaped_ws(&before[..rel]))
-        })
-    {
-        return None;
-    }
-    if next_i > end && next_i < len && !is_closed_json_value_tail(bytes, next_i, bs_depth, q) {
-        if let Some(bridge_rel) = dangling_secret_bridge_start(slice) {
-            let bridge_prefix = &slice[..bridge_rel];
-            if is_only_ws_or_escaped_ws(bridge_prefix) {
-                return None;
-            }
-            if allow_bridge_split {
-                let delim_trimmed = trim_trailing_with_escaped_ws(bridge_prefix, |b| {
-                    matches!(b, b' ' | b'\t' | b',' | b';')
-                });
-                let cut = start + delim_trimmed.len();
-                return Some((start, cut, cut));
-            }
-        }
-        let ends_bridge_delim = end > start
-            && (matches!(bytes[end - 1], b' ' | b'\t' | b',' | b'{' | b'[' | b';')
-                || has_escaped_ws_before(bytes, end)
-                || has_double_escaped_ws_before(bytes, end));
-        if ends_bridge_delim && starts_with_sensitive_quoted_key(bytes, next_i, bs_depth, q) {
-            return None;
-        }
-    }
-
-    Some((start, end, next_i))
+    resolve_quoted_span_bridge(
+        bytes,
+        (start, end, next_i),
+        (bs_depth, q),
+        same_in_enclosing,
+        !allow_bridge_split,
+    )
 }
 
 fn has_escaped_ws_before(bytes: &[u8], i: usize) -> bool {
@@ -881,18 +1059,7 @@ fn starts_next_line_redaction(input: &str, bytes: &[u8], pos: usize) -> bool {
             while p < len && !is_key_boundary(bytes[p]) {
                 p += 1;
             }
-            let seg = &input[seg_start..p];
-            if classify_sensitive_key(seg) != SensitiveKeyKind::None
-                && resolve_kv_value_pos(
-                    input,
-                    bytes,
-                    p,
-                    key_quote,
-                    true,
-                    ends_with_ignore_ascii_case(seg, AUTHORIZATION_KEY_SUFFIX),
-                )
-                .is_some()
-            {
+            if is_sensitive_kv_at(input, bytes, seg_start, p, key_quote) {
                 return true;
             }
             continue;
@@ -967,7 +1134,28 @@ fn step_unquoted_backslash(
     Ok(bs_end)
 }
 
+fn is_sensitive_kv_at(
+    input: &str,
+    bytes: &[u8],
+    seg_start: usize,
+    seg_end: usize,
+    key_quote: Option<(u8, usize)>,
+) -> bool {
+    let seg = &input[seg_start..seg_end];
+    classify_sensitive_key(seg) != SensitiveKeyKind::None
+        && resolve_kv_value_pos(
+            input,
+            bytes,
+            seg_end,
+            key_quote,
+            true,
+            ends_with_ignore_ascii_case(seg, AUTHORIZATION_KEY_SUFFIX),
+        )
+        .is_some()
+}
+
 fn starts_kv_or_scheme_at(input: &str, bytes: &[u8], pos: usize) -> bool {
+    const MAX_KEY_NAMESPACE_SCAN_LEN: usize = 64;
     if pos >= bytes.len() {
         return false;
     }
@@ -977,21 +1165,22 @@ fn starts_kv_or_scheme_at(input: &str, bytes: &[u8], pos: usize) -> bool {
     if is_key_boundary(bytes[pos]) {
         return false;
     }
-    let mut seg_end = pos;
-    while seg_end < bytes.len() && !is_key_boundary(bytes[seg_end]) {
-        seg_end += 1;
+    let limit = bytes.len().min(pos + MAX_KEY_NAMESPACE_SCAN_LEN);
+    let mut p = pos;
+    while p < limit && is_key_namespace_byte(bytes[p]) {
+        if is_key_boundary(bytes[p]) {
+            p += 1;
+            continue;
+        }
+        let seg_start = p;
+        while p < limit && is_key_namespace_byte(bytes[p]) && !is_key_boundary(bytes[p]) {
+            p += 1;
+        }
+        if is_sensitive_kv_at(input, bytes, seg_start, p, None) {
+            return true;
+        }
     }
-    let seg = &input[pos..seg_end];
-    classify_sensitive_key(seg) != SensitiveKeyKind::None
-        && resolve_kv_value_pos(
-            input,
-            bytes,
-            seg_end,
-            None,
-            true,
-            ends_with_ignore_ascii_case(seg, AUTHORIZATION_KEY_SUFFIX),
-        )
-        .is_some()
+    false
 }
 
 fn scan_unquoted_token_end(
@@ -1176,6 +1365,9 @@ fn try_redact_aisw_token(input: &str, bytes: &[u8], i: usize, out: &mut String) 
     while end < bytes.len() {
         if let Some(m_len) = preserved_marker_len_at(bytes, end) {
             end += m_len;
+            if starts_kv_or_scheme_at(input, bytes, end) {
+                break;
+            }
             continue;
         }
         if is_key_boundary(bytes[end]) {
@@ -1440,6 +1632,7 @@ fn try_redact_key_value(
 
     if let Some((val_start, val_end, next_i)) =
         parse_quoted_value_span(bytes, val_pos, val_enclosing)
+            .or_else(|| parse_escaped_then_plain_quoted_span(bytes, val_pos))
     {
         out.push_str(&input[i..val_start]);
         out.push_str(preserved_marker_or_redacted(&input[val_start..val_end]));
@@ -2955,6 +3148,106 @@ mod tests {
                 r#"api_key=["x Bearer ", "val]secret", "sk-2"]"#,
                 r#"api_key=[REDACTED]"#,
                 &["val]secret", "sk-2"][..],
+            ),
+            (
+                r#"api_key=["Bearer ", "val]secret", "sk-2"]"#,
+                r#"api_key=[REDACTED]"#,
+                &["val]secret", "sk-2"][..],
+            ),
+            (
+                r#"api_key=["token=", "val]secret", "sk-2"]"#,
+                r#"api_key=[REDACTED]"#,
+                &["val]secret", "sk-2"][..],
+            ),
+            (
+                r#"api_key=["Bearer [REDACTED]", "val]secret", "sk-2"]"#,
+                r#"api_key=[REDACTED]"#,
+                &["val]secret", "sk-2"][..],
+            ),
+            (
+                r#"{"error": "bad \" near api_key=[\"token=\", \"sk-2\"]"}"#,
+                r#"{"error": "bad \" near api_key=[REDACTED]"}"#,
+                &["sk-2"][..],
+            ),
+            (
+                r#"{"api_key": ["token=", "sk-2"], "safe": "ok"}"#,
+                r#"{"api_key": [REDACTED], "safe": "ok"}"#,
+                &["sk-2"][..],
+            ),
+            (
+                r#"api_key=[REDACTED]headers.x-api-key="sk-2""#,
+                r#"api_key=[REDACTED]headers.x-api-key="[REDACTED]""#,
+                &["sk-2"][..],
+            ),
+            (
+                r#"api_key=[REDACTED]oauth.access_token="sk-2""#,
+                r#"api_key=[REDACTED]oauth.access_token="[REDACTED]""#,
+                &["sk-2"][..],
+            ),
+            (
+                r#"api_key=[REDACTED]headers/authorization: Bearer sk-2"#,
+                r#"api_key=[REDACTED]headers/authorization: [REDACTED]"#,
+                &["sk-2"][..],
+            ),
+            (
+                r#"api_key=[REDACTED]urn:oauth:token="sk-2""#,
+                r#"api_key=[REDACTED]urn:oauth:token="[REDACTED]""#,
+                &["sk-2"][..],
+            ),
+            (
+                r#"api_key=foo\\\\\"bar!headers.x-api-key=\"sk-2\""#,
+                r#"api_key=[REDACTED]headers.x-api-key=\"[REDACTED]\""#,
+                &["foo", "bar", "sk-2"][..],
+            ),
+            (
+                r#"aisw_[REDACTED]token="sk-2""#,
+                r#"aisw_[REDACTED]token="[REDACTED]""#,
+                &["sk-2"][..],
+            ),
+            (
+                r#"aisw_[REDACTED]headers.x-api-key="sk-2""#,
+                r#"aisw_[REDACTED]headers.x-api-key="[REDACTED]""#,
+                &["sk-2"][..],
+            ),
+            (
+                r#"{"error": "api_key=\"my_real_secret; token=\""sk-live-secret"}"#,
+                r#"{"error": "api_key=\"[REDACTED]; token=\""[REDACTED]"}"#,
+                &["my_real_secret", "sk-live-secret"][..],
+            ),
+            (
+                r#"{"error": "bad \" near api_key=\"my_real_secret; token=\""sk-live-secret\""}"#,
+                r#"{"error": "bad \" near api_key=\"[REDACTED]; token=\""[REDACTED]"}"#,
+                &["my_real_secret", "sk-live-secret"][..],
+            ),
+            (
+                r#"{"error": "{\"msg\":\"api_key=\\\"my_real_secret; token=\\\"\"sk-live-secret\"}"}"#,
+                r#"{"error": "{\"msg\":\"api_key=\\\"[REDACTED]; token=\\\"\"[REDACTED]\"}"}"#,
+                &["my_real_secret", "sk-live-secret"][..],
+            ),
+            (
+                r#"{"items": [{"api_key": "x token="}, {"ok": 1}]}"#,
+                r#"{"items": [{"api_key": "[REDACTED]"}, {"ok": 1}]}"#,
+                &["x token="][..],
+            ),
+            (
+                r#"{"arr": [{"api_key": "x token="}, 123]}"#,
+                r#"{"arr": [{"api_key": "[REDACTED]"}, 123]}"#,
+                &["x token="][..],
+            ),
+            (
+                "{\n  \"api_key\": \"x token=\",\n  \"access_token\": \"sk-2\"\n}",
+                "{\n  \"api_key\": \"[REDACTED]\",\n  \"access_token\": \"[REDACTED]\"\n}",
+                &["x token=", "sk-2"][..],
+            ),
+            (
+                r#"{"api_key": "x token=", "user name": "alice"}"#,
+                r#"{"api_key": "[REDACTED]", "user name": "alice"}"#,
+                &["x token="][..],
+            ),
+            (
+                r#"api_key="my_real_secret; token="},123secret""#,
+                r#"api_key="[REDACTED]; token="[REDACTED]""#,
+                &["my_real_secret", "123secret"][..],
             ),
         ];
         for (input, expected, forbidden) in secret_cases {
