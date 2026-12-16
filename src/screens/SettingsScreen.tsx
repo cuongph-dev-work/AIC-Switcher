@@ -1,0 +1,618 @@
+import { useEffect, useState, type KeyboardEvent } from "react";
+import { AlertCircle, FolderOpen, RefreshCw, RotateCcw, Trash2 } from "lucide-react";
+import type { AlertBannerKind } from "../components/AppShell";
+import { OrphanModal } from "../components/OrphanModal";
+import { api, extractErrorPayload } from "../tauri";
+import type {
+  AppSnapshot,
+  CliSetupInfo,
+  OrphanAccountDir,
+  OrphanSummary,
+  ToolId,
+  UpdateSettingsRequest,
+} from "../types";
+import { browseCliExecutable } from "../utils/mainWindowPlugins";
+import { mapErrorToMessage } from "../utils/messages";
+import { validateProxyMaxBodyMb, validateProxyPort } from "../utils/validation";
+
+interface SettingsScreenProps {
+  snapshot: AppSnapshot;
+  onCommitSnapshot: (snapshot: AppSnapshot) => void;
+  onShowAlert: (message: string, kind: AlertBannerKind, persistent?: boolean) => void;
+}
+
+export function SettingsScreen({
+  snapshot,
+  onCommitSnapshot,
+  onShowAlert,
+}: SettingsScreenProps) {
+  const savedMaxBodyMb = Math.round(snapshot.proxyConfig.maxBodyBytes / 1_048_576);
+
+  const [redetecting, setRedetecting] = useState(false);
+  const [savingCli, setSavingCli] = useState<ToolId | null>(null);
+  const [cliError, setCliError] = useState<string | null>(null);
+
+  const [portInput, setPortInput] = useState(String(snapshot.proxyConfig.port));
+  const [portServerError, setPortServerError] = useState<string | null>(null);
+  const [applyingPort, setApplyingPort] = useState(false);
+
+  const [maxBodyInput, setMaxBodyInput] = useState(String(savedMaxBodyMb));
+  const [maxBodyServerError, setMaxBodyServerError] = useState<string | null>(null);
+  const [applyingMaxBody, setApplyingMaxBody] = useState(false);
+
+  const [togglingKey, setTogglingKey] = useState<string | null>(null);
+
+  const [scanningOrphans, setScanningOrphans] = useState(false);
+  const [orphanModalOpen, setOrphanModalOpen] = useState(false);
+  const [orphanItems, setOrphanItems] = useState<OrphanAccountDir[]>([]);
+  const [orphanSummary, setOrphanSummary] = useState<OrphanSummary>(
+    snapshot.orphanSummary,
+  );
+  const [deletingOrphanKey, setDeletingOrphanKey] = useState<string | null>(null);
+  const [orphanError, setOrphanError] = useState<string | null>(null);
+
+  useEffect(() => {
+    setPortInput(String(snapshot.proxyConfig.port));
+    setPortServerError(null);
+  }, [snapshot.proxyConfig.port]);
+
+  useEffect(() => {
+    setMaxBodyInput(String(savedMaxBodyMb));
+    setMaxBodyServerError(null);
+  }, [savedMaxBodyMb]);
+
+  useEffect(() => {
+    setOrphanSummary(snapshot.orphanSummary);
+  }, [snapshot.orphanSummary]);
+
+  const portValidation = validateProxyPort(portInput);
+  const portValidationError = !portValidation.ok ? portValidation.message : null;
+  const canApplyPort =
+    portValidation.ok &&
+    portValidation.value !== snapshot.proxyConfig.port &&
+    !applyingPort;
+
+  const maxBodyValidation = validateProxyMaxBodyMb(maxBodyInput);
+  const maxBodyValidationError = !maxBodyValidation.ok
+    ? maxBodyValidation.message
+    : null;
+  const canApplyMaxBody =
+    maxBodyValidation.ok &&
+    maxBodyValidation.value !== savedMaxBodyMb &&
+    !applyingMaxBody;
+
+  const handleRedetectCli = async () => {
+    setRedetecting(true);
+    setCliError(null);
+    try {
+      const next = await api.detectCliSetups();
+      onCommitSnapshot(next);
+    } catch (err: unknown) {
+      setCliError(
+        mapErrorToMessage("settings_cli", extractErrorPayload(err)),
+      );
+    } finally {
+      setRedetecting(false);
+    }
+  };
+
+  const handleBrowseCli = async (toolId: ToolId, setup: CliSetupInfo) => {
+    setCliError(null);
+    const title =
+      toolId === "codex"
+        ? "Select Codex CLI executable"
+        : "Select Antigravity (agy) CLI executable";
+    let picked: string | null = null;
+    try {
+      picked = await browseCliExecutable(title, setup.binaryPath);
+    } catch {
+      onShowAlert("Failed to open file picker dialog.", "error", true);
+      return;
+    }
+    if (!picked) return;
+
+    setSavingCli(toolId);
+    try {
+      const req: UpdateSettingsRequest =
+        toolId === "codex"
+          ? { codexBinaryPatch: { action: "manual", path: picked } }
+          : { agyBinaryPatch: { action: "manual", path: picked } };
+      const next = await api.updateAppSettings(req);
+      onCommitSnapshot(next);
+    } catch (err: unknown) {
+      const msg = mapErrorToMessage("settings_cli", extractErrorPayload(err));
+      setCliError(msg);
+      onShowAlert(msg, "error", true);
+    } finally {
+      setSavingCli(null);
+    }
+  };
+
+  const handleResetCliAuto = async (toolId: ToolId) => {
+    setCliError(null);
+    setSavingCli(toolId);
+    try {
+      const req: UpdateSettingsRequest =
+        toolId === "codex"
+          ? { codexBinaryPatch: { action: "auto" } }
+          : { agyBinaryPatch: { action: "auto" } };
+      const next = await api.updateAppSettings(req);
+      onCommitSnapshot(next);
+    } catch (err: unknown) {
+      const msg = mapErrorToMessage("settings_cli", extractErrorPayload(err));
+      setCliError(msg);
+      onShowAlert(msg, "error", true);
+    } finally {
+      setSavingCli(null);
+    }
+  };
+
+  const handleApplyPort = async () => {
+    if (!portValidation.ok || portValidation.value === snapshot.proxyConfig.port) {
+      return;
+    }
+    const targetPort = portValidation.value;
+    setApplyingPort(true);
+    setPortServerError(null);
+    try {
+      const next = await api.updateAppSettings({ proxyPort: targetPort });
+      onCommitSnapshot(next);
+    } catch (err: unknown) {
+      const payload = extractErrorPayload(err);
+      const msg = mapErrorToMessage("settings_proxy_port", payload, {
+        port: targetPort,
+      });
+      setPortServerError(msg);
+    } finally {
+      setApplyingPort(false);
+    }
+  };
+
+  const handleApplyMaxBody = async () => {
+    if (!maxBodyValidation.ok || maxBodyValidation.value === savedMaxBodyMb) {
+      return;
+    }
+    setApplyingMaxBody(true);
+    setMaxBodyServerError(null);
+    try {
+      const next = await api.updateAppSettings({
+        proxyMaxBodyMb: maxBodyValidation.value,
+      });
+      onCommitSnapshot(next);
+    } catch (err: unknown) {
+      setMaxBodyServerError(
+        mapErrorToMessage("settings_proxy_max_body", extractErrorPayload(err)),
+      );
+    } finally {
+      setApplyingMaxBody(false);
+    }
+  };
+
+  const handleToggleSetting = async (
+    key:
+      | "autoStartProxy"
+      | "autoRefreshCodexOauth"
+      | "launchOnStartup"
+      | "minimizeToTrayOnClose",
+    nextValue: boolean,
+  ) => {
+    setTogglingKey(key);
+    try {
+      const req: UpdateSettingsRequest = { [key]: nextValue };
+      const next = await api.updateAppSettings(req);
+      onCommitSnapshot(next);
+    } catch (err: unknown) {
+      onShowAlert(
+        mapErrorToMessage("settings_general", extractErrorPayload(err)),
+        "error",
+        true,
+      );
+    } finally {
+      setTogglingKey(null);
+    }
+  };
+
+  const handleScanOrphans = async () => {
+    setScanningOrphans(true);
+    setOrphanError(null);
+    try {
+      const res = await api.scanOrphanProfileDirs();
+      setOrphanItems(res.items);
+      setOrphanSummary(res.summary);
+      setOrphanModalOpen(true);
+      onCommitSnapshot({ ...snapshot, orphanSummary: res.summary });
+    } catch (err: unknown) {
+      onShowAlert(
+        mapErrorToMessage("generic", extractErrorPayload(err)),
+        "error",
+        true,
+      );
+    } finally {
+      setScanningOrphans(false);
+    }
+  };
+
+  const handleDeleteOrphan = async (toolId: ToolId, id: string) => {
+    const key = `${toolId}-${id}`;
+    setDeletingOrphanKey(key);
+    setOrphanError(null);
+    try {
+      const res = await api.deleteOrphanProfileDir({ toolId, id });
+      setOrphanItems(res.items);
+      setOrphanSummary(res.summary);
+      onCommitSnapshot({ ...snapshot, orphanSummary: res.summary });
+    } catch (err: unknown) {
+      setOrphanError(
+        mapErrorToMessage("orphan_delete", extractErrorPayload(err)),
+      );
+    } finally {
+      setDeletingOrphanKey(null);
+    }
+  };
+
+  const handlePortKeyDown = (e: KeyboardEvent<HTMLInputElement>) => {
+    if (e.key === "Enter" && canApplyPort) {
+      e.preventDefault();
+      void handleApplyPort();
+    }
+  };
+
+  const handleMaxBodyKeyDown = (e: KeyboardEvent<HTMLInputElement>) => {
+    if (e.key === "Enter" && canApplyMaxBody) {
+      e.preventDefault();
+      void handleApplyMaxBody();
+    }
+  };
+
+  const activePortError = portValidationError ?? portServerError;
+  const activeMaxBodyError = maxBodyValidationError ?? maxBodyServerError;
+
+  const renderCliRow = (
+    label: string,
+    toolId: ToolId,
+    setup: CliSetupInfo,
+    browseTestId: string,
+    resetTestId: string,
+  ) => (
+    <div className="settings-row">
+      <div className="settings-row-info">
+        <div className="agy-title-row">
+          <span className="settings-row-label">{label}</span>
+          <span className="plan-pill">
+            {setup.detected ? `${setup.source} · ${setup.version ?? "ok"}` : "Not found"}
+          </span>
+        </div>
+        <div
+          className="settings-path-line mono"
+          title={setup.binaryPath ?? "No executable detected"}
+        >
+          {setup.binaryPath ?? "No executable detected"}
+        </div>
+      </div>
+      <div className="settings-row-controls">
+        <button
+          type="button"
+          className="btn btn--sm"
+          data-testid={browseTestId}
+          disabled={savingCli === toolId}
+          onClick={() => void handleBrowseCli(toolId, setup)}
+        >
+          <FolderOpen size={12} />
+          <span>Browse</span>
+        </button>
+        <button
+          type="button"
+          className="btn btn--sm"
+          data-testid={resetTestId}
+          disabled={savingCli === toolId}
+          onClick={() => void handleResetCliAuto(toolId)}
+        >
+          <RotateCcw size={12} />
+          <span>Auto</span>
+        </button>
+      </div>
+    </div>
+  );
+
+  return (
+    <div className="screen-root" data-testid="settings-screen-root">
+      <div className="page-header">
+        <div>
+          <h1 className="page-title">Settings</h1>
+          <p className="page-subtitle">
+            CLI paths, Local Codex Proxy, and Windows integration
+          </p>
+        </div>
+      </div>
+
+      {/* Group 1: CLI executables */}
+      <section className="card settings-group" aria-label="CLI executables">
+        <div className="settings-group-header">
+          <h2 className="settings-group-title">CLI executables</h2>
+          <button
+            type="button"
+            className="btn btn--sm"
+            data-testid="settings-redetect-cli-btn"
+            disabled={redetecting}
+            onClick={() => void handleRedetectCli()}
+          >
+            <RefreshCw size={12} className={redetecting ? "spin" : undefined} />
+            <span>Re-detect CLIs</span>
+          </button>
+        </div>
+
+        {renderCliRow(
+          "Codex CLI",
+          "codex",
+          snapshot.toolSetups.codex,
+          "settings-browse-codex-btn",
+          "settings-reset-codex-btn",
+        )}
+
+        {renderCliRow(
+          "Antigravity CLI (agy)",
+          "antigravity",
+          snapshot.toolSetups.antigravity,
+          "settings-browse-agy-btn",
+          "settings-reset-agy-btn",
+        )}
+
+        {cliError ? (
+          <div className="inline-alert" role="alert">
+            <AlertCircle size={14} />
+            <span>{cliError}</span>
+          </div>
+        ) : null}
+      </section>
+
+      {/* Group 2: Codex Local Proxy */}
+      <section className="card settings-group" aria-label="Codex Local Proxy">
+        <div className="settings-group-header">
+          <h2 className="settings-group-title">Codex Local Proxy</h2>
+        </div>
+
+        <div className="settings-row">
+          <div className="settings-row-info">
+            <label
+              htmlFor="proxy-port-input"
+              className="settings-row-label"
+            >
+              Proxy port (127.0.0.1)
+            </label>
+            <span className="settings-row-desc">
+              Loopback IPv4 port in range 1024–65535 (default 8783).
+            </span>
+            {activePortError ? (
+              <div className="inline-alert" role="alert">
+                <AlertCircle size={13} />
+                <span>{activePortError}</span>
+              </div>
+            ) : null}
+          </div>
+          <div className="settings-row-controls">
+            <input
+              id="proxy-port-input"
+              type="text"
+              inputMode="numeric"
+              className="text-input text-input--well mono tabular settings-inline-input"
+              data-testid="settings-proxy-port-input"
+              value={portInput}
+              onChange={(e) => {
+                setPortInput(e.target.value);
+                if (portServerError) setPortServerError(null);
+              }}
+              onKeyDown={handlePortKeyDown}
+              disabled={applyingPort}
+            />
+            <button
+              type="button"
+              className="btn btn--primary btn--sm"
+              data-testid="settings-proxy-port-apply-btn"
+              disabled={!canApplyPort}
+              onClick={() => void handleApplyPort()}
+            >
+              Apply
+            </button>
+          </div>
+        </div>
+
+        <div className="settings-row">
+          <div className="settings-row-info">
+            <label
+              htmlFor="proxy-max-body-input"
+              className="settings-row-label"
+            >
+              Max request body (MB)
+            </label>
+            <span className="settings-row-desc">
+              Supports gzip / zstd · 2–256 MB
+            </span>
+            {activeMaxBodyError ? (
+              <div className="inline-alert" role="alert">
+                <AlertCircle size={13} />
+                <span>{activeMaxBodyError}</span>
+              </div>
+            ) : null}
+          </div>
+          <div className="settings-row-controls">
+            <input
+              id="proxy-max-body-input"
+              type="text"
+              inputMode="numeric"
+              className="text-input text-input--well mono tabular settings-inline-input"
+              data-testid="settings-proxy-max-body-input"
+              value={maxBodyInput}
+              onChange={(e) => {
+                setMaxBodyInput(e.target.value);
+                if (maxBodyServerError) setMaxBodyServerError(null);
+              }}
+              onKeyDown={handleMaxBodyKeyDown}
+              disabled={applyingMaxBody}
+            />
+            <button
+              type="button"
+              className="btn btn--primary btn--sm"
+              data-testid="settings-proxy-max-body-apply-btn"
+              disabled={!canApplyMaxBody}
+              onClick={() => void handleApplyMaxBody()}
+            >
+              Apply
+            </button>
+          </div>
+        </div>
+
+        <div className="settings-row">
+          <div className="settings-row-info">
+            <span className="settings-row-label">Auto-start proxy</span>
+            <span className="settings-row-desc">
+              Start Local Codex Proxy automatically when AI Switcher launches (default ON).
+            </span>
+          </div>
+          <button
+            type="button"
+            role="switch"
+            aria-checked={snapshot.settings.autoStartProxy}
+            aria-label="Auto-start proxy"
+            data-testid="settings-autostart-proxy-toggle"
+            className={`switch ${snapshot.settings.autoStartProxy ? "switch--on" : ""}`}
+            disabled={togglingKey === "autoStartProxy"}
+            onClick={() =>
+              void handleToggleSetting(
+                "autoStartProxy",
+                !snapshot.settings.autoStartProxy,
+              )
+            }
+          >
+            <span className="switch-thumb" />
+          </button>
+        </div>
+
+        <div className="settings-row">
+          <div className="settings-row-info">
+            <span className="settings-row-label">Auto-refresh Codex OAuth</span>
+            <span className="settings-row-desc">
+              Automatically refresh expiring tokens for isolated Codex profiles only (never touches ~/.codex).
+            </span>
+          </div>
+          <button
+            type="button"
+            role="switch"
+            aria-checked={snapshot.settings.autoRefreshCodexOauth}
+            aria-label="Auto-refresh Codex OAuth"
+            data-testid="settings-autorefresh-oauth-toggle"
+            className={`switch ${
+              snapshot.settings.autoRefreshCodexOauth ? "switch--on" : ""
+            }`}
+            disabled={togglingKey === "autoRefreshCodexOauth"}
+            onClick={() =>
+              void handleToggleSetting(
+                "autoRefreshCodexOauth",
+                !snapshot.settings.autoRefreshCodexOauth,
+              )
+            }
+          >
+            <span className="switch-thumb" />
+          </button>
+        </div>
+      </section>
+
+      {/* Group 3: Windows & storage */}
+      <section className="card settings-group" aria-label="Windows and storage">
+        <div className="settings-group-header">
+          <h2 className="settings-group-title">Windows &amp; storage</h2>
+        </div>
+
+        <div className="settings-row">
+          <div className="settings-row-info">
+            <span className="settings-row-label">Launch on Windows startup</span>
+            <span className="settings-row-desc">
+              Register HKCU startup entry to start minimized in the system tray.
+            </span>
+          </div>
+          <button
+            type="button"
+            role="switch"
+            aria-checked={snapshot.settings.launchOnStartup}
+            aria-label="Launch on Windows startup"
+            data-testid="settings-windows-startup-toggle"
+            className={`switch ${
+              snapshot.settings.launchOnStartup ? "switch--on" : ""
+            }`}
+            disabled={togglingKey === "launchOnStartup"}
+            onClick={() =>
+              void handleToggleSetting(
+                "launchOnStartup",
+                !snapshot.settings.launchOnStartup,
+              )
+            }
+          >
+            <span className="switch-thumb" />
+          </button>
+        </div>
+
+        <div className="settings-row">
+          <div className="settings-row-info">
+            <span className="settings-row-label">Minimize to system tray on close</span>
+            <span className="settings-row-desc">
+              Keep Codex Local Proxy running in the background when closing the main window.
+            </span>
+          </div>
+          <button
+            type="button"
+            role="switch"
+            aria-checked={snapshot.settings.minimizeToTrayOnClose}
+            aria-label="Minimize to system tray on close"
+            data-testid="settings-minimize-tray-toggle"
+            className={`switch ${
+              snapshot.settings.minimizeToTrayOnClose ? "switch--on" : ""
+            }`}
+            disabled={togglingKey === "minimizeToTrayOnClose"}
+            onClick={() =>
+              void handleToggleSetting(
+                "minimizeToTrayOnClose",
+                !snapshot.settings.minimizeToTrayOnClose,
+              )
+            }
+          >
+            <span className="switch-thumb" />
+          </button>
+        </div>
+
+        <div className="settings-row">
+          <div className="settings-row-info">
+            <span className="settings-row-label">Orphan profile directories</span>
+            <span
+              className="settings-row-desc mono tabular"
+              data-testid="settings-orphan-summary"
+            >
+              {orphanSummary.count} orphan dir(s) · {orphanSummary.totalSizeLabel}
+            </span>
+          </div>
+          <div className="settings-row-controls">
+            <button
+              type="button"
+              className="btn btn--sm"
+              data-testid="settings-orphan-scan-btn"
+              disabled={scanningOrphans}
+              onClick={() => void handleScanOrphans()}
+            >
+              <Trash2 size={12} />
+              <span>{scanningOrphans ? "Scanning..." : "Scan"}</span>
+            </button>
+          </div>
+        </div>
+      </section>
+
+      {orphanModalOpen ? (
+        <OrphanModal
+          items={orphanItems}
+          summary={orphanSummary}
+          deletingKey={deletingOrphanKey}
+          serverError={orphanError}
+          onDeleteOrphan={handleDeleteOrphan}
+          onClose={() => setOrphanModalOpen(false)}
+        />
+      ) : null}
+    </div>
+  );
+}

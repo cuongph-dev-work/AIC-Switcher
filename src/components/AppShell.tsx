@@ -1,0 +1,283 @@
+import type { ReactNode } from "react";
+import { Cpu, Layers, Minus, Settings, Square, X, AlertCircle, CheckCircle2, Info, AlertTriangle } from "lucide-react";
+import type { AppSnapshot, AppTab, WindowControlAction } from "../types";
+
+export type AlertBannerKind = "success" | "error" | "warning" | "info";
+
+export interface AlertBannerState {
+  id: string;
+  kind: AlertBannerKind;
+  message: string;
+  persistent: boolean;
+}
+
+interface AppShellProps {
+  snapshot: AppSnapshot;
+  activeTab: AppTab;
+  onSelectTab: (tab: AppTab) => void;
+  onWindowControl: (action: WindowControlAction) => void;
+  activeAlert: AlertBannerState | null;
+  onDismissActiveAlert: () => void;
+  visibleWarnings: string[];
+  onDismissWarning: (warningText: string) => void;
+  children: ReactNode;
+}
+
+function getAgyRailSubtitle(snapshot: AppSnapshot): string {
+  const activeId = snapshot.activeAntigravityAccountId;
+  if (!activeId) {
+    return "Not signed in";
+  }
+  const active = snapshot.antigravityAccounts.find((a) => a.id === activeId);
+  if (!active) {
+    return "Not signed in";
+  }
+  const trimmedName = active.name.trim();
+  if (trimmedName && trimmedName !== active.email) {
+    return trimmedName;
+  }
+  const prefix = active.email.split("@")[0];
+  return prefix || active.email;
+}
+
+function AlertIcon({ kind }: { kind: AlertBannerKind }) {
+  switch (kind) {
+    case "success":
+      return <CheckCircle2 size={15} />;
+    case "error":
+      return <AlertCircle size={15} />;
+    case "warning":
+      return <AlertTriangle size={15} />;
+    case "info":
+      return <Info size={15} />;
+  }
+}
+
+export function AppShell({
+  snapshot,
+  activeTab,
+  onSelectTab,
+  onWindowControl,
+  activeAlert,
+  onDismissActiveAlert,
+  visibleWarnings,
+  onDismissWarning,
+  children,
+}: AppShellProps) {
+  const { proxyConfig, proxyStatus } = snapshot;
+
+  const proxyStateLabel =
+    proxyStatus.state === "running"
+      ? "Proxy running"
+      : proxyStatus.state === "errored"
+        ? "Proxy errored"
+        : "Proxy stopped";
+
+  const proxySubline =
+    proxyStatus.state === "errored"
+      ? proxyStatus.error || "Check port or key"
+      : proxyStatus.state === "running"
+        ? proxyStatus.servingAccountName
+          ? `Serving ${proxyStatus.servingAccountName}`
+          : "No eligible slot"
+        : "No eligible slot";
+
+  const primaryWarning = !activeAlert && visibleWarnings.length > 0 ? visibleWarnings[0] : null;
+  const secondaryWarnings = activeAlert
+    ? visibleWarnings
+    : visibleWarnings.slice(1);
+
+  return (
+    <div className="app-shell">
+      <header className="titlebar">
+        <div className="titlebar-brand" data-tauri-drag-region>
+          <span className="brand-badge" aria-hidden="true">
+            <Layers size={13} />
+          </span>
+          <span className="brand-name" data-tauri-drag-region>
+            AI Switcher
+          </span>
+        </div>
+        <div className="titlebar-drag-spacer" data-tauri-drag-region />
+        <div className="titlebar-controls">
+          <button
+            type="button"
+            className="win-btn"
+            data-testid="win-minimize-btn"
+            aria-label="Minimize window"
+            onClick={() => onWindowControl("minimize")}
+          >
+            <Minus size={14} />
+          </button>
+          <button
+            type="button"
+            className="win-btn"
+            data-testid="win-maximize-btn"
+            aria-label="Maximize or restore window"
+            onClick={() => onWindowControl("maximize_toggle")}
+          >
+            <Square size={12} />
+          </button>
+          <button
+            type="button"
+            className="win-btn win-btn--close"
+            data-testid="win-close-btn"
+            aria-label="Close window"
+            onClick={() => onWindowControl("close")}
+          >
+            <X size={14} />
+          </button>
+        </div>
+      </header>
+
+      <div className="shell-body">
+        <aside className="nav-rail" aria-label="Primary navigation">
+          <div className="nav-section-label">PROVIDERS</div>
+          <nav className="nav-list">
+            <button
+              type="button"
+              className={`nav-item ${activeTab === "codex" ? "nav-item--active" : ""}`}
+              data-testid="nav-codex-btn"
+              aria-current={activeTab === "codex" ? "page" : undefined}
+              onClick={() => onSelectTab("codex")}
+            >
+              <span className="nav-item-icon">
+                <Cpu size={16} />
+              </span>
+              <span className="nav-item-text">
+                <span className="nav-item-title-row">
+                  <span className="nav-item-title">Codex</span>
+                  <span
+                    className={`status-dot status-dot--${proxyStatus.state}`}
+                    aria-label={proxyStateLabel}
+                  />
+                </span>
+                <span className="nav-item-subtitle">
+                  {snapshot.enabledPoolCount} of {snapshot.totalCodexCount} in pool
+                </span>
+              </span>
+            </button>
+
+            <button
+              type="button"
+              className={`nav-item ${activeTab === "antigravity" ? "nav-item--active" : ""}`}
+              data-testid="nav-agy-btn"
+              aria-current={activeTab === "antigravity" ? "page" : undefined}
+              onClick={() => onSelectTab("antigravity")}
+            >
+              <span className="nav-item-icon">
+                <Layers size={16} />
+              </span>
+              <span className="nav-item-text">
+                <span className="nav-item-title-row">
+                  <span className="nav-item-title">Antigravity</span>
+                </span>
+                <span className="nav-item-subtitle">{getAgyRailSubtitle(snapshot)}</span>
+              </span>
+            </button>
+          </nav>
+
+          <div className="proxy-dock" data-testid="nav-proxy-dock">
+            <div className="proxy-dock-header">
+              <span className={`status-dot status-dot--${proxyStatus.state}`} />
+              <span className="proxy-dock-state">{proxyStateLabel}</span>
+            </div>
+            <div className="proxy-dock-endpoint mono tabular">
+              127.0.0.1:{proxyConfig.port}
+            </div>
+            <div className="proxy-dock-serving" title={proxySubline}>
+              {proxySubline}
+            </div>
+          </div>
+
+          <div className="nav-footer">
+            <button
+              type="button"
+              className={`nav-item nav-item--settings ${activeTab === "settings" ? "nav-item--active" : ""}`}
+              data-testid="nav-settings-btn"
+              aria-current={activeTab === "settings" ? "page" : undefined}
+              onClick={() => onSelectTab("settings")}
+            >
+              <span className="nav-item-icon">
+                <Settings size={16} />
+              </span>
+              <span className="nav-item-text">
+                <span className="nav-item-title">Settings</span>
+                <span className="nav-item-subtitle">CLI &amp; Windows</span>
+              </span>
+            </button>
+          </div>
+        </aside>
+
+        <main className="main-stage">
+          {activeAlert ? (
+            <div
+              className={`alert-banner alert-banner--${activeAlert.kind}`}
+              role="alert"
+              data-testid="global-alert-banner"
+            >
+              <span className="alert-banner-icon">
+                <AlertIcon kind={activeAlert.kind} />
+              </span>
+              <span className="alert-banner-text">{activeAlert.message}</span>
+              <button
+                type="button"
+                className="icon-btn icon-btn--ghost alert-banner-close"
+                data-testid="global-alert-close-btn"
+                aria-label="Dismiss notification"
+                onClick={onDismissActiveAlert}
+              >
+                <X size={14} />
+              </button>
+            </div>
+          ) : null}
+
+          {primaryWarning ? (
+            <div
+              className="alert-banner alert-banner--warning"
+              role="alert"
+              data-testid="global-alert-banner"
+            >
+              <span className="alert-banner-icon">
+                <AlertTriangle size={15} />
+              </span>
+              <span className="alert-banner-text">{primaryWarning}</span>
+              <button
+                type="button"
+                className="icon-btn icon-btn--ghost alert-banner-close"
+                data-testid="global-alert-close-btn"
+                aria-label="Dismiss startup warning"
+                onClick={() => onDismissWarning(primaryWarning)}
+              >
+                <X size={14} />
+              </button>
+            </div>
+          ) : null}
+
+          {secondaryWarnings.map((warning) => (
+            <div
+              key={warning}
+              className="alert-banner alert-banner--warning"
+              role="alert"
+            >
+              <span className="alert-banner-icon">
+                <AlertTriangle size={15} />
+              </span>
+              <span className="alert-banner-text">{warning}</span>
+              <button
+                type="button"
+                className="icon-btn icon-btn--ghost alert-banner-close"
+                aria-label="Dismiss startup warning"
+                onClick={() => onDismissWarning(warning)}
+              >
+                <X size={14} />
+              </button>
+            </div>
+          ))}
+
+          <div className="stage-scroll">{children}</div>
+        </main>
+      </div>
+    </div>
+  );
+}
