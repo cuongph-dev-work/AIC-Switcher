@@ -86,17 +86,269 @@ const DEFAULT_ERROR_DETAIL = "Lỗi kết nối";
 
 const DSN_CREDENTIALS_REGEX =
   /(?<![a-zA-Z0-9+.-])([a-zA-Z][a-zA-Z0-9+.-]{0,31}:\/\/)([^/\s:@]*):([^/\s@]+)@/g;
-const SENSITIVE_KEY_NAMES =
-  "authorization|proxy[-_]authorization|x[-_]api[-_]key|x[-_]auth[-_]token|x[-_]access[-_]token|x[-_]secret[-_]key|api[-_]?key|access[-_]?token|refresh[-_]?token|id[-_]?token|client[-_]?secret|private[-_]?key|token|secret|password";
-const AUTH_SCHEME_PREFIX =
-  "(?:Bearer|Basic|Token|ApiKey|Api-Key|OAuth2?|Digest|DPoP|Negotiate|NTLM)";
-const KV_SECRET_REGEX = new RegExp(
-  `((?:(\\\\?["'\`])(?:${SENSITIVE_KEY_NAMES})\\2|(?<![a-zA-Z0-9_-])(?:${SENSITIVE_KEY_NAMES})(?![a-zA-Z0-9_-]))[ \\t]*[:=][ \\t]*)(?:${AUTH_SCHEME_PREFIX}[ \\t]+)?(\\\\"[^"\\r\\n]*?\\\\"|\\\\'[^'\\r\\n]*?\\\\'|"[^"\\r\\n]*"|'[^'\\r\\n]*'|\`[^\`\\r\\n]*\`|[^\\s,;'"\`\\]})]+)`,
-  "gi",
-);
-const AUTH_SCHEME_REGEX =
-  /\b(Bearer|Basic)\s+(?:"[^"\r\n]*"|'[^'\r\n]*'|`[^`\r\n]*`|[^\s,;'"`\]})]+)/gi;
-const PROXY_KEY_REGEX = /\baisw_[A-Za-z0-9_-]+/g;
+
+const PEM_REDACTION_MARKER = "[REDACTED_PEM]";
+
+const NON_SECRET_KEYS = new Set<string>([
+  "max-token",
+  "max_token",
+  "token-count",
+  "token_count",
+  "non-secret",
+  "non_secret",
+  "public-key",
+  "public_key",
+  "cache-key",
+  "cache_key",
+  "prompt_cache_key",
+  "idempotency-key",
+  "idempotency_key",
+  "key-id",
+  "key_id",
+  "secret-type",
+  "secret_type",
+]);
+
+const SECRET_EXACT_KEYS = new Set<string>([
+  "authorization",
+  "password",
+  "passwd",
+  "secret",
+  "token",
+  "api_key",
+  "api-key",
+  "apikey",
+  "client_secret",
+  "client-secret",
+  "access_token",
+  "access-token",
+  "refresh_token",
+  "refresh-token",
+  "id_token",
+  "id-token",
+  "private_key",
+  "private-key",
+]);
+
+const SECRET_KEY_SUFFIXES = [
+  "_token",
+  "-token",
+  "_secret",
+  "-secret",
+  "_password",
+  "-password",
+  "_passwd",
+  "-passwd",
+  "_api_key",
+  "-api-key",
+  "_apikey",
+  "-apikey",
+  "_auth_key",
+  "-auth-key",
+  "_secret_key",
+  "-secret-key",
+  "_private_key",
+  "-private-key",
+  "_authorization",
+  "-authorization",
+];
+
+const KNOWN_AUTH_SCHEMES = new Set<string>([
+  "bearer",
+  "basic",
+  "token",
+  "apikey",
+  "dpop",
+  "digest",
+  "oauth",
+  "negotiate",
+  "ntlm",
+]);
+
+type SensitiveKeyKind = "none" | "quoted_only" | "secret";
+
+function isIdentCode(c: number): boolean {
+  return (
+    (c >= 65 && c <= 90) ||
+    (c >= 97 && c <= 122) ||
+    (c >= 48 && c <= 57) ||
+    c === 95
+  );
+}
+
+function isKeyBoundaryCode(c: number): boolean {
+  return !isIdentCode(c) && c !== 45;
+}
+
+function isSpaceOrTab(c: number): boolean {
+  return c === 32 || c === 9;
+}
+
+function isLineBreakCode(c: number): boolean {
+  return c === 10 || c === 13;
+}
+
+function isAnyWhitespaceCode(c: number): boolean {
+  return c === 32 || c === 9 || c === 10 || c === 13 || c === 11 || c === 12;
+}
+
+function isQuoteCode(c: number): boolean {
+  return c === 34 || c === 39 || c === 96;
+}
+
+function isAsciiAlphabeticCode(c: number): boolean {
+  return (c >= 65 && c <= 90) || (c >= 97 && c <= 122);
+}
+
+function classifySensitiveKey(fullKey: string): SensitiveKeyKind {
+  if (!fullKey) return "none";
+  const lower = fullKey.toLowerCase();
+  if (NON_SECRET_KEYS.has(lower)) {
+    return "none";
+  }
+  if (lower === "key") {
+    return "quoted_only";
+  }
+  if (SECRET_EXACT_KEYS.has(lower)) {
+    return "secret";
+  }
+  if (SECRET_KEY_SUFFIXES.some((suffix) => lower.endsWith(suffix))) {
+    return "secret";
+  }
+  return "none";
+}
+
+function isAuthSchemeWord(tok: string, isAuthHeader: boolean): boolean {
+  const lower = tok.toLowerCase();
+  if (KNOWN_AUTH_SCHEMES.has(lower)) {
+    return true;
+  }
+  if (!isAuthHeader || tok.length < 1 || tok.length > 24) {
+    return false;
+  }
+  if (!isAsciiAlphabeticCode(tok.charCodeAt(0))) {
+    return false;
+  }
+  for (let i = 0; i < tok.length; i++) {
+    const c = tok.charCodeAt(i);
+    if (!isIdentCode(c) && c !== 45) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function parseQuotedValueSpan(
+  input: string,
+  pos: number,
+): { valStart: number; valEnd: number; nextI: number } | null {
+  const len = input.length;
+  if (
+    pos + 1 < len &&
+    input[pos] === "\\" &&
+    (input[pos + 1] === '"' || input[pos + 1] === "'")
+  ) {
+    const q = input[pos + 1];
+    const valStart = pos + 2;
+    let valEnd = valStart;
+    let innerEscaped = false;
+    while (valEnd < len && !isLineBreakCode(input.charCodeAt(valEnd))) {
+      if (innerEscaped) {
+        if (input[valEnd] === q) {
+          return { valStart, valEnd, nextI: valEnd };
+        }
+        if (
+          input[valEnd] === "\\" &&
+          valEnd + 1 < len &&
+          (input[valEnd + 1] === "\\" || input[valEnd + 1] === q)
+        ) {
+          valEnd += 2;
+        } else {
+          valEnd += 1;
+        }
+        innerEscaped = false;
+        continue;
+      }
+      if (input[valEnd] === "\\") {
+        if (valEnd + 1 < len && input[valEnd + 1] === q) {
+          return { valStart, valEnd, nextI: valEnd + 2 };
+        }
+        if (valEnd + 1 < len && input[valEnd + 1] === "\\") {
+          innerEscaped = true;
+          valEnd += 2;
+          continue;
+        }
+        if (valEnd + 1 < len) {
+          valEnd += 2;
+          continue;
+        }
+      } else if (input[valEnd] === q) {
+        return { valStart, valEnd, nextI: valEnd };
+      }
+      valEnd += 1;
+    }
+    return { valStart, valEnd, nextI: valEnd };
+  }
+
+  if (pos < len && isQuoteCode(input.charCodeAt(pos))) {
+    const q = input[pos];
+    const valStart = pos + 1;
+    let valEnd = valStart;
+    let escaped = false;
+    while (valEnd < len && !isLineBreakCode(input.charCodeAt(valEnd))) {
+      if (escaped) {
+        escaped = false;
+      } else if (input[valEnd] === "\\" && q !== "`") {
+        escaped = true;
+      } else if (input[valEnd] === q) {
+        return { valStart, valEnd, nextI: valEnd + 1 };
+      }
+      valEnd += 1;
+    }
+    return { valStart, valEnd, nextI: valEnd };
+  }
+
+  return null;
+}
+
+function scanUnquotedTokenEnd(
+  input: string,
+  start: number,
+  insideEscapedQuote: boolean,
+): number {
+  if (input.startsWith(PEM_REDACTION_MARKER, start)) {
+    return start + PEM_REDACTION_MARKER.length;
+  }
+  const len = input.length;
+  let end = start;
+  while (end < len) {
+    const c = input.charCodeAt(end);
+    if (
+      isAnyWhitespaceCode(c) ||
+      c === 38 ||
+      c === 44 ||
+      c === 59 ||
+      c === 34 ||
+      c === 39 ||
+      c === 96 ||
+      c === 41 ||
+      c === 125 ||
+      c === 93
+    ) {
+      break;
+    }
+    if (
+      insideEscapedQuote &&
+      c === 92 &&
+      end + 1 < len &&
+      (input[end + 1] === '"' || input[end + 1] === "'")
+    ) {
+      break;
+    }
+    end += 1;
+  }
+  return end;
+}
 
 // Linear O(n) two-marker scan on raw UTF-16 input (never shift indices with toLowerCase()).
 function redactPemBlocks(input: string): string {
@@ -113,16 +365,10 @@ function redactPemBlocks(input: string): string {
       break;
     }
     const beginIdx = beginMatch.index;
-    const beginLineEnd = input.indexOf("-----", beginIdx + 11);
-    if (beginLineEnd === -1) {
-      output += input.slice(cursor);
-      break;
-    }
-
     output += input.slice(cursor, beginIdx);
-    output += "[REDACTED_PEM]";
+    output += PEM_REDACTION_MARKER;
 
-    endRe.lastIndex = beginLineEnd + 5;
+    endRe.lastIndex = beginIdx + 11;
     const endMatch = endRe.exec(input);
     if (!endMatch) {
       cursor = input.length;
@@ -151,39 +397,190 @@ function redactPemBlocks(input: string): string {
   return output;
 }
 
+function scanAndRedactSecrets(input: string): string {
+  const len = input.length;
+  let out = "";
+  let i = 0;
+  let openQuote: { q: string; escaped: boolean } | null = null;
+  let trailingBackslashes = 0;
+
+  while (i < len) {
+    // 1. Proxy secret keys: aisw_<alnum/_/-+>
+    if (
+      input.startsWith("aisw_", i) &&
+      (i === 0 || !isIdentCode(input.charCodeAt(i - 1)))
+    ) {
+      let end = i + 5;
+      while (
+        end < len &&
+        (isIdentCode(input.charCodeAt(end)) || input.charCodeAt(end) === 45)
+      ) {
+        end += 1;
+      }
+      if (end > i + 5) {
+        out += "[REDACTED_KEY]";
+        i = end;
+        openQuote = null;
+        trailingBackslashes = 0;
+        continue;
+      }
+    }
+
+    // 2. Standalone Bearer / Basic auth tokens followed by horizontal whitespace
+    let schemeLen = 0;
+    if (i === 0 || isKeyBoundaryCode(input.charCodeAt(i - 1))) {
+      const head7 = input.slice(i, i + 7).toLowerCase();
+      if (head7 === "bearer " || head7 === "bearer\t") {
+        schemeLen = 6;
+      } else {
+        const head6 = input.slice(i, i + 6).toLowerCase();
+        if (head6 === "basic " || head6 === "basic\t") {
+          schemeLen = 5;
+        }
+      }
+    }
+    if (schemeLen > 0) {
+      let tokStart = i + schemeLen + 1;
+      while (tokStart < len && isSpaceOrTab(input.charCodeAt(tokStart))) {
+        tokStart += 1;
+      }
+      const scheme = input.slice(i, i + schemeLen);
+      const quoted = parseQuotedValueSpan(input, tokStart);
+      if (quoted) {
+        const innerTrimmed = input.slice(quoted.valStart, quoted.valEnd).trim();
+        out += `${scheme} ${input.slice(tokStart, quoted.valStart)}`;
+        out += innerTrimmed === PEM_REDACTION_MARKER ? PEM_REDACTION_MARKER : "[REDACTED]";
+        out += input.slice(quoted.valEnd, quoted.nextI);
+        i = quoted.nextI;
+        openQuote = null;
+        trailingBackslashes = 0;
+        continue;
+      }
+      const insideEscapedQuote = openQuote?.escaped ?? false;
+      const tokEnd = scanUnquotedTokenEnd(input, tokStart, insideEscapedQuote);
+      if (tokEnd > tokStart) {
+        const tok = input.slice(tokStart, tokEnd);
+        out += `${scheme} ${tok === PEM_REDACTION_MARKER ? PEM_REDACTION_MARKER : "[REDACTED]"}`;
+        i = tokEnd;
+        openQuote = null;
+        trailingBackslashes = 0;
+        continue;
+      }
+    }
+
+    // 3. Linear key-value token scanner for quoted, JSON-escaped, truncated, and unquoted pairs
+    if (i === 0 || isKeyBoundaryCode(input.charCodeAt(i - 1))) {
+      let keyEnd = i;
+      while (keyEnd < len && !isKeyBoundaryCode(input.charCodeAt(keyEnd))) {
+        keyEnd += 1;
+      }
+      const fullKey = input.slice(i, keyEnd);
+      const keyKind = classifySensitiveKey(fullKey);
+      if (keyKind !== "none") {
+        let pos = keyEnd;
+        const insideEscapedQuote = openQuote?.escaped ?? false;
+        if (openQuote && !openQuote.escaped && pos < len && input[pos] === openQuote.q) {
+          pos += 1;
+        } else if (
+          openQuote &&
+          openQuote.escaped &&
+          pos + 1 < len &&
+          input[pos] === "\\" &&
+          input[pos + 1] === openQuote.q
+        ) {
+          pos += 2;
+        }
+        while (pos < len && isSpaceOrTab(input.charCodeAt(pos))) {
+          pos += 1;
+        }
+        if (pos < len && (input[pos] === "=" || input[pos] === ":")) {
+          pos += 1;
+          while (pos < len && isSpaceOrTab(input.charCodeAt(pos))) {
+            pos += 1;
+          }
+          const quoted = parseQuotedValueSpan(input, pos);
+          if (quoted) {
+            const innerTrimmed = input.slice(quoted.valStart, quoted.valEnd).trim();
+            out += input.slice(i, quoted.valStart);
+            out +=
+              innerTrimmed === PEM_REDACTION_MARKER
+                ? PEM_REDACTION_MARKER
+                : "[REDACTED]";
+            out += input.slice(quoted.valEnd, quoted.nextI);
+            i = quoted.nextI;
+            openQuote = null;
+            trailingBackslashes = 0;
+            continue;
+          }
+          if (keyKind === "secret" && pos < len) {
+            let valEnd = scanUnquotedTokenEnd(input, pos, insideEscapedQuote);
+            if (valEnd > pos) {
+              const firstTok = input.slice(pos, valEnd);
+              let replacement = "[REDACTED]";
+              if (firstTok === PEM_REDACTION_MARKER) {
+                replacement = PEM_REDACTION_MARKER;
+              } else {
+                const lowerKey = fullKey.toLowerCase();
+                const isAuthHeader =
+                  lowerKey === "authorization" ||
+                  lowerKey.endsWith("-authorization") ||
+                  lowerKey.endsWith("_authorization");
+                if (isAuthSchemeWord(firstTok, isAuthHeader)) {
+                  let ws = valEnd;
+                  while (ws < len && isSpaceOrTab(input.charCodeAt(ws))) {
+                    ws += 1;
+                  }
+                  if (ws > valEnd && ws < len) {
+                    const tok2Quoted = parseQuotedValueSpan(input, ws);
+                    if (tok2Quoted) {
+                      valEnd = tok2Quoted.nextI;
+                    } else {
+                      const tok2End = scanUnquotedTokenEnd(input, ws, insideEscapedQuote);
+                      if (tok2End > ws) {
+                        valEnd = tok2End;
+                      }
+                    }
+                  }
+                }
+              }
+              out += input.slice(i, pos);
+              out += replacement;
+              i = valEnd;
+              openQuote = null;
+              trailingBackslashes = 0;
+              continue;
+            }
+          }
+        }
+      }
+    }
+
+    const ch = input[i];
+    if (ch === "\\") {
+      trailingBackslashes += 1;
+      openQuote = null;
+    } else if (ch === '"' || ch === "'" || ch === "`") {
+      const escaped = ch !== "`" && trailingBackslashes % 2 === 1;
+      trailingBackslashes = 0;
+      openQuote = { q: ch, escaped };
+    } else {
+      trailingBackslashes = 0;
+      if (isKeyBoundaryCode(ch.charCodeAt(0))) {
+        openQuote = null;
+      }
+    }
+    out += ch;
+    i += 1;
+  }
+
+  return out;
+}
+
 export function redactSensitiveUiText(text: string): string {
   if (!text) return text;
-  let sanitized = redactPemBlocks(text);
-  sanitized = sanitized.replace(DSN_CREDENTIALS_REGEX, "$1$2:[REDACTED]@");
-  sanitized = sanitized.replace(
-    KV_SECRET_REGEX,
-    (_full, prefix: string, _quote: string | undefined, value: string) => {
-      if (
-        (value.length >= 4 && value.startsWith('\\"') && value.endsWith('\\"')) ||
-        (value.length >= 4 && value.startsWith("\\'") && value.endsWith("\\'"))
-      ) {
-        const delim = value.slice(0, 2);
-        const inner = value.slice(2, -2).trim();
-        return `${prefix}${delim}${inner === "[REDACTED_PEM]" ? "[REDACTED_PEM]" : "[REDACTED]"}${delim}`;
-      }
-      if (
-        value.length >= 2 &&
-        ((value.startsWith('"') && value.endsWith('"')) ||
-          (value.startsWith("'") && value.endsWith("'")) ||
-          (value.startsWith("`") && value.endsWith("`")))
-      ) {
-        const inner = value.slice(1, -1).trim();
-        return `${prefix}${value[0]}${inner === "[REDACTED_PEM]" ? "[REDACTED_PEM]" : "[REDACTED]"}${value[0]}`;
-      }
-      return `${prefix}${value === "[REDACTED_PEM]" ? "[REDACTED_PEM]" : "[REDACTED]"}`;
-    },
-  );
-  sanitized = sanitized.replace(
-    AUTH_SCHEME_REGEX,
-    (_full, scheme: string) => `${scheme} [REDACTED]`,
-  );
-  sanitized = sanitized.replace(PROXY_KEY_REGEX, "[REDACTED_KEY]");
-  return sanitized;
+  const pemCleaned = redactPemBlocks(text);
+  const dsnCleaned = pemCleaned.replace(DSN_CREDENTIALS_REGEX, "$1$2:[REDACTED]@");
+  return scanAndRedactSecrets(dsnCleaned);
 }
 
 export function formatMsg(id: MessageId, params?: MessageParams): string {

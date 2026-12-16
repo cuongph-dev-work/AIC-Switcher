@@ -157,22 +157,23 @@ export function TrayPopover() {
 
   useEffect(() => {
     mountedRef.current = true;
+    let effectActive = true;
     let unlisten: (() => void) | null = null;
 
     void listenEvent("snapshot-changed", (nextSnap) => {
-      if (!mountedRef.current) return;
+      if (!effectActive) return;
       snapshotSeqRef.current += 1;
       setSnapshot(nextSnap);
     })
       .then((fn) => {
-        if (mountedRef.current) {
+        if (effectActive) {
           unlisten = fn;
         } else {
           fn();
         }
       })
       .catch(() => {
-        if (mountedRef.current) {
+        if (effectActive) {
           setAlertText("Failed to subscribe to live tray updates.");
         }
       });
@@ -187,6 +188,7 @@ export function TrayPopover() {
     window.addEventListener("focus", handleWindowFocus);
 
     return () => {
+      effectActive = false;
       mountedRef.current = false;
       if (focusRafRef.current !== null) {
         window.cancelAnimationFrame(focusRafRef.current);

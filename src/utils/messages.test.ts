@@ -238,7 +238,7 @@ describe("message catalog, error mapping, and edge helpers", () => {
     expect(redactSensitiveUiText(adjacentPem)).toBe("[REDACTED_PEM][REDACTED_PEM]");
     expect(
       redactSensitiveUiText("Bearer `backtick-token` and Basic dXNlcjpwYXNz and Bearer tok:123|xyz"),
-    ).toBe("Bearer [REDACTED] and Basic [REDACTED] and Bearer [REDACTED]");
+    ).toBe("Bearer `[REDACTED]` and Basic [REDACTED] and Bearer [REDACTED]");
 
     const jsonSecretPayload =
       '{"access_token":"ya29.super-secret","refresh_token": "1//ref-tok",\'api_key\':\'sk-single\',\\"client_secret\\":\\"cs-esc\\"}';
@@ -255,6 +255,42 @@ describe("message catalog, error mapping, and edge helpers", () => {
     expect(
       redactSensitiveUiText("Authorization: Api-Key custom-secret-val"),
     ).toBe("Authorization: [REDACTED]");
+    expect(redactSensitiveUiText('{"access_token":"ya29.secret-trunc')).toBe(
+      '{"access_token":"[REDACTED]',
+    );
+    expect(redactSensitiveUiText('{\\"access_token\\":\\"ya29.trunc')).toBe(
+      '{\\"access_token\\":\\"[REDACTED]',
+    );
+    expect(
+      redactSensitiveUiText('{"password":"a\\"secret","user":"bob"}'),
+    ).toBe('{"password":"[REDACTED]","user":"bob"}');
+    expect(
+      redactSensitiveUiText('{"error":"rejected Bearer \\"eyJ.esc\\""}'),
+    ).toBe('{"error":"rejected Bearer \\"[REDACTED]\\""}');
+    expect(redactSensitiveUiText('Bearer "eyJ.truncated')).toBe(
+      'Bearer "[REDACTED]',
+    );
+    expect(
+      redactSensitiveUiText(
+        "private_key=-----BEGIN PRIVATE KEY-----\nSEC\n-----END PRIVATE KEY-----",
+      ),
+    ).toBe("private_key=[REDACTED_PEM]");
+    expect(
+      redactSensitiveUiText(
+        "Bearer -----BEGIN PRIVATE KEY-----\nSEC\n-----END PRIVATE KEY-----",
+      ),
+    ).toBe("Bearer [REDACTED_PEM]");
+
+    expect(
+      getProxyStatusMeta(
+        {
+          state: "running",
+          servingAccountName: "Slot aisw_secret123 Bearer tok-xyz",
+          error: null,
+        },
+        8783,
+      ).shellSubline,
+    ).toBe("Serving Slot [REDACTED_KEY] Bearer [REDACTED]");
 
     const unicodeShiftPem = `${"İ".repeat(24)}-----BEGIN PRIVATE KEY-----\nTOP_SECRET_BODY\n-----END PRIVATE KEY-----tail`;
     const unicodeRedacted = redactSensitiveUiText(unicodeShiftPem);

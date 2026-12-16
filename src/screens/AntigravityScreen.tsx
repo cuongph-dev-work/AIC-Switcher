@@ -184,17 +184,13 @@ export function AntigravityScreen({
         toolId: "antigravity",
         force: true,
       });
-      if (mountedRef.current) {
-        onCommitSnapshot(next);
-      }
+      onCommitSnapshot(next);
     } catch (err: unknown) {
-      if (mountedRef.current) {
-        onShowAlert(
-          mapErrorToMessage("refresh_all", extractErrorPayload(err)),
-          "error",
-          true,
-        );
-      }
+      onShowAlert(
+        mapErrorToMessage("refresh_all", extractErrorPayload(err)),
+        "error",
+        true,
+      );
     } finally {
       refreshAllInFlightRef.current = false;
       if (mountedRef.current) {

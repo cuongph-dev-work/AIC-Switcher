@@ -349,25 +349,19 @@ export function CodexScreen({
         const res = await api.revealProxyApiKey();
         secret = res.secret;
       } catch (err: unknown) {
-        if (mountedRef.current) {
-          onShowAlert(
-            mapErrorToMessage("proxy_key", extractErrorPayload(err)),
-            "error",
-            true,
-          );
-        }
+        onShowAlert(
+          mapErrorToMessage("proxy_key", extractErrorPayload(err)),
+          "error",
+          true,
+        );
         return;
       }
 
       try {
         await copyTextToClipboard(secret);
-        if (mountedRef.current) {
-          onShowAlert(MESSAGES.MSG06, "success");
-        }
+        onShowAlert(MESSAGES.MSG06, "success");
       } catch {
-        if (mountedRef.current) {
-          onShowAlert("Failed to copy API Key to clipboard.", "error", true);
-        }
+        onShowAlert("Failed to copy API Key to clipboard.", "error", true);
       }
     } finally {
       copyKeyInFlightRef.current = false;
