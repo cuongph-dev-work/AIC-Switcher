@@ -51,16 +51,20 @@ impl OpsRuntime {
         let this = Arc::downgrade(self);
         tokio::spawn(async move {
             let mut shutdown = runtime.subscribe_shutdown();
-            if !*shutdown.borrow() {
+            let ready = if !*shutdown.borrow() {
                 tokio::select! {
-                    _=shutdown.changed()=>{},
-                    _=tokio::time::sleep(std::time::Duration::from_secs(1))=> {
-                        if this.upgrade().is_some() && !*shutdown.borrow() {sink.emit_ops_changed(&OpsChanged {area});}
-                    }
+                    biased;
+                    _=shutdown.changed()=>false,
+                    _=tokio::time::sleep(std::time::Duration::from_secs(1))=>true,
                 }
-            }
+            } else {
+                false
+            };
             if let Some(this) = this.upgrade() {
                 this.pending[index].store(false, Ordering::Release);
+                if ready && !*shutdown.borrow() {
+                    sink.emit_ops_changed(&OpsChanged { area });
+                }
             }
         });
     }
@@ -294,10 +298,17 @@ mod tests {
     use chrono::{FixedOffset, TimeZone};
 
     #[derive(Default)]
-    struct EventCounts(std::sync::atomic::AtomicUsize);
+    struct EventCounts(
+        std::sync::atomic::AtomicUsize,
+        Mutex<Option<Box<dyn Fn() + Send>>>,
+    );
     impl AppEventSink for EventCounts {
         fn emit_ops_changed(&self, _: &OpsChanged) {
             self.0.fetch_add(1, Ordering::AcqRel);
+            let after = self.1.lock().unwrap().take();
+            if let Some(after) = after {
+                after();
+            }
         }
         fn emit_snapshot_changed(&self, _: &crate::models::AppSnapshot) {}
         fn emit_auto_switched(&self, _: &crate::models::FailoverEvent) {}
@@ -336,6 +347,41 @@ mod tests {
         ops.changed(OpsArea::Diagnostics, counts.clone(), pre_signaled);
         tokio::task::yield_now().await;
         tokio::time::advance(std::time::Duration::from_secs(2)).await;
+        tokio::task::yield_now().await;
+        assert_eq!(counts.0.load(Ordering::Acquire), 2);
+        drop(ops);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn ops_changed_preserves_changes_during_publication() {
+        let root = std::env::temp_dir().join(format!("aisw-ops-publish-{}", uuid::Uuid::new_v4()));
+        let store = Store::for_test(root.clone()).unwrap();
+        let state = StoredState::default();
+        let ops = Arc::new(OpsRuntime::new(&store, Some(&state)));
+        let runtime = Arc::new(ProxyRuntimeState::from_stored(&state, String::new()));
+        let counts = Arc::new(EventCounts::default());
+        let (next_ops, next_runtime, next_sink) = (
+            Arc::downgrade(&ops),
+            Arc::downgrade(&runtime),
+            Arc::downgrade(&counts),
+        );
+        *counts.1.lock().unwrap() = Some(Box::new(move || {
+            if let (Some(ops), Some(runtime), Some(sink)) = (
+                next_ops.upgrade(),
+                next_runtime.upgrade(),
+                next_sink.upgrade(),
+            ) {
+                ops.changed(OpsArea::Today, sink, runtime);
+            }
+        }));
+        ops.changed(OpsArea::Today, counts.clone(), runtime.clone());
+        tokio::task::yield_now().await;
+        tokio::time::advance(std::time::Duration::from_secs(1)).await;
+        tokio::task::yield_now().await;
+        assert_eq!(counts.0.load(Ordering::Acquire), 1);
+        tokio::task::yield_now().await;
+        tokio::time::advance(std::time::Duration::from_secs(1)).await;
         tokio::task::yield_now().await;
         assert_eq!(counts.0.load(Ordering::Acquire), 2);
         drop(ops);
