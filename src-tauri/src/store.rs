@@ -342,11 +342,11 @@ impl Store {
                 let _ = atomic_move_file(&log_path, &self.auto_prime_log_backup_path());
             }
         }
-        let redacted = crate::redact::redact_sensitive_text(line);
-        let sanitized: String = redacted
+        let normalized: String = line
             .chars()
             .map(|c| if c.is_control() { ' ' } else { c })
             .collect();
+        let sanitized = crate::redact::redact_sensitive_text(&normalized);
         let mut file = OpenOptions::new()
             .create(true)
             .append(true)
@@ -1091,6 +1091,32 @@ mod tests {
         assert!(!line.contains("Secret1234"));
         assert!(line.contains("Authorization: [REDACTED]"));
         assert!(line.contains("aisw_[REDACTED]"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn append_auto_prime_log_redacts_secrets_split_by_control_chars() {
+        let (dir, store) = temp_store("prime-log-control-chars");
+        for payload in [
+            "Authorization:\rBearer\x0bsk-secret",
+            "Bearer\rsk-secret",
+            "api_key=\x00secret_val\x1b[31m",
+        ] {
+            store.append_auto_prime_log(payload).unwrap();
+        }
+        let logged = fs::read_to_string(store.auto_prime_log_path()).unwrap();
+        let lines: Vec<&str> = logged.lines().collect();
+        assert_eq!(lines.len(), 3);
+        for line in &lines {
+            assert!(!line.chars().any(char::is_control));
+            assert!(!line.contains("sk-secret"));
+            assert!(!line.contains("secret_val"));
+        }
+        assert!(lines[0].contains("Authorization: [REDACTED]"));
+        assert!(lines[1].contains("Bearer [REDACTED]"));
+        assert!(lines[2].contains("api_key="));
+        assert!(lines[2].contains("[REDACTED]"));
 
         let _ = fs::remove_dir_all(&dir);
     }
