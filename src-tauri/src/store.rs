@@ -1,17 +1,18 @@
 use crate::models::{
     compute_initials, normalize_failover_pct, normalize_max_body_bytes, normalize_proxy_port,
-    AccountState, AntigravityAccount, ApiUsageReport, ApiUsageRow, ApiUsageTokens, AppSettings,
-    ModelRegistryEntry, ProxyConfig, StoredCodexAccount, ToolId, ToolSetupsSnapshot,
-    AUTO_PRIME_LOG_ROTATE_BYTES, DEFAULT_KEY_PREFIX, DEFAULT_PROXY_BIND_HOST, MAX_API_USAGE_ROWS,
-    MSG22_CORRUPT_STATE,
+    validate_account_id, AccountState, AntigravityAccount, ApiUsageReport, ApiUsageRow,
+    ApiUsageTokens, AppSettings, ErrorCode, ErrorPayload, ModelRegistryEntry, ProxyConfig,
+    StoredCodexAccount, ToolId, ToolSetupsSnapshot, AUTO_PRIME_LOG_ROTATE_BYTES,
+    DEFAULT_KEY_PREFIX, DEFAULT_PROXY_BIND_HOST, MAX_API_USAGE_ROWS, MSG22_CORRUPT_STATE,
 };
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
 use directories::ProjectDirs;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::fs::{self, File, OpenOptions};
-use std::io::Write;
+use std::collections::HashSet;
+use std::fs::{self, OpenOptions};
+use std::io::{ErrorKind, Write};
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -124,13 +125,23 @@ impl Store {
         self.root.join("accounts").join(tool_id.as_str())
     }
 
-    pub fn account_dir(&self, tool_id: &ToolId, account_id: &str) -> PathBuf {
-        self.tool_accounts_root(tool_id).join(account_id)
+    pub fn account_dir(&self, tool_id: &ToolId, account_id: &str) -> Result<PathBuf, ErrorPayload> {
+        let valid_id = validate_account_id(account_id)?;
+        let root = self.tool_accounts_root(tool_id);
+        let candidate = root.join(valid_id);
+        if candidate.parent() != Some(root.as_path()) {
+            return Err(ErrorPayload::new(
+                ErrorCode::ErrValidation,
+                "Invalid accountId format",
+            ));
+        }
+        Ok(candidate)
     }
 
-    pub fn antigravity_cred_path(&self, account_id: &str) -> PathBuf {
-        self.account_dir(&ToolId::Antigravity, account_id)
-            .join("cred.dpapi")
+    pub fn antigravity_cred_path(&self, account_id: &str) -> Result<PathBuf, ErrorPayload> {
+        Ok(self
+            .account_dir(&ToolId::Antigravity, account_id)?
+            .join("cred.dpapi"))
     }
 
     pub fn load_state_resilient(&self) -> Result<StateLoadOutcome> {
@@ -159,17 +170,16 @@ impl Store {
 
     fn load_state_resilient_unlocked(&self) -> Result<StateLoadOutcome> {
         let path = self.state_path();
-        if !path.exists() {
+        let Some(bytes) = read_file_bytes_retry(&path)? else {
             return Ok(StateLoadOutcome {
                 state: StoredState::default(),
                 warnings: Vec::new(),
                 was_corrupt: false,
             });
-        }
+        };
 
-        let parsed = fs::read(&path)
+        let parsed = serde_json::from_slice::<Value>(&bytes)
             .ok()
-            .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
             .filter(|val| val.is_object())
             .and_then(|val| serde_json::from_value::<StoredState>(val).ok());
 
@@ -185,7 +195,7 @@ impl Store {
             None => {
                 let epoch = Utc::now().timestamp();
                 let backup_path = self.root.join(format!("state.corrupt.{epoch}.json"));
-                let _ = atomic_move_file(&path, &backup_path);
+                atomic_move_file(&path, &backup_path)?;
                 let fresh = StoredState::default();
                 self.save_state_unlocked(&fresh)?;
                 Ok(StateLoadOutcome {
@@ -209,13 +219,12 @@ impl Store {
 
     fn load_api_usage_resilient_unlocked(&self) -> Result<ApiUsageReport> {
         let path = self.api_usage_path();
-        if !path.exists() {
+        let Some(bytes) = read_file_bytes_retry(&path)? else {
             return Ok(ApiUsageReport::default());
-        }
+        };
 
-        let parsed = fs::read(&path)
+        let parsed = serde_json::from_slice::<Value>(&bytes)
             .ok()
-            .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
             .filter(|val| {
                 val.is_object()
                     && match val.get("version") {
@@ -233,7 +242,7 @@ impl Store {
             None => {
                 let epoch = Utc::now().timestamp();
                 let backup_path = self.root.join(format!("api_usage.corrupt.{epoch}.json"));
-                let _ = atomic_move_file(&path, &backup_path);
+                atomic_move_file(&path, &backup_path)?;
                 let fresh = ApiUsageReport::default();
                 let bytes = serde_json::to_vec_pretty(&fresh)?;
                 atomic_write_bytes(&path, &bytes)?;
@@ -286,10 +295,15 @@ impl Store {
             report.rows.sort_by(|a, b| {
                 let pa = DateTime::parse_from_rfc3339(&a.last_used_at).ok();
                 let pb = DateTime::parse_from_rfc3339(&b.last_used_at).ok();
-                match (pa, pb) {
+                let primary = match (pa, pb) {
                     (Some(ta), Some(tb)) => tb.cmp(&ta),
-                    _ => b.last_used_at.cmp(&a.last_used_at),
-                }
+                    (Some(_), None) => std::cmp::Ordering::Less,
+                    (None, Some(_)) => std::cmp::Ordering::Greater,
+                    (None, None) => b.last_used_at.cmp(&a.last_used_at),
+                };
+                primary
+                    .then_with(|| a.account_id.cmp(&b.account_id))
+                    .then_with(|| a.model.cmp(&b.model))
             });
             report.rows.truncate(MAX_API_USAGE_ROWS);
         }
@@ -330,7 +344,7 @@ impl Store {
         }
         let sanitized: String = line
             .chars()
-            .map(|c| if c == '\r' || c == '\n' { ' ' } else { c })
+            .map(|c| if c.is_control() { ' ' } else { c })
             .collect();
         let mut file = OpenOptions::new()
             .create(true)
@@ -340,6 +354,23 @@ impl Store {
         file.flush()?;
         Ok(())
     }
+}
+
+fn read_file_bytes_retry(path: &Path) -> Result<Option<Vec<u8>>> {
+    for attempt in 0..=3 {
+        match fs::read(path) {
+            Ok(bytes) => return Ok(Some(bytes)),
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(e) if e.raw_os_error() == Some(ERROR_SHARING_VIOLATION as i32) && attempt < 3 => {
+                std::thread::sleep(Duration::from_millis(25));
+                continue;
+            }
+            Err(e) => {
+                return Err(e).with_context(|| format!("Failed to read '{}'", path.display()));
+            }
+        }
+    }
+    unreachable!()
 }
 
 fn to_wide_null(path: &Path) -> Vec<u16> {
@@ -388,7 +419,10 @@ pub fn atomic_write_bytes(path: &Path, bytes: &[u8]) -> Result<()> {
     let tmp_path = parent.join(format!("{file_name}.{}.tmp", Uuid::new_v4()));
 
     let write_result = (|| -> Result<()> {
-        let mut file = File::create(&tmp_path)?;
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)?;
         file.write_all(bytes)?;
         file.sync_all()?;
         drop(file);
@@ -413,6 +447,11 @@ pub fn normalize_stored_state(state: &mut StoredState) {
         state.proxy_config.key_prefix = DEFAULT_KEY_PREFIX.to_string();
     }
 
+    let mut seen_codex_ids = HashSet::new();
+    state.codex_accounts.retain(|acc| {
+        validate_account_id(&acc.id).is_ok() && seen_codex_ids.insert(acc.id.clone())
+    });
+
     for account in &mut state.codex_accounts {
         if account.state == AccountState::Active {
             account.state = AccountState::Idle;
@@ -427,6 +466,11 @@ pub fn normalize_stored_state(state: &mut StoredState) {
     for (idx, account) in state.codex_accounts.iter_mut().enumerate() {
         account.order = (idx + 1) as u32;
     }
+
+    let mut seen_agy_ids = HashSet::new();
+    state.antigravity_accounts.retain(|acc| {
+        validate_account_id(&acc.id).is_ok() && seen_agy_ids.insert(acc.id.clone())
+    });
 
     for account in &mut state.antigravity_accounts {
         if account.state == AccountState::Active {
@@ -444,10 +488,11 @@ pub fn normalize_stored_state(state: &mut StoredState) {
     }
 
     if let Some(ref active_id) = state.active_antigravity_account_id {
-        if !state
-            .antigravity_accounts
-            .iter()
-            .any(|acc| &acc.id == active_id)
+        if validate_account_id(active_id).is_err()
+            || !state
+                .antigravity_accounts
+                .iter()
+                .any(|acc| &acc.id == active_id)
         {
             state.active_antigravity_account_id = None;
         }
@@ -713,6 +758,307 @@ mod tests {
         let current = fs::read_to_string(store.auto_prime_log_path()).unwrap();
         assert!(current.contains("D3 | ok"));
         assert!(current.len() < 1024);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unreadable_files_propagate_error_without_wiping_or_creating_corrupt_backup() {
+        use std::ptr;
+        use windows_sys::Win32::Foundation::{
+            CloseHandle, GENERIC_READ, HANDLE, INVALID_HANDLE_VALUE,
+        };
+        use windows_sys::Win32::Storage::FileSystem::{
+            CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+        };
+
+        struct HandleClose(HANDLE);
+        impl Drop for HandleClose {
+            fn drop(&mut self) {
+                if !self.0.is_null() && self.0 != INVALID_HANDLE_VALUE {
+                    unsafe {
+                        CloseHandle(self.0);
+                    }
+                }
+            }
+        }
+
+        // 1. Directory at state.json / api_usage.json triggers PermissionDenied on Windows fs::read.
+        let (dir_perm, store_perm) = temp_store("perm-denied");
+        fs::create_dir_all(store_perm.state_path()).unwrap();
+        fs::create_dir_all(store_perm.api_usage_path()).unwrap();
+
+        let state_err = store_perm.load_state_resilient().unwrap_err();
+        let state_io = state_err.downcast_ref::<std::io::Error>().unwrap();
+        assert_eq!(state_io.kind(), ErrorKind::PermissionDenied);
+        let usage_err = store_perm.load_api_usage_resilient().unwrap_err();
+        let usage_io = usage_err.downcast_ref::<std::io::Error>().unwrap();
+        assert_eq!(usage_io.kind(), ErrorKind::PermissionDenied);
+
+        let has_any_corrupt = fs::read_dir(&dir_perm)
+            .unwrap()
+            .filter_map(Result::ok)
+            .any(|e| e.file_name().to_string_lossy().contains(".corrupt."));
+        assert!(!has_any_corrupt);
+        let _ = fs::remove_dir_all(&dir_perm);
+
+        // 2. Exclusive sharing lock on state.json / api_usage.json prevents read and never wipes data.
+        let (dir_lock, store_lock) = temp_store("locked-read");
+        fs::write(store_lock.state_path(), br#"{"version":1}"#).unwrap();
+        fs::write(store_lock.api_usage_path(), br#"{"version":1}"#).unwrap();
+        let state_w = to_wide_null(&store_lock.state_path());
+        let usage_w = to_wide_null(&store_lock.api_usage_path());
+        let h_state = unsafe {
+            CreateFileW(
+                state_w.as_ptr(),
+                GENERIC_READ,
+                0,
+                ptr::null(),
+                OPEN_EXISTING,
+                FILE_ATTRIBUTE_NORMAL,
+                ptr::null_mut(),
+            )
+        };
+        assert_ne!(h_state, INVALID_HANDLE_VALUE);
+        let state_guard = HandleClose(h_state);
+        assert!(store_lock.load_state_resilient().is_err());
+        drop(state_guard);
+        assert_eq!(fs::read(store_lock.state_path()).unwrap(), br#"{"version":1}"#);
+
+        let h_usage = unsafe {
+            CreateFileW(
+                usage_w.as_ptr(),
+                GENERIC_READ,
+                0,
+                ptr::null(),
+                OPEN_EXISTING,
+                FILE_ATTRIBUTE_NORMAL,
+                ptr::null_mut(),
+            )
+        };
+        assert_ne!(h_usage, INVALID_HANDLE_VALUE);
+        let usage_guard = HandleClose(h_usage);
+        assert!(store_lock.load_api_usage_resilient().is_err());
+        drop(usage_guard);
+        assert_eq!(
+            fs::read(store_lock.api_usage_path()).unwrap(),
+            br#"{"version":1}"#
+        );
+        let _ = fs::remove_dir_all(&dir_lock);
+
+        // 3. Corrupt JSON where backup move fails (no FILE_SHARE_DELETE) must NOT overwrite primary file.
+        let (dir_move_fail, store_move_fail) = temp_store("corrupt-backup-fail");
+        let corrupt_payload = b"{ broken json !!!";
+        fs::write(store_move_fail.state_path(), corrupt_payload).unwrap();
+        let move_w = to_wide_null(&store_move_fail.state_path());
+        let h_no_delete = unsafe {
+            CreateFileW(
+                move_w.as_ptr(),
+                GENERIC_READ,
+                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                ptr::null(),
+                OPEN_EXISTING,
+                FILE_ATTRIBUTE_NORMAL,
+                ptr::null_mut(),
+            )
+        };
+        assert_ne!(h_no_delete, INVALID_HANDLE_VALUE);
+        let no_delete_guard = HandleClose(h_no_delete);
+        assert!(store_move_fail.load_state_resilient().is_err());
+        drop(no_delete_guard);
+        assert_eq!(
+            fs::read(store_move_fail.state_path()).unwrap(),
+            corrupt_payload
+        );
+        let _ = fs::remove_dir_all(&dir_move_fail);
+    }
+
+    #[test]
+    fn record_api_usage_entry_sorts_strictly_with_mixed_valid_and_invalid_timestamps() {
+        let (dir, store) = temp_store("usage-strict-sort");
+        let base_time = DateTime::parse_from_rfc3339("2026-12-16T00:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+
+        let mut rows = Vec::new();
+        // Mix invalid/empty strings (which lexically compare greater than '2') with valid RFC3339 rows.
+        for i in 0..10 {
+            rows.push(ApiUsageRow {
+                account_id: format!("bad_{i}"),
+                model: "gpt-5.4".into(),
+                requests: 1,
+                tokens: ApiUsageTokens::default(),
+                last_used_at: if i % 2 == 0 {
+                    "zzz-invalid-timestamp".into()
+                } else {
+                    String::new()
+                },
+            });
+        }
+        for i in 0..495 {
+            let ts = (base_time + Duration::seconds(i as i64)).to_rfc3339();
+            rows.push(ApiUsageRow {
+                account_id: format!("ok_{i:03}"),
+                model: if i % 2 == 0 {
+                    "gpt-5.3-codex".into()
+                } else {
+                    "gpt-5.4".into()
+                },
+                requests: 1,
+                tokens: ApiUsageTokens {
+                    input_tokens: 10,
+                    cache_read_tokens: 0,
+                    output_tokens: 5,
+                },
+                last_used_at: ts,
+            });
+        }
+        let report = ApiUsageReport {
+            version: 1,
+            updated_at: base_time.to_rfc3339(),
+            total_requests: rows.len() as u64,
+            total: ApiUsageTokens::default(),
+            rows,
+        };
+        atomic_write_bytes(
+            &store.api_usage_path(),
+            &serde_json::to_vec(&report).unwrap(),
+        )
+        .unwrap();
+
+        let updated = store
+            .record_api_usage_entry(
+                "ok_newest",
+                "gpt-5.4",
+                ApiUsageTokens {
+                    input_tokens: 1,
+                    cache_read_tokens: 0,
+                    output_tokens: 1,
+                },
+                Some(base_time + Duration::seconds(999)),
+            )
+            .unwrap();
+
+        assert_eq!(updated.rows.len(), MAX_API_USAGE_ROWS);
+        assert_eq!(updated.rows[0].account_id, "ok_newest");
+        // All 495 valid rows + ok_newest = 496 valid rows must be kept ahead of invalid rows;
+        // 6 invalid rows are evicted so only 4 invalid rows remain at the very tail, with valid rows intact.
+        let valid_kept = updated
+            .rows
+            .iter()
+            .filter(|r| r.account_id.starts_with("ok_"))
+            .count();
+        assert_eq!(valid_kept, 496);
+        assert!(updated.rows[496..]
+            .iter()
+            .all(|r| r.account_id.starts_with("bad_")));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn account_dir_and_normalize_reject_traversal_and_deduplicate_ids() {
+        let (dir, store) = temp_store("account-id-sec");
+        assert!(store.account_dir(&ToolId::Codex, "../evil").is_err());
+        assert!(store.account_dir(&ToolId::Codex, r"a\b").is_err());
+        assert!(store.antigravity_cred_path("../evil").is_err());
+        let valid = store.account_dir(&ToolId::Codex, "cdx_1234").unwrap();
+        assert_eq!(valid.parent(), Some(store.tool_accounts_root(&ToolId::Codex).as_path()));
+
+        let mut state = StoredState {
+            codex_accounts: vec![
+                StoredCodexAccount {
+                    id: "../bad".into(),
+                    name: "Bad".into(),
+                    plan: None,
+                    is_default: false,
+                    order: 1,
+                    state: AccountState::Idle,
+                    pool_enabled: true,
+                    weekly_lock: None,
+                    quota: None,
+                    last_used_at: None,
+                },
+                StoredCodexAccount {
+                    id: "cdx_a".into(),
+                    name: "First A".into(),
+                    plan: None,
+                    is_default: false,
+                    order: 5,
+                    state: AccountState::Idle,
+                    pool_enabled: true,
+                    weekly_lock: None,
+                    quota: None,
+                    last_used_at: None,
+                },
+                StoredCodexAccount {
+                    id: "cdx_a".into(),
+                    name: "Duplicate A".into(),
+                    plan: None,
+                    is_default: false,
+                    order: 1,
+                    state: AccountState::Idle,
+                    pool_enabled: false,
+                    weekly_lock: None,
+                    quota: None,
+                    last_used_at: None,
+                },
+            ],
+            antigravity_accounts: vec![
+                AntigravityAccount {
+                    id: r"agy\escape".into(),
+                    email: "bad@example.com".into(),
+                    name: "".into(),
+                    initials: "".into(),
+                    plan: None,
+                    state: AccountState::Idle,
+                    quota: None,
+                    last_used_at: None,
+                },
+                AntigravityAccount {
+                    id: "agy_11112222".into(),
+                    email: "FIRST@Example.com".into(),
+                    name: "".into(),
+                    initials: "".into(),
+                    plan: None,
+                    state: AccountState::Idle,
+                    quota: None,
+                    last_used_at: None,
+                },
+                AntigravityAccount {
+                    id: "agy_11112222".into(),
+                    email: "dup@example.com".into(),
+                    name: "Dup".into(),
+                    initials: "DU".into(),
+                    plan: None,
+                    state: AccountState::Idle,
+                    quota: None,
+                    last_used_at: None,
+                },
+            ],
+            active_antigravity_account_id: Some(r"agy\escape".into()),
+            ..Default::default()
+        };
+
+        normalize_stored_state(&mut state);
+        assert_eq!(state.codex_accounts.len(), 1);
+        assert_eq!(state.codex_accounts[0].id, "cdx_a");
+        assert_eq!(state.codex_accounts[0].name, "First A");
+        assert_eq!(state.codex_accounts[0].order, 1);
+
+        assert_eq!(state.antigravity_accounts.len(), 1);
+        assert_eq!(state.antigravity_accounts[0].id, "agy_11112222");
+        assert_eq!(state.antigravity_accounts[0].name, "first@example.com");
+        assert_eq!(state.active_antigravity_account_id, None);
+
+        // append_auto_prime_log must strip ANSI escape and all other control characters.
+        store
+            .append_auto_prime_log("2026-12-16 | cdx_1 | D1 | ok\x1b[31m\r\n\0\x07end")
+            .unwrap();
+        let logged = fs::read_to_string(store.auto_prime_log_path()).unwrap();
+        let line = logged.trim_end_matches(['\r', '\n']);
+        assert!(!line.chars().any(char::is_control));
+        assert!(!line.contains('\x1b'));
 
         let _ = fs::remove_dir_all(&dir);
     }

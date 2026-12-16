@@ -1,14 +1,15 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
-  "description": "Default desktop permissions",
-  "windows": ["main", "tray"],
+  "description": "Default desktop permissions for main window",
+  "windows": ["main"],
   "permissions": [
     "core:default",
     "core:window:allow-start-dragging",
     "clipboard-manager:allow-write-text",
-    "dialog:default",
-    "notification:default",
-    "opener:default"
+    "dialog:allow-open",
+    "notification:allow-is-permission-granted",
+    "notification:allow-request-permission",
+    "notification:allow-notify"
   ]
 }

@@ -3,12 +3,14 @@ use crate::models::{
     MSG15_INVALID_CLI_PATH,
 };
 use std::env;
+use std::ffi::OsStr;
 use std::fs;
 use std::io::Read;
 use std::os::windows::process::CommandExt;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant};
+use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
 use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
 
 pub const CLI_FAST_TIMEOUT: Duration = Duration::from_secs(5);
@@ -82,41 +84,36 @@ fn is_supported_cli_ext(path: &Path) -> bool {
         .is_some_and(|ext| matches!(ext.to_ascii_lowercase().as_str(), "exe" | "cmd" | "bat"))
 }
 
-pub fn validate_manual_cli_path(path: &str) -> Result<PathBuf, ErrorPayload> {
+fn is_safe_local_drive_path(path: &str) -> bool {
     if has_unsafe_cli_chars(path) {
-        return Err(ErrorPayload::new(
-            ErrorCode::ErrValidation,
-            MSG15_INVALID_CLI_PATH,
-        ));
+        return false;
     }
     let trimmed = path.trim();
     if trimmed.is_empty() {
-        return Err(ErrorPayload::new(
-            ErrorCode::ErrValidation,
-            MSG15_INVALID_CLI_PATH,
-        ));
+        return false;
     }
     if trimmed.starts_with(r"\\")
         || trimmed.starts_with("//")
         || trimmed.starts_with('\\')
         || trimmed.starts_with('/')
     {
-        return Err(ErrorPayload::new(
-            ErrorCode::ErrValidation,
-            MSG15_INVALID_CLI_PATH,
-        ));
+        return false;
     }
     let bytes = trimmed.as_bytes();
-    if bytes.len() < 3
-        || !bytes[0].is_ascii_alphabetic()
-        || bytes[1] != b':'
-        || (bytes[2] != b'\\' && bytes[2] != b'/')
-    {
+    bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (bytes[2] == b'\\' || bytes[2] == b'/')
+}
+
+pub fn validate_manual_cli_path(path: &str) -> Result<PathBuf, ErrorPayload> {
+    if !is_safe_local_drive_path(path) {
         return Err(ErrorPayload::new(
             ErrorCode::ErrValidation,
             MSG15_INVALID_CLI_PATH,
         ));
     }
+    let trimmed = path.trim();
 
     let candidate = PathBuf::from(trimmed);
     if !candidate.is_file() || !is_supported_cli_ext(&candidate) {
@@ -139,7 +136,6 @@ fn strip_dp0_prefix(token: &str) -> Option<&str> {
 }
 
 fn normalize_lexical_path(path: &Path) -> PathBuf {
-    use std::path::Component;
     let mut out = PathBuf::new();
     for comp in path.components() {
         match comp {
@@ -165,58 +161,113 @@ pub fn resolve_cmd_script_path(cmd_path: &Path) -> Option<PathBuf> {
         return None;
     }
     let content = String::from_utf8_lossy(&bytes);
+    let norm_cmd_dir = normalize_lexical_path(cmd_dir);
 
-    let mut tokens: Vec<&str> = Vec::new();
-    let mut in_quotes = false;
-    let mut quote_start = 0usize;
-    for (idx, ch) in content.char_indices() {
-        if ch == '"' {
-            if in_quotes {
-                tokens.push(&content[quote_start..idx]);
-                in_quotes = false;
-            } else {
-                in_quotes = true;
-                quote_start = idx + 1;
+    for raw_line in content.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() || trimmed.starts_with("::") {
+            continue;
+        }
+        let no_at = trimmed.strip_prefix('@').unwrap_or(trimmed).trim_start();
+        let no_at_lower = no_at.to_ascii_lowercase();
+        if no_at_lower == "rem"
+            || no_at_lower.starts_with("rem ")
+            || no_at_lower.starts_with("rem\t")
+            || no_at_lower == "echo"
+            || no_at_lower.starts_with("echo ")
+            || no_at_lower.starts_with("echo\t")
+            || no_at_lower.starts_with("echo.")
+        {
+            continue;
+        }
+
+        let mut tokens: Vec<&str> = Vec::new();
+        let mut in_quotes = false;
+        let mut quote_start = 0usize;
+        for (idx, ch) in trimmed.char_indices() {
+            if ch == '"' {
+                if in_quotes {
+                    tokens.push(&trimmed[quote_start..idx]);
+                    in_quotes = false;
+                } else {
+                    in_quotes = true;
+                    quote_start = idx + 1;
+                }
+            }
+        }
+        for word in trimmed.split_whitespace() {
+            tokens.push(word.trim_matches('"'));
+        }
+
+        for token in tokens {
+            let lower = token.to_ascii_lowercase();
+            if !(lower.ends_with(".js") || lower.ends_with(".cjs") || lower.ends_with(".mjs")) {
+                continue;
+            }
+            let Some(rel) = strip_dp0_prefix(token) else {
+                continue;
+            };
+            if rel.is_empty()
+                || rel.starts_with('\\')
+                || rel.starts_with('/')
+                || rel.contains(':')
+                || has_unsafe_cli_chars(rel)
+            {
+                continue;
+            }
+            let rel_path = Path::new(rel);
+            if rel_path.components().any(|c| {
+                matches!(
+                    c,
+                    Component::ParentDir | Component::Prefix(_) | Component::RootDir
+                )
+            }) {
+                continue;
+            }
+            let joined = normalize_lexical_path(&cmd_dir.join(rel_path));
+            if !joined.starts_with(&norm_cmd_dir) {
+                continue;
+            }
+            if joined.is_file() {
+                return Some(joined);
             }
         }
     }
-    for word in content.split_whitespace() {
-        tokens.push(word.trim_matches('"'));
-    }
+    None
+}
 
-    for token in tokens {
-        let lower = token.to_ascii_lowercase();
-        if !(lower.ends_with(".js") || lower.ends_with(".cjs") || lower.ends_with(".mjs")) {
-            continue;
+fn find_node_exe_in_paths(cmd_dir: &Path, path_var: Option<&OsStr>) -> Option<PathBuf> {
+    if cmd_dir.to_str().is_some_and(is_safe_local_drive_path) {
+        let local = cmd_dir.join("node.exe");
+        if local.to_str().is_some_and(is_safe_local_drive_path) && local.is_file() {
+            return Some(local);
         }
-        let rel = match strip_dp0_prefix(token) {
-            Some(r) => r,
-            None => continue,
+    }
+    let path_var = path_var?;
+    for dir in env::split_paths(path_var) {
+        let Some(dir_str) = dir.to_str() else {
+            continue;
         };
-        if rel.is_empty() || has_unsafe_cli_chars(rel) {
+        if !is_safe_local_drive_path(dir_str) {
             continue;
         }
-        let joined = normalize_lexical_path(&cmd_dir.join(rel));
-        if joined.is_file() {
-            return Some(joined);
+        let candidate = dir.join("node.exe");
+        let Some(cand_str) = candidate.to_str() else {
+            continue;
+        };
+        if !is_safe_local_drive_path(cand_str) {
+            continue;
+        }
+        if candidate.is_file() {
+            return Some(candidate);
         }
     }
     None
 }
 
 fn find_node_exe(cmd_dir: &Path) -> Option<PathBuf> {
-    let local = cmd_dir.join("node.exe");
-    if local.is_file() {
-        return Some(local);
-    }
-    let path_var = env::var_os("PATH")?;
-    for dir in env::split_paths(&path_var) {
-        let candidate = dir.join("node.exe");
-        if candidate.is_file() {
-            return Some(candidate);
-        }
-    }
-    None
+    let path_var = env::var_os("PATH");
+    find_node_exe_in_paths(cmd_dir, path_var.as_deref())
 }
 
 pub fn resolve_cmd_shim_to_node(cmd_path: &Path) -> Option<ResolvedNodeShim> {
@@ -229,11 +280,49 @@ pub fn resolve_cmd_shim_to_node(cmd_path: &Path) -> Option<ResolvedNodeShim> {
     })
 }
 
-fn system_cmd_exe() -> PathBuf {
-    let root = env::var_os("SystemRoot")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
-    root.join("System32").join("cmd.exe")
+fn system_cmd_exe() -> Option<PathBuf> {
+    let mut buf = [0u16; 260];
+    let len = unsafe { GetSystemDirectoryW(buf.as_mut_ptr(), buf.len() as u32) };
+    let sys_dir = if len > 0 && (len as usize) < buf.len() {
+        Some(String::from_utf16_lossy(&buf[..len as usize]))
+    } else if len as usize >= buf.len() {
+        let mut large = vec![0u16; len as usize + 1];
+        let len2 = unsafe { GetSystemDirectoryW(large.as_mut_ptr(), large.len() as u32) };
+        if len2 > 0 && (len2 as usize) < large.len() {
+            Some(String::from_utf16_lossy(&large[..len2 as usize]))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    if let Some(dir) = sys_dir {
+        if is_safe_local_drive_path(&dir) {
+            let candidate = PathBuf::from(&dir).join("cmd.exe");
+            if candidate.to_str().is_some_and(is_safe_local_drive_path) && candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+
+    if let Some(root) = env::var_os("SystemRoot") {
+        if let Some(root_str) = root.to_str() {
+            if is_safe_local_drive_path(root_str) {
+                let candidate = PathBuf::from(root_str).join("System32").join("cmd.exe");
+                if candidate.to_str().is_some_and(is_safe_local_drive_path) && candidate.is_file() {
+                    return Some(candidate);
+                }
+            }
+        }
+    }
+
+    let fallback = PathBuf::from(r"C:\Windows\System32\cmd.exe");
+    if fallback.is_file() {
+        Some(fallback)
+    } else {
+        None
+    }
 }
 
 fn build_cli_command(
@@ -262,13 +351,9 @@ fn build_cli_command(
         c.args(static_args);
         c
     } else {
-        let cmd_exe = system_cmd_exe();
-        if !cmd_exe.is_file() {
-            return Err(ErrorPayload::new(
-                ErrorCode::ErrCliMissing,
-                "Windows cmd.exe was not found",
-            ));
-        }
+        let cmd_exe = system_cmd_exe().ok_or_else(|| {
+            ErrorPayload::new(ErrorCode::ErrCliMissing, "Windows cmd.exe was not found")
+        })?;
         let args_joined = static_args.join(" ");
         let validated_str = validated.to_string_lossy();
         let raw = if args_joined.is_empty() {
@@ -735,6 +820,113 @@ endLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & "%_prog%"  "%dp0%\node_
             recovered.version.as_deref(),
             Some("codex-cli 0.175.0-auto")
         );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn resolve_cmd_script_path_blocks_unc_drive_traversal_and_comments_while_allowing_fnm_shim() {
+        let root = temp_dir("shim-sec");
+        let shim_dir = root.join("shim");
+        let escape_dir = root.join("escape");
+        let valid_js_dir = shim_dir.join("node_modules/@openai/codex/bin");
+        fs::create_dir_all(&valid_js_dir).unwrap();
+        fs::create_dir_all(&escape_dir).unwrap();
+
+        let escape_js = root.join("escape.js");
+        fs::write(&escape_js, "evil\n").unwrap();
+        let valid_js = valid_js_dir.join("codex.js");
+        fs::write(&valid_js, "console.log('ok');\n").unwrap();
+
+        for (idx, body) in [
+            r#"@echo off
+"%~dp0\\\attacker\share\evil.js" %*
+"#,
+            r#"@echo off
+"%dp0%\\attacker\share\evil.js" %*
+"#,
+            r#"@echo off
+"%~dp0C:\other\evil.js" %*
+"#,
+            r#"@echo off
+"%~dp0..\escape.js" %*
+"#,
+            r#"@echo off
+REM "%~dp0\node_modules\@openai\codex\bin\codex.js"
+@rem "%~dp0\node_modules\@openai\codex\bin\codex.js"
+:: "%~dp0\node_modules\@openai\codex\bin\codex.js"
+echo "%~dp0\node_modules\@openai\codex\bin\codex.js"
+@ECHO "%~dp0\node_modules\@openai\codex\bin\codex.js"
+"#,
+        ]
+        .iter()
+        .enumerate()
+        {
+            let cmd = shim_dir.join(format!("bad_{idx}.cmd"));
+            fs::write(&cmd, body).unwrap();
+            assert_eq!(
+                resolve_cmd_script_path(&cmd),
+                None,
+                "expected None for case {idx}"
+            );
+        }
+
+        // Valid fnm/npm style shim must still resolve cleanly.
+        let fnm_cmd = shim_dir.join("codex.cmd");
+        fs::write(
+            &fnm_cmd,
+            r#"@echo off
+REM ignore "%~dp0..\escape.js"
+"%dp0%\node_modules\@openai\codex\bin\codex.js" %*
+"#,
+        )
+        .unwrap();
+        let resolved = resolve_cmd_script_path(&fnm_cmd).unwrap();
+        assert_eq!(
+            fs::canonicalize(&resolved).unwrap(),
+            fs::canonicalize(&valid_js).unwrap()
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn find_node_exe_ignores_relative_dot_and_unc_entries_and_system_cmd_exe_validates() {
+        let root = temp_dir("find-node");
+        let cmd_dir = root.join("cmd_dir");
+        let safe_node_dir = root.join("node_bin");
+        fs::create_dir_all(&cmd_dir).unwrap();
+        fs::create_dir_all(&safe_node_dir).unwrap();
+        let safe_node = safe_node_dir.join("node.exe");
+        fs::write(&safe_node, b"").unwrap();
+
+        let path_list = env::join_paths([
+            PathBuf::from("."),
+            PathBuf::from(r"\\attacker\share"),
+            PathBuf::from(r"\\?\UNC\attacker\share"),
+            safe_node_dir.clone(),
+        ])
+        .unwrap();
+
+        let found = find_node_exe_in_paths(&cmd_dir, Some(path_list.as_os_str())).unwrap();
+        assert_eq!(found, safe_node);
+
+        // When PATH only contains relative or UNC entries, nothing is returned.
+        let unsafe_only = env::join_paths([
+            PathBuf::from("."),
+            PathBuf::from("relative\\dir"),
+            PathBuf::from(r"\\attacker\share"),
+            PathBuf::from(r"\\?\UNC\attacker\share"),
+        ])
+        .unwrap();
+        assert_eq!(
+            find_node_exe_in_paths(&cmd_dir, Some(unsafe_only.as_os_str())),
+            None
+        );
+
+        let sys_cmd = system_cmd_exe().unwrap();
+        assert!(is_safe_local_drive_path(sys_cmd.to_str().unwrap()));
+        assert!(sys_cmd.is_file());
 
         let _ = fs::remove_dir_all(&root);
     }

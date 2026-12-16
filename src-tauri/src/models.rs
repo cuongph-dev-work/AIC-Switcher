@@ -414,6 +414,7 @@ impl CodexAccount {
 pub struct AntigravityAccount {
     pub id: String,
     pub email: String,
+    #[serde(default)]
     pub name: String,
     #[serde(default)]
     pub initials: String,
@@ -921,17 +922,34 @@ pub struct SetFailoverRequest {
     pub failover_remaining_pct: u8,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[derive(Clone, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct RevealProxyKeyResponse {
     pub secret: String,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+impl fmt::Debug for RevealProxyKeyResponse {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RevealProxyKeyResponse")
+            .field("secret", &"[REDACTED]")
+            .finish()
+    }
+}
+
+#[derive(Clone, Deserialize, Serialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct RotateProxyKeyResponse {
     pub secret: String,
     pub snapshot: AppSnapshot,
+}
+
+impl fmt::Debug for RotateProxyKeyResponse {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RotateProxyKeyResponse")
+            .field("secret", &"[REDACTED]")
+            .field("snapshot", &self.snapshot)
+            .finish()
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -1647,5 +1665,151 @@ mod tests {
             },
         ];
         assert_eq!(compute_enabled_pool_count(&snap_accounts), 1);
+    }
+
+    #[test]
+    fn antigravity_account_defaults_missing_name_and_proxy_key_responses_redact_debug() {
+        let agy: AntigravityAccount = serde_json::from_str(
+            r#"{"id":"agy_deadbeef","email":"alice@example.com","extraField":123}"#,
+        )
+        .unwrap();
+        assert_eq!(agy.name, "");
+        assert_eq!(agy.initials, "");
+        assert_eq!(agy.state, AccountState::Idle);
+
+        let secret = "aisw_SuperSecretValueForTesting12345".to_string();
+        let reveal = RevealProxyKeyResponse {
+            secret: secret.clone(),
+        };
+        let reveal_dbg = format!("{reveal:?}");
+        assert!(reveal_dbg.contains("[REDACTED]"));
+        assert!(!reveal_dbg.contains(&secret));
+
+        let rotate = RotateProxyKeyResponse {
+            secret: secret.clone(),
+            snapshot: AppSnapshot {
+                codex_accounts: vec![],
+                antigravity_accounts: vec![],
+                active_antigravity_account_id: None,
+                enabled_pool_count: 0,
+                total_codex_count: 0,
+                proxy_config: ProxyConfig::default(),
+                proxy_status: ProxyStatus::default(),
+                settings: AppSettings::default(),
+                tool_setups: ToolSetupsSnapshot::default(),
+                orphan_summary: OrphanSummary::default(),
+                warnings: vec![],
+            },
+        };
+        let rotate_dbg = format!("{rotate:?}");
+        assert!(rotate_dbg.contains("[REDACTED]"));
+        assert!(!rotate_dbg.contains(&secret));
+    }
+
+    #[test]
+    fn derive_snapshot_agy_state_covers_non_active_exhausted_error_and_idle_branches() {
+        let five_hour_zero = QuotaInfo {
+            five_hour: QuotaWindow {
+                label: "5h".into(),
+                remaining_pct: Some(0.0),
+                reset_at: None,
+            },
+            weekly: QuotaWindow {
+                label: "weekly".into(),
+                remaining_pct: Some(80.0),
+                reset_at: None,
+            },
+            ..Default::default()
+        };
+        let weekly_zero = QuotaInfo {
+            five_hour: QuotaWindow {
+                label: "5h".into(),
+                remaining_pct: Some(50.0),
+                reset_at: None,
+            },
+            weekly: QuotaWindow {
+                label: "weekly".into(),
+                remaining_pct: Some(0.0),
+                reset_at: None,
+            },
+            ..Default::default()
+        };
+        let zero_with_error = QuotaInfo {
+            five_hour: QuotaWindow {
+                label: "5h".into(),
+                remaining_pct: Some(0.0),
+                reset_at: None,
+            },
+            error: Some("temporary read error".into()),
+            ..Default::default()
+        };
+        let healthy = QuotaInfo {
+            five_hour: QuotaWindow {
+                label: "5h".into(),
+                remaining_pct: Some(65.0),
+                reset_at: None,
+            },
+            weekly: QuotaWindow {
+                label: "weekly".into(),
+                remaining_pct: Some(90.0),
+                reset_at: None,
+            },
+            ..Default::default()
+        };
+
+        // Non-active with 0% five-hour or weekly quota becomes Exhausted.
+        assert_eq!(
+            derive_snapshot_agy_state(
+                &AccountState::Idle,
+                Some(&five_hour_zero),
+                Some("agy_other"),
+                "agy_1"
+            ),
+            AccountState::Exhausted
+        );
+        assert_eq!(
+            derive_snapshot_agy_state(&AccountState::Idle, Some(&weekly_zero), None, "agy_1"),
+            AccountState::Exhausted
+        );
+
+        // Error preserves prior Exhausted or Idle persisted state rather than flipping on stale error data.
+        assert_eq!(
+            derive_snapshot_agy_state(
+                &AccountState::Exhausted,
+                Some(&zero_with_error),
+                Some("agy_other"),
+                "agy_1"
+            ),
+            AccountState::Exhausted
+        );
+        assert_eq!(
+            derive_snapshot_agy_state(
+                &AccountState::Idle,
+                Some(&zero_with_error),
+                Some("agy_other"),
+                "agy_1"
+            ),
+            AccountState::Idle
+        );
+
+        // Non-active with healthy quota (or stale persisted Active after switching away) recovers to Idle.
+        assert_eq!(
+            derive_snapshot_agy_state(
+                &AccountState::Idle,
+                Some(&healthy),
+                Some("agy_other"),
+                "agy_1"
+            ),
+            AccountState::Idle
+        );
+        assert_eq!(
+            derive_snapshot_agy_state(
+                &AccountState::Active,
+                Some(&healthy),
+                Some("agy_other"),
+                "agy_1"
+            ),
+            AccountState::Idle
+        );
     }
 }
