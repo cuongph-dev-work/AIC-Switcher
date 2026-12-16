@@ -1,14 +1,15 @@
 use crate::models::{
-    compute_initials, AccountState, AntigravityAccount, AntigravityBucketGroup,
-    AntigravityBucketGroupId, AppEventSink, ErrorCode, ErrorPayload, FailoverReason, QuotaInfo,
-    QuotaWindow, StoredCodexAccount, ToolId,
+    AccountState, AntigravityBucketGroup, AntigravityBucketGroupId, AppEventSink, ErrorCode,
+    ErrorPayload, FailoverReason, QuotaInfo, QuotaWindow, StoredCodexAccount, ToolId,
 };
 use crate::refresh::{
     read_codex_auth_info, run_isolated_refresh, IsolatedRefreshJob, IsolatedRefreshStatus,
     RefreshReason, TOKEN_PRE_EXPIRY_SKEW_SECS,
 };
 use crate::runtime::{
-    build_app_snapshot, resolve_codex_config_dir, sync_serving_account, AppLocks, ProxyRuntimeState,
+    apply_codex_upstream_headers, build_no_redirect_http_client, emit_snapshot_and_tray,
+    parse_retry_after_secs, resolve_codex_config_dir, sync_serving_account,
+    upsert_antigravity_account, AppLocks, ProxyRuntimeState,
 };
 use crate::store::Store;
 use crate::win_cli::{self, AgyAction, CLI_SLOW_TIMEOUT};
@@ -22,8 +23,8 @@ use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
-use uuid::Uuid;
 
 // Note: MSG11 and MSG18 error strings live in ui.md §5; keep constants concise here if not in models.rs.
 const ERR_MSG_CLI_MISSING: &str =
@@ -514,17 +515,9 @@ pub fn preserve_quota_on_error(
     base
 }
 
-fn parse_retry_after_secs(headers: &reqwest::header::HeaderMap) -> u64 {
-    headers
-        .get(reqwest::header::RETRY_AFTER)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.trim().parse::<u64>().ok())
-        .unwrap_or(60)
-        .clamp(1, 3600)
-}
-
 pub fn discover_codex_models_sync(binary_path: &Path) -> Option<Vec<String>> {
     let mut child = win_cli::spawn_codex_app_server(binary_path, None).ok()?;
+    let mut job = win_cli::ProcessJob::attach(&child);
     {
         let mut stdin = child.stdin.take()?;
         let init_msg = json!({
@@ -552,8 +545,8 @@ pub fn discover_codex_models_sync(binary_path: &Path) -> Option<Vec<String>> {
     }
 
     let stdout = child.stdout.take()?;
-    let (tx, rx) = std::sync::mpsc::channel::<Vec<String>>();
-    let reader_handle = std::thread::spawn(move || {
+    let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<String>>(1);
+    std::thread::spawn(move || {
         let reader = BufReader::new(stdout);
         for line in reader.lines().map_while(Result::ok) {
             let Ok(val) = serde_json::from_str::<Value>(&line) else {
@@ -591,9 +584,8 @@ pub fn discover_codex_models_sync(binary_path: &Path) -> Option<Vec<String>> {
         }
     }
 
-    let _ = child.kill();
-    let _ = child.wait();
-    let _ = reader_handle.join();
+    win_cli::kill_process_tree(&mut child, job.as_ref());
+    drop(job.take());
     result.filter(|m| !m.is_empty())
 }
 
@@ -609,6 +601,7 @@ enum CodexFetchOutcome {
 struct AgySignedInOutcome {
     email: String,
     captured_cred: Option<WinCredentialRecord>,
+    cred_failed_or_empty: bool,
     quota: Result<QuotaInfo, ErrorPayload>,
 }
 
@@ -646,7 +639,12 @@ async fn fetch_single_codex_quota(
         && !account.is_default
         && auto_refresh_enabled
     {
-        if let Some(info) = read_codex_auth_info(config_dir) {
+        let dir_pre = config_dir.to_path_buf();
+        if let Some(info) = tokio::task::spawn_blocking(move || read_codex_auth_info(&dir_pre))
+            .await
+            .ok()
+            .flatten()
+        {
             if info
                 .jwt_exp
                 .is_some_and(|exp| exp <= now.timestamp() + TOKEN_PRE_EXPIRY_SKEW_SECS)
@@ -681,23 +679,28 @@ async fn fetch_single_codex_quota(
 
     let mut retried_401 = false;
     loop {
-        let Some(auth) = read_codex_auth_info(config_dir) else {
+        let dir_read = config_dir.to_path_buf();
+        let Some(auth) = tokio::task::spawn_blocking(move || read_codex_auth_info(&dir_read))
+            .await
+            .ok()
+            .flatten()
+        else {
             return CodexFetchOutcome::NeedsLogin;
         };
         let Some(access_token) = auth.access_token.clone() else {
             return CodexFetchOutcome::NeedsLogin;
         };
 
-        let mut req = client
-            .get(&runtime.endpoints.wham_usage_url)
-            .bearer_auth(&access_token)
-            .header(reqwest::header::ACCEPT, "application/json")
-            .header("OpenAI-Beta", "codex-1")
-            .header("originator", "Codex Desktop")
-            .header(reqwest::header::USER_AGENT, "codex_cli_rs/0.0.0");
-        if let Some(ref acct_id) = auth.account_id {
-            req = req.header("ChatGPT-Account-Id", acct_id);
-        }
+        let req = apply_codex_upstream_headers(
+            client.get(&runtime.endpoints.wham_usage_url),
+            &access_token,
+            "application/json",
+            auth.account_id.as_deref(),
+            None,
+            None,
+            None,
+            None,
+        );
 
         let resp = match req.send().await {
             Ok(r) => r,
@@ -792,15 +795,16 @@ async fn fetch_single_codex_quota(
         };
 
         // Optional rate-limit-reset-credits lookup
-        let mut credits_req = client
-            .get(&runtime.endpoints.wham_reset_credits_url)
-            .bearer_auth(&access_token)
-            .header(reqwest::header::ACCEPT, "application/json")
-            .header("OpenAI-Beta", "codex-1")
-            .header("originator", "Codex Desktop");
-        if let Some(ref acct_id) = auth.account_id {
-            credits_req = credits_req.header("ChatGPT-Account-Id", acct_id);
-        }
+        let credits_req = apply_codex_upstream_headers(
+            client.get(&runtime.endpoints.wham_reset_credits_url),
+            &access_token,
+            "application/json",
+            auth.account_id.as_deref(),
+            None,
+            None,
+            None,
+            None,
+        );
         if let Ok(credits_resp) = credits_req.send().await {
             if credits_resp.status().is_success() {
                 if let Ok(c_val) = credits_resp.json::<Value>().await {
@@ -829,18 +833,23 @@ async fn fetch_single_codex_quota(
 pub async fn run_quota_tick(
     store: &Store,
     runtime: &ProxyRuntimeState,
-    locks: &AppLocks,
+    locks: &Arc<AppLocks>,
     sink: &dyn AppEventSink,
-    agy_backend: &dyn AgyCliBackend,
+    agy_backend: &Arc<dyn AgyCliBackend>,
     payload: WorkerQuotaTickPayload,
 ) -> Result<SingleRefreshStatus, ErrorPayload> {
     let want_codex = payload.tool_id.is_none() || payload.tool_id == Some(ToolId::Codex);
     let want_agy = payload.tool_id.is_none() || payload.tool_id == Some(ToolId::Antigravity);
 
-    let initial_state = store
-        .load_state_resilient()
-        .map_err(|e| ErrorPayload::new(ErrorCode::ErrUpstream, e.to_string()))?
-        .state;
+    let st_init = store.clone();
+    let initial_state = tokio::task::spawn_blocking(move || {
+        st_init
+            .load_state_resilient()
+            .map_err(|e| ErrorPayload::new(ErrorCode::ErrUpstream, e.to_string()))
+            .map(|o| o.state)
+    })
+    .await
+    .map_err(|e| ErrorPayload::new(ErrorCode::ErrUpstream, e.to_string()))??;
 
     // 1. Validate explicit pre-conditions & acquire locks according to trigger rules
     let mut _codex_guard: Option<AtomicFlagGuard<'_>> = None;
@@ -960,13 +969,12 @@ pub async fn run_quota_tick(
         }
     }
 
-    let client = reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .timeout(Duration::from_secs(20))
-        .build()
-        .map_err(|e| ErrorPayload::new(ErrorCode::ErrUpstream, e.to_string()))?;
+    let client =
+        build_no_redirect_http_client(Duration::from_secs(15), Duration::from_secs(20))?;
 
-    // 3. Perform external I/O outside lock
+    let pre_epoch = locks.current_agy_auth_epoch();
+
+    // 3. Perform external I/O concurrently outside lock
     let quota_ctx = CodexQuotaCtx {
         client: &client,
         store,
@@ -974,84 +982,116 @@ pub async fn run_quota_tick(
         locks,
         sink,
     };
-    let mut codex_results: HashMap<String, CodexFetchOutcome> = HashMap::new();
-    for (acc, cfg_dir) in &codex_targets {
-        let outcome = fetch_single_codex_quota(
-            &quota_ctx,
-            acc,
-            cfg_dir,
-            initial_state.settings.auto_refresh_codex_oauth,
-            payload.trigger,
-        )
-        .await;
-        codex_results.insert(acc.id.clone(), outcome);
-    }
 
-    let discovered_models = if run_codex
-        && (payload.trigger == QuotaTrigger::Startup || payload.discover_models)
-    {
-        if let Some(ref bin) = initial_state.tool_setups.codex.binary_path {
-            let bin_path = PathBuf::from(bin);
-            tokio::task::spawn_blocking(move || discover_codex_models_sync(&bin_path))
-                .await
-                .ok()
-                .flatten()
-        } else {
-            None
+    let codex_fut = async {
+        let mut results: HashMap<String, CodexFetchOutcome> = HashMap::new();
+        for (acc, cfg_dir) in &codex_targets {
+            let outcome = fetch_single_codex_quota(
+                &quota_ctx,
+                acc,
+                cfg_dir,
+                initial_state.settings.auto_refresh_codex_oauth,
+                payload.trigger,
+            )
+            .await;
+            results.insert(acc.id.clone(), outcome);
         }
-    } else {
-        None
+        results
     };
 
-    let agy_outcome = if run_agy {
-        if let Some(ref bin) = initial_state.tool_setups.antigravity.binary_path {
-            let bin_path = PathBuf::from(bin);
-            let email_res = agy_backend.login_status(&bin_path);
-            match email_res {
-                Ok(None) => Some(AgyFetchOutcome::NotSignedIn),
-                Ok(Some(email)) => {
-                    let existing_agy = initial_state
-                        .antigravity_accounts
-                        .iter()
-                        .find(|a| a.email.eq_ignore_ascii_case(&email));
-                    let mut captured_cred = None;
-                    let needs_cred = existing_agy.is_none_or(|acc| {
-                        acc.state == AccountState::NeedsLogin
-                            || store
-                                .antigravity_cred_path(&acc.id)
-                                .map(|p| !p.exists())
-                                .unwrap_or(true)
-                    });
-                    if needs_cred {
-                        if let Ok(Some(rec)) = agy_backend.cred_read() {
-                            captured_cred = Some(rec);
-                        }
-                    }
-                    let usage_res = agy_backend
-                        .usage_json(&bin_path)
-                        .and_then(|val| parse_agy_usage_json(&val, Utc::now()));
-                    Some(AgyFetchOutcome::SignedIn(Box::new(AgySignedInOutcome {
-                        email,
-                        captured_cred,
-                        quota: usage_res,
-                    })))
-                }
-                Err(e) => Some(AgyFetchOutcome::CliError(e)),
+    let models_fut = async {
+        if run_codex && (payload.trigger == QuotaTrigger::Startup || payload.discover_models) {
+            if let Some(ref bin) = initial_state.tool_setups.codex.binary_path {
+                let bin_path = PathBuf::from(bin);
+                tokio::task::spawn_blocking(move || discover_codex_models_sync(&bin_path))
+                    .await
+                    .ok()
+                    .flatten()
+            } else {
+                None
             }
         } else {
             None
         }
-    } else {
-        None
     };
+
+    let agy_fut = async {
+        if !run_agy {
+            return None;
+        }
+        let bin = initial_state.tool_setups.antigravity.binary_path.as_ref()?;
+        let bin_path = PathBuf::from(bin);
+        let backend = Arc::clone(agy_backend);
+        let store_agy = store.clone();
+        let existing_agys = initial_state.antigravity_accounts.clone();
+
+        tokio::task::spawn_blocking(move || match backend.login_status(&bin_path) {
+            Ok(None) => Some(AgyFetchOutcome::NotSignedIn),
+            Ok(Some(email)) => {
+                let existing_agy = existing_agys
+                    .iter()
+                    .find(|a| a.email.eq_ignore_ascii_case(&email));
+                let mut captured_cred = None;
+                let mut cred_failed_or_empty = false;
+                let needs_cred = existing_agy.is_none_or(|acc| {
+                    acc.state == AccountState::NeedsLogin
+                        || store_agy
+                            .antigravity_cred_path(&acc.id)
+                            .map(|p| !p.exists())
+                            .unwrap_or(true)
+                });
+                if needs_cred {
+                    match backend.cred_read() {
+                        Ok(Some(rec)) => captured_cred = Some(rec),
+                        Ok(None) | Err(_) => cred_failed_or_empty = true,
+                    }
+                }
+                let usage_res = backend
+                    .usage_json(&bin_path)
+                    .and_then(|val| parse_agy_usage_json(&val, Utc::now()));
+                Some(AgyFetchOutcome::SignedIn(Box::new(AgySignedInOutcome {
+                    email,
+                    captured_cred,
+                    cred_failed_or_empty,
+                    quota: usage_res,
+                })))
+            }
+            Err(e) => Some(AgyFetchOutcome::CliError(e)),
+        })
+        .await
+        .ok()
+        .flatten()
+    };
+
+    let (codex_results, discovered_models, agy_outcome) =
+        tokio::join!(codex_fut, models_fut, agy_fut);
 
     // 4. Merge-Under-Lock
     let merge_now = Utc::now();
     let prev_serving = runtime.serving_id();
-    let mut failover_reason: Option<FailoverReason> = None;
+    let store_merge = store.clone();
+    let runtime_merge = runtime;
+    let locks_merge = Arc::clone(locks);
+    let agy_outcome_merge = agy_outcome.clone();
+    let models_merge = discovered_models.clone();
 
-    let updated_state = store
-        .update_state(|state| {
+    // Note: runtime_merge is borrowed, so update runtime RAM fields cleanly outside closure or pass Arc?
+    // Wait: runtime is &ProxyRuntimeState (not Arc). Perform state.json merge inside spawn_blocking,
+    // and apply RAM updates right around it or collect actions!
+    let mut actions_clear_errored: Vec<String> = Vec::new();
+    let mut actions_set_cooldown: Vec<(String, u64)> = Vec::new();
+
+    let single_codex_id = if payload.tool_id == Some(ToolId::Codex) {
+        payload.account_id.clone()
+    } else {
+        None
+    };
+    let (updated_state, failover_reason, single_codex_status) = tokio::task::spawn_blocking(move || {
+        let mut failover_reason: Option<FailoverReason> = None;
+        let mut clear_errored: Vec<String> = Vec::new();
+        let mut set_cooldown: Vec<(String, u64)> = Vec::new();
+
+        let st_res = store_merge.update_state(|state| {
             // Apply Codex quota outcomes only to accounts that STILL exist (prevent resurrection!)
             for acc in &mut state.codex_accounts {
                 let Some(outcome) = codex_results.get(&acc.id) else {
@@ -1060,7 +1100,7 @@ pub async fn run_quota_tick(
                 match outcome {
                     CodexFetchOutcome::Ok(quota) => {
                         let quota = quota.as_ref();
-                        runtime.clear_errored_and_cooldown(&acc.id);
+                        clear_errored.push(acc.id.clone());
                         acc.plan = quota.plan.clone().or_else(|| acc.plan.clone());
                         acc.quota = Some(quota.clone());
                         let exhausted = quota
@@ -1077,7 +1117,8 @@ pub async fn run_quota_tick(
                             if wl.enabled {
                                 if let Some(w_pct) = quota.weekly.remaining_pct {
                                     wl.locked = w_pct <= f64::from(wl.remaining_threshold);
-                                    if wl.locked && prev_serving.as_deref() == Some(acc.id.as_str())
+                                    if wl.locked
+                                        && prev_serving.as_deref() == Some(acc.id.as_str())
                                     {
                                         failover_reason = Some(FailoverReason::WeeklyLock);
                                     }
@@ -1095,10 +1136,9 @@ pub async fn run_quota_tick(
                         retry_after_secs,
                         message,
                     } => {
-                        let until =
-                            (merge_now + ChronoDuration::seconds(*retry_after_secs as i64))
-                                .to_rfc3339();
-                        runtime.set_cooldown(&acc.id, *retry_after_secs);
+                        let until = (merge_now + ChronoDuration::seconds(*retry_after_secs as i64))
+                            .to_rfc3339();
+                        set_cooldown.push((acc.id.clone(), *retry_after_secs));
                         let preserved = preserve_quota_on_error(
                             acc.quota.as_ref(),
                             message,
@@ -1121,10 +1161,10 @@ pub async fn run_quota_tick(
                     }
                     CodexFetchOutcome::TransientError {
                         message,
-                        set_cooldown,
+                        set_cooldown: do_cool,
                     } => {
-                        if *set_cooldown {
-                            runtime.set_cooldown(&acc.id, 60);
+                        if *do_cool {
+                            set_cooldown.push((acc.id.clone(), 60));
                         }
                         let preserved = preserve_quota_on_error(
                             acc.quota.as_ref(),
@@ -1142,75 +1182,91 @@ pub async fn run_quota_tick(
                             acc.state = AccountState::Idle;
                         }
                         acc.quota = Some(preserved);
-                        if *set_cooldown && prev_serving.as_deref() == Some(acc.id.as_str()) {
+                        if *do_cool && prev_serving.as_deref() == Some(acc.id.as_str()) {
                             failover_reason = Some(FailoverReason::NetworkError);
                         }
                     }
                 }
             }
 
-            if let Some(ref models) = discovered_models {
+            if let Some(ref models) = models_merge {
                 state.model_registry.tool_id = ToolId::Codex;
                 state.model_registry.models = models.clone();
                 state.model_registry.updated_at = Some(merge_now.to_rfc3339());
-                *runtime
-                    .model_registry
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner()) = models.clone();
             }
 
-            if let Some(ref agy_res) = agy_outcome {
-                match agy_res {
-                    AgyFetchOutcome::NotSignedIn => {
-                        state.active_antigravity_account_id = None;
-                    }
-                    AgyFetchOutcome::SignedIn(signed) => {
-                        let AgySignedInOutcome {
-                            email,
-                            captured_cred,
-                            quota,
-                        } = signed.as_ref();
-                        let norm_email = email.trim().to_ascii_lowercase();
-                        let existing_idx = state
-                            .antigravity_accounts
-                            .iter()
-                            .position(|a| a.email.eq_ignore_ascii_case(&norm_email));
-
-                        let target_id = if let Some(idx) = existing_idx {
-                            state.antigravity_accounts[idx].id.clone()
-                        } else {
-                            let new_id = format!("agy_{}", &Uuid::new_v4().simple().to_string()[..8]);
-                            state.antigravity_accounts.push(AntigravityAccount {
-                                id: new_id.clone(),
-                                email: norm_email.clone(),
-                                name: norm_email.clone(),
-                                initials: compute_initials(&norm_email),
-                                plan: None,
-                                state: AccountState::Idle,
-                                quota: None,
-                                last_used_at: Some(merge_now.to_rfc3339()),
-                            });
-                            new_id
-                        };
-
-                        if let Some(ref rec) = captured_cred {
-                            let _ = save_agy_cred_dpapi(store, &target_id, rec);
+            if let Some(ref agy_res) = agy_outcome_merge {
+                // Only mutate AGY state if no concurrent CMD-19/20 swap/login ran or is busy.
+                if !locks_merge.is_agy_auth_busy()
+                    && locks_merge.current_agy_auth_epoch() == pre_epoch
+                {
+                    match agy_res {
+                        AgyFetchOutcome::NotSignedIn => {
+                            state.active_antigravity_account_id = None;
                         }
+                        AgyFetchOutcome::SignedIn(signed) => {
+                            let AgySignedInOutcome {
+                                email,
+                                captured_cred,
+                                cred_failed_or_empty,
+                                quota,
+                            } = signed.as_ref();
+                            let target_id = upsert_antigravity_account(
+                                state,
+                                email,
+                                &merge_now.to_rfc3339(),
+                            );
 
-                        if let Some(acc) = state
-                            .antigravity_accounts
-                            .iter_mut()
-                            .find(|a| a.id == target_id)
-                        {
-                            if acc.state == AccountState::NeedsLogin && captured_cred.is_some() {
-                                acc.state = AccountState::Idle;
-                            }
-                            match quota {
-                                Ok(q) => {
-                                    acc.plan = q.plan.clone().or_else(|| acc.plan.clone());
-                                    acc.quota = Some(q.clone());
+                            let mut dpapi_save_failed = false;
+                            if let Some(ref rec) = captured_cred {
+                                if save_agy_cred_dpapi(&store_merge, &target_id, rec).is_err() {
+                                    dpapi_save_failed = true;
                                 }
-                                Err(err) => {
+                            }
+
+                            let cred_exists = store_merge
+                                .antigravity_cred_path(&target_id)
+                                .map(|p| p.is_file())
+                                .unwrap_or(false);
+
+                            if let Some(acc) = state
+                                .antigravity_accounts
+                                .iter_mut()
+                                .find(|a| a.id == target_id)
+                            {
+                                if *cred_failed_or_empty || dpapi_save_failed || !cred_exists {
+                                    acc.state = AccountState::NeedsLogin;
+                                } else if acc.state == AccountState::NeedsLogin
+                                    && captured_cred.is_some()
+                                {
+                                    acc.state = AccountState::Idle;
+                                }
+                                match quota {
+                                    Ok(q) => {
+                                        acc.plan = q.plan.clone().or_else(|| acc.plan.clone());
+                                        acc.quota = Some(q.clone());
+                                    }
+                                    Err(err) => {
+                                        let preserved = preserve_quota_on_error(
+                                            acc.quota.as_ref(),
+                                            &err.message,
+                                            None,
+                                            merge_now,
+                                            true,
+                                        );
+                                        acc.quota = Some(preserved);
+                                    }
+                                }
+                            }
+                            state.active_antigravity_account_id = Some(target_id);
+                        }
+                        AgyFetchOutcome::CliError(err) => {
+                            if let Some(ref active_id) = state.active_antigravity_account_id {
+                                if let Some(acc) = state
+                                    .antigravity_accounts
+                                    .iter_mut()
+                                    .find(|a| &a.id == active_id)
+                                {
                                     let preserved = preserve_quota_on_error(
                                         acc.quota.as_ref(),
                                         &err.message,
@@ -1222,25 +1278,6 @@ pub async fn run_quota_tick(
                                 }
                             }
                         }
-                        state.active_antigravity_account_id = Some(target_id);
-                    }
-                    AgyFetchOutcome::CliError(err) => {
-                        if let Some(ref active_id) = state.active_antigravity_account_id {
-                            if let Some(acc) = state
-                                .antigravity_accounts
-                                .iter_mut()
-                                .find(|a| &a.id == active_id)
-                            {
-                                let preserved = preserve_quota_on_error(
-                                    acc.quota.as_ref(),
-                                    &err.message,
-                                    None,
-                                    merge_now,
-                                    true,
-                                );
-                                acc.quota = Some(preserved);
-                            }
-                        }
                     }
                 }
             }
@@ -1249,49 +1286,75 @@ pub async fn run_quota_tick(
         })
         .map_err(|e| ErrorPayload::new(ErrorCode::ErrUpstream, e.to_string()))?;
 
+        let single_codex_status = single_codex_id.as_deref().and_then(|single_id| {
+            codex_results.get(single_id).map(|outcome| match outcome {
+                CodexFetchOutcome::Ok(_) => SingleRefreshStatus::Success,
+                CodexFetchOutcome::NeedsLogin => SingleRefreshStatus::SessionLost,
+                CodexFetchOutcome::RateLimited {
+                    retry_after_secs,
+                    message,
+                } => SingleRefreshStatus::TemporaryError(ErrorPayload::with_retry_after(
+                    ErrorCode::ErrRateLimited,
+                    message.clone(),
+                    *retry_after_secs,
+                )),
+                CodexFetchOutcome::TransientError { message, .. } => {
+                    SingleRefreshStatus::TemporaryError(ErrorPayload::new(
+                        ErrorCode::ErrUpstream,
+                        redact_and_truncate(message, 200),
+                    ))
+                }
+            })
+        });
+
+        Ok::<_, ErrorPayload>((
+            st_res,
+            failover_reason,
+            clear_errored,
+            set_cooldown,
+            single_codex_status,
+        ))
+    })
+    .await
+    .map_err(|e| ErrorPayload::new(ErrorCode::ErrUpstream, e.to_string()))?
+    .map(|(st, fr, ce, sc, single_codex_status)| {
+        actions_clear_errored = ce;
+        actions_set_cooldown = sc;
+        (st, fr, single_codex_status)
+    })?;
+
+    for acc_id in actions_clear_errored {
+        runtime_merge.clear_errored_and_cooldown(&acc_id);
+    }
+    for (acc_id, secs) in actions_set_cooldown {
+        runtime_merge.set_cooldown(&acc_id, secs);
+    }
+    if let Some(models) = discovered_models {
+        *runtime_merge
+            .model_registry
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = models;
+    }
+
     let reason = failover_reason.unwrap_or(FailoverReason::QuotaThreshold);
     sync_serving_account(&updated_state, runtime, sink, reason, None, false);
 
-    let snapshot = build_app_snapshot(&updated_state, runtime, Vec::new());
-    sink.emit_snapshot_changed(&snapshot);
-    sink.rebuild_tray();
+    emit_snapshot_and_tray(&updated_state, runtime, sink);
 
     // Determine single-account outcome for CMD-04 contract
-    if let Some(ref single_id) = payload.account_id {
-        if payload.tool_id == Some(ToolId::Codex) {
-            if let Some(outcome) = codex_results.get(single_id) {
-                return match outcome {
-                    CodexFetchOutcome::Ok(_) => Ok(SingleRefreshStatus::Success),
-                    CodexFetchOutcome::NeedsLogin => Ok(SingleRefreshStatus::SessionLost),
-                    CodexFetchOutcome::RateLimited {
-                        retry_after_secs,
-                        message,
-                    } => Ok(SingleRefreshStatus::TemporaryError(
-                        ErrorPayload::with_retry_after(
-                            ErrorCode::ErrRateLimited,
-                            message.clone(),
-                            *retry_after_secs,
-                        ),
-                    )),
-                    CodexFetchOutcome::TransientError { message, .. } => {
-                        Ok(SingleRefreshStatus::TemporaryError(ErrorPayload::new(
-                            ErrorCode::ErrUpstream,
-                            redact_and_truncate(message, 200),
-                        )))
-                    }
-                };
-            }
-        } else if payload.tool_id == Some(ToolId::Antigravity) {
-            if let Some(agy_res) = agy_outcome {
-                return match agy_res {
-                    AgyFetchOutcome::NotSignedIn => Ok(SingleRefreshStatus::SessionLost),
-                    AgyFetchOutcome::SignedIn(signed) => match signed.quota {
-                        Ok(_) => Ok(SingleRefreshStatus::Success),
-                        Err(e) => Ok(SingleRefreshStatus::TemporaryError(e)),
-                    },
-                    AgyFetchOutcome::CliError(e) => Ok(SingleRefreshStatus::TemporaryError(e)),
-                };
-            }
+    if let Some(status) = single_codex_status {
+        return Ok(status);
+    }
+    if payload.account_id.is_some() && payload.tool_id == Some(ToolId::Antigravity) {
+        if let Some(agy_res) = agy_outcome {
+            return match agy_res {
+                AgyFetchOutcome::NotSignedIn => Ok(SingleRefreshStatus::SessionLost),
+                AgyFetchOutcome::SignedIn(signed) => match signed.quota {
+                    Ok(_) => Ok(SingleRefreshStatus::Success),
+                    Err(e) => Ok(SingleRefreshStatus::TemporaryError(e)),
+                },
+                AgyFetchOutcome::CliError(e) => Ok(SingleRefreshStatus::TemporaryError(e)),
+            };
         }
     }
 
@@ -1301,12 +1364,13 @@ pub async fn run_quota_tick(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::models::{AppSnapshot, WeeklyLock};
+    use crate::models::{AntigravityAccount, AppSnapshot, WeeklyLock};
     use crate::store::StoredState;
     use axum::{routing::get, Json, Router};
     use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
-    use std::sync::{Arc, Mutex as StdMutex};
+    use std::sync::Mutex as StdMutex;
     use tokio::net::TcpListener;
+    use uuid::Uuid;
 
     #[derive(Default)]
     struct TestSink {
@@ -1516,11 +1580,11 @@ mod tests {
         let runtime = Arc::new(runtime);
         let locks = Arc::new(AppLocks::default());
         let sink = TestSink::default();
-        let agy_mock = MockAgy {
+        let agy_mock: Arc<dyn AgyCliBackend> = Arc::new(MockAgy {
             status_email: StdMutex::new(None),
             usage_payload: StdMutex::new(Err(ErrorPayload::new(ErrorCode::ErrUpstream, "unused"))),
             cred: StdMutex::new(None),
-        };
+        });
 
         // Simulate auto_refresh_in_flight[Codex] = true; Manual must STILL run!
         locks.auto_refresh_in_flight[AppLocks::tool_index(ToolId::Codex)]
@@ -1707,14 +1771,14 @@ mod tests {
         let rt_task = Arc::clone(&runtime);
         let locks_task = Arc::clone(&locks);
         let sink_task = Arc::clone(&sink);
-        let agy_task = Arc::clone(&agy_mock);
+        let agy_task: Arc<dyn AgyCliBackend> = agy_mock.clone();
         let handle = tokio::spawn(async move {
             run_quota_tick(
                 &store_task,
                 &rt_task,
                 &locks_task,
                 sink_task.as_ref(),
-                agy_task.as_ref(),
+                &agy_task,
                 WorkerQuotaTickPayload {
                     tool_id: None,
                     account_id: None,
@@ -1788,6 +1852,166 @@ mod tests {
         assert_eq!(pres_agy.weekly.remaining_pct, Some(80.0));
 
         srv.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn wrk01_skips_overwriting_active_antigravity_when_auth_epoch_bumps_concurrently() {
+        let dir = std::env::temp_dir().join(format!("aisw-wrk01-epoch-{}", Uuid::new_v4()));
+        let store = Store::for_test(dir.clone()).unwrap();
+
+        struct SyncAgy {
+            started_tx: StdMutex<Option<std::sync::mpsc::SyncSender<()>>>,
+            proceed_rx: StdMutex<Option<std::sync::mpsc::Receiver<()>>>,
+        }
+        impl AgyCliBackend for SyncAgy {
+            fn login_status(&self, _binary_path: &Path) -> Result<Option<String>, ErrorPayload> {
+                if let Some(tx) = self.started_tx.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+                if let Some(rx) = self.proceed_rx.lock().unwrap().take() {
+                    let _ = rx.recv_timeout(Duration::from_secs(3));
+                }
+                Ok(Some("stale@example.com".into()))
+            }
+            fn usage_json(&self, _binary_path: &Path) -> Result<Value, ErrorPayload> {
+                Ok(json!({"command": {"data": {"groups": []}}}))
+            }
+            fn logout(&self, _binary_path: &Path) -> Result<(), ErrorPayload> {
+                Ok(())
+            }
+            fn cred_read(&self) -> Result<Option<WinCredentialRecord>, ErrorPayload> {
+                Ok(None)
+            }
+            fn cred_write(&self, _record: &WinCredentialRecord) -> Result<(), ErrorPayload> {
+                Ok(())
+            }
+            fn cred_delete(&self) -> Result<(), ErrorPayload> {
+                Ok(())
+            }
+        }
+
+        let mut state = StoredState::default();
+        state.tool_setups.antigravity = crate::models::CliSetupInfo {
+            tool_id: ToolId::Antigravity,
+            binary_path: Some(r"C:\fake\agy.exe".into()),
+            default_config_dir: None,
+            detected: true,
+            version: Some("1.5.30".into()),
+            source: crate::models::CliSetupSource::Default,
+        };
+        state.antigravity_accounts = vec![
+            AntigravityAccount {
+                id: "agy_stale".into(),
+                email: "stale@example.com".into(),
+                name: "Stale".into(),
+                initials: "ST".into(),
+                plan: None,
+                state: AccountState::Idle,
+                quota: None,
+                last_used_at: None,
+            },
+            AntigravityAccount {
+                id: "agy_swapped".into(),
+                email: "swapped@example.com".into(),
+                name: "Swapped".into(),
+                initials: "SW".into(),
+                plan: None,
+                state: AccountState::Idle,
+                quota: None,
+                last_used_at: None,
+            },
+        ];
+        state.active_antigravity_account_id = Some("agy_stale".into());
+        store.save_state(&state).unwrap();
+
+        let runtime = Arc::new(ProxyRuntimeState::from_stored(&state, "aisw_test123456".into()));
+        let locks = Arc::new(AppLocks::default());
+        let sink = Arc::new(TestSink::default());
+        let (started_tx, started_rx) = std::sync::mpsc::sync_channel(1);
+        let (proceed_tx, proceed_rx) = std::sync::mpsc::sync_channel(1);
+        let agy_backend: Arc<dyn AgyCliBackend> = Arc::new(SyncAgy {
+            started_tx: StdMutex::new(Some(started_tx)),
+            proceed_rx: StdMutex::new(Some(proceed_rx)),
+        });
+
+        let st_task = store.clone();
+        let rt_task = Arc::clone(&runtime);
+        let locks_task = Arc::clone(&locks);
+        let sink_task = Arc::clone(&sink);
+        let agy_task = Arc::clone(&agy_backend);
+        let handle = tokio::spawn(async move {
+            run_quota_tick(
+                &st_task,
+                &rt_task,
+                &locks_task,
+                sink_task.as_ref(),
+                &agy_task,
+                WorkerQuotaTickPayload {
+                    tool_id: Some(ToolId::Antigravity),
+                    account_id: None,
+                    trigger: QuotaTrigger::Manual,
+                    force: true,
+                    discover_models: false,
+                },
+            )
+            .await
+        });
+
+        // Wait until WRK-01 is inside external AGY CLI call
+        tokio::task::spawn_blocking(move || started_rx.recv_timeout(Duration::from_secs(3)))
+            .await
+            .unwrap()
+            .unwrap();
+
+        // Simulate concurrent CMD-19 completing a swap to `agy_swapped` and bumping epoch!
+        store
+            .update_state(|st| {
+                st.active_antigravity_account_id = Some("agy_swapped".into());
+                Ok(())
+            })
+            .unwrap();
+        locks.bump_agy_auth_epoch();
+        let _ = proceed_tx.send(());
+
+        let _ = handle.await.unwrap().unwrap();
+        let after = store.load_state_resilient().unwrap().state;
+        assert_eq!(
+            after.active_antigravity_account_id.as_deref(),
+            Some("agy_swapped"),
+            "WRK-01 must NOT overwrite concurrent swap when agy_auth_epoch bumped"
+        );
+
+        // Also verify AGY auto-capture with empty/failed cred_read sets NeedsLogin consistently!
+        let agy_no_cred: Arc<dyn AgyCliBackend> = Arc::new(MockAgy {
+            status_email: StdMutex::new(Some("nocred@example.com".into())),
+            usage_payload: StdMutex::new(Ok(json!({"command": {"data": {"groups": []}}}))),
+            cred: StdMutex::new(None),
+        });
+        let _ = run_quota_tick(
+            &store,
+            &runtime,
+            &locks,
+            sink.as_ref(),
+            &agy_no_cred,
+            WorkerQuotaTickPayload {
+                tool_id: Some(ToolId::Antigravity),
+                account_id: None,
+                trigger: QuotaTrigger::Manual,
+                force: true,
+                discover_models: false,
+            },
+        )
+        .await
+        .unwrap();
+        let after2 = store.load_state_resilient().unwrap().state;
+        let captured_missing = after2
+            .antigravity_accounts
+            .iter()
+            .find(|a| a.email == "nocred@example.com")
+            .unwrap();
+        assert_eq!(captured_missing.state, AccountState::NeedsLogin);
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

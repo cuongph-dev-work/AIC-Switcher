@@ -1,7 +1,7 @@
 use crate::models::{
-    compute_initials, AccountState, AntigravityAccount, AppEventSink, ErrorCode, ErrorPayload,
-    LoginDoneEvent, LoginStatus, OrphanAccountDir, OrphanScanResponse, OrphanSummary,
-    StartAgyLoginMode, StartCodexLoginMode, StoredCodexAccount, ToolId, MSG17_CREDENTIAL_STORE,
+    AccountState, AppEventSink, ErrorCode, ErrorPayload, LoginDoneEvent, LoginStatus,
+    OrphanAccountDir, OrphanScanResponse, OrphanSummary, StartAgyLoginMode, StartCodexLoginMode,
+    StoredCodexAccount, ToolId, MSG17_CREDENTIAL_STORE,
 };
 use crate::quota::{
     parse_agy_usage_json, preserve_quota_on_error, run_quota_tick, AgyCliBackend, QuotaTrigger,
@@ -9,10 +9,11 @@ use crate::quota::{
 };
 use crate::refresh::read_codex_auth_info;
 use crate::runtime::{
-    build_app_snapshot, ActiveAgyAuth, ActiveCodexLogin, AgyAuthKind, AppLocks, ProxyRuntimeState,
+    emit_latest_snapshot_and_tray_async, emit_snapshot_and_tray, upsert_antigravity_account,
+    ActiveAgyAuth, ActiveCodexLogin, AgyAuthKind, AppLocks, ProxyRuntimeState,
 };
 use crate::store::Store;
-use crate::win_cli;
+use crate::win_cli::{self, ManagedProcess};
 use crate::win_junction::{format_size_label, safe_remove_dir_tree, scan_dir_stats_no_follow};
 use crate::win_vault::save_agy_cred_dpapi;
 use chrono::Utc;
@@ -23,8 +24,7 @@ use std::process::Child;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
-use tokio::sync::Notify;
-use uuid::Uuid;
+use tokio::sync::{watch, Notify};
 
 pub const DEFAULT_LOGIN_WATCH_TIMEOUT: Duration = Duration::from_secs(180);
 pub const DEFAULT_LOGIN_POLL_INTERVAL: Duration = Duration::from_secs(2);
@@ -43,8 +43,17 @@ impl ManagedChild for Child {
     }
 
     fn kill_and_wait(&mut self) {
-        let _ = self.kill();
-        let _ = self.wait();
+        win_cli::kill_process_tree(self, None);
+    }
+}
+
+impl ManagedChild for ManagedProcess {
+    fn try_wait_exited(&mut self) -> Result<Option<bool>, std::io::Error> {
+        ManagedProcess::try_wait_exited(self)
+    }
+
+    fn kill_and_wait(&mut self) {
+        ManagedProcess::kill_and_wait(self);
     }
 }
 
@@ -66,13 +75,13 @@ impl LoginProcessBackend for RealLoginProcessBackend {
         binary_path: &Path,
         codex_home: &Path,
     ) -> Result<Box<dyn ManagedChild>, ErrorPayload> {
-        let child = win_cli::spawn_codex_login(binary_path, codex_home)?;
-        Ok(Box::new(child))
+        let proc_handle = win_cli::spawn_codex_login(binary_path, codex_home)?;
+        Ok(Box::new(proc_handle))
     }
 
     fn spawn_agy_login(&self, binary_path: &Path) -> Result<Box<dyn ManagedChild>, ErrorPayload> {
-        let child = win_cli::spawn_agy_login(binary_path)?;
-        Ok(Box::new(child))
+        let proc_handle = win_cli::spawn_agy_login(binary_path)?;
+        Ok(Box::new(proc_handle))
     }
 }
 
@@ -88,9 +97,8 @@ impl CodexLoginLockGuard {
         pending_id: String,
         mode: StartCodexLoginMode,
         account_id: String,
-    ) -> Result<(Self, Arc<AtomicBool>, Arc<Notify>), ErrorPayload> {
-        let cancel_flag = Arc::new(AtomicBool::new(false));
-        let cancel_notify = Arc::new(Notify::new());
+    ) -> Result<(Self, watch::Receiver<bool>), ErrorPayload> {
+        let (cancel_tx, cancel_rx) = watch::channel(false);
         let done_notify = Arc::new(Notify::new());
         let finished = Arc::new(AtomicBool::new(false));
 
@@ -108,8 +116,7 @@ impl CodexLoginLockGuard {
             pending_id,
             mode,
             account_id,
-            cancel_flag: Arc::clone(&cancel_flag),
-            cancel_notify: Arc::clone(&cancel_notify),
+            cancel_tx,
             done_notify: Arc::clone(&done_notify),
         });
         drop(slot);
@@ -119,8 +126,7 @@ impl CodexLoginLockGuard {
                 finished,
                 done_notify,
             },
-            cancel_flag,
-            cancel_notify,
+            cancel_rx,
         ))
     }
 }
@@ -155,6 +161,7 @@ impl AgyAuthLockGuard {
                 "Đang có thao tác đăng nhập hoặc swap Antigravity khác đang thực thi, vui lòng đợi hoàn tất.",
             ));
         }
+        locks.bump_agy_auth_epoch();
         *slot = Some(ActiveAgyAuth {
             kind: AgyAuthKind::Swap,
         });
@@ -171,9 +178,8 @@ impl AgyAuthLockGuard {
         pending_id: String,
         target_account_id: Option<String>,
         previous_account_id: Option<String>,
-    ) -> Result<(Self, Arc<AtomicBool>, Arc<Notify>), ErrorPayload> {
-        let cancel_flag = Arc::new(AtomicBool::new(false));
-        let cancel_notify = Arc::new(Notify::new());
+    ) -> Result<(Self, watch::Receiver<bool>), ErrorPayload> {
+        let (cancel_tx, cancel_rx) = watch::channel(false);
         let done_notify = Arc::new(Notify::new());
         let finished = Arc::new(AtomicBool::new(false));
 
@@ -187,13 +193,13 @@ impl AgyAuthLockGuard {
                 "Đang có thao tác đăng nhập hoặc swap Antigravity khác đang thực thi, vui lòng đợi hoàn tất.",
             ));
         }
+        locks.bump_agy_auth_epoch();
         *slot = Some(ActiveAgyAuth {
             kind: AgyAuthKind::Login {
                 pending_id,
                 target_account_id,
                 previous_account_id,
-                cancel_flag: Arc::clone(&cancel_flag),
-                cancel_notify: Arc::clone(&cancel_notify),
+                cancel_tx,
                 done_notify: Arc::clone(&done_notify),
             },
         });
@@ -204,14 +210,14 @@ impl AgyAuthLockGuard {
                 finished,
                 done_notify: Some(done_notify),
             },
-            cancel_flag,
-            cancel_notify,
+            cancel_rx,
         ))
     }
 }
 
 impl Drop for AgyAuthLockGuard {
     fn drop(&mut self) {
+        self.locks.bump_agy_auth_epoch();
         *self
             .locks
             .agy_auth_lock
@@ -247,14 +253,6 @@ pub struct CodexLoginWatchJob {
     pub poll_interval: Duration,
 }
 
-fn emit_snapshot_and_tray(store: &Store, runtime: &ProxyRuntimeState, sink: &dyn AppEventSink) {
-    if let Ok(outcome) = store.load_state_resilient() {
-        let snap = build_app_snapshot(&outcome.state, runtime, Vec::new());
-        sink.emit_snapshot_changed(&snap);
-        sink.rebuild_tray();
-    }
-}
-
 pub struct LoginWatchDeps {
     pub store: Store,
     pub runtime: Arc<ProxyRuntimeState>,
@@ -264,10 +262,45 @@ pub struct LoginWatchDeps {
     pub proc_backend: Arc<dyn LoginProcessBackend>,
 }
 
+async fn finish_agy_cancelled(
+    child: Option<Box<dyn ManagedChild>>,
+    store: &Store,
+    runtime: &ProxyRuntimeState,
+    sink: &dyn AppEventSink,
+    agy_backend: &Arc<dyn AgyCliBackend>,
+    job: &AgyLoginWatchJob,
+) {
+    let bin_chk = job.binary_path.clone();
+    let backend_chk = Arc::clone(agy_backend);
+    let st_chk = store.clone();
+    let _ = tokio::task::spawn_blocking(move || {
+        if let Some(mut c) = child {
+            c.kill_and_wait();
+        }
+        let logged_in = backend_chk.login_status(&bin_chk).ok().flatten();
+        if logged_in.is_none() {
+            let _ = st_chk.update_state(|st| {
+                st.active_antigravity_account_id = None;
+                Ok(())
+            });
+        }
+    })
+    .await;
+    emit_latest_snapshot_and_tray_async(store, runtime, sink).await;
+    sink.emit_agy_login_done(&LoginDoneEvent {
+        pending_id: job.pending_id.clone(),
+        tool_id: ToolId::Antigravity,
+        status: LoginStatus::Cancelled,
+        account_id: None,
+        previous_account_id: job.previous_account_id.clone(),
+        error_code: None,
+        message: "Login cancelled".to_string(),
+    });
+}
+
 pub async fn run_agy_login_watcher(
     _guard: AgyAuthLockGuard,
-    cancel_flag: Arc<AtomicBool>,
-    cancel_notify: Arc<Notify>,
+    mut cancel_rx: watch::Receiver<bool>,
     deps: LoginWatchDeps,
     job: AgyLoginWatchJob,
 ) {
@@ -279,6 +312,12 @@ pub async fn run_agy_login_watcher(
         proc_backend,
         ..
     } = deps;
+
+    if *cancel_rx.borrow_and_update() {
+        finish_agy_cancelled(None, &store, &runtime, sink.as_ref(), &agy_backend, &job).await;
+        return;
+    }
+
     let bin = job.binary_path.clone();
     let backend = Arc::clone(&agy_backend);
     let pre_status = tokio::task::spawn_blocking(move || backend.login_status(&bin)).await;
@@ -316,15 +355,28 @@ pub async fn run_agy_login_watcher(
         }
     }
 
-    let _ = store.update_state(|st| {
-        st.active_antigravity_account_id = None;
-        Ok(())
-    });
-    emit_snapshot_and_tray(&store, &runtime, sink.as_ref());
+    let st_clear = store.clone();
+    let _ = tokio::task::spawn_blocking(move || {
+        st_clear.update_state(|st| {
+            st.active_antigravity_account_id = None;
+            Ok(())
+        })
+    })
+    .await;
+    emit_latest_snapshot_and_tray_async(&store, &runtime, sink.as_ref()).await;
 
-    let mut child = match proc_backend.spawn_agy_login(&job.binary_path) {
-        Ok(c) => c,
-        Err(e) => {
+    if *cancel_rx.borrow_and_update() {
+        finish_agy_cancelled(None, &store, &runtime, sink.as_ref(), &agy_backend, &job).await;
+        return;
+    }
+
+    let proc_clone = Arc::clone(&proc_backend);
+    let spawn_bin = job.binary_path.clone();
+    let mut child = match tokio::task::spawn_blocking(move || proc_clone.spawn_agy_login(&spawn_bin))
+        .await
+    {
+        Ok(Ok(c)) => c,
+        Ok(Err(e)) => {
             sink.emit_agy_login_done(&LoginDoneEvent {
                 pending_id: job.pending_id,
                 tool_id: ToolId::Antigravity,
@@ -336,45 +388,46 @@ pub async fn run_agy_login_watcher(
             });
             return;
         }
+        Err(e) => {
+            sink.emit_agy_login_done(&LoginDoneEvent {
+                pending_id: job.pending_id,
+                tool_id: ToolId::Antigravity,
+                status: LoginStatus::Error,
+                account_id: None,
+                previous_account_id: job.previous_account_id,
+                error_code: Some(ErrorCode::ErrUpstream),
+                message: e.to_string(),
+            });
+            return;
+        }
     };
 
     let started = Instant::now();
     loop {
-        if cancel_flag.load(Ordering::Acquire) {
-            child.kill_and_wait();
-            let bin_chk = job.binary_path.clone();
-            let backend_chk = Arc::clone(&agy_backend);
-            let logged_in = tokio::task::spawn_blocking(move || backend_chk.login_status(&bin_chk))
-                .await
-                .ok()
-                .and_then(Result::ok)
-                .flatten();
-            if logged_in.is_none() {
-                let _ = store.update_state(|st| {
-                    st.active_antigravity_account_id = None;
-                    Ok(())
-                });
-            }
-            emit_snapshot_and_tray(&store, &runtime, sink.as_ref());
-            sink.emit_agy_login_done(&LoginDoneEvent {
-                pending_id: job.pending_id,
-                tool_id: ToolId::Antigravity,
-                status: LoginStatus::Cancelled,
-                account_id: None,
-                previous_account_id: job.previous_account_id,
-                error_code: None,
-                message: "Login cancelled".to_string(),
-            });
+        if *cancel_rx.borrow_and_update() {
+            finish_agy_cancelled(
+                Some(child),
+                &store,
+                &runtime,
+                sink.as_ref(),
+                &agy_backend,
+                &job,
+            )
+            .await;
             return;
         }
 
         if started.elapsed() >= job.timeout {
-            child.kill_and_wait();
-            let _ = store.update_state(|st| {
-                st.active_antigravity_account_id = None;
-                Ok(())
-            });
-            emit_snapshot_and_tray(&store, &runtime, sink.as_ref());
+            let st_to = store.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                child.kill_and_wait();
+                let _ = st_to.update_state(|st| {
+                    st.active_antigravity_account_id = None;
+                    Ok(())
+                });
+            })
+            .await;
+            emit_latest_snapshot_and_tray_async(&store, &runtime, sink.as_ref()).await;
             sink.emit_agy_login_done(&LoginDoneEvent {
                 pending_id: job.pending_id,
                 tool_id: ToolId::Antigravity,
@@ -402,12 +455,16 @@ pub async fn run_agy_login_watcher(
             let cred = match cred_res {
                 Ok(Ok(Some(c))) => c,
                 _ => {
-                    child.kill_and_wait();
-                    let _ = store.update_state(|st| {
-                        st.active_antigravity_account_id = None;
-                        Ok(())
-                    });
-                    emit_snapshot_and_tray(&store, &runtime, sink.as_ref());
+                    let st_err = store.clone();
+                    let _ = tokio::task::spawn_blocking(move || {
+                        child.kill_and_wait();
+                        let _ = st_err.update_state(|st| {
+                            st.active_antigravity_account_id = None;
+                            Ok(())
+                        });
+                    })
+                    .await;
+                    emit_latest_snapshot_and_tray_async(&store, &runtime, sink.as_ref()).await;
                     sink.emit_agy_login_done(&LoginDoneEvent {
                         pending_id: job.pending_id,
                         tool_id: ToolId::Antigravity,
@@ -421,11 +478,43 @@ pub async fn run_agy_login_watcher(
                 }
             };
 
-            child.kill_and_wait();
-
             let now = Utc::now();
             let bin_usage = job.binary_path.clone();
             let backend_usage = Arc::clone(&agy_backend);
+            let mut child = match tokio::task::spawn_blocking(move || {
+                child.kill_and_wait();
+                child
+            })
+            .await
+            {
+                Ok(c) => c,
+                Err(_) => {
+                    sink.emit_agy_login_done(&LoginDoneEvent {
+                        pending_id: job.pending_id,
+                        tool_id: ToolId::Antigravity,
+                        status: LoginStatus::Error,
+                        account_id: None,
+                        previous_account_id: job.previous_account_id,
+                        error_code: Some(ErrorCode::ErrUpstream),
+                        message: "Failed stopping login helper process".to_string(),
+                    });
+                    return;
+                }
+            };
+
+            if *cancel_rx.borrow_and_update() {
+                finish_agy_cancelled(
+                    Some(child),
+                    &store,
+                    &runtime,
+                    sink.as_ref(),
+                    &agy_backend,
+                    &job,
+                )
+                .await;
+                return;
+            }
+
             let usage_res = tokio::task::spawn_blocking(move || {
                 backend_usage
                     .usage_json(&bin_usage)
@@ -434,80 +523,82 @@ pub async fn run_agy_login_watcher(
             .await
             .unwrap_or_else(|e| Err(ErrorPayload::new(ErrorCode::ErrUpstream, e.to_string())));
 
-            let mut reauth_mismatch = false;
-            let mut synced_id = String::new();
-            let saved_res = store.update_state(|st| {
-                let target_email = job.target_account_id.as_ref().and_then(|tid| {
-                    st.antigravity_accounts
-                        .iter()
-                        .find(|a| &a.id == tid)
-                        .map(|a| a.email.clone())
-                });
-                if job.mode == StartAgyLoginMode::Reauth {
-                    if let Some(ref expected_email) = target_email {
-                        if !expected_email.eq_ignore_ascii_case(&norm_email) {
-                            reauth_mismatch = true;
-                        }
-                    }
-                }
+            if *cancel_rx.borrow_and_update() {
+                finish_agy_cancelled(
+                    Some(child),
+                    &store,
+                    &runtime,
+                    sink.as_ref(),
+                    &agy_backend,
+                    &job,
+                )
+                .await;
+                return;
+            }
 
-                let existing_idx = st
-                    .antigravity_accounts
-                    .iter()
-                    .position(|a| a.email.eq_ignore_ascii_case(&norm_email));
-                synced_id = if let Some(idx) = existing_idx {
-                    st.antigravity_accounts[idx].id.clone()
-                } else {
-                    let new_id = format!("agy_{}", &Uuid::new_v4().simple().to_string()[..8]);
-                    st.antigravity_accounts.push(AntigravityAccount {
-                        id: new_id.clone(),
-                        email: norm_email.clone(),
-                        name: norm_email.clone(),
-                        initials: compute_initials(&norm_email),
-                        plan: None,
-                        state: AccountState::Idle,
-                        quota: None,
-                        last_used_at: Some(now.to_rfc3339()),
+            // Ensure child is dropped cleanly after all cancel checkpoints
+            let _ = &mut child;
+            let st_save = store.clone();
+            let target_acc_id = job.target_account_id.clone();
+            let mode = job.mode;
+            let saved_res = tokio::task::spawn_blocking(move || {
+                let mut reauth_mismatch = false;
+                let mut synced_id = String::new();
+                let saved = st_save.update_state(|st| {
+                    let target_email = target_acc_id.as_ref().and_then(|tid| {
+                        st.antigravity_accounts
+                            .iter()
+                            .find(|a| &a.id == tid)
+                            .map(|a| a.email.clone())
                     });
-                    new_id
-                };
-
-                save_agy_cred_dpapi(&store, &synced_id, &cred)
-                    .map_err(|e| anyhow::anyhow!(e.message))?;
-
-                if let Some(acc) = st
-                    .antigravity_accounts
-                    .iter_mut()
-                    .find(|a| a.id == synced_id)
-                {
-                    acc.state = AccountState::Idle;
-                    acc.last_used_at = Some(now.to_rfc3339());
-                    match &usage_res {
-                        Ok(q) => {
-                            acc.plan = q.plan.clone().or_else(|| acc.plan.clone());
-                            acc.quota = Some(q.clone());
-                        }
-                        Err(e) => {
-                            let preserved = preserve_quota_on_error(
-                                acc.quota.as_ref(),
-                                &e.message,
-                                None,
-                                now,
-                                true,
-                            );
-                            acc.quota = Some(preserved);
+                    if mode == StartAgyLoginMode::Reauth {
+                        if let Some(ref expected_email) = target_email {
+                            if !expected_email.eq_ignore_ascii_case(&norm_email) {
+                                reauth_mismatch = true;
+                            }
                         }
                     }
-                }
-                st.active_antigravity_account_id = Some(synced_id.clone());
-                Ok(st.clone())
-            });
+
+                    synced_id = upsert_antigravity_account(st, &norm_email, &now.to_rfc3339());
+                    save_agy_cred_dpapi(&st_save, &synced_id, &cred)
+                        .map_err(|e| anyhow::anyhow!(e.message))?;
+
+                    if let Some(acc) = st
+                        .antigravity_accounts
+                        .iter_mut()
+                        .find(|a| a.id == synced_id)
+                    {
+                        acc.state = AccountState::Idle;
+                        acc.last_used_at = Some(now.to_rfc3339());
+                        match &usage_res {
+                            Ok(q) => {
+                                acc.plan = q.plan.clone().or_else(|| acc.plan.clone());
+                                acc.quota = Some(q.clone());
+                            }
+                            Err(e) => {
+                                let preserved = preserve_quota_on_error(
+                                    acc.quota.as_ref(),
+                                    &e.message,
+                                    None,
+                                    now,
+                                    true,
+                                );
+                                acc.quota = Some(preserved);
+                            }
+                        }
+                    }
+                    st.active_antigravity_account_id = Some(synced_id.clone());
+                    Ok(st.clone())
+                })?;
+                Ok::<_, anyhow::Error>((saved, reauth_mismatch, synced_id))
+            })
+            .await
+            .map_err(|e| anyhow::anyhow!(e.to_string()))
+            .and_then(|r| r);
 
             match saved_res {
-                Ok(saved) => {
-                    let snap = build_app_snapshot(&saved, &runtime, Vec::new());
-                    sink.emit_snapshot_changed(&snap);
-                    sink.rebuild_tray();
+                Ok((saved, reauth_mismatch, synced_id)) => {
+                    emit_snapshot_and_tray(&saved, &runtime, sink.as_ref());
                     if reauth_mismatch {
                         sink.emit_agy_login_done(&LoginDoneEvent {
                             pending_id: job.pending_id,
@@ -546,7 +637,8 @@ pub async fn run_agy_login_watcher(
         }
 
         tokio::select! {
-            _ = cancel_notify.notified() => {}
+            biased;
+            _ = cancel_rx.changed() => {}
             _ = tokio::time::sleep(job.poll_interval) => {}
         }
     }
@@ -576,10 +668,39 @@ pub fn is_codex_auth_ready(
     true
 }
 
+async fn finish_codex_cancelled(
+    child: Option<Box<dyn ManagedChild>>,
+    store: &Store,
+    runtime: &ProxyRuntimeState,
+    sink: &dyn AppEventSink,
+    job: CodexLoginWatchJob,
+) {
+    let cfg_dir = job.config_dir.clone();
+    let is_new = job.mode == StartCodexLoginMode::NewProfile;
+    let _ = tokio::task::spawn_blocking(move || {
+        if let Some(mut c) = child {
+            c.kill_and_wait();
+        }
+        if is_new {
+            let _ = safe_remove_dir_tree(&cfg_dir);
+        }
+    })
+    .await;
+    emit_latest_snapshot_and_tray_async(store, runtime, sink).await;
+    sink.emit_codex_login_done(&LoginDoneEvent {
+        pending_id: job.pending_id,
+        tool_id: ToolId::Codex,
+        status: LoginStatus::Cancelled,
+        account_id: None,
+        previous_account_id: None,
+        error_code: None,
+        message: "Login cancelled".to_string(),
+    });
+}
+
 pub async fn run_codex_login_watcher(
     _guard: CodexLoginLockGuard,
-    cancel_flag: Arc<AtomicBool>,
-    cancel_notify: Arc<Notify>,
+    mut cancel_rx: watch::Receiver<bool>,
     deps: LoginWatchDeps,
     job: CodexLoginWatchJob,
 ) {
@@ -591,14 +712,28 @@ pub async fn run_codex_login_watcher(
         agy_backend,
         proc_backend,
     } = deps;
+
+    if *cancel_rx.borrow_and_update() {
+        finish_codex_cancelled(None, &store, &runtime, sink.as_ref(), job).await;
+        return;
+    }
+
     let started_at = SystemTime::now();
-    let mut child = match proc_backend.spawn_codex_login(&job.binary_path, &job.config_dir) {
-        Ok(c) => c,
-        Err(e) => {
+    let proc_clone = Arc::clone(&proc_backend);
+    let bin_spawn = job.binary_path.clone();
+    let dir_spawn = job.config_dir.clone();
+    let mut child = match tokio::task::spawn_blocking(move || {
+        proc_clone.spawn_codex_login(&bin_spawn, &dir_spawn)
+    })
+    .await
+    {
+        Ok(Ok(c)) => c,
+        Ok(Err(e)) => {
             if job.mode == StartCodexLoginMode::NewProfile {
-                let _ = safe_remove_dir_tree(&job.config_dir);
+                let cfg_dir = job.config_dir.clone();
+                let _ = tokio::task::spawn_blocking(move || safe_remove_dir_tree(&cfg_dir)).await;
             }
-            emit_snapshot_and_tray(&store, &runtime, sink.as_ref());
+            emit_latest_snapshot_and_tray_async(&store, &runtime, sink.as_ref()).await;
             sink.emit_codex_login_done(&LoginDoneEvent {
                 pending_id: job.pending_id,
                 tool_id: ToolId::Codex,
@@ -610,36 +745,61 @@ pub async fn run_codex_login_watcher(
             });
             return;
         }
+        Err(e) => {
+            if job.mode == StartCodexLoginMode::NewProfile {
+                let cfg_dir = job.config_dir.clone();
+                let _ = tokio::task::spawn_blocking(move || safe_remove_dir_tree(&cfg_dir)).await;
+            }
+            emit_latest_snapshot_and_tray_async(&store, &runtime, sink.as_ref()).await;
+            sink.emit_codex_login_done(&LoginDoneEvent {
+                pending_id: job.pending_id,
+                tool_id: ToolId::Codex,
+                status: LoginStatus::Error,
+                account_id: None,
+                previous_account_id: None,
+                error_code: Some(ErrorCode::ErrUpstream),
+                message: e.to_string(),
+            });
+            return;
+        }
     };
 
     let started = Instant::now();
     loop {
-        if cancel_flag.load(Ordering::Acquire) {
-            child.kill_and_wait();
-            if job.mode == StartCodexLoginMode::NewProfile {
-                let _ = safe_remove_dir_tree(&job.config_dir);
-            }
-            emit_snapshot_and_tray(&store, &runtime, sink.as_ref());
-            sink.emit_codex_login_done(&LoginDoneEvent {
-                pending_id: job.pending_id,
-                tool_id: ToolId::Codex,
-                status: LoginStatus::Cancelled,
-                account_id: None,
-                previous_account_id: None,
-                error_code: None,
-                message: "Login cancelled".to_string(),
-            });
+        if *cancel_rx.borrow_and_update() {
+            finish_codex_cancelled(Some(child), &store, &runtime, sink.as_ref(), job).await;
             return;
         }
 
-        if is_codex_auth_ready(&job.config_dir, job.mode, started_at) {
-            child.kill_and_wait();
+        let cfg_chk = job.config_dir.clone();
+        let mode_chk = job.mode;
+        let ready = tokio::task::spawn_blocking(move || {
+            is_codex_auth_ready(&cfg_chk, mode_chk, started_at)
+        })
+        .await
+        .unwrap_or(false);
+
+        if ready {
+            let mut child = match tokio::task::spawn_blocking(move || {
+                child.kill_and_wait();
+                child
+            })
+            .await
+            {
+                Ok(c) => c,
+                Err(_) => return,
+            };
+            if *cancel_rx.borrow_and_update() {
+                finish_codex_cancelled(Some(child), &store, &runtime, sink.as_ref(), job).await;
+                return;
+            }
+            let _ = &mut child;
             finalize_codex_login_success(
                 &store,
                 &runtime,
                 &locks,
                 sink.as_ref(),
-                agy_backend.as_ref(),
+                &agy_backend,
                 &job,
             )
             .await;
@@ -647,23 +807,34 @@ pub async fn run_codex_login_watcher(
         }
 
         if let Ok(Some(_)) = child.try_wait_exited() {
-            // Re-check auth.json once after exit in case it was written just before exiting
-            if is_codex_auth_ready(&job.config_dir, job.mode, started_at) {
+            let cfg_rechk = job.config_dir.clone();
+            let mode_rechk = job.mode;
+            let ready_after = tokio::task::spawn_blocking(move || {
+                is_codex_auth_ready(&cfg_rechk, mode_rechk, started_at)
+            })
+            .await
+            .unwrap_or(false);
+            if ready_after {
+                if *cancel_rx.borrow_and_update() {
+                    finish_codex_cancelled(Some(child), &store, &runtime, sink.as_ref(), job).await;
+                    return;
+                }
                 finalize_codex_login_success(
                     &store,
                     &runtime,
                     &locks,
                     sink.as_ref(),
-                    agy_backend.as_ref(),
+                    &agy_backend,
                     &job,
                 )
                 .await;
                 return;
             }
             if job.mode == StartCodexLoginMode::NewProfile {
-                let _ = safe_remove_dir_tree(&job.config_dir);
+                let cfg_dir = job.config_dir.clone();
+                let _ = tokio::task::spawn_blocking(move || safe_remove_dir_tree(&cfg_dir)).await;
             }
-            emit_snapshot_and_tray(&store, &runtime, sink.as_ref());
+            emit_latest_snapshot_and_tray_async(&store, &runtime, sink.as_ref()).await;
             sink.emit_codex_login_done(&LoginDoneEvent {
                 pending_id: job.pending_id,
                 tool_id: ToolId::Codex,
@@ -677,11 +848,16 @@ pub async fn run_codex_login_watcher(
         }
 
         if started.elapsed() >= job.timeout {
-            child.kill_and_wait();
-            if job.mode == StartCodexLoginMode::NewProfile {
-                let _ = safe_remove_dir_tree(&job.config_dir);
-            }
-            emit_snapshot_and_tray(&store, &runtime, sink.as_ref());
+            let cfg_dir = job.config_dir.clone();
+            let is_new = job.mode == StartCodexLoginMode::NewProfile;
+            let _ = tokio::task::spawn_blocking(move || {
+                child.kill_and_wait();
+                if is_new {
+                    let _ = safe_remove_dir_tree(&cfg_dir);
+                }
+            })
+            .await;
+            emit_latest_snapshot_and_tray_async(&store, &runtime, sink.as_ref()).await;
             sink.emit_codex_login_done(&LoginDoneEvent {
                 pending_id: job.pending_id,
                 tool_id: ToolId::Codex,
@@ -695,7 +871,8 @@ pub async fn run_codex_login_watcher(
         }
 
         tokio::select! {
-            _ = cancel_notify.notified() => {}
+            biased;
+            _ = cancel_rx.changed() => {}
             _ = tokio::time::sleep(job.poll_interval) => {}
         }
     }
@@ -704,44 +881,48 @@ pub async fn run_codex_login_watcher(
 async fn finalize_codex_login_success(
     store: &Store,
     runtime: &ProxyRuntimeState,
-    locks: &AppLocks,
+    locks: &Arc<AppLocks>,
     sink: &dyn AppEventSink,
-    agy_backend: &dyn AgyCliBackend,
+    agy_backend: &Arc<dyn AgyCliBackend>,
     job: &CodexLoginWatchJob,
 ) {
     runtime.clear_errored_and_cooldown(&job.account_id);
-    let saved = store.update_state(|st| {
-        match job.mode {
-            StartCodexLoginMode::NewProfile => {
-                if !st.codex_accounts.iter().any(|a| a.id == job.account_id) {
-                    let max_order = st.codex_accounts.iter().map(|a| a.order).max().unwrap_or(0);
-                    st.codex_accounts.push(StoredCodexAccount {
-                        id: job.account_id.clone(),
-                        name: job
-                            .account_name
-                            .clone()
-                            .unwrap_or_else(|| "Codex Account".to_string()),
-                        plan: None,
-                        is_default: false,
-                        order: max_order + 1,
-                        state: AccountState::Idle,
-                        pool_enabled: true,
-                        weekly_lock: None,
-                        quota: None,
-                        last_used_at: None,
-                    });
+    let st_save = store.clone();
+    let mode = job.mode;
+    let acc_id = job.account_id.clone();
+    let acc_name = job.account_name.clone();
+    let saved = tokio::task::spawn_blocking(move || {
+        st_save.update_state(|st| {
+            match mode {
+                StartCodexLoginMode::NewProfile => {
+                    if !st.codex_accounts.iter().any(|a| a.id == acc_id) {
+                        let max_order = st.codex_accounts.iter().map(|a| a.order).max().unwrap_or(0);
+                        st.codex_accounts.push(StoredCodexAccount {
+                            id: acc_id.clone(),
+                            name: acc_name.unwrap_or_else(|| "Codex Account".to_string()),
+                            plan: None,
+                            is_default: false,
+                            order: max_order + 1,
+                            state: AccountState::Idle,
+                            pool_enabled: true,
+                            weekly_lock: None,
+                            quota: None,
+                            last_used_at: None,
+                        });
+                    }
+                }
+                StartCodexLoginMode::Relogin => {
+                    if let Some(acc) = st.codex_accounts.iter_mut().find(|a| a.id == acc_id) {
+                        acc.state = AccountState::Idle;
+                    }
                 }
             }
-            StartCodexLoginMode::Relogin => {
-                if let Some(acc) = st.codex_accounts.iter_mut().find(|a| a.id == job.account_id) {
-                    acc.state = AccountState::Idle;
-                }
-            }
-        }
-        Ok(st.clone())
-    });
+            Ok(st.clone())
+        })
+    })
+    .await;
 
-    if let Ok(st) = saved {
+    if let Ok(Ok(st)) = saved {
         if runtime.is_running() && runtime.serving_id().is_none() {
             if let Some(first) = crate::runtime::eligible_codex_accounts(
                 &st,
@@ -772,7 +953,7 @@ async fn finalize_codex_login_success(
     )
     .await;
 
-    emit_snapshot_and_tray(store, runtime, sink);
+    emit_latest_snapshot_and_tray_async(store, runtime, sink).await;
     sink.emit_codex_login_done(&LoginDoneEvent {
         pending_id: job.pending_id.clone(),
         tool_id: ToolId::Codex,
@@ -866,12 +1047,13 @@ pub fn scan_orphan_profile_dirs(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::models::AppSnapshot;
+    use crate::models::{AntigravityAccount, AppSnapshot};
     use crate::store::StoredState;
     use crate::win_junction::create_directory_junction;
     use crate::win_vault::{load_agy_cred_dpapi, WinCredentialRecord};
     use serde_json::Value;
     use std::sync::Mutex as StdMutex;
+    use uuid::Uuid;
     use windows_sys::Win32::Security::Credentials::{CRED_PERSIST_LOCAL_MACHINE, CRED_TYPE_GENERIC};
 
     #[derive(Default)]
@@ -1018,7 +1200,7 @@ mod tests {
             codex_early_exit: false,
         });
 
-        let (guard, cancel_flag, cancel_notify) = AgyAuthLockGuard::try_acquire_login(
+        let (guard, cancel_rx) = AgyAuthLockGuard::try_acquire_login(
             Arc::clone(&locks),
             "pend_1".into(),
             Some("agy_target01".into()),
@@ -1028,8 +1210,7 @@ mod tests {
 
         run_agy_login_watcher(
             guard,
-            cancel_flag,
-            cancel_notify,
+            cancel_rx,
             LoginWatchDeps {
                 store: store.clone(),
                 runtime: Arc::clone(&runtime),
@@ -1109,7 +1290,7 @@ mod tests {
         fs::create_dir_all(&orphan_dir).unwrap();
         fs::write(orphan_dir.join("stale.txt"), b"123").unwrap();
 
-        let (guard, cancel_flag, cancel_notify) = CodexLoginLockGuard::try_acquire(
+        let (guard, cancel_rx) = CodexLoginLockGuard::try_acquire(
             Arc::clone(&locks),
             "pend_cdx".into(),
             StartCodexLoginMode::NewProfile,
@@ -1124,8 +1305,7 @@ mod tests {
 
         run_codex_login_watcher(
             guard,
-            cancel_flag,
-            cancel_notify,
+            cancel_rx,
             LoginWatchDeps {
                 store: store.clone(),
                 runtime: Arc::clone(&runtime),
@@ -1153,6 +1333,82 @@ mod tests {
         assert_eq!(events[0].error_code, Some(ErrorCode::ErrUpstream));
         assert!(!profile_dir.exists(), "failed new_profile dir must be removed");
         assert!(sentinel.exists(), "junction target sentinel must survive!");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn agy_pre_signaled_watch_cancel_never_loses_wakeup_and_skips_spawn() {
+        let dir = std::env::temp_dir().join(format!("aisw-wrk04-cancel-{}", Uuid::new_v4()));
+        let store = Store::for_test(dir.clone()).unwrap();
+        let state = StoredState::default();
+        store.save_state(&state).unwrap();
+
+        let runtime = Arc::new(ProxyRuntimeState::from_stored(&state, "aisw_test123456".into()));
+        let locks = Arc::new(AppLocks::default());
+        let sink = Arc::new(TestSink::default());
+        let agy_backend: Arc<dyn AgyCliBackend> = Arc::new(MockAgy {
+            email_after_polls: StdMutex::new((0, None)),
+            cred: StdMutex::new(None),
+            usage_res: StdMutex::new(Err(ErrorPayload::new(ErrorCode::ErrUpstream, "unused"))),
+        });
+
+        struct FailIfSpawnedProc;
+        impl LoginProcessBackend for FailIfSpawnedProc {
+            fn spawn_codex_login(&self, _: &Path, _: &Path) -> Result<Box<dyn ManagedChild>, ErrorPayload> {
+                panic!("codex login must not spawn when already cancelled");
+            }
+            fn spawn_agy_login(&self, _: &Path) -> Result<Box<dyn ManagedChild>, ErrorPayload> {
+                panic!("agy login must not spawn when already cancelled");
+            }
+        }
+        let proc_backend: Arc<dyn LoginProcessBackend> = Arc::new(FailIfSpawnedProc);
+
+        let (guard, cancel_rx) = AgyAuthLockGuard::try_acquire_login(
+            Arc::clone(&locks),
+            "pend_pre".into(),
+            None,
+            None,
+        )
+        .unwrap();
+
+        // Signal cancel BEFORE watcher starts!
+        {
+            let lock = locks.agy_auth_lock.lock().unwrap();
+            if let Some(ActiveAgyAuth {
+                kind: AgyAuthKind::Login { ref cancel_tx, .. },
+            }) = *lock
+            {
+                let _ = cancel_tx.send(true);
+            }
+        }
+
+        run_agy_login_watcher(
+            guard,
+            cancel_rx,
+            LoginWatchDeps {
+                store: store.clone(),
+                runtime: Arc::clone(&runtime),
+                locks: Arc::clone(&locks),
+                sink: sink.clone(),
+                agy_backend,
+                proc_backend,
+            },
+            AgyLoginWatchJob {
+                pending_id: "pend_pre".into(),
+                mode: StartAgyLoginMode::AddNew,
+                target_account_id: None,
+                previous_account_id: None,
+                binary_path: PathBuf::from(r"C:\fake\agy.exe"),
+                timeout: Duration::from_secs(30),
+                poll_interval: Duration::from_secs(10),
+            },
+        )
+        .await;
+
+        let events = sink.agy_done.lock().unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].status, LoginStatus::Cancelled);
 
         let _ = fs::remove_dir_all(&dir);
     }

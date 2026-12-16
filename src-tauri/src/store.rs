@@ -342,7 +342,8 @@ impl Store {
                 let _ = atomic_move_file(&log_path, &self.auto_prime_log_backup_path());
             }
         }
-        let sanitized: String = line
+        let redacted = crate::win_vault::redact_sensitive_text(line);
+        let sanitized: String = redacted
             .chars()
             .map(|c| if c.is_control() { ' ' } else { c })
             .collect();
@@ -1051,14 +1052,18 @@ mod tests {
         assert_eq!(state.antigravity_accounts[0].name, "first@example.com");
         assert_eq!(state.active_antigravity_account_id, None);
 
-        // append_auto_prime_log must strip ANSI escape and all other control characters.
+        // append_auto_prime_log must strip ANSI escape, control chars, and redact sensitive secrets.
         store
-            .append_auto_prime_log("2026-12-16 | cdx_1 | D1 | ok\x1b[31m\r\n\0\x07end")
+            .append_auto_prime_log("2026-12-16 | cdx_1 | D1 | ok Authorization: Bearer secret_jwt aisw_Secret1234\x1b[31m\r\n\0\x07end")
             .unwrap();
         let logged = fs::read_to_string(store.auto_prime_log_path()).unwrap();
         let line = logged.trim_end_matches(['\r', '\n']);
         assert!(!line.chars().any(char::is_control));
         assert!(!line.contains('\x1b'));
+        assert!(!line.contains("secret_jwt"));
+        assert!(!line.contains("Secret1234"));
+        assert!(line.contains("Authorization: [REDACTED]"));
+        assert!(line.contains("aisw_[REDACTED]"));
 
         let _ = fs::remove_dir_all(&dir);
     }

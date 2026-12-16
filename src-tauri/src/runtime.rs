@@ -1,8 +1,8 @@
 use crate::models::{
-    compute_enabled_pool_count, derive_snapshot_agy_state, AntigravityAccount, AppEventSink,
-    AppSnapshot, CodexAccount, ErrorCode, ErrorPayload, FailoverEvent, FailoverReason,
-    OrphanSummary, ProxyServerState, ProxyStatus, StartCodexLoginMode,
-    StoredCodexAccount, ToolId, DEFAULT_PROXY_BIND_HOST,
+    compute_initials, compute_enabled_pool_count, derive_snapshot_agy_state, AccountState,
+    AntigravityAccount, AppEventSink, AppSnapshot, CodexAccount, ErrorCode, ErrorPayload,
+    FailoverEvent, FailoverReason, OrphanSummary, ProxyServerState, ProxyStatus,
+    StartCodexLoginMode, StoredCodexAccount, ToolId, DEFAULT_PROXY_BIND_HOST,
 };
 use crate::store::{Store, StoredState};
 use crate::win_cli;
@@ -10,9 +10,11 @@ use crate::win_vault::zeroize_string;
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU8, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
-use tokio::sync::Notify;
+use std::time::Duration;
+use tokio::sync::{watch, Notify};
+use uuid::Uuid;
 
 pub const CODEX_RESPONSES_URL: &str = "https://chatgpt.com/backend-api/codex/responses";
 pub const WHAM_USAGE_URL: &str = "https://chatgpt.com/backend-api/wham/usage";
@@ -51,6 +53,7 @@ pub struct ProxyRuntimeState {
     pub max_body_bytes: AtomicUsize,
     pub api_key_secret: RwLock<String>,
     pub failover_remaining_pct: AtomicU8,
+    pub minimize_to_tray_on_close: AtomicBool,
     pub status_state: Mutex<ProxyServerState>,
     pub status_error: Mutex<Option<String>>,
     pub serving_account_id: Mutex<Option<String>>,
@@ -62,17 +65,20 @@ pub struct ProxyRuntimeState {
     pub orphan_summary: Mutex<OrphanSummary>,
     pub startup_warnings: Mutex<Vec<String>>,
     pub endpoints: EndpointConfig,
+    shutdown_tx: watch::Sender<bool>,
     pending_usage_count: AtomicUsize,
     usage_done_notify: Notify,
 }
 
 impl ProxyRuntimeState {
     pub fn from_stored(state: &StoredState, secret: String) -> Self {
+        let (shutdown_tx, _) = watch::channel(false);
         Self {
             port: AtomicU16::new(state.proxy_config.port),
             max_body_bytes: AtomicUsize::new(state.proxy_config.max_body_bytes as usize),
             api_key_secret: RwLock::new(secret),
             failover_remaining_pct: AtomicU8::new(state.proxy_config.failover_remaining_pct),
+            minimize_to_tray_on_close: AtomicBool::new(state.settings.minimize_to_tray_on_close),
             status_state: Mutex::new(ProxyServerState::Stopped),
             status_error: Mutex::new(None),
             serving_account_id: Mutex::new(None),
@@ -84,9 +90,18 @@ impl ProxyRuntimeState {
             orphan_summary: Mutex::new(OrphanSummary::default()),
             startup_warnings: Mutex::new(Vec::new()),
             endpoints: EndpointConfig::default(),
+            shutdown_tx,
             pending_usage_count: AtomicUsize::new(0),
             usage_done_notify: Notify::new(),
         }
+    }
+
+    pub fn signal_shutdown(&self) {
+        let _ = self.shutdown_tx.send(true);
+    }
+
+    pub fn subscribe_shutdown(&self) -> watch::Receiver<bool> {
+        self.shutdown_tx.subscribe()
     }
 
     pub fn set_api_key_secret(&self, new_secret: String) {
@@ -261,8 +276,7 @@ pub struct ActiveCodexLogin {
     pub pending_id: String,
     pub mode: StartCodexLoginMode,
     pub account_id: String,
-    pub cancel_flag: Arc<AtomicBool>,
-    pub cancel_notify: Arc<Notify>,
+    pub cancel_tx: watch::Sender<bool>,
     pub done_notify: Arc<Notify>,
 }
 
@@ -272,8 +286,7 @@ pub enum AgyAuthKind {
         pending_id: String,
         target_account_id: Option<String>,
         previous_account_id: Option<String>,
-        cancel_flag: Arc<AtomicBool>,
-        cancel_notify: Arc<Notify>,
+        cancel_tx: watch::Sender<bool>,
         done_notify: Arc<Notify>,
     },
 }
@@ -288,6 +301,7 @@ pub struct AppLocks {
     pub prime_in_flight_account: Mutex<Option<String>>,
     pub codex_login_lock: Mutex<Option<ActiveCodexLogin>>,
     pub agy_auth_lock: Mutex<Option<ActiveAgyAuth>>,
+    pub agy_auth_epoch: AtomicU64,
     pub account_mutexes: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
 }
 
@@ -299,6 +313,7 @@ impl Default for AppLocks {
             prime_in_flight_account: Mutex::new(None),
             codex_login_lock: Mutex::new(None),
             agy_auth_lock: Mutex::new(None),
+            agy_auth_epoch: AtomicU64::new(0),
             account_mutexes: Mutex::new(HashMap::new()),
         }
     }
@@ -317,6 +332,14 @@ impl AppLocks {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .is_some()
+    }
+
+    pub fn current_agy_auth_epoch(&self) -> u64 {
+        self.agy_auth_epoch.load(Ordering::Acquire)
+    }
+
+    pub fn bump_agy_auth_epoch(&self) {
+        self.agy_auth_epoch.fetch_add(1, Ordering::AcqRel);
     }
 
     pub fn active_new_profile_codex_id(&self) -> Option<String> {
@@ -676,4 +699,137 @@ pub fn sync_serving_account(
         reason,
         timestamp: now.to_rfc3339(),
     });
+}
+
+pub fn build_no_redirect_http_client(
+    connect_timeout: Duration,
+    read_timeout: Duration,
+) -> Result<reqwest::Client, ErrorPayload> {
+    reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(connect_timeout)
+        .read_timeout(read_timeout)
+        .pool_idle_timeout(Duration::from_secs(90))
+        .build()
+        .map_err(|e| ErrorPayload::new(ErrorCode::ErrUpstream, format!("Failed building HTTP client: {e}")))
+}
+
+pub fn emit_snapshot_and_tray(
+    state: &StoredState,
+    runtime: &ProxyRuntimeState,
+    sink: &dyn AppEventSink,
+) {
+    let snap = build_app_snapshot(state, runtime, Vec::new());
+    sink.emit_snapshot_changed(&snap);
+    sink.rebuild_tray();
+}
+
+pub fn emit_latest_snapshot_and_tray(
+    store: &Store,
+    runtime: &ProxyRuntimeState,
+    sink: &dyn AppEventSink,
+) {
+    if let Ok(outcome) = store.load_state_resilient() {
+        emit_snapshot_and_tray(&outcome.state, runtime, sink);
+    }
+}
+
+pub async fn emit_latest_snapshot_and_tray_async(
+    store: &Store,
+    runtime: &ProxyRuntimeState,
+    sink: &dyn AppEventSink,
+) {
+    let st = store.clone();
+    if let Ok(Ok(outcome)) = tokio::task::spawn_blocking(move || st.load_state_resilient()).await {
+        emit_snapshot_and_tray(&outcome.state, runtime, sink);
+    }
+}
+
+pub async fn persist_codex_needs_login(
+    store: &Store,
+    runtime: &ProxyRuntimeState,
+    sink: &dyn AppEventSink,
+    account_id: &str,
+) {
+    let st_clone = store.clone();
+    let acc_id = account_id.to_string();
+    let updated = tokio::task::spawn_blocking(move || {
+        st_clone.update_state(|st| {
+            if let Some(acc) = st.codex_accounts.iter_mut().find(|a| a.id == acc_id) {
+                acc.state = AccountState::NeedsLogin;
+                Ok(Some(st.clone()))
+            } else {
+                Ok(None)
+            }
+        })
+    })
+    .await;
+    if let Ok(Ok(Some(saved))) = updated {
+        emit_snapshot_and_tray(&saved, runtime, sink);
+    }
+}
+
+pub fn parse_retry_after_secs(headers: &reqwest::header::HeaderMap) -> u64 {
+    headers
+        .get(reqwest::header::RETRY_AFTER)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .unwrap_or(60)
+        .clamp(1, 3600)
+}
+
+pub fn upsert_antigravity_account(
+    state: &mut StoredState,
+    raw_email: &str,
+    now_rfc3339: &str,
+) -> String {
+    let norm_email = raw_email.trim().to_ascii_lowercase();
+    if let Some(existing) = state
+        .antigravity_accounts
+        .iter()
+        .find(|a| a.email.eq_ignore_ascii_case(&norm_email))
+    {
+        return existing.id.clone();
+    }
+    let new_id = format!("agy_{}", &Uuid::new_v4().simple().to_string()[..8]);
+    state.antigravity_accounts.push(AntigravityAccount {
+        id: new_id.clone(),
+        email: norm_email.clone(),
+        name: norm_email.clone(),
+        initials: compute_initials(&norm_email),
+        plan: None,
+        state: AccountState::Idle,
+        quota: None,
+        last_used_at: Some(now_rfc3339.to_string()),
+    });
+    new_id
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn apply_codex_upstream_headers(
+    mut req: reqwest::RequestBuilder,
+    access_token: &str,
+    accept: &str,
+    account_id: Option<&str>,
+    originator: Option<&str>,
+    openai_beta: Option<&str>,
+    user_agent: Option<&str>,
+    session_id: Option<&str>,
+) -> reqwest::RequestBuilder {
+    req = req
+        .bearer_auth(access_token)
+        .header(reqwest::header::ACCEPT, accept)
+        .header("OpenAI-Beta", openai_beta.unwrap_or("codex-1"))
+        .header("originator", originator.unwrap_or("Codex Desktop"))
+        .header(
+            reqwest::header::USER_AGENT,
+            user_agent.unwrap_or("codex_cli_rs/0.0.0"),
+        );
+    if let Some(acct_id) = account_id {
+        req = req.header("ChatGPT-Account-Id", acct_id);
+    }
+    if let Some(sid) = session_id {
+        req = req.header("session_id", sid);
+    }
+    req
 }

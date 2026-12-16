@@ -403,8 +403,16 @@ pub fn run() {
             let ctrl_poller = Arc::clone(&controller);
             let sink_poller = Arc::clone(&sink);
             tauri::async_runtime::spawn(async move {
-                tokio::time::sleep(Duration::from_millis(500)).await;
-                let agy_backend = RealAgyCliBackend;
+                let mut shutdown_rx = ctrl_poller.runtime.subscribe_shutdown();
+                tokio::select! {
+                    biased;
+                    _ = shutdown_rx.changed() => return,
+                    _ = tokio::time::sleep(Duration::from_millis(500)) => {}
+                }
+                if *shutdown_rx.borrow() {
+                    return;
+                }
+                let agy_backend: Arc<dyn quota::AgyCliBackend> = Arc::new(RealAgyCliBackend);
                 let _ = run_quota_tick(
                     &ctrl_poller.store,
                     &ctrl_poller.runtime,
@@ -422,7 +430,14 @@ pub fn run() {
                 .await;
 
                 loop {
-                    tokio::time::sleep(Duration::from_secs(300)).await;
+                    tokio::select! {
+                        biased;
+                        _ = shutdown_rx.changed() => break,
+                        _ = tokio::time::sleep(Duration::from_secs(300)) => {}
+                    }
+                    if *shutdown_rx.borrow() {
+                        break;
+                    }
                     let _ = run_quota_tick(
                         &ctrl_poller.store,
                         &ctrl_poller.runtime,
@@ -444,8 +459,16 @@ pub fn run() {
             // Background 60s lastUsedAt flush task
             let runtime_flush = Arc::clone(&controller.runtime);
             tauri::async_runtime::spawn(async move {
+                let mut shutdown_rx = runtime_flush.subscribe_shutdown();
                 loop {
-                    tokio::time::sleep(Duration::from_secs(60)).await;
+                    tokio::select! {
+                        biased;
+                        _ = shutdown_rx.changed() => break,
+                        _ = tokio::time::sleep(Duration::from_secs(60)) => {}
+                    }
+                    if *shutdown_rx.borrow() {
+                        break;
+                    }
                     let rt = Arc::clone(&runtime_flush);
                     let st = store.clone();
                     let _ = tokio::task::spawn_blocking(move || {

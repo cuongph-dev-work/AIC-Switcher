@@ -531,6 +531,10 @@ fn is_ident_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_'
 }
 
+fn is_key_boundary(b: u8) -> bool {
+    !is_ident_byte(b) && b != b'-'
+}
+
 fn is_scheme_char(b: u8) -> bool {
     b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.')
 }
@@ -630,26 +634,35 @@ pub fn redact_sensitive_text(input: &str) -> String {
         }
 
         // 5. Quoted key="..." / key='...' and sensitive key-value pairs
-        if i == 0 || !is_ident_byte(bytes[i - 1]) {
+        if i == 0 || is_key_boundary(bytes[i - 1]) {
             const SENSITIVE_KEYS: &[&str] = &[
-                "access_token",
                 "refresh_token",
-                "id_token",
                 "client_secret",
                 "authorization",
-                "api_key",
-                "apikey",
+                "access_token",
+                "refreshToken",
+                "accessToken",
+                "x-api-key",
+                "id_token",
                 "password",
+                "idToken",
+                "api_key",
+                "api-key",
+                "apikey",
+                "apiKey",
                 "secret",
                 "token",
                 "key",
             ];
-            let matched_key = SENSITIVE_KEYS.iter().find(|&&k| {
-                let kl = k.len();
-                i + kl <= len
-                    && bytes[i..i + kl].eq_ignore_ascii_case(k.as_bytes())
-                    && (i + kl == len || !is_ident_byte(bytes[i + kl]))
-            });
+            let matched_key = SENSITIVE_KEYS
+                .iter()
+                .filter(|&&k| {
+                    let kl = k.len();
+                    i + kl <= len
+                        && bytes[i..i + kl].eq_ignore_ascii_case(k.as_bytes())
+                        && (i + kl == len || is_key_boundary(bytes[i + kl]))
+                })
+                .max_by_key(|k| k.len());
             if let Some(&key_name) = matched_key {
                 let mut pos = i + key_name.len();
                 // Allow optional closing quote on JSON keys like `"api_key": "..."`
@@ -698,6 +711,52 @@ pub fn redact_sensitive_text(input: &str) -> String {
                             val_end += 1;
                         }
                         if val_end > pos {
+                            let first_tok = &input[pos..val_end];
+                            if key_name == "authorization"
+                                && (first_tok.eq_ignore_ascii_case("bearer")
+                                    || first_tok.eq_ignore_ascii_case("basic")
+                                    || first_tok.eq_ignore_ascii_case("token"))
+                            {
+                                let mut ws = val_end;
+                                while ws < len && matches!(bytes[ws], b' ' | b'\t') {
+                                    ws += 1;
+                                }
+                                if ws > val_end && ws < len {
+                                    if matches!(bytes[ws], b'"' | b'\'') {
+                                        let q = bytes[ws];
+                                        let mut tok2_end = ws + 1;
+                                        let mut escaped = false;
+                                        while tok2_end < len
+                                            && !matches!(bytes[tok2_end], b'\r' | b'\n')
+                                        {
+                                            if escaped {
+                                                escaped = false;
+                                            } else if bytes[tok2_end] == b'\\' {
+                                                escaped = true;
+                                            } else if bytes[tok2_end] == q {
+                                                tok2_end += 1;
+                                                break;
+                                            }
+                                            tok2_end += 1;
+                                        }
+                                        val_end = tok2_end;
+                                    } else {
+                                        let mut tok2_end = ws;
+                                        while tok2_end < len
+                                            && !bytes[tok2_end].is_ascii_whitespace()
+                                            && !matches!(
+                                                bytes[tok2_end],
+                                                b'&' | b',' | b';' | b'"' | b'\'' | b')'
+                                            )
+                                        {
+                                            tok2_end += 1;
+                                        }
+                                        if tok2_end > ws {
+                                            val_end = tok2_end;
+                                        }
+                                    }
+                                }
+                            }
                             out.push_str(&input[i..pos]);
                             out.push_str("[REDACTED]");
                             i = val_end;
@@ -960,6 +1019,42 @@ mod tests {
         assert!(redacted.contains("redis://user:[REDACTED]@db.local:6379"));
         assert!(redacted.contains("[REDACTED_PEM]"));
         assert!(redacted.contains("benign key=model Vietnamese: Lỗi kết nối"));
+
+        // Authorization headers with schemes & dashed/camelCase JSON keys
+        let auth_cases = concat!(
+            "Authorization: Bearer eyJsecret.abc.def; ",
+            "Authorization: Basic dXNlcjpwYXNz; ",
+            "Authorization=Token tok_999; ",
+            "{\"x-api-key\": \"sk-secret\", \"api-key\": \"ak-dash\", ",
+            "\"accessToken\": \"tok-123\", \"refreshToken\": \"rt-456\", ",
+            "\"idToken\": \"id-789\", \"apiKey\": \"ak-camel\"}"
+        );
+        let auth_redacted = redact_sensitive_text(auth_cases);
+        for leaked in [
+            "eyJsecret",
+            "abc.def",
+            "dXNlcjpwYXNz",
+            "tok_999",
+            "sk-secret",
+            "ak-dash",
+            "tok-123",
+            "rt-456",
+            "id-789",
+            "ak-camel",
+        ] {
+            assert!(
+                !auth_redacted.contains(leaked),
+                "leaked `{leaked}` in `{auth_redacted}`"
+            );
+        }
+        assert!(auth_redacted.contains("Authorization: [REDACTED];"));
+        assert!(auth_redacted.contains("Authorization=[REDACTED];"));
+        assert!(auth_redacted.contains("\"x-api-key\": \"[REDACTED]\""));
+        assert!(auth_redacted.contains("\"api-key\": \"[REDACTED]\""));
+        assert!(auth_redacted.contains("\"accessToken\": \"[REDACTED]\""));
+        assert!(auth_redacted.contains("\"refreshToken\": \"[REDACTED]\""));
+        assert!(auth_redacted.contains("\"idToken\": \"[REDACTED]\""));
+        assert!(auth_redacted.contains("\"apiKey\": \"[REDACTED]\""));
     }
 
     #[test]

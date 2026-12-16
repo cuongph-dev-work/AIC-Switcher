@@ -1,13 +1,16 @@
-use crate::models::{AccountState, AppEventSink, ErrorCode, ErrorPayload};
+use crate::models::{AppEventSink, ErrorCode, ErrorPayload};
 use crate::runtime::{
-    build_app_snapshot, default_codex_config_path, paths_refer_to_same_dir, AppLocks,
-    ProxyRuntimeState,
+    build_no_redirect_http_client, default_codex_config_path, paths_refer_to_same_dir,
+    persist_codex_needs_login, AppLocks, ProxyRuntimeState,
 };
 use crate::store::{atomic_write_bytes, read_file_bytes_retry, Store};
+use crate::win_vault::zeroize_string;
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use chrono::{DateTime, Utc};
 use serde_json::Value;
+use std::fmt;
 use std::fs::{self, File, OpenOptions};
+use std::io::ErrorKind;
 use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -47,7 +50,7 @@ pub struct IsolatedRefreshResult {
     pub expires_at: Option<String>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct CodexAuthInfo {
     pub access_token: Option<String>,
     pub refresh_token: Option<String>,
@@ -57,6 +60,41 @@ pub struct CodexAuthInfo {
     pub issuer: Option<String>,
     pub client_id: Option<String>,
     pub jwt_exp: Option<i64>,
+}
+
+impl fmt::Debug for CodexAuthInfo {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CodexAuthInfo")
+            .field(
+                "access_token",
+                &self.access_token.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field(
+                "refresh_token",
+                &self.refresh_token.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("account_id", &self.account_id)
+            .field("id_token", &self.id_token.as_ref().map(|_| "[REDACTED]"))
+            .field("last_refresh", &self.last_refresh)
+            .field("issuer", &self.issuer)
+            .field("client_id", &self.client_id)
+            .field("jwt_exp", &self.jwt_exp)
+            .finish()
+    }
+}
+
+impl Drop for CodexAuthInfo {
+    fn drop(&mut self) {
+        if let Some(ref mut s) = self.access_token {
+            zeroize_string(s);
+        }
+        if let Some(ref mut s) = self.refresh_token {
+            zeroize_string(s);
+        }
+        if let Some(ref mut s) = self.id_token {
+            zeroize_string(s);
+        }
+    }
 }
 
 pub fn parse_jwt_exp(token: &str) -> Option<i64> {
@@ -184,14 +222,21 @@ fn is_newer_last_refresh(disk: Option<&str>, known: Option<&str>) -> bool {
     }
 }
 
+enum AuthFileLockError {
+    MissingDir,
+    Io,
+}
+
 struct AuthFileLockGuard {
     file: Option<File>,
     path: PathBuf,
 }
 
 impl AuthFileLockGuard {
-    fn acquire_sync(config_dir: &Path) -> anyhow::Result<Self> {
-        fs::create_dir_all(config_dir)?;
+    fn acquire_sync(config_dir: &Path) -> Result<Self, AuthFileLockError> {
+        if !config_dir.is_dir() {
+            return Err(AuthFileLockError::MissingDir);
+        }
         let lock_path = config_dir.join("auth.json.lock");
         for attempt in 0..40 {
             match OpenOptions::new()
@@ -208,15 +253,18 @@ impl AuthFileLockGuard {
                         path: lock_path,
                     });
                 }
+                Err(e) if e.kind() == ErrorKind::NotFound => {
+                    return Err(AuthFileLockError::MissingDir);
+                }
                 Err(e)
                     if e.raw_os_error() == Some(ERROR_SHARING_VIOLATION as i32) && attempt < 39 =>
                 {
                     std::thread::sleep(Duration::from_millis(25));
                 }
-                Err(e) => return Err(e.into()),
+                Err(_) => return Err(AuthFileLockError::Io),
             }
         }
-        anyhow::bail!("Timed out waiting for auth.json.lock")
+        Err(AuthFileLockError::Io)
     }
 }
 
@@ -224,35 +272,6 @@ impl Drop for AuthFileLockGuard {
     fn drop(&mut self) {
         drop(self.file.take());
         let _ = fs::remove_file(&self.path);
-    }
-}
-
-fn persist_needs_login(
-    store: &Store,
-    runtime: &ProxyRuntimeState,
-    sink: &dyn AppEventSink,
-    account_id: &str,
-) {
-    let updated = store.update_state(|state| {
-        let mut found = false;
-        if let Some(acc) = state
-            .codex_accounts
-            .iter_mut()
-            .find(|a| a.id == account_id)
-        {
-            acc.state = AccountState::NeedsLogin;
-            found = true;
-        }
-        if found {
-            Ok(Some(state.clone()))
-        } else {
-            Ok(None)
-        }
-    });
-    if let Ok(Some(saved)) = updated {
-        let snapshot = build_app_snapshot(&saved, runtime, Vec::new());
-        sink.emit_snapshot_changed(&snapshot);
-        sink.rebuild_tray();
     }
 }
 
@@ -270,68 +289,85 @@ pub async fn run_isolated_refresh(
         };
     }
 
-    if let Ok(outcome) = store.load_state_resilient() {
-        if let Some(default_dir) = default_codex_config_path(&outcome.state) {
-            if paths_refer_to_same_dir(&job.config_dir, &default_dir) {
-                return IsolatedRefreshResult {
-                    status: IsolatedRefreshStatus::SkippedDefault,
-                    expires_at: None,
-                };
-            }
-        }
+    let st_check = store.clone();
+    let cfg_check = job.config_dir.clone();
+    let is_default_path = tokio::task::spawn_blocking(move || {
+        st_check
+            .load_state_resilient()
+            .ok()
+            .and_then(|outcome| default_codex_config_path(&outcome.state))
+            .is_some_and(|default_dir| paths_refer_to_same_dir(&cfg_check, &default_dir))
+    })
+    .await
+    .unwrap_or(false);
+    if is_default_path {
+        return IsolatedRefreshResult {
+            status: IsolatedRefreshStatus::SkippedDefault,
+            expires_at: None,
+        };
     }
 
     let account_lock = locks.account_mutex(&job.account_id);
     let _account_guard = account_lock.lock().await;
 
     let dir_for_lock = job.config_dir.clone();
-    let _file_lock = match tokio::task::spawn_blocking(move || AuthFileLockGuard::acquire_sync(&dir_for_lock))
-        .await
-    {
-        Ok(Ok(guard)) => guard,
-        _ => {
+    let _file_lock =
+        match tokio::task::spawn_blocking(move || AuthFileLockGuard::acquire_sync(&dir_for_lock))
+            .await
+        {
+            Ok(Ok(guard)) => guard,
+            Ok(Err(AuthFileLockError::MissingDir)) => {
+                persist_codex_needs_login(store, runtime, sink, &job.account_id).await;
+                return IsolatedRefreshResult {
+                    status: IsolatedRefreshStatus::NeedsLogin,
+                    expires_at: None,
+                };
+            }
+            _ => {
+                return IsolatedRefreshResult {
+                    status: IsolatedRefreshStatus::TransientError,
+                    expires_at: None,
+                };
+            }
+        };
+
+    let dir_for_read = job.config_dir.clone();
+    enum AuthReadResult {
+        Ok(Value, Box<CodexAuthInfo>),
+        NeedsLogin,
+        TransientError,
+    }
+    let read_res = tokio::task::spawn_blocking(move || {
+        let auth_path = dir_for_read.join("auth.json");
+        let raw_bytes = match read_file_bytes_retry(&auth_path) {
+            Ok(Some(b)) => b,
+            Ok(None) => return AuthReadResult::NeedsLogin,
+            Err(_) => return AuthReadResult::TransientError,
+        };
+        let auth_json: Value = match serde_json::from_slice::<Value>(&raw_bytes) {
+            Ok(v) if v.is_object() => v,
+            _ => return AuthReadResult::NeedsLogin,
+        };
+        let Some(auth_info) = read_codex_auth_info(&dir_for_read) else {
+            return AuthReadResult::NeedsLogin;
+        };
+        AuthReadResult::Ok(auth_json, Box::new(auth_info))
+    })
+    .await
+    .unwrap_or(AuthReadResult::TransientError);
+
+    let (mut auth_json, auth_info) = match read_res {
+        AuthReadResult::Ok(j, i) => (j, *i),
+        AuthReadResult::NeedsLogin => {
+            persist_codex_needs_login(store, runtime, sink, &job.account_id).await;
+            return IsolatedRefreshResult {
+                status: IsolatedRefreshStatus::NeedsLogin,
+                expires_at: None,
+            };
+        }
+        AuthReadResult::TransientError => {
             return IsolatedRefreshResult {
                 status: IsolatedRefreshStatus::TransientError,
-                expires_at: None,
-            };
-        }
-    };
-
-    let auth_path = job.config_dir.join("auth.json");
-    let raw_bytes = match read_file_bytes_retry(&auth_path) {
-        Ok(Some(b)) => b,
-        Ok(None) => {
-            persist_needs_login(store, runtime, sink, &job.account_id);
-            return IsolatedRefreshResult {
-                status: IsolatedRefreshStatus::NeedsLogin,
-                expires_at: None,
-            };
-        }
-        Err(_) => {
-            return IsolatedRefreshResult {
-                status: IsolatedRefreshStatus::TransientError,
-                expires_at: None,
-            };
-        }
-    };
-
-    let mut auth_json: Value = match serde_json::from_slice::<Value>(&raw_bytes) {
-        Ok(v) if v.is_object() => v,
-        _ => {
-            persist_needs_login(store, runtime, sink, &job.account_id);
-            return IsolatedRefreshResult {
-                status: IsolatedRefreshStatus::NeedsLogin,
-                expires_at: None,
-            };
-        }
-    };
-
-    let auth_info = match read_codex_auth_info(&job.config_dir) {
-        Some(info) => info,
-        None => {
-            persist_needs_login(store, runtime, sink, &job.account_id);
-            return IsolatedRefreshResult {
-                status: IsolatedRefreshStatus::NeedsLogin,
                 expires_at: None,
             };
         }
@@ -358,7 +394,7 @@ pub async fn run_isolated_refresh(
     }
 
     let Some(refresh_token) = auth_info.refresh_token.clone() else {
-        persist_needs_login(store, runtime, sink, &job.account_id);
+        persist_codex_needs_login(store, runtime, sink, &job.account_id).await;
         return IsolatedRefreshResult {
             status: IsolatedRefreshStatus::NeedsLogin,
             expires_at: None,
@@ -367,7 +403,7 @@ pub async fn run_isolated_refresh(
 
     if let Some(ref issuer) = auth_info.issuer {
         if validate_oauth_issuer_origin(issuer).is_err() {
-            persist_needs_login(store, runtime, sink, &job.account_id);
+            persist_codex_needs_login(store, runtime, sink, &job.account_id).await;
             return IsolatedRefreshResult {
                 status: IsolatedRefreshStatus::NeedsLogin,
                 expires_at: None,
@@ -409,10 +445,8 @@ pub async fn run_isolated_refresh(
         };
     }
 
-    let Ok(client) = reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .timeout(Duration::from_secs(15))
-        .build()
+    let Ok(client) =
+        build_no_redirect_http_client(Duration::from_secs(15), Duration::from_secs(15))
     else {
         return IsolatedRefreshResult {
             status: IsolatedRefreshStatus::TransientError,
@@ -517,7 +551,11 @@ pub async fn run_isolated_refresh(
                 expires_at: None,
             };
         };
-        if atomic_write_bytes(&auth_path, &encoded).is_err() {
+        let auth_path_write = job.config_dir.join("auth.json");
+        let write_ok = tokio::task::spawn_blocking(move || atomic_write_bytes(&auth_path_write, &encoded))
+            .await
+            .is_ok_and(|r| r.is_ok());
+        if !write_ok {
             return IsolatedRefreshResult {
                 status: IsolatedRefreshStatus::TransientError,
                 expires_at: None,
@@ -548,7 +586,7 @@ pub async fn run_isolated_refresh(
         || status == reqwest::StatusCode::FORBIDDEN
         || is_invalid_grant
     {
-        persist_needs_login(store, runtime, sink, &job.account_id);
+        persist_codex_needs_login(store, runtime, sink, &job.account_id).await;
         return IsolatedRefreshResult {
             status: IsolatedRefreshStatus::NeedsLogin,
             expires_at: None,
@@ -564,7 +602,7 @@ pub async fn run_isolated_refresh(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::models::{AppSnapshot, StoredCodexAccount, ToolSetupsSnapshot};
+    use crate::models::{AccountState, AppSnapshot, StoredCodexAccount, ToolSetupsSnapshot};
     use crate::store::StoredState;
     use axum::{routing::post, Json, Router};
     use std::sync::Mutex as StdMutex;
@@ -895,6 +933,56 @@ mod tests {
         assert!(sink.failovers.lock().unwrap().is_empty());
 
         srv.abort();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn deleted_config_dir_is_not_recreated_and_codex_auth_info_debug_redacts() {
+        let auth_info = CodexAuthInfo {
+            access_token: Some("secret_access_tok".into()),
+            refresh_token: Some("secret_refresh_tok".into()),
+            account_id: Some("acct_public".into()),
+            id_token: Some("secret_id_tok".into()),
+            last_refresh: Some("2026-12-16T00:00:00Z".into()),
+            issuer: None,
+            client_id: None,
+            jwt_exp: Some(123456),
+        };
+        let dbg = format!("{auth_info:?}");
+        assert!(!dbg.contains("secret_access_tok"));
+        assert!(!dbg.contains("secret_refresh_tok"));
+        assert!(!dbg.contains("secret_id_tok"));
+        assert!(dbg.contains("[REDACTED]"));
+        assert!(dbg.contains("acct_public"));
+
+        let (dir, store, state) = setup_store("deleted-dir", None);
+        let missing_dir = store.account_dir(&crate::models::ToolId::Codex, "cdx_1").unwrap();
+        assert!(!missing_dir.exists());
+
+        let runtime = ProxyRuntimeState::from_stored(&state, "aisw_test1234".into());
+        let locks = AppLocks::default();
+        let sink = TestSink::default();
+
+        let res = run_isolated_refresh(
+            &store,
+            &runtime,
+            &locks,
+            &sink,
+            IsolatedRefreshJob {
+                account_id: "cdx_1".into(),
+                config_dir: missing_dir.clone(),
+                is_default: false,
+                reason: RefreshReason::PreExpiry,
+                known_last_refresh: None,
+            },
+        )
+        .await;
+        assert_eq!(res.status, IsolatedRefreshStatus::NeedsLogin);
+        assert!(
+            !missing_dir.exists(),
+            "WRK-02 must NOT recreate deleted profile directory"
+        );
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

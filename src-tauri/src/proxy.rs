@@ -10,7 +10,9 @@ use crate::refresh::{
     RefreshReason, TOKEN_PRE_EXPIRY_SKEW_SECS,
 };
 use crate::runtime::{
-    build_app_snapshot, eligible_codex_accounts, resolve_codex_config_dir, AppLocks,
+    apply_codex_upstream_headers, build_app_snapshot, build_no_redirect_http_client,
+    eligible_codex_accounts, emit_snapshot_and_tray, parse_retry_after_secs,
+    persist_codex_needs_login, resolve_codex_config_dir, AppLocks,
 };
 use crate::store::{Store, StoredState};
 use axum::body::{Body, Bytes};
@@ -22,11 +24,10 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use chrono::Utc;
 use flate2::read::GzDecoder;
-use zstd::stream::read::Decoder as ZstdDecoder;
 use futures_util::StreamExt;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io::Read;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::sync::atomic::Ordering;
@@ -34,7 +35,8 @@ use std::sync::Arc;
 use std::time::Duration;
 use subtle::ConstantTimeEq;
 use tokio::net::TcpListener;
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, watch};
+use zstd::stream::read::Decoder as ZstdDecoder;
 
 const DEFAULT_FALLBACK_MODELS: &[&str] = &[
     "gpt-5.3-codex",
@@ -45,6 +47,7 @@ const DEFAULT_FALLBACK_MODELS: &[&str] = &[
 ];
 
 const MAX_NON_STREAM_BUFFER_BYTES: usize = 67_108_864; // 64 MB
+const MAX_SSE_BUFFER_BYTES: usize = 16 * 1024 * 1024; // 16 MB
 
 #[derive(Clone)]
 pub struct ProxyRouterState {
@@ -54,6 +57,7 @@ pub struct ProxyRouterState {
     pub sink: Arc<dyn AppEventSink>,
     pub client: reqwest::Client,
     pub wham_client: reqwest::Client,
+    pub stream_cancel_tx: watch::Sender<bool>,
 }
 
 impl ProxyRouterState {
@@ -62,33 +66,30 @@ impl ProxyRouterState {
         runtime: Arc<ProxyRuntimeState>,
         locks: Arc<AppLocks>,
         sink: Arc<dyn AppEventSink>,
-    ) -> Self {
-        let client = reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .connect_timeout(Duration::from_secs(15))
-            .read_timeout(Duration::from_secs(300))
-            .pool_idle_timeout(Duration::from_secs(90))
-            .build()
-            .unwrap_or_else(|_| reqwest::Client::new());
-        let wham_client = reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .connect_timeout(Duration::from_secs(15))
-            .timeout(Duration::from_secs(15))
-            .pool_idle_timeout(Duration::from_secs(60))
-            .build()
-            .unwrap_or_else(|_| reqwest::Client::new());
-        Self {
+    ) -> Result<Self, ErrorPayload> {
+        let client = build_no_redirect_http_client(
+            Duration::from_secs(15),
+            Duration::from_secs(300),
+        )?;
+        let wham_client = build_no_redirect_http_client(
+            Duration::from_secs(15),
+            Duration::from_secs(15),
+        )?;
+        let (stream_cancel_tx, _) = watch::channel(false);
+        Ok(Self {
             store,
             runtime,
             locks,
             sink,
             client,
             wham_client,
-        }
+            stream_cancel_tx,
+        })
     }
 }
 
 pub struct ProxyServerHandle {
+    stream_cancel_tx: Option<watch::Sender<bool>>,
     shutdown_tx: Option<oneshot::Sender<()>>,
     join_handle: Option<tokio::task::JoinHandle<()>>,
 }
@@ -105,6 +106,7 @@ impl ProxyServerHandle {
     }
 
     pub fn spawn_with_listener(listener: TcpListener, state: ProxyRouterState) -> Self {
+        let stream_cancel_tx = state.stream_cancel_tx.clone();
         let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
         let router = build_router(state);
         let join_handle = tokio::spawn(async move {
@@ -115,17 +117,27 @@ impl ProxyServerHandle {
                 .await;
         });
         Self {
+            stream_cancel_tx: Some(stream_cancel_tx),
             shutdown_tx: Some(shutdown_tx),
             join_handle: Some(join_handle),
         }
     }
 
     pub async fn stop(&mut self) {
+        if let Some(tx) = self.stream_cancel_tx.take() {
+            let _ = tx.send(true);
+        }
         if let Some(tx) = self.shutdown_tx.take() {
             let _ = tx.send(());
         }
-        if let Some(handle) = self.join_handle.take() {
-            let _ = tokio::time::timeout(Duration::from_secs(3), handle).await;
+        if let Some(mut handle) = self.join_handle.take() {
+            if tokio::time::timeout(Duration::from_secs(3), &mut handle)
+                .await
+                .is_err()
+            {
+                handle.abort();
+                let _ = handle.await;
+            }
         }
     }
 }
@@ -192,12 +204,11 @@ fn verify_proxy_auth(runtime: &ProxyRuntimeState, headers: &HeaderMap) -> Result
         ));
     }
 
-    let expected_secret = runtime
+    let expected_guard = runtime
         .api_key_secret
         .read()
-        .unwrap_or_else(|e| e.into_inner())
-        .clone();
-    if expected_secret.is_empty() {
+        .unwrap_or_else(|e| e.into_inner());
+    if expected_guard.is_empty() {
         return Err(ErrorPayload::new(
             ErrorCode::ErrUnauthorized,
             "Proxy API key is not initialized",
@@ -217,7 +228,7 @@ fn verify_proxy_auth(runtime: &ProxyRuntimeState, headers: &HeaderMap) -> Result
                 "Authorization header must use Bearer scheme",
             ));
         };
-        if bool::from(token.as_bytes().ct_eq(expected_secret.as_bytes())) {
+        if bool::from(token.as_bytes().ct_eq(expected_guard.as_bytes())) {
             return Ok(());
         }
         return Err(ErrorPayload::new(
@@ -234,7 +245,7 @@ fn verify_proxy_auth(runtime: &ProxyRuntimeState, headers: &HeaderMap) -> Result
             ));
         };
         let token = raw.trim();
-        if !token.is_empty() && bool::from(token.as_bytes().ct_eq(expected_secret.as_bytes())) {
+        if !token.is_empty() && bool::from(token.as_bytes().ct_eq(expected_guard.as_bytes())) {
             return Ok(());
         }
     }
@@ -443,7 +454,8 @@ async fn read_and_decode_json_body(
 }
 
 async fn health_handler(State(state): State<ProxyRouterState>) -> Response {
-    let Ok(outcome) = state.store.load_state_resilient() else {
+    let st_clone = state.store.clone();
+    let Ok(Ok(outcome)) = tokio::task::spawn_blocking(move || st_clone.load_state_resilient()).await else {
         return openai_error_response(ErrorCode::ErrUpstream, "Failed to load state");
     };
     let snapshot = build_app_snapshot(&outcome.state, &state.runtime, Vec::new());
@@ -590,6 +602,70 @@ fn message_text_from_chat(message: &Value) -> String {
     }
 }
 
+fn chat_content_to_responses(role: &str, content: Option<&Value>) -> Value {
+    match content {
+        Some(Value::String(text)) => Value::String(text.clone()),
+        Some(Value::Array(parts)) => {
+            let text_type = if role == "assistant" {
+                "output_text"
+            } else {
+                "input_text"
+            };
+            let converted: Vec<Value> = parts
+                .iter()
+                .filter_map(|part| {
+                    let ptype = part.get("type").and_then(Value::as_str).unwrap_or("");
+                    match ptype {
+                        "text" | "input_text" | "output_text" => {
+                            let text = part
+                                .get("text")
+                                .or_else(|| part.get("input_text"))
+                                .or_else(|| part.get("output_text"))
+                                .or_else(|| part.get("content"))
+                                .and_then(Value::as_str)
+                                .unwrap_or("");
+                            Some(json!({ "type": text_type, "text": text }))
+                        }
+                        "image_url" | "input_image" => {
+                            let url = part
+                                .pointer("/image_url/url")
+                                .or_else(|| part.get("image_url"))
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())?;
+                            let mut obj = json!({
+                                "type": "input_image",
+                                "image_url": url
+                            });
+                            if let Some(detail) = part
+                                .pointer("/image_url/detail")
+                                .or_else(|| part.get("detail"))
+                                .and_then(Value::as_str)
+                            {
+                                obj["detail"] = Value::String(detail.to_string());
+                            }
+                            Some(obj)
+                        }
+                        _ => Some(part.clone()),
+                    }
+                })
+                .collect();
+            Value::Array(converted)
+        }
+        Some(Value::Null) | None => Value::String(String::new()),
+        Some(other) => other.clone(),
+    }
+}
+
+fn has_non_empty_content(content: &Value) -> bool {
+    match content {
+        Value::String(s) => !s.is_empty(),
+        Value::Array(arr) => !arr.is_empty(),
+        Value::Null => false,
+        _ => true,
+    }
+}
+
 pub fn openai_chat_to_responses(mut body: Value) -> Value {
     let mut instructions = Vec::new();
     let mut input = Vec::new();
@@ -603,9 +679,9 @@ pub fn openai_chat_to_responses(mut body: Value) -> Value {
             .get("role")
             .and_then(Value::as_str)
             .unwrap_or("user");
-        if role == "system" {
+        if role == "system" || role == "developer" {
             let text = message_text_from_chat(&message);
-            if !text.is_empty() {
+            if !text.trim().is_empty() {
                 instructions.push(text);
             }
         } else if role == "tool" {
@@ -615,11 +691,16 @@ pub fn openai_chat_to_responses(mut body: Value) -> Value {
                 "output": message_text_from_chat(&message),
             }));
         } else {
-            let text = message_text_from_chat(&message);
-            if !text.is_empty() || message.get("tool_calls").is_none() {
+            let mapped_role = if role == "assistant" {
+                "assistant"
+            } else {
+                "user"
+            };
+            let converted_content = chat_content_to_responses(mapped_role, message.get("content"));
+            if has_non_empty_content(&converted_content) || message.get("tool_calls").is_none() {
                 input.push(json!({
-                    "role": if role == "assistant" { "assistant" } else { "user" },
-                    "content": message.get("content").cloned().unwrap_or_else(|| Value::String(text)),
+                    "role": mapped_role,
+                    "content": converted_content,
                 }));
             }
             if let Some(tool_calls) = message.get("tool_calls").and_then(Value::as_array) {
@@ -707,7 +788,7 @@ pub fn sanitize_codex_body(body: &mut Value) {
         if !object
             .get("instructions")
             .and_then(Value::as_str)
-            .is_some_and(|s| !s.is_empty())
+            .is_some_and(|s| !s.trim().is_empty())
         {
             object.insert(
                 "instructions".to_string(),
@@ -728,37 +809,30 @@ fn safe_ascii_header_value(headers: &HeaderMap, name: &str) -> Option<String> {
     Some(val.to_string())
 }
 
-fn parse_retry_after_seconds(headers: &reqwest::header::HeaderMap) -> u64 {
-    headers
-        .get(reqwest::header::RETRY_AFTER)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.trim().parse::<u64>().ok())
-        .unwrap_or(60)
-        .clamp(1, 3600)
-}
-
 fn copy_safe_upstream_headers(src: &reqwest::header::HeaderMap) -> HeaderMap {
     let mut dst = HeaderMap::new();
     for (name, value) in src.iter() {
         let lower = name.as_str().to_ascii_lowercase();
-        if matches!(
-            lower.as_str(),
-            "connection"
-                | "keep-alive"
-                | "proxy-authenticate"
-                | "proxy-authorization"
-                | "te"
-                | "trailers"
-                | "transfer-encoding"
-                | "upgrade"
-                | "set-cookie"
-                | "content-length"
-                | "content-encoding"
-                | "access-control-allow-origin"
-                | "access-control-allow-credentials"
-                | "access-control-allow-headers"
-                | "access-control-allow-methods"
-        ) {
+        if lower.starts_with("access-control-")
+            || matches!(
+                lower.as_str(),
+                "connection"
+                    | "keep-alive"
+                    | "proxy-connection"
+                    | "proxy-authenticate"
+                    | "proxy-authorization"
+                    | "te"
+                    | "trailers"
+                    | "transfer-encoding"
+                    | "upgrade"
+                    | "set-cookie"
+                    | "set-cookie2"
+                    | "content-length"
+                    | "content-encoding"
+                    | "x-aisw-slot-id"
+                    | "x-aisw-slot-name"
+            )
+        {
             continue;
         }
         if let (Ok(hn), Ok(hv)) = (
@@ -769,22 +843,6 @@ fn copy_safe_upstream_headers(src: &reqwest::header::HeaderMap) -> HeaderMap {
         }
     }
     dst
-}
-
-fn persist_account_needs_login(state: &ProxyRouterState, account_id: &str) {
-    let updated = state.store.update_state(|st| {
-        if let Some(acc) = st.codex_accounts.iter_mut().find(|a| a.id == account_id) {
-            acc.state = AccountState::NeedsLogin;
-            Ok(Some(st.clone()))
-        } else {
-            Ok(None)
-        }
-    });
-    if let Ok(Some(saved)) = updated {
-        let snap = build_app_snapshot(&saved, &state.runtime, Vec::new());
-        state.sink.emit_snapshot_changed(&snap);
-        state.sink.rebuild_tray();
-    }
 }
 
 fn emit_proxy_failover(
@@ -815,9 +873,24 @@ fn emit_proxy_failover(
         reason,
         timestamp: now.to_rfc3339(),
     });
-    let snap = build_app_snapshot(stored, &state.runtime, Vec::new());
-    state.sink.emit_snapshot_changed(&snap);
-    state.sink.rebuild_tray();
+    emit_snapshot_and_tray(stored, &state.runtime, state.sink.as_ref());
+}
+
+async fn emit_proxy_failover_fresh(
+    state: &ProxyRouterState,
+    fallback_stored: &StoredState,
+    from_slot: &StoredCodexAccount,
+    tried: &HashSet<String>,
+    reason: FailoverReason,
+) {
+    let st_clone = state.store.clone();
+    let latest = tokio::task::spawn_blocking(move || st_clone.load_state_resilient())
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .map(|o| o.state)
+        .unwrap_or_else(|| fallback_stored.clone());
+    emit_proxy_failover(state, &latest, from_slot, tried, reason);
 }
 
 fn extract_usage_tokens_from_obj(usage: &Value) -> ApiUsageTokens {
@@ -863,6 +936,7 @@ struct UsageRecorder {
     account_id: String,
     model: String,
     tokens: ApiUsageTokens,
+    armed: bool,
     recorded: bool,
 }
 
@@ -872,6 +946,7 @@ impl UsageRecorder {
         runtime: Arc<ProxyRuntimeState>,
         account_id: String,
         model: String,
+        armed: bool,
     ) -> Self {
         Self {
             store,
@@ -879,8 +954,13 @@ impl UsageRecorder {
             account_id,
             model,
             tokens: ApiUsageTokens::default(),
+            armed,
             recorded: false,
         }
+    }
+
+    fn arm(&mut self) {
+        self.armed = true;
     }
 
     fn observe_event(&mut self, event: &Value) {
@@ -890,7 +970,7 @@ impl UsageRecorder {
     }
 
     fn spawn_persist(&mut self) {
-        if self.recorded {
+        if !self.armed || self.recorded {
             return;
         }
         self.recorded = true;
@@ -901,11 +981,16 @@ impl UsageRecorder {
         let tokens = self.tokens.clone();
         let guard = runtime.begin_usage_write();
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
-            handle.spawn_blocking(move || {
+            let st = store.clone();
+            let acc = account_id.clone();
+            let mdl = model.clone();
+            let tok = tokens.clone();
+            drop(handle.spawn_blocking(move || {
                 let _guard = guard;
-                let _ = store.record_api_usage_entry(&account_id, &model, tokens, None);
-            });
+                let _ = st.record_api_usage_entry(&acc, &mdl, tok, None);
+            }));
         } else {
+            let _guard = guard;
             let _ = store.record_api_usage_entry(&account_id, &model, tokens, None);
         }
     }
@@ -917,106 +1002,47 @@ impl Drop for UsageRecorder {
     }
 }
 
-fn parse_sse_json_line(line: &str) -> Option<Value> {
-    let data = line.strip_prefix("data:")?.trim();
-    if data.is_empty() || data == "[DONE]" {
-        return None;
+fn find_next_sse_frame_end(buf: &[u8]) -> Option<(usize, usize)> {
+    let mut line_start = 0usize;
+    for (idx, &b) in buf.iter().enumerate() {
+        if b == b'\n' {
+            let line_end = if idx > line_start && buf[idx - 1] == b'\r' {
+                idx - 1
+            } else {
+                idx
+            };
+            if line_end == line_start {
+                let frame_end = if line_start > 0 && buf[line_start - 1] == b'\n' {
+                    if line_start >= 2 && buf[line_start - 2] == b'\r' {
+                        line_start - 2
+                    } else {
+                        line_start - 1
+                    }
+                } else {
+                    line_start
+                };
+                return Some((frame_end, idx + 1));
+            }
+            line_start = idx + 1;
+        }
     }
-    serde_json::from_str::<Value>(data).ok()
+    None
 }
 
-fn translate_responses_event_to_chat(value: &Value, model: &str) -> Vec<Value> {
-    let event_type = value.get("type").and_then(Value::as_str).unwrap_or("");
-    let now = Utc::now().timestamp();
-    let id = format!("chatcmpl-{now}");
-
-    match event_type {
-        "response.output_text.delta" => {
-            let delta_text = value
-                .get("delta")
-                .and_then(Value::as_str)
-                .unwrap_or("");
-            if delta_text.is_empty() {
-                return Vec::new();
-            }
-            vec![json!({
-                "id": id,
-                "object": "chat.completion.chunk",
-                "created": now,
-                "model": model,
-                "choices": [{"index": 0, "delta": {"content": delta_text}, "finish_reason": null}]
-            })]
+fn extract_sse_frame_payload(frame: &[u8]) -> Option<String> {
+    let text = String::from_utf8_lossy(frame);
+    let mut data_lines = Vec::new();
+    for raw_line in text.split('\n') {
+        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        if let Some(after_colon) = line.strip_prefix("data:") {
+            let val = after_colon.strip_prefix(' ').unwrap_or(after_colon);
+            data_lines.push(val);
         }
-        "response.output_item.added"
-            if value.pointer("/item/type").and_then(Value::as_str) == Some("function_call") =>
-        {
-            vec![json!({
-                "id": id,
-                "object": "chat.completion.chunk",
-                "created": now,
-                "model": model,
-                "choices": [{
-                    "index": 0,
-                    "delta": {
-                        "tool_calls": [{
-                            "index": value.get("output_index").and_then(Value::as_u64).unwrap_or(0),
-                            "id": value.pointer("/item/call_id").or_else(|| value.pointer("/item/id")).cloned().unwrap_or_else(|| Value::String(String::new())),
-                            "type": "function",
-                            "function": {
-                                "name": value.pointer("/item/name").cloned().unwrap_or_else(|| Value::String(String::new())),
-                                "arguments": ""
-                            }
-                        }]
-                    },
-                    "finish_reason": null
-                }]
-            })]
-        }
-        "response.function_call_arguments.delta" => {
-            vec![json!({
-                "id": id,
-                "object": "chat.completion.chunk",
-                "created": now,
-                "model": model,
-                "choices": [{
-                    "index": 0,
-                    "delta": {
-                        "tool_calls": [{
-                            "index": value.get("output_index").and_then(Value::as_u64).unwrap_or(0),
-                            "function": {
-                                "arguments": value.get("delta").cloned().unwrap_or_else(|| Value::String(String::new()))
-                            }
-                        }]
-                    },
-                    "finish_reason": null
-                }]
-            })]
-        }
-        "response.completed" => {
-            let has_calls = value
-                .pointer("/response/output")
-                .and_then(Value::as_array)
-                .is_some_and(|arr| {
-                    arr.iter()
-                        .any(|i| i.get("type").and_then(Value::as_str) == Some("function_call"))
-                });
-            let mut chunk = json!({
-                "id": id,
-                "object": "chat.completion.chunk",
-                "created": now,
-                "model": model,
-                "choices": [{
-                    "index": 0,
-                    "delta": {},
-                    "finish_reason": if has_calls { "tool_calls" } else { "stop" }
-                }]
-            });
-            if let Some(usage) = value.pointer("/response/usage") {
-                chunk["usage"] = usage.clone();
-            }
-            vec![chunk]
-        }
-        _ => Vec::new(),
+    }
+    if data_lines.is_empty() {
+        None
+    } else {
+        Some(data_lines.join("\n"))
     }
 }
 
@@ -1025,6 +1051,8 @@ struct StreamSniffer {
     client_protocol: ClientProtocol,
     model: String,
     recorder: UsageRecorder,
+    tool_call_indices: HashMap<u64, u64>,
+    next_tool_index: u64,
 }
 
 impl StreamSniffer {
@@ -1034,61 +1062,181 @@ impl StreamSniffer {
             client_protocol,
             model,
             recorder,
+            tool_call_indices: HashMap::new(),
+            next_tool_index: 0,
         }
     }
 
-    fn process_chunk(&mut self, chunk: &[u8]) -> Bytes {
-        if self.client_protocol == ClientProtocol::OpenAiResponses {
-            self.pending.extend_from_slice(chunk);
-            let mut events = Vec::new();
-            while let Some(nl) = self.pending.iter().position(|b| *b == b'\n') {
-                let mut line = self.pending.drain(..=nl).collect::<Vec<_>>();
-                line.pop();
-                if line.last() == Some(&b'\r') {
-                    line.pop();
+    fn map_tool_index(&mut self, output_index: u64) -> u64 {
+        if let Some(&idx) = self.tool_call_indices.get(&output_index) {
+            idx
+        } else {
+            let idx = self.next_tool_index;
+            self.next_tool_index += 1;
+            self.tool_call_indices.insert(output_index, idx);
+            idx
+        }
+    }
+
+    fn translate_responses_event_to_chat(&mut self, value: &Value) -> Vec<Value> {
+        let event_type = value.get("type").and_then(Value::as_str).unwrap_or("");
+        let now = Utc::now().timestamp();
+        let id = format!("chatcmpl-{now}");
+
+        match event_type {
+            "response.output_text.delta" => {
+                let delta_text = value
+                    .get("delta")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                if delta_text.is_empty() {
+                    return Vec::new();
                 }
-                if let Some(val) = parse_sse_json_line(&String::from_utf8_lossy(&line)) {
-                    events.push(val);
+                vec![json!({
+                    "id": id,
+                    "object": "chat.completion.chunk",
+                    "created": now,
+                    "model": self.model,
+                    "choices": [{"index": 0, "delta": {"content": delta_text}, "finish_reason": null}]
+                })]
+            }
+            "response.output_item.added"
+                if value.pointer("/item/type").and_then(Value::as_str) == Some("function_call") =>
+            {
+                let out_idx = value
+                    .get("output_index")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                let chat_idx = self.map_tool_index(out_idx);
+                vec![json!({
+                    "id": id,
+                    "object": "chat.completion.chunk",
+                    "created": now,
+                    "model": self.model,
+                    "choices": [{
+                        "index": 0,
+                        "delta": {
+                            "tool_calls": [{
+                                "index": chat_idx,
+                                "id": value.pointer("/item/call_id").or_else(|| value.pointer("/item/id")).cloned().unwrap_or_else(|| Value::String(String::new())),
+                                "type": "function",
+                                "function": {
+                                    "name": value.pointer("/item/name").cloned().unwrap_or_else(|| Value::String(String::new())),
+                                    "arguments": ""
+                                }
+                            }]
+                        },
+                        "finish_reason": null
+                    }]
+                })]
+            }
+            "response.function_call_arguments.delta" => {
+                let out_idx = value
+                    .get("output_index")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                let chat_idx = self.map_tool_index(out_idx);
+                vec![json!({
+                    "id": id,
+                    "object": "chat.completion.chunk",
+                    "created": now,
+                    "model": self.model,
+                    "choices": [{
+                        "index": 0,
+                        "delta": {
+                            "tool_calls": [{
+                                "index": chat_idx,
+                                "function": {
+                                    "arguments": value.get("delta").cloned().unwrap_or_else(|| Value::String(String::new()))
+                                }
+                            }]
+                        },
+                        "finish_reason": null
+                    }]
+                })]
+            }
+            "response.completed" => {
+                let has_calls = value
+                    .pointer("/response/output")
+                    .and_then(Value::as_array)
+                    .is_some_and(|arr| {
+                        arr.iter()
+                            .any(|i| i.get("type").and_then(Value::as_str) == Some("function_call"))
+                    });
+                let mut chunk = json!({
+                    "id": id,
+                    "object": "chat.completion.chunk",
+                    "created": now,
+                    "model": self.model,
+                    "choices": [{
+                        "index": 0,
+                        "delta": {},
+                        "finish_reason": if has_calls { "tool_calls" } else { "stop" }
+                    }]
+                });
+                if let Some(usage) = value.pointer("/response/usage") {
+                    chunk["usage"] = usage.clone();
+                }
+                vec![chunk]
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    fn handle_frame(&mut self, frame: &[u8], chat_out: &mut String) {
+        let Some(payload) = extract_sse_frame_payload(frame) else {
+            return;
+        };
+        let trimmed = payload.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        if trimmed == "[DONE]" {
+            if self.client_protocol == ClientProtocol::OpenAiChat {
+                chat_out.push_str("data: [DONE]\n\n");
+            }
+            return;
+        }
+        if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
+            self.recorder.observe_event(&val);
+            if self.client_protocol == ClientProtocol::OpenAiChat {
+                for translated in self.translate_responses_event_to_chat(&val) {
+                    chat_out.push_str("data: ");
+                    chat_out.push_str(&translated.to_string());
+                    chat_out.push_str("\n\n");
                 }
             }
-            for ev in &events {
-                self.recorder.observe_event(ev);
-            }
-            return Bytes::copy_from_slice(chunk);
+        }
+    }
+
+    fn process_chunk(&mut self, chunk: &[u8]) -> Result<Bytes, ErrorPayload> {
+        if self.pending.len().saturating_add(chunk.len()) > MAX_SSE_BUFFER_BYTES {
+            return Err(ErrorPayload::new(
+                ErrorCode::ErrUpstream,
+                "SSE event exceeded 16 MB buffer limit",
+            ));
+        }
+        self.pending.extend_from_slice(chunk);
+
+        let mut cursor = 0usize;
+        let mut chat_out = String::new();
+        while let Some((rel_end, rel_next)) = find_next_sse_frame_end(&self.pending[cursor..]) {
+            let frame = self.pending[cursor..cursor + rel_end].to_vec();
+            cursor += rel_next;
+            self.handle_frame(&frame, &mut chat_out);
         }
 
-        // OpenAiChat translation from upstream Responses SSE
-        self.pending.extend_from_slice(chunk);
-        let mut out = String::new();
-        let mut events = Vec::new();
-        while let Some(nl) = self.pending.iter().position(|b| *b == b'\n') {
-            let mut line = self.pending.drain(..=nl).collect::<Vec<_>>();
-            line.pop();
-            if line.last() == Some(&b'\r') {
-                line.pop();
-            }
-            let line_str = String::from_utf8_lossy(&line);
-            if !line_str.starts_with("data:") {
-                continue;
-            }
-            let data = line_str.trim_start_matches("data:").trim();
-            if data == "[DONE]" {
-                out.push_str("data: [DONE]\n\n");
-                continue;
-            }
-            if let Ok(val) = serde_json::from_str::<Value>(data) {
-                for translated in translate_responses_event_to_chat(&val, &self.model) {
-                    out.push_str("data: ");
-                    out.push_str(&translated.to_string());
-                    out.push_str("\n\n");
-                }
-                events.push(val);
-            }
+        if cursor > 0 {
+            let remaining = self.pending.len() - cursor;
+            self.pending.copy_within(cursor.., 0);
+            self.pending.truncate(remaining);
         }
-        for ev in &events {
-            self.recorder.observe_event(ev);
+
+        if self.client_protocol == ClientProtocol::OpenAiResponses {
+            Ok(Bytes::copy_from_slice(chunk))
+        } else {
+            Ok(Bytes::from(chat_out))
         }
-        Bytes::from(out)
     }
 
     fn flush_trailing(&mut self) -> Bytes {
@@ -1096,38 +1244,40 @@ impl StreamSniffer {
             return Bytes::new();
         }
         let leftover = std::mem::take(&mut self.pending);
-        let line = String::from_utf8_lossy(&leftover);
-        if let Some(val) = parse_sse_json_line(line.trim()) {
-            self.recorder.observe_event(&val);
-            if self.client_protocol == ClientProtocol::OpenAiChat {
-                let mut out = String::new();
-                for translated in translate_responses_event_to_chat(&val, &self.model) {
-                    out.push_str("data: ");
-                    out.push_str(&translated.to_string());
-                    out.push_str("\n\n");
-                }
-                return Bytes::from(out);
-            }
+        let mut chat_out = String::new();
+        self.handle_frame(&leftover, &mut chat_out);
+        if self.client_protocol == ClientProtocol::OpenAiChat {
+            Bytes::from(chat_out)
+        } else {
+            Bytes::new()
         }
-        Bytes::new()
     }
 }
 
 fn aggregate_sse_responses_json(body: &[u8]) -> Option<Value> {
-    let text = String::from_utf8_lossy(body);
     let mut events = Vec::new();
     let mut saw_done = false;
-    for line in text.lines() {
-        let trimmed = line.trim();
-        if let Some(data) = trimmed.strip_prefix("data:").map(str::trim) {
-            if data == "[DONE]" {
+    let mut cursor = 0usize;
+
+    let mut process_payload = |frame: &[u8]| {
+        if let Some(payload) = extract_sse_frame_payload(frame) {
+            let trimmed = payload.trim();
+            if trimmed == "[DONE]" {
                 saw_done = true;
-                continue;
-            }
-            if let Ok(val) = serde_json::from_str::<Value>(data) {
-                events.push(val);
+            } else if !trimmed.is_empty() {
+                if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
+                    events.push(val);
+                }
             }
         }
+    };
+
+    while let Some((rel_end, rel_next)) = find_next_sse_frame_end(&body[cursor..]) {
+        process_payload(&body[cursor..cursor + rel_end]);
+        cursor += rel_next;
+    }
+    if cursor < body.len() {
+        process_payload(&body[cursor..]);
     }
 
     let completed = events.iter().rev().find_map(|ev| {
@@ -1311,7 +1461,10 @@ async fn handle_codex_inference(
         .unwrap_or_else(|| "codex_cli_rs/0.0.0".to_string());
     let fwd_session_id = safe_ascii_header_value(&headers, "session_id");
 
-    let Ok(initial_outcome) = state.store.load_state_resilient() else {
+    let st_init = state.store.clone();
+    let Ok(Ok(initial_outcome)) =
+        tokio::task::spawn_blocking(move || st_init.load_state_resilient()).await
+    else {
         return openai_error_response(ErrorCode::ErrUpstream, "Failed to read account state");
     };
     let initial_eligible = eligible_codex_accounts(
@@ -1332,7 +1485,10 @@ async fn handle_codex_inference(
     let mut last_upstream_error: Option<(StatusCode, HeaderMap, Bytes)> = None;
 
     for _attempt in 0..max_distinct_slots {
-        let Ok(outcome) = state.store.load_state_resilient() else {
+        let st_loop = state.store.clone();
+        let Ok(Ok(outcome)) =
+            tokio::task::spawn_blocking(move || st_loop.load_state_resilient()).await
+        else {
             break;
         };
         let stored_state = outcome.state;
@@ -1363,7 +1519,11 @@ async fn handle_codex_inference(
 
         // Pre-expiry refresh for isolated profiles
         if !selected.is_default && stored_state.settings.auto_refresh_codex_oauth {
-            let pre_info = read_codex_auth_info(&config_dir);
+            let dir_pre = config_dir.clone();
+            let pre_info = tokio::task::spawn_blocking(move || read_codex_auth_info(&dir_pre))
+                .await
+                .ok()
+                .flatten();
             let now_ts = Utc::now().timestamp();
             let needs_pre = pre_info
                 .as_ref()
@@ -1380,35 +1540,32 @@ async fn handle_codex_inference(
                         config_dir: config_dir.clone(),
                         is_default: selected.is_default,
                         reason: RefreshReason::PreExpiry,
-                        known_last_refresh: pre_info.and_then(|i| i.last_refresh),
+                        known_last_refresh: pre_info.and_then(|i| i.last_refresh.clone()),
                     },
                 )
                 .await;
                 match refresh_res.status {
                     IsolatedRefreshStatus::NeedsLogin => {
-                        let latest = state
-                            .store
-                            .load_state_resilient()
-                            .map(|o| o.state)
-                            .unwrap_or(stored_state);
-                        emit_proxy_failover(
+                        emit_proxy_failover_fresh(
                             &state,
-                            &latest,
+                            &stored_state,
                             &selected,
                             &tried,
                             FailoverReason::Auth401,
-                        );
+                        )
+                        .await;
                         continue;
                     }
                     IsolatedRefreshStatus::TransientError => {
                         state.runtime.set_cooldown(&selected.id, 60);
-                        emit_proxy_failover(
+                        emit_proxy_failover_fresh(
                             &state,
                             &stored_state,
                             &selected,
                             &tried,
                             FailoverReason::NetworkError,
-                        );
+                        )
+                        .await;
                         continue;
                     }
                     _ => {}
@@ -1418,54 +1575,60 @@ async fn handle_codex_inference(
 
         let mut retried_refresh = false;
         loop {
-            let Some(auth) = read_codex_auth_info(&config_dir) else {
-                persist_account_needs_login(&state, &selected.id);
-                let latest = state
-                    .store
-                    .load_state_resilient()
-                    .map(|o| o.state)
-                    .unwrap_or(stored_state);
-                emit_proxy_failover(&state, &latest, &selected, &tried, FailoverReason::Auth401);
+            let dir_read = config_dir.clone();
+            let Some(auth) = tokio::task::spawn_blocking(move || read_codex_auth_info(&dir_read))
+                .await
+                .ok()
+                .flatten()
+            else {
+                persist_codex_needs_login(&state.store, &state.runtime, state.sink.as_ref(), &selected.id).await;
+                emit_proxy_failover_fresh(
+                    &state,
+                    &stored_state,
+                    &selected,
+                    &tried,
+                    FailoverReason::Auth401,
+                )
+                .await;
                 break;
             };
             let Some(access_token) = auth.access_token.clone() else {
-                persist_account_needs_login(&state, &selected.id);
-                let latest = state
-                    .store
-                    .load_state_resilient()
-                    .map(|o| o.state)
-                    .unwrap_or(stored_state);
-                emit_proxy_failover(&state, &latest, &selected, &tried, FailoverReason::Auth401);
+                persist_codex_needs_login(&state.store, &state.runtime, state.sink.as_ref(), &selected.id).await;
+                emit_proxy_failover_fresh(
+                    &state,
+                    &stored_state,
+                    &selected,
+                    &tried,
+                    FailoverReason::Auth401,
+                )
+                .await;
                 break;
             };
 
-            let mut req_builder = state
-                .client
-                .post(&state.runtime.endpoints.codex_responses_url)
-                .bearer_auth(&access_token)
-                .header(reqwest::header::ACCEPT, "text/event-stream")
-                .header(reqwest::header::CONTENT_TYPE, "application/json")
-                .header("originator", &originator)
-                .header("OpenAI-Beta", &openai_beta)
-                .header(reqwest::header::USER_AGENT, &user_agent);
-            if let Some(ref sid) = fwd_session_id {
-                req_builder = req_builder.header("session_id", sid);
-            }
-            if let Some(ref acct_id) = auth.account_id {
-                req_builder = req_builder.header("ChatGPT-Account-Id", acct_id);
-            }
+            let req_builder = apply_codex_upstream_headers(
+                state.client.post(&state.runtime.endpoints.codex_responses_url),
+                &access_token,
+                "text/event-stream",
+                auth.account_id.as_deref(),
+                Some(&originator),
+                Some(&openai_beta),
+                Some(&user_agent),
+                fwd_session_id.as_deref(),
+            )
+            .header(reqwest::header::CONTENT_TYPE, "application/json");
 
             let resp = match req_builder.json(&upstream_body).send().await {
                 Ok(r) => r,
                 Err(_) => {
                     state.runtime.set_cooldown(&selected.id, 60);
-                    emit_proxy_failover(
+                    emit_proxy_failover_fresh(
                         &state,
                         &stored_state,
                         &selected,
                         &tried,
                         FailoverReason::NetworkError,
-                    );
+                    )
+                    .await;
                     break;
                 }
             };
@@ -1514,30 +1677,27 @@ async fn handle_codex_inference(
                             let err_body = resp.bytes().await.unwrap_or_default();
                             last_upstream_error = Some((axum_status, resp_headers, err_body));
                             state.runtime.set_cooldown(&selected.id, 60);
-                            emit_proxy_failover(
+                            emit_proxy_failover_fresh(
                                 &state,
                                 &stored_state,
                                 &selected,
                                 &tried,
                                 FailoverReason::NetworkError,
-                            );
+                            )
+                            .await;
                             break;
                         }
                         IsolatedRefreshStatus::NeedsLogin | IsolatedRefreshStatus::SkippedDefault => {
                             let err_body = resp.bytes().await.unwrap_or_default();
                             last_upstream_error = Some((axum_status, resp_headers, err_body));
-                            let latest = state
-                                .store
-                                .load_state_resilient()
-                                .map(|o| o.state)
-                                .unwrap_or(stored_state);
-                            emit_proxy_failover(
+                            emit_proxy_failover_fresh(
                                 &state,
-                                &latest,
+                                &stored_state,
                                 &selected,
                                 &tried,
                                 FailoverReason::Auth401,
-                            );
+                            )
+                            .await;
                             break;
                         }
                     }
@@ -1545,19 +1705,21 @@ async fn handle_codex_inference(
 
                 let err_body = resp.bytes().await.unwrap_or_default();
                 last_upstream_error = Some((axum_status, resp_headers, err_body));
-                persist_account_needs_login(&state, &selected.id);
-                let latest = state
-                    .store
-                    .load_state_resilient()
-                    .map(|o| o.state)
-                    .unwrap_or(stored_state);
-                emit_proxy_failover(&state, &latest, &selected, &tried, FailoverReason::Auth401);
+                persist_codex_needs_login(&state.store, &state.runtime, state.sink.as_ref(), &selected.id).await;
+                emit_proxy_failover_fresh(
+                    &state,
+                    &stored_state,
+                    &selected,
+                    &tried,
+                    FailoverReason::Auth401,
+                )
+                .await;
                 break;
             }
 
             if req_status == reqwest::StatusCode::TOO_MANY_REQUESTS || req_status.is_server_error() {
                 let secs = if req_status == reqwest::StatusCode::TOO_MANY_REQUESTS {
-                    parse_retry_after_seconds(resp.headers())
+                    parse_retry_after_secs(resp.headers())
                 } else {
                     60
                 };
@@ -1569,7 +1731,7 @@ async fn handle_codex_inference(
                 let err_body = resp.bytes().await.unwrap_or_default();
                 last_upstream_error = Some((axum_status, resp_headers, err_body));
                 state.runtime.set_cooldown(&selected.id, secs);
-                emit_proxy_failover(&state, &stored_state, &selected, &tried, reason);
+                emit_proxy_failover_fresh(&state, &stored_state, &selected, &tried, reason).await;
                 break;
             }
 
@@ -1588,9 +1750,7 @@ async fn handle_codex_inference(
                 .runtime
                 .record_last_used_ram(&selected.id, Utc::now().to_rfc3339());
             if prev_serving.as_deref() != Some(selected.id.as_str()) {
-                let snap = build_app_snapshot(&stored_state, &state.runtime, Vec::new());
-                state.sink.emit_snapshot_changed(&snap);
-                state.sink.rebuild_tray();
+                emit_snapshot_and_tray(&stored_state, &state.runtime, state.sink.as_ref());
             }
 
             let content_type = resp
@@ -1601,83 +1761,131 @@ async fn handle_codex_inference(
                 .to_string();
 
             if client_wants_stream {
-                let recorder = UsageRecorder::new(
+                let mut upstream_stream = resp.bytes_stream();
+                let mut cancel_rx = state.stream_cancel_tx.subscribe();
+                let first = loop {
+                    tokio::select! {
+                        biased;
+                        _ = cancel_rx.changed() => {
+                            return openai_error_response(
+                                ErrorCode::ErrUpstream,
+                                "Proxy stopped while awaiting upstream stream",
+                            );
+                        }
+                        next_item = upstream_stream.next() => {
+                            match next_item {
+                                Some(Ok(c)) if c.is_empty() => continue,
+                                Some(Ok(c)) => break Some(c),
+                                Some(Err(_)) => {
+                                    state.runtime.set_cooldown(&selected.id, 60);
+                                    emit_proxy_failover_fresh(
+                                        &state,
+                                        &stored_state,
+                                        &selected,
+                                        &tried,
+                                        FailoverReason::NetworkError,
+                                    )
+                                    .await;
+                                    return openai_error_response(
+                                        ErrorCode::ErrUpstream,
+                                        "Upstream stream failed before first chunk",
+                                    );
+                                }
+                                None => break None,
+                            }
+                        }
+                    }
+                };
+
+                let mut recorder = UsageRecorder::new(
                     state.store.clone(),
                     Arc::clone(&state.runtime),
                     selected.id.clone(),
                     model.clone(),
+                    false,
                 );
+                if first.is_some() {
+                    recorder.arm();
+                }
                 let sniffer = StreamSniffer::new(protocol, model.clone(), recorder);
-                let mut upstream_stream = resp.bytes_stream();
-                let first = loop {
-                    match upstream_stream.next().await {
-                        Some(Ok(c)) if c.is_empty() => continue,
-                        Some(Ok(c)) => break Some(c),
-                        Some(Err(_)) => {
-                            state.runtime.set_cooldown(&selected.id, 60);
-                            emit_proxy_failover(
-                                &state,
-                                &stored_state,
-                                &selected,
-                                &tried,
-                                FailoverReason::NetworkError,
-                            );
-                            return openai_error_response(
-                                ErrorCode::ErrUpstream,
-                                "Upstream stream failed before first chunk",
-                            );
-                        }
-                        None => break None,
-                    }
-                };
 
                 let state_for_stream = state.clone();
                 let stored_for_stream = stored_state.clone();
                 let slot_for_stream = selected.clone();
                 let tried_for_stream = tried.clone();
                 let stream = futures_util::stream::unfold(
-                    (upstream_stream, sniffer, first, false, false),
-                    move |(mut upstream, mut sniffer, pending, failed, finished)| {
+                    (upstream_stream, sniffer, first, false, cancel_rx),
+                    move |(mut upstream, mut sniffer, mut pending, finished, mut cancel_rx)| {
                         let st = state_for_stream.clone();
                         let stored_st = stored_for_stream.clone();
                         let slot = slot_for_stream.clone();
                         let tried_set = tried_for_stream.clone();
                         async move {
-                            if failed || finished {
-                                return None;
-                            }
-                            let next_item = match pending {
-                                Some(chunk) => Some(Ok(chunk)),
-                                None => upstream.next().await,
-                            };
-                            match next_item {
-                                Some(Ok(chunk)) => {
-                                    let out = sniffer.process_chunk(&chunk);
-                                    Some((
-                                        Ok::<Bytes, std::io::Error>(out),
-                                        (upstream, sniffer, None, false, false),
-                                    ))
+                            loop {
+                                if finished || *cancel_rx.borrow() {
+                                    return None;
                                 }
-                                Some(Err(_)) => {
-                                    st.runtime.set_cooldown(&slot.id, 60);
-                                    emit_proxy_failover(
-                                        &st,
-                                        &stored_st,
-                                        &slot,
-                                        &tried_set,
-                                        FailoverReason::NetworkError,
-                                    );
-                                    None
-                                }
-                                None => {
-                                    let tail = sniffer.flush_trailing();
-                                    if tail.is_empty() {
-                                        None
-                                    } else {
-                                        Some((
+                                let next_item = if let Some(chunk) = pending.take() {
+                                    Some(Ok(chunk))
+                                } else {
+                                    tokio::select! {
+                                        biased;
+                                        _ = cancel_rx.changed() => {
+                                            return None;
+                                        }
+                                        item = upstream.next() => item,
+                                    }
+                                };
+                                match next_item {
+                                    Some(Ok(chunk)) => {
+                                        match sniffer.process_chunk(&chunk) {
+                                            Ok(out) => {
+                                                if out.is_empty() {
+                                                    continue;
+                                                }
+                                                return Some((
+                                                    Ok::<Bytes, std::io::Error>(out),
+                                                    (upstream, sniffer, None, false, cancel_rx),
+                                                ));
+                                            }
+                                            Err(err) => {
+                                                st.runtime.set_cooldown(&slot.id, 60);
+                                                emit_proxy_failover_fresh(
+                                                    &st,
+                                                    &stored_st,
+                                                    &slot,
+                                                    &tried_set,
+                                                    FailoverReason::NetworkError,
+                                                )
+                                                .await;
+                                                return Some((
+                                                    Err(std::io::Error::other(err.message)),
+                                                    (upstream, sniffer, None, true, cancel_rx),
+                                                ));
+                                            }
+                                        }
+                                    }
+                                    Some(Err(_)) => {
+                                        st.runtime.set_cooldown(&slot.id, 60);
+                                        emit_proxy_failover_fresh(
+                                            &st,
+                                            &stored_st,
+                                            &slot,
+                                            &tried_set,
+                                            FailoverReason::NetworkError,
+                                        )
+                                        .await;
+                                        return None;
+                                    }
+                                    None => {
+                                        let tail = sniffer.flush_trailing();
+                                        if tail.is_empty() {
+                                            return None;
+                                        }
+                                        return Some((
                                             Ok::<Bytes, std::io::Error>(tail),
-                                            (upstream, sniffer, None, false, true),
-                                        ))
+                                            (upstream, sniffer, None, true, cancel_rx),
+                                        ));
                                     }
                                 }
                             }
@@ -1721,13 +1929,14 @@ async fn handle_codex_inference(
 
             if stream_cut {
                 state.runtime.set_cooldown(&selected.id, 60);
-                emit_proxy_failover(
+                emit_proxy_failover_fresh(
                     &state,
                     &stored_state,
                     &selected,
                     &tried,
                     FailoverReason::NetworkError,
-                );
+                )
+                .await;
                 break;
             }
 
@@ -1743,13 +1952,14 @@ async fn handle_codex_inference(
                     None => {
                         // Premature SSE termination before completion -> cooldown & failover
                         state.runtime.set_cooldown(&selected.id, 60);
-                        emit_proxy_failover(
+                        emit_proxy_failover_fresh(
                             &state,
                             &stored_state,
                             &selected,
                             &tried,
                             FailoverReason::NetworkError,
-                        );
+                        )
+                        .await;
                         break;
                     }
                 }
@@ -1758,13 +1968,14 @@ async fn handle_codex_inference(
                     Ok(v) => v,
                     Err(_) => {
                         state.runtime.set_cooldown(&selected.id, 60);
-                        emit_proxy_failover(
+                        emit_proxy_failover_fresh(
                             &state,
                             &stored_state,
                             &selected,
                             &tried,
                             FailoverReason::NetworkError,
-                        );
+                        )
+                        .await;
                         break;
                     }
                 }
@@ -1775,6 +1986,7 @@ async fn handle_codex_inference(
                 Arc::clone(&state.runtime),
                 selected.id.clone(),
                 model.clone(),
+                true,
             );
             recorder.observe_event(&final_json);
             recorder.spawn_persist();
@@ -1789,6 +2001,12 @@ async fn handle_codex_inference(
 
     if let Some((status, resp_headers, err_body)) = last_upstream_error {
         return (status, resp_headers, err_body).into_response();
+    }
+    if tried.is_empty() {
+        return openai_error_response(
+            ErrorCode::ErrRateLimited,
+            "No eligible Codex account available in pool",
+        );
     }
     openai_error_response(
         ErrorCode::ErrUpstream,
@@ -1859,7 +2077,10 @@ async fn handle_wham_metadata(
         return openai_error_response(err.code, err.message);
     }
 
-    let Ok(outcome) = state.store.load_state_resilient() else {
+    let st_init = state.store.clone();
+    let Ok(Ok(outcome)) =
+        tokio::task::spawn_blocking(move || st_init.load_state_resilient()).await
+    else {
         return openai_error_response(ErrorCode::ErrUpstream, "Failed to load state");
     };
     let stored_state = outcome.state;
@@ -1895,7 +2116,11 @@ async fn handle_wham_metadata(
 
         // Pre-expiry check
         if !slot.is_default && stored_state.settings.auto_refresh_codex_oauth {
-            let pre_info = read_codex_auth_info(&config_dir);
+            let dir_pre = config_dir.clone();
+            let pre_info = tokio::task::spawn_blocking(move || read_codex_auth_info(&dir_pre))
+                .await
+                .ok()
+                .flatten();
             let now_ts = Utc::now().timestamp();
             let needs_pre = pre_info
                 .as_ref()
@@ -1912,25 +2137,21 @@ async fn handle_wham_metadata(
                         config_dir: config_dir.clone(),
                         is_default: slot.is_default,
                         reason: RefreshReason::PreExpiry,
-                        known_last_refresh: pre_info.and_then(|i| i.last_refresh),
+                        known_last_refresh: pre_info.and_then(|i| i.last_refresh.clone()),
                     },
                 )
                 .await;
                 match refresh_res.status {
                     IsolatedRefreshStatus::NeedsLogin => {
                         if state.runtime.serving_id().as_deref() == Some(slot.id.as_str()) {
-                            let latest = state
-                                .store
-                                .load_state_resilient()
-                                .map(|o| o.state)
-                                .unwrap_or_else(|_| stored_state.clone());
-                            emit_proxy_failover(
+                            emit_proxy_failover_fresh(
                                 &state,
-                                &latest,
+                                &stored_state,
                                 &slot,
                                 &tried,
                                 FailoverReason::Auth401,
-                            );
+                            )
+                            .await;
                         }
                         continue;
                     }
@@ -1945,42 +2166,50 @@ async fn handle_wham_metadata(
 
         let mut retried_refresh = false;
         loop {
-            let Some(auth) = read_codex_auth_info(&config_dir) else {
-                persist_account_needs_login(&state, &slot.id);
+            let dir_read = config_dir.clone();
+            let Some(auth) = tokio::task::spawn_blocking(move || read_codex_auth_info(&dir_read))
+                .await
+                .ok()
+                .flatten()
+            else {
+                persist_codex_needs_login(&state.store, &state.runtime, state.sink.as_ref(), &slot.id).await;
                 if state.runtime.serving_id().as_deref() == Some(slot.id.as_str()) {
-                    let latest = state
-                        .store
-                        .load_state_resilient()
-                        .map(|o| o.state)
-                        .unwrap_or_else(|_| stored_state.clone());
-                    emit_proxy_failover(&state, &latest, &slot, &tried, FailoverReason::Auth401);
+                    emit_proxy_failover_fresh(
+                        &state,
+                        &stored_state,
+                        &slot,
+                        &tried,
+                        FailoverReason::Auth401,
+                    )
+                    .await;
                 }
                 break;
             };
             let Some(access_token) = auth.access_token.clone() else {
-                persist_account_needs_login(&state, &slot.id);
+                persist_codex_needs_login(&state.store, &state.runtime, state.sink.as_ref(), &slot.id).await;
                 if state.runtime.serving_id().as_deref() == Some(slot.id.as_str()) {
-                    let latest = state
-                        .store
-                        .load_state_resilient()
-                        .map(|o| o.state)
-                        .unwrap_or_else(|_| stored_state.clone());
-                    emit_proxy_failover(&state, &latest, &slot, &tried, FailoverReason::Auth401);
+                    emit_proxy_failover_fresh(
+                        &state,
+                        &stored_state,
+                        &slot,
+                        &tried,
+                        FailoverReason::Auth401,
+                    )
+                    .await;
                 }
                 break;
             };
 
-            let mut req_builder = state
-                .wham_client
-                .get(&target_url)
-                .bearer_auth(&access_token)
-                .header(reqwest::header::ACCEPT, "application/json")
-                .header("originator", &originator)
-                .header("OpenAI-Beta", &openai_beta)
-                .header(reqwest::header::USER_AGENT, &user_agent);
-            if let Some(ref acct_id) = auth.account_id {
-                req_builder = req_builder.header("ChatGPT-Account-Id", acct_id);
-            }
+            let req_builder = apply_codex_upstream_headers(
+                state.wham_client.get(&target_url),
+                &access_token,
+                "application/json",
+                auth.account_id.as_deref(),
+                Some(&originator),
+                Some(&openai_beta),
+                Some(&user_agent),
+                None,
+            );
 
             let resp = match req_builder.send().await {
                 Ok(r) => r,
@@ -2040,18 +2269,14 @@ async fn handle_wham_metadata(
                             let body = resp.bytes().await.unwrap_or_default();
                             last_upstream_error = Some((axum_status, resp_headers, body));
                             if state.runtime.serving_id().as_deref() == Some(slot.id.as_str()) {
-                                let latest = state
-                                    .store
-                                    .load_state_resilient()
-                                    .map(|o| o.state)
-                                    .unwrap_or_else(|_| stored_state.clone());
-                                emit_proxy_failover(
+                                emit_proxy_failover_fresh(
                                     &state,
-                                    &latest,
+                                    &stored_state,
                                     &slot,
                                     &tried,
                                     FailoverReason::Auth401,
-                                );
+                                )
+                                .await;
                             }
                             break;
                         }
@@ -2060,14 +2285,16 @@ async fn handle_wham_metadata(
 
                 let body = resp.bytes().await.unwrap_or_default();
                 last_upstream_error = Some((axum_status, resp_headers, body));
-                persist_account_needs_login(&state, &slot.id);
+                persist_codex_needs_login(&state.store, &state.runtime, state.sink.as_ref(), &slot.id).await;
                 if state.runtime.serving_id().as_deref() == Some(slot.id.as_str()) {
-                    let latest = state
-                        .store
-                        .load_state_resilient()
-                        .map(|o| o.state)
-                        .unwrap_or_else(|_| stored_state.clone());
-                    emit_proxy_failover(&state, &latest, &slot, &tried, FailoverReason::Auth401);
+                    emit_proxy_failover_fresh(
+                        &state,
+                        &stored_state,
+                        &slot,
+                        &tried,
+                        FailoverReason::Auth401,
+                    )
+                    .await;
                 }
                 break;
             }
@@ -2219,7 +2446,8 @@ mod tests {
             Arc::clone(&runtime),
             locks,
             sink.clone(),
-        );
+        )
+        .unwrap();
         let handle = ProxyServerHandle::spawn_with_listener(listener, router_state);
         (dir, store, runtime, sink, bound_port, handle)
     }
@@ -2262,7 +2490,8 @@ mod tests {
             Arc::clone(&runtime),
             locks,
             sink.clone(),
-        );
+        )
+        .unwrap();
         let handle = ProxyServerHandle::spawn_with_listener(listener, router_state);
         (dir, store, runtime, sink, bound_port, handle)
     }
@@ -2782,6 +3011,219 @@ mod tests {
         assert_eq!(wham_429.status(), StatusCode::TOO_MANY_REQUESTS);
         assert!(!runtime.cooldowns.lock().unwrap().contains_key("cdx_1"));
         assert_eq!(sink.failovers.lock().unwrap().len(), failovers_before);
+
+        handle.stop().await;
+        mock_srv.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn api_proxy_03_chat_completions_non_stream_stream_tool_calls_and_first_chunk_502() {
+        let valid_jwt = make_jwt(Utc::now().timestamp() + 3600);
+        let captured_req = Arc::new(StdMutex::new(Vec::<Value>::new()));
+        let captured_req_srv = Arc::clone(&captured_req);
+
+        let mock_app = Router::new().route(
+            "/backend-api/codex/responses",
+            post(move |Json(body): Json<Value>| {
+                let req_log = Arc::clone(&captured_req_srv);
+                async move {
+                    req_log.lock().unwrap().push(body.clone());
+                    let first_text = body["input"]
+                        .as_str()
+                        .or_else(|| {
+                            body["input"]
+                                .as_array()
+                                .and_then(|arr| arr.first())
+                                .and_then(|m| {
+                                    m.pointer("/content/0/text").or_else(|| m.get("content"))
+                                })
+                                .and_then(Value::as_str)
+                        })
+                        .unwrap_or("");
+
+                    if first_text == "first-chunk-fail" {
+                        // Send 200 OK chunked header, then immediately yield a malformed/truncated stream error!
+                        let err_stream = futures_util::stream::iter(vec![Err::<Bytes, std::io::Error>(
+                            std::io::Error::new(std::io::ErrorKind::ConnectionReset, "boom"),
+                        )]);
+                        return (
+                            StatusCode::OK,
+                            [(header::CONTENT_TYPE, "text/event-stream")],
+                            Body::from_stream(err_stream),
+                        )
+                            .into_response();
+                    }
+
+                    if first_text == "stream-tools" {
+                        // Preceding reasoning item at output_index: 0, function_call at output_index: 1,
+                        // multi-line data + CRLF framing + trailing data: [DONE] WITHOUT trailing newline!
+                        let chunks: Vec<Result<Bytes, std::io::Error>> = vec![
+                            Ok(Bytes::from_static(
+                                b"event: response.output_item.added\r\ndata: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"type\":\"reasoning\"}}\r\n\r\n",
+                            )),
+                            Ok(Bytes::from_static(
+                                b"data: {\"type\":\"response.output_item.added\",\"output_index\":1,\r\ndata: \"item\":{\"type\":\"function_call\",\"call_id\":\"call_abc\",\"name\":\"read_file\"}}\r\n\r\n",
+                            )),
+                            Ok(Bytes::from_static(
+                                b"data: {\"type\":\"response.function_call_arguments.delta\",\"output_index\":1,\"delta\":\"{\\\"path\\\":\\\"a.txt\\\"}\"}\n\n",
+                            )),
+                            Ok(Bytes::from_static(
+                                b"data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_tc\",\"output\":[{\"type\":\"reasoning\"},{\"type\":\"function_call\",\"call_id\":\"call_abc\",\"name\":\"read_file\",\"arguments\":\"{\\\"path\\\":\\\"a.txt\\\"}\"}],\"usage\":{\"input_tokens\":12,\"input_tokens_details\":{\"cached_tokens\":4},\"output_tokens\":8}}}\n\n",
+                            )),
+                            Ok(Bytes::from_static(b"data: [DONE]")),
+                        ];
+                        return (
+                            StatusCode::OK,
+                            [(header::CONTENT_TYPE, "text/event-stream")],
+                            Body::from_stream(futures_util::stream::iter(chunks)),
+                        )
+                            .into_response();
+                    }
+
+                    // Non-stream Chat Completions test
+                    let sse = concat!(
+                        "data: {\"type\":\"response.output_text.delta\",\"delta\":\"Chat OK\"}\n\n",
+                        "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_chat_1\",\"output\":[{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"Chat OK\"}]}],\"usage\":{\"input_tokens\":20,\"input_tokens_details\":{\"cached_tokens\":5},\"output_tokens\":10}}}\n\n",
+                        "data: [DONE]\n\n"
+                    );
+                    (
+                        StatusCode::OK,
+                        [(header::CONTENT_TYPE, "text/event-stream")],
+                        sse,
+                    )
+                        .into_response()
+                }
+            }),
+        );
+
+        let mock_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mock_port = mock_listener.local_addr().unwrap().port();
+        let mock_srv = tokio::spawn(async move {
+            let _ = axum::serve(mock_listener, mock_app).await;
+        });
+
+        let endpoints = crate::runtime::EndpointConfig {
+            codex_responses_url: format!("http://127.0.0.1:{mock_port}/backend-api/codex/responses"),
+            ..Default::default()
+        };
+        let secret = "aisw_ChatProxySecret1234567890";
+        let slots = vec![make_slot("cdx_1", "Slot 1", 1, 90.0)];
+        let (dir, store, runtime, _sink, port, mut handle) =
+            spawn_proxy_with_endpoints("chat-comp", slots, secret, endpoints).await;
+        let dir1 = store.account_dir(&ToolId::Codex, "cdx_1").unwrap();
+        write_auth(&dir1, &valid_jwt, "rt_1", "2026-12-16T00:00:00Z");
+
+        let client = reqwest::Client::new();
+
+        // 1. Failed first-chunk stream -> 502 ERR_UPSTREAM and api_usage.json MUST stay at 0 requests!
+        let fail_first = client
+            .post(format!("http://127.0.0.1:{port}/v1/responses"))
+            .bearer_auth(secret)
+            .json(&json!({
+                "model": "gpt-5.4",
+                "input": "first-chunk-fail",
+                "stream": true
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(fail_first.status(), StatusCode::BAD_GATEWAY);
+        runtime.wait_pending_usage_writes(Duration::from_secs(2)).await;
+        let usage_after_502 = store.load_api_usage_resilient().unwrap();
+        assert_eq!(usage_after_502.total_requests, 0);
+
+        // Reset cooldown for next test
+        runtime.cooldowns.lock().unwrap().clear();
+
+        // 2. Non-stream POST /v1/chat/completions with developer role & multimodal parts -> 200 OK
+        let non_stream = client
+            .post(format!("http://127.0.0.1:{port}/v1/chat/completions"))
+            .bearer_auth(secret)
+            .json(&json!({
+                "model": "gpt-5.4",
+                "messages": [
+                    { "role": "developer", "content": "Be concise." },
+                    { "role": "user", "content": [
+                        { "type": "text", "text": "hello-chat" },
+                        { "type": "image_url", "image_url": { "url": "data:image/png;base64,AAAA" } }
+                    ]}
+                ],
+                "stream": false
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(non_stream.status(), StatusCode::OK);
+        let non_stream_json: Value = non_stream.json().await.unwrap();
+        assert_eq!(non_stream_json["object"], "chat.completion");
+        assert_eq!(
+            non_stream_json["choices"][0]["message"]["content"],
+            "Chat OK"
+        );
+        assert_eq!(non_stream_json["choices"][0]["finish_reason"], "stop");
+
+        let sent_body = captured_req.lock().unwrap().last().unwrap().clone();
+        assert_eq!(sent_body["instructions"], "Be concise.");
+        assert_eq!(sent_body["input"][0]["content"][0]["type"], "input_text");
+        assert_eq!(sent_body["input"][0]["content"][1]["type"], "input_image");
+        assert_eq!(
+            sent_body["input"][0]["content"][1]["image_url"],
+            "data:image/png;base64,AAAA"
+        );
+
+        // 3. Stream POST /v1/chat/completions with reasoning (idx 0) + function_call (idx 1) + trailing [DONE] without \n\n
+        let stream_resp = client
+            .post(format!("http://127.0.0.1:{port}/v1/chat/completions"))
+            .bearer_auth(secret)
+            .json(&json!({
+                "model": "gpt-5.4",
+                "messages": [{ "role": "user", "content": "stream-tools" }],
+                "stream": true
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(stream_resp.status(), StatusCode::OK);
+        let stream_text = stream_resp.text().await.unwrap();
+        assert!(
+            stream_text.contains("data: [DONE]\n\n"),
+            "trailing [DONE] without newline must flush as data: [DONE]\\n\\n: {stream_text}"
+        );
+
+        let mut saw_added_idx_0 = false;
+        let mut saw_delta_idx_0 = false;
+        let mut saw_finish_tool_calls = false;
+        for frame in stream_text.split("\n\n").filter(|s| !s.trim().is_empty()) {
+            let line = frame.trim();
+            if line == "data: [DONE]" {
+                continue;
+            }
+            let json_str = line.strip_prefix("data: ").unwrap();
+            let v: Value = serde_json::from_str(json_str).unwrap();
+            if let Some(tcs) = v["choices"][0]["delta"]["tool_calls"].as_array() {
+                assert_eq!(tcs[0]["index"], 0, "tool_calls index must be 0-based sequential even after reasoning at output_index 0");
+                if tcs[0]["id"] == "call_abc" {
+                    saw_added_idx_0 = true;
+                }
+                if tcs[0]["function"]["arguments"] == "{\"path\":\"a.txt\"}" {
+                    saw_delta_idx_0 = true;
+                }
+            }
+            if v["choices"][0]["finish_reason"] == "tool_calls" {
+                saw_finish_tool_calls = true;
+            }
+        }
+        assert!(saw_added_idx_0);
+        assert!(saw_delta_idx_0);
+        assert!(saw_finish_tool_calls);
+
+        runtime.wait_pending_usage_writes(Duration::from_secs(2)).await;
+        let final_usage = store.load_api_usage_resilient().unwrap();
+        assert_eq!(final_usage.total_requests, 2);
+        assert_eq!(final_usage.total.input_tokens, 32);
+        assert_eq!(final_usage.total.cache_read_tokens, 9);
+        assert_eq!(final_usage.total.output_tokens, 18);
 
         handle.stop().await;
         mock_srv.abort();

@@ -6,15 +6,99 @@ use std::env;
 use std::ffi::OsStr;
 use std::fs;
 use std::io::Read;
+use std::os::windows::io::AsRawHandle;
 use std::os::windows::process::CommandExt;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
+use std::ptr;
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
+use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
+use windows_sys::Win32::System::JobObjects::{
+    AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
+    SetInformationJobObject, TerminateJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+    JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+};
 use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
 use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
 
 pub const CLI_FAST_TIMEOUT: Duration = Duration::from_secs(5);
 pub const CLI_SLOW_TIMEOUT: Duration = Duration::from_secs(15);
+pub const MAX_CLI_OUTPUT_BYTES: usize = 4 * 1024 * 1024;
+
+pub struct ProcessJob(HANDLE);
+
+// SAFETY: Win32 job handles are kernel objects safe to transfer/close across threads.
+unsafe impl Send for ProcessJob {}
+unsafe impl Sync for ProcessJob {}
+
+impl ProcessJob {
+    pub fn attach(child: &Child) -> Option<Self> {
+        let job = unsafe { CreateJobObjectW(ptr::null(), ptr::null()) };
+        if job.is_null() || job == INVALID_HANDLE_VALUE {
+            return None;
+        }
+        let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { std::mem::zeroed() };
+        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        let set_ok = unsafe {
+            SetInformationJobObject(
+                job,
+                JobObjectExtendedLimitInformation,
+                &info as *const _ as *const _,
+                std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+            )
+        };
+        if set_ok == 0 {
+            unsafe { CloseHandle(job) };
+            return None;
+        }
+        let proc_handle = child.as_raw_handle() as HANDLE;
+        let assign_ok = unsafe { AssignProcessToJobObject(job, proc_handle) };
+        if assign_ok == 0 {
+            unsafe { CloseHandle(job) };
+            return None;
+        }
+        Some(Self(job))
+    }
+
+    pub fn terminate(&self) {
+        if !self.0.is_null() && self.0 != INVALID_HANDLE_VALUE {
+            unsafe {
+                TerminateJobObject(self.0, 1);
+            }
+        }
+    }
+}
+
+impl Drop for ProcessJob {
+    fn drop(&mut self) {
+        if !self.0.is_null() && self.0 != INVALID_HANDLE_VALUE {
+            unsafe {
+                CloseHandle(self.0);
+            }
+            self.0 = ptr::null_mut();
+        }
+    }
+}
+
+pub struct ManagedProcess {
+    pub child: Child,
+    pub job: Option<ProcessJob>,
+}
+
+impl ManagedProcess {
+    pub fn try_wait_exited(&mut self) -> Result<Option<bool>, std::io::Error> {
+        match self.child.try_wait()? {
+            Some(status) => Ok(Some(status.success())),
+            None => Ok(None),
+        }
+    }
+
+    pub fn kill_and_wait(&mut self) {
+        kill_process_tree(&mut self.child, self.job.as_ref());
+        self.job.take();
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CodexAction {
@@ -280,7 +364,7 @@ pub fn resolve_cmd_shim_to_node(cmd_path: &Path) -> Option<ResolvedNodeShim> {
     })
 }
 
-fn system_cmd_exe() -> Option<PathBuf> {
+fn system_tool_exe(exe_name: &str) -> Option<PathBuf> {
     let mut buf = [0u16; 260];
     let len = unsafe { GetSystemDirectoryW(buf.as_mut_ptr(), buf.len() as u32) };
     let sys_dir = if len > 0 && (len as usize) < buf.len() {
@@ -299,7 +383,7 @@ fn system_cmd_exe() -> Option<PathBuf> {
 
     if let Some(dir) = sys_dir {
         if is_safe_local_drive_path(&dir) {
-            let candidate = PathBuf::from(&dir).join("cmd.exe");
+            let candidate = PathBuf::from(&dir).join(exe_name);
             if candidate.to_str().is_some_and(is_safe_local_drive_path) && candidate.is_file() {
                 return Some(candidate);
             }
@@ -309,7 +393,7 @@ fn system_cmd_exe() -> Option<PathBuf> {
     if let Some(root) = env::var_os("SystemRoot") {
         if let Some(root_str) = root.to_str() {
             if is_safe_local_drive_path(root_str) {
-                let candidate = PathBuf::from(root_str).join("System32").join("cmd.exe");
+                let candidate = PathBuf::from(root_str).join("System32").join(exe_name);
                 if candidate.to_str().is_some_and(is_safe_local_drive_path) && candidate.is_file() {
                     return Some(candidate);
                 }
@@ -317,12 +401,74 @@ fn system_cmd_exe() -> Option<PathBuf> {
         }
     }
 
-    let fallback = PathBuf::from(r"C:\Windows\System32\cmd.exe");
+    let fallback = PathBuf::from(r"C:\Windows\System32").join(exe_name);
     if fallback.is_file() {
         Some(fallback)
     } else {
         None
     }
+}
+
+fn system_cmd_exe() -> Option<PathBuf> {
+    system_tool_exe("cmd.exe")
+}
+
+fn wait_child_briefly(child: &mut Child, max_wait: Duration) {
+    let deadline = Instant::now() + max_wait;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) | Err(_) => return,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+    }
+}
+
+pub fn kill_process_tree(child: &mut Child, job: Option<&ProcessJob>) {
+    if let Some(j) = job {
+        j.terminate();
+    } else {
+        let pid = child.id();
+        if let Some(taskkill) = system_tool_exe("taskkill.exe") {
+            let mut tk = Command::new(taskkill);
+            tk.args(["/F", "/T", "/PID", &pid.to_string()])
+                .creation_flags(CREATE_NO_WINDOW)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            if let Ok(mut tk_child) = tk.spawn() {
+                wait_child_briefly(&mut tk_child, Duration::from_millis(800));
+                let _ = tk_child.kill();
+                let _ = tk_child.try_wait();
+            }
+        }
+    }
+    let _ = child.kill();
+    wait_child_briefly(child, Duration::from_millis(500));
+}
+
+fn read_pipe_bounded(mut pipe: impl Read, max_bytes: usize) -> Vec<u8> {
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 8192];
+    loop {
+        match pipe.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                if buf.len() < max_bytes {
+                    let avail = max_bytes - buf.len();
+                    let take = n.min(avail);
+                    buf.extend_from_slice(&chunk[..take]);
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+    buf
 }
 
 fn build_cli_command(
@@ -383,24 +529,25 @@ fn run_command_with_timeout(mut cmd: Command, timeout: Duration) -> Result<Outpu
     let mut child = cmd
         .spawn()
         .map_err(|e| ErrorPayload::new(ErrorCode::ErrCliMissing, format!("Failed to spawn CLI: {e}")))?;
+    let mut job = ProcessJob::attach(&child);
 
     let stdout_pipe = child.stdout.take();
     let stderr_pipe = child.stderr.take();
 
-    let stdout_thread = std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        if let Some(mut pipe) = stdout_pipe {
-            let _ = pipe.read_to_end(&mut buf);
-        }
-        buf
+    let (stdout_tx, stdout_rx) = mpsc::sync_channel::<Vec<u8>>(1);
+    std::thread::spawn(move || {
+        let buf = stdout_pipe
+            .map(|p| read_pipe_bounded(p, MAX_CLI_OUTPUT_BYTES))
+            .unwrap_or_default();
+        let _ = stdout_tx.send(buf);
     });
 
-    let stderr_thread = std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        if let Some(mut pipe) = stderr_pipe {
-            let _ = pipe.read_to_end(&mut buf);
-        }
-        buf
+    let (stderr_tx, stderr_rx) = mpsc::sync_channel::<Vec<u8>>(1);
+    std::thread::spawn(move || {
+        let buf = stderr_pipe
+            .map(|p| read_pipe_bounded(p, MAX_CLI_OUTPUT_BYTES))
+            .unwrap_or_default();
+        let _ = stderr_tx.send(buf);
     });
 
     let deadline = Instant::now() + timeout;
@@ -409,10 +556,10 @@ fn run_command_with_timeout(mut cmd: Command, timeout: Duration) -> Result<Outpu
             Ok(Some(status)) => break status,
             Ok(None) => {
                 if Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    let _ = stdout_thread.join();
-                    let _ = stderr_thread.join();
+                    kill_process_tree(&mut child, job.as_ref());
+                    drop(job.take());
+                    let _ = stdout_rx.recv_timeout(Duration::from_millis(300));
+                    let _ = stderr_rx.recv_timeout(Duration::from_millis(300));
                     return Err(ErrorPayload::new(
                         ErrorCode::ErrUpstream,
                         "CLI process timed out",
@@ -421,10 +568,10 @@ fn run_command_with_timeout(mut cmd: Command, timeout: Duration) -> Result<Outpu
                 std::thread::sleep(Duration::from_millis(15));
             }
             Err(e) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                let _ = stdout_thread.join();
-                let _ = stderr_thread.join();
+                kill_process_tree(&mut child, job.as_ref());
+                drop(job.take());
+                let _ = stdout_rx.recv_timeout(Duration::from_millis(300));
+                let _ = stderr_rx.recv_timeout(Duration::from_millis(300));
                 return Err(ErrorPayload::new(
                     ErrorCode::ErrUpstream,
                     format!("Failed waiting on CLI process: {e}"),
@@ -433,8 +580,13 @@ fn run_command_with_timeout(mut cmd: Command, timeout: Duration) -> Result<Outpu
         }
     };
 
-    let stdout = stdout_thread.join().unwrap_or_default();
-    let stderr = stderr_thread.join().unwrap_or_default();
+    drop(job.take());
+    let stdout = stdout_rx
+        .recv_timeout(Duration::from_millis(500))
+        .unwrap_or_default();
+    let stderr = stderr_rx
+        .recv_timeout(Duration::from_millis(500))
+        .unwrap_or_default();
     Ok(Output {
         status,
         stdout,
@@ -466,15 +618,24 @@ pub fn run_agy_action(
     run_command_with_timeout(cmd, timeout)
 }
 
-pub fn spawn_codex_login(binary_path: &Path, codex_home: &Path) -> Result<Child, ErrorPayload> {
+pub fn spawn_codex_login(
+    binary_path: &Path,
+    codex_home: &Path,
+) -> Result<ManagedProcess, ErrorPayload> {
     let mut cmd = build_cli_command(
         binary_path,
         CodexAction::Login.args(),
         CodexAction::Login.is_background(),
         Some(codex_home),
     )?;
-    cmd.spawn()
-        .map_err(|e| ErrorPayload::new(ErrorCode::ErrCliMissing, format!("Failed to spawn codex login: {e}")))
+    let child = cmd.spawn().map_err(|e| {
+        ErrorPayload::new(
+            ErrorCode::ErrCliMissing,
+            format!("Failed to spawn codex login: {e}"),
+        )
+    })?;
+    let job = ProcessJob::attach(&child);
+    Ok(ManagedProcess { child, job })
 }
 
 pub fn spawn_codex_app_server(
@@ -489,7 +650,7 @@ pub fn spawn_codex_app_server(
     )?;
     cmd.stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+        .stderr(Stdio::null());
     cmd.spawn().map_err(|e| {
         ErrorPayload::new(
             ErrorCode::ErrCliMissing,
@@ -498,22 +659,43 @@ pub fn spawn_codex_app_server(
     })
 }
 
-pub fn spawn_agy_login(binary_path: &Path) -> Result<Child, ErrorPayload> {
+pub fn spawn_agy_login(binary_path: &Path) -> Result<ManagedProcess, ErrorPayload> {
     let mut cmd = build_cli_command(
         binary_path,
         AgyAction::Login.args(),
         AgyAction::Login.is_background(),
         None,
     )?;
-    cmd.spawn()
-        .map_err(|e| ErrorPayload::new(ErrorCode::ErrCliMissing, format!("Failed to spawn agy login: {e}")))
+    let child = cmd.spawn().map_err(|e| {
+        ErrorPayload::new(
+            ErrorCode::ErrCliMissing,
+            format!("Failed to spawn agy login: {e}"),
+        )
+    })?;
+    let job = ProcessJob::attach(&child);
+    Ok(ManagedProcess { child, job })
 }
 
 pub fn probe_cli_version(tool_id: ToolId, binary_path: &Path) -> Result<String, ErrorPayload> {
-    let output = match tool_id {
-        ToolId::Codex => run_codex_action(binary_path, CodexAction::Version, None, CLI_FAST_TIMEOUT)?,
-        ToolId::Antigravity => run_agy_action(binary_path, AgyAction::Version, CLI_FAST_TIMEOUT)?,
+    probe_cli_version_with_timeout(tool_id, binary_path, CLI_FAST_TIMEOUT)
+}
+
+fn probe_cli_version_with_timeout(
+    tool_id: ToolId,
+    binary_path: &Path,
+    timeout: Duration,
+) -> Result<String, ErrorPayload> {
+    let res = match tool_id {
+        ToolId::Codex => run_codex_action(binary_path, CodexAction::Version, None, timeout),
+        ToolId::Antigravity => run_agy_action(binary_path, AgyAction::Version, timeout),
     };
+    let output = res.map_err(|err| {
+        if err.code == ErrorCode::ErrValidation {
+            err
+        } else {
+            ErrorPayload::new(ErrorCode::ErrCliMissing, MSG15_INVALID_CLI_PATH)
+        }
+    })?;
     if !output.status.success() {
         return Err(ErrorPayload::new(
             ErrorCode::ErrCliMissing,
@@ -944,6 +1126,38 @@ REM ignore "%~dp0..\escape.js"
         let sys_cmd = system_cmd_exe().unwrap();
         assert!(is_safe_local_drive_path(sys_cmd.to_str().unwrap()));
         assert!(sys_cmd.is_file());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn probe_cli_version_maps_timeout_to_err_cli_missing_and_caps_pipe_output() {
+        let root = temp_dir("timeout-cap");
+        let slow_bat = root.join("slow_codex.bat");
+        fs::write(
+            &slow_bat,
+            "@echo off\r\nping -n 10 127.0.0.1 >NUL\r\n",
+        )
+        .unwrap();
+
+        let started = Instant::now();
+        let err = probe_cli_version_with_timeout(
+            ToolId::Codex,
+            &slow_bat,
+            Duration::from_millis(150),
+        )
+        .unwrap_err();
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "timeout + Job Object cleanup should finish promptly"
+        );
+        assert_eq!(err.code, ErrorCode::ErrCliMissing);
+        assert_eq!(err.message, MSG15_INVALID_CLI_PATH);
+
+        // Verify read_pipe_bounded enforces MAX_CLI_OUTPUT_BYTES cap without truncating smaller payloads.
+        let large = vec![b'A'; MAX_CLI_OUTPUT_BYTES + 1024];
+        let bounded = read_pipe_bounded(std::io::Cursor::new(large), MAX_CLI_OUTPUT_BYTES);
+        assert_eq!(bounded.len(), MAX_CLI_OUTPUT_BYTES);
 
         let _ = fs::remove_dir_all(&root);
     }
