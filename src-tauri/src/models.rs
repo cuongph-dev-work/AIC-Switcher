@@ -1,69 +1,116 @@
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use serde_json::{Map, Value};
+use std::fmt;
 
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub const DEFAULT_PROXY_BIND_HOST: &str = "127.0.0.1";
+pub const DEFAULT_PROXY_PORT: u16 = 8783;
+pub const MIN_PROXY_PORT: u16 = 1024;
+pub const MAX_PROXY_PORT: u16 = 65535;
+pub const BYTES_PER_MIB: u64 = 1_048_576;
+pub const DEFAULT_MAX_BODY_BYTES: u64 = 67_108_864;
+pub const MIN_MAX_BODY_BYTES: u64 = 2_097_152;
+pub const MAX_MAX_BODY_BYTES: u64 = 268_435_456;
+pub const MIN_MAX_BODY_MB: u32 = 2;
+pub const MAX_MAX_BODY_MB: u32 = 256;
+pub const DEFAULT_FAILOVER_PCT: u8 = 5;
+pub const DEFAULT_WEEKLY_THRESHOLD: u8 = 20;
+pub const DEFAULT_KEY_PREFIX: &str = "aisw_";
+pub const MAX_API_USAGE_ROWS: usize = 500;
+pub const AUTO_PRIME_LOG_ROTATE_BYTES: u64 = 65_536;
+
+pub const MSG01_INVALID_NAME: &str =
+    "Tên tài khoản phải từ 1 đến 64 ký tự và không được để trống.";
+pub const MSG02_INVALID_WEEKLY_THRESHOLD: &str =
+    "Ngưỡng khóa tuần phải nằm trong khoảng 1% đến 99% quota còn lại.";
+pub const MSG03_INVALID_FAILOVER_PCT: &str =
+    "Ngưỡng failover chỉ hỗ trợ 10%, 5% hoặc 0% quota còn lại.";
+pub const MSG14_INVALID_PORT: &str = "Cổng Proxy phải là số nguyên từ 1024 đến 65535.";
+pub const MSG15_INVALID_CLI_PATH: &str =
+    "Đường dẫn tệp thực thi không hợp lệ hoặc không tồn tại trên máy.";
+pub const MSG17_CREDENTIAL_STORE: &str =
+    "Không thể đọc/ghi Windows Credential Manager hoặc giải mã DPAPI. Vui lòng kiểm tra quyền phiên Windows.";
+pub const MSG20_NOT_FOUND: &str = "Không tìm thấy dữ liệu hoặc tài khoản yêu cầu.";
+pub const MSG22_CORRUPT_STATE: &str =
+    "Tệp cấu hình cũ bị hỏng đã được sao lưu dự phòng và đặt lại về mặc định an toàn.";
+pub const MSG29_INVALID_MAX_BODY_MB: &str =
+    "Giới hạn kích thước request body phải là số nguyên từ 2 MB đến 256 MB.";
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_schema_version() -> u32 {
+    1
+}
+
+fn default_bind_host() -> String {
+    DEFAULT_PROXY_BIND_HOST.to_string()
+}
+
+fn default_proxy_port() -> u16 {
+    DEFAULT_PROXY_PORT
+}
+
+fn default_max_body_bytes() -> u64 {
+    DEFAULT_MAX_BODY_BYTES
+}
+
+fn default_failover_pct() -> u8 {
+    DEFAULT_FAILOVER_PCT
+}
+
+fn default_key_prefix() -> String {
+    DEFAULT_KEY_PREFIX.to_string()
+}
+
+fn default_weekly_threshold() -> u8 {
+    DEFAULT_WEEKLY_THRESHOLD
+}
+
+fn default_account_state_idle() -> AccountState {
+    AccountState::Idle
+}
+
+fn default_runtime_state_available() -> PoolMemberRuntimeState {
+    PoolMemberRuntimeState::Available
+}
+
+fn default_cli_source_default() -> CliSetupSource {
+    CliSetupSource::Default
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq, Hash)]
 #[serde(rename_all = "camelCase")]
 pub enum ToolId {
-    Claude,
     Codex,
-    Cursor,
-    Opencode,
     Antigravity,
 }
 
 impl ToolId {
     pub fn as_str(&self) -> &'static str {
         match self {
-            ToolId::Claude => "claude",
             ToolId::Codex => "codex",
-            ToolId::Cursor => "cursor",
-            ToolId::Opencode => "opencode",
             ToolId::Antigravity => "antigravity",
         }
     }
-
-    pub fn display_name(&self) -> &'static str {
-        match self {
-            ToolId::Claude => "Claude Code",
-            ToolId::Codex => "Codex",
-            ToolId::Cursor => "Cursor CLI",
-            ToolId::Opencode => "opencode",
-            ToolId::Antigravity => "Antigravity IDE",
-        }
-    }
-
-    /// Short label used in auto-prime log/notification lines (matches the brainstorm wording).
-    pub fn prime_label(&self) -> &'static str {
-        match self {
-            ToolId::Claude => "Claude",
-            ToolId::Codex => "Codex",
-            ToolId::Cursor => "Cursor",
-            ToolId::Opencode => "opencode",
-            ToolId::Antigravity => "Antigravity",
-        }
-    }
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
 pub enum AccountState {
+    #[default]
     Idle,
     Active,
     Exhausted,
+    #[serde(rename = "needs-login")]
     NeedsLogin,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
-pub enum ApiGatewayServerState {
-    Stopped,
-    Running,
-    Errored,
-}
-
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub enum ApiPoolAccountState {
+pub enum PoolMemberRuntimeState {
+    #[default]
     Available,
     Exhausted,
     CoolingDown,
@@ -71,1042 +118,1534 @@ pub enum ApiPoolAccountState {
     Excluded,
 }
 
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum ProxyServerState {
+    #[default]
+    Stopped,
+    Running,
+    Errored,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum CliSetupSource {
+    #[default]
+    Default,
+    Path,
+    Manual,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum AntigravityBucketGroupId {
+    Gemini,
+    ClaudeGpt,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum FailoverReason {
+    QuotaThreshold,
+    #[serde(rename = "rate_limit_429")]
+    RateLimit429,
+    #[serde(rename = "upstream_5xx")]
+    Upstream5xx,
+    #[serde(rename = "auth_401")]
+    Auth401,
+    WeeklyLock,
+    NetworkError,
+    QueueReordered,
+    PoolDisabled,
+    AccountRemoved,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum ErrorCode {
+    ErrValidation,
+    ErrUnauthorized,
+    ErrNotFound,
+    ErrConflict,
+    ErrInvalidState,
+    ErrCliMissing,
+    ErrCredentialStore,
+    ErrUpstream,
+    ErrRateLimited,
+    ErrPayloadTooLarge,
+    ErrUnsupportedMediaType,
+}
+
+impl ErrorCode {
+    pub fn http_status(&self) -> u16 {
+        match self {
+            ErrorCode::ErrValidation => 400,
+            ErrorCode::ErrUnauthorized => 401,
+            ErrorCode::ErrNotFound => 404,
+            ErrorCode::ErrConflict | ErrorCode::ErrInvalidState => 409,
+            ErrorCode::ErrCliMissing | ErrorCode::ErrCredentialStore => 500,
+            ErrorCode::ErrUpstream => 502,
+            ErrorCode::ErrRateLimited => 429,
+            ErrorCode::ErrPayloadTooLarge => 413,
+            ErrorCode::ErrUnsupportedMediaType => 415,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum PrimeNowKind {
+    Success,
+    Info,
+    Error,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum LoginStatus {
+    Success,
+    Cancelled,
+    Error,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum AppTab {
+    Codex,
+    Antigravity,
+    Settings,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum StartCodexLoginMode {
+    NewProfile,
+    Relogin,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum StartAgyLoginMode {
+    AddNew,
+    Reauth,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum WindowControlAction {
+    Minimize,
+    MaximizeToggle,
+    Close,
+    OpenMain,
+    HideTray,
+    QuitApp,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(tag = "action", rename_all = "camelCase")]
+pub enum BinaryPathPatch {
+    Keep,
+    Auto,
+    Manual { path: String },
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct QuotaWindow {
+    #[serde(default)]
+    pub label: String,
+    #[serde(default)]
+    pub remaining_pct: Option<f64>,
+    #[serde(default)]
+    pub reset_at: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct AntigravityBucketGroup {
+    pub group: AntigravityBucketGroupId,
+    pub title: String,
+    #[serde(default)]
+    pub subtitle: String,
+    #[serde(default)]
+    pub five_hour: QuotaWindow,
+    #[serde(default)]
+    pub weekly: QuotaWindow,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct QuotaInfo {
+    #[serde(default)]
+    pub five_hour: QuotaWindow,
+    #[serde(default)]
+    pub weekly: QuotaWindow,
+    #[serde(default)]
+    pub antigravity_buckets: Option<Vec<AntigravityBucketGroup>>,
+    #[serde(default)]
+    pub plan: Option<String>,
+    #[serde(default)]
+    pub reset_credits_available: Option<u32>,
+    #[serde(default)]
+    pub prime_available: Option<bool>,
+    #[serde(default)]
+    pub rate_limited_until: Option<String>,
+    #[serde(default)]
+    pub updated_at: Option<String>,
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
-pub enum ApiRotationStrategy {
-    RoundRobin,
-    FillFirst,
-}
-
-fn default_api_rotation_strategy() -> ApiRotationStrategy {
-    ApiRotationStrategy::RoundRobin
-}
-
-#[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ApiGatewayKey {
-    pub id: String,
-    pub name: String,
-    /// Only the full secret is persisted locally. It is returned once on create,
-    /// and snapshots expose only a masked suffix.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub secret: Option<String>,
-    pub prefix: String,
+pub struct WeeklyLock {
+    #[serde(default)]
     pub enabled: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub expires_at: Option<String>,
-    pub created_at: String,
+    #[serde(default = "default_weekly_threshold")]
+    pub remaining_threshold: u8,
+    #[serde(default)]
+    pub locked: bool,
 }
 
-/// A combo (9router-style): a named, ordered list of model names. The combo `name` is the model id
-/// clients request; each member is just a model string (e.g. `gpt-5-codex`). The provider/account
-/// is resolved at request time from the gateway's enabled accounts — a member never names an
-/// account. Order is the fallback priority; `strategy` overrides the global default per combo.
-#[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ApiGatewayCombo {
-    pub id: String,
-    /// The model id clients request. Unique. Was `model` in the old pool schema.
-    #[serde(alias = "model")]
-    pub name: String,
-    /// Ordered list of member model names. Old schema stored objects; migrated below.
-    #[serde(default, deserialize_with = "deserialize_combo_members")]
-    pub members: Vec<String>,
-    /// Per-combo rotation strategy. `None` = use the gateway's global strategy.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub strategy: Option<ApiRotationStrategy>,
-    #[serde(default = "default_true")]
-    pub enabled: bool,
-    pub created_at: String,
-    pub updated_at: String,
-}
-
-fn default_true() -> bool {
-    true
-}
-
-/// Accept both the new shape (array of model-name strings) and the legacy pool shape
-/// (array of `{model, ...}` objects), so an existing `state.json` migrates transparently.
-fn deserialize_combo_members<'de, D>(deserializer: D) -> std::result::Result<Vec<String>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    #[derive(Deserialize)]
-    #[serde(untagged)]
-    enum Member {
-        Name(String),
-        Legacy { model: String },
-    }
-    let raw = Vec::<Member>::deserialize(deserializer)?;
-    let mut out = Vec::with_capacity(raw.len());
-    for member in raw {
-        let model = match member {
-            Member::Name(model) => model,
-            Member::Legacy { model } => model,
-        };
-        if !out.contains(&model) {
-            out.push(model);
+impl Default for WeeklyLock {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            remaining_threshold: DEFAULT_WEEKLY_THRESHOLD,
+            locked: false,
         }
     }
-    Ok(out)
 }
 
-/// One subscription account's participation in the gateway: whether it may serve API traffic,
-/// plus its live rotation state (cooldown/errored). Replaces the per-pool-member state.
-#[derive(Clone, Debug, Deserialize, Serialize)]
+/// Codex account persisted inside `state.json`.
+/// Ephemeral runtime fields (`runtimeState`, `cooldownUntil`) are intentionally absent here.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
-pub struct ApiGatewayAccount {
-    pub tool_id: ToolId,
-    pub account_id: String,
+pub struct StoredCodexAccount {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub plan: Option<String>,
+    #[serde(default)]
+    pub is_default: bool,
+    #[serde(default)]
+    pub order: u32,
+    #[serde(default = "default_account_state_idle")]
+    pub state: AccountState,
     #[serde(default = "default_true")]
-    pub enabled: bool,
-    #[serde(default = "api_pool_member_default_state")]
-    pub state: ApiPoolAccountState,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pool_enabled: bool,
+    #[serde(default)]
+    pub weekly_lock: Option<WeeklyLock>,
+    #[serde(default)]
+    pub quota: Option<QuotaInfo>,
+    #[serde(default)]
+    pub last_used_at: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct CodexAccount {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub plan: Option<String>,
+    #[serde(default)]
+    pub is_default: bool,
+    #[serde(default)]
+    pub order: u32,
+    #[serde(default = "default_account_state_idle")]
+    pub state: AccountState,
+    #[serde(default = "default_runtime_state_available")]
+    pub runtime_state: PoolMemberRuntimeState,
+    #[serde(default)]
     pub cooldown_until: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub error: Option<String>,
+    #[serde(default = "default_true")]
+    pub pool_enabled: bool,
+    #[serde(default)]
+    pub weekly_lock: Option<WeeklyLock>,
+    #[serde(default)]
+    pub quota: Option<QuotaInfo>,
+    #[serde(default)]
+    pub last_used_at: Option<String>,
 }
 
-fn api_pool_member_default_state() -> ApiPoolAccountState {
-    ApiPoolAccountState::Available
-}
-
-#[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ApiGatewayModelRegistry {
-    pub tool_id: ToolId,
-    pub account_id: String,
-    #[serde(default)]
-    pub models: Vec<String>,
-    pub updated_at: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub error: Option<String>,
-}
-
-#[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ApiGatewayConfig {
-    #[serde(default = "default_api_bind_host")]
-    pub bind_host: String,
-    #[serde(default = "default_api_port")]
-    pub port: u16,
-    #[serde(default = "default_api_quota_threshold")]
-    pub quota_threshold: f64,
-    #[serde(default = "default_api_max_retries")]
-    pub max_retries: u8,
-    #[serde(default = "default_api_rotation_strategy")]
-    pub rotation_strategy: ApiRotationStrategy,
-    #[serde(default)]
-    pub keys: Vec<ApiGatewayKey>,
-    /// Combos (named model lists). Reads the legacy `pools` key too for migration.
-    #[serde(default, alias = "pools")]
-    pub combos: Vec<ApiGatewayCombo>,
-    /// Which subscription accounts may serve gateway traffic, plus their rotation state.
-    #[serde(default)]
-    pub accounts: Vec<ApiGatewayAccount>,
-    #[serde(default)]
-    pub model_registry: Vec<ApiGatewayModelRegistry>,
-    #[serde(default)]
-    pub virtual_claude_enabled: bool,
-    #[serde(default)]
-    pub virtual_codex_enabled: bool,
-}
-
-impl Default for ApiGatewayConfig {
-    fn default() -> Self {
+impl CodexAccount {
+    pub fn from_stored(
+        stored: &StoredCodexAccount,
+        proxy_running: bool,
+        serving_id: Option<&str>,
+        cooldown_until: Option<DateTime<Utc>>,
+        errored_until: Option<DateTime<Utc>>,
+        failover_remaining_pct: u8,
+        now: DateTime<Utc>,
+    ) -> Self {
+        let state = derive_snapshot_codex_state(&stored.state, proxy_running, serving_id, &stored.id);
+        let runtime_state = derive_codex_runtime_state(
+            stored,
+            failover_remaining_pct,
+            cooldown_until,
+            errored_until,
+            now,
+        );
+        let cooldown_until_str = if runtime_state == PoolMemberRuntimeState::CoolingDown {
+            cooldown_until.map(|dt| dt.to_rfc3339())
+        } else {
+            None
+        };
         Self {
-            bind_host: default_api_bind_host(),
-            port: default_api_port(),
-            quota_threshold: default_api_quota_threshold(),
-            max_retries: default_api_max_retries(),
-            rotation_strategy: default_api_rotation_strategy(),
-            keys: Vec::new(),
-            combos: Vec::new(),
-            accounts: Vec::new(),
-            model_registry: Vec::new(),
-            virtual_claude_enabled: false,
-            virtual_codex_enabled: false,
+            id: stored.id.clone(),
+            name: stored.name.clone(),
+            plan: stored.plan.clone(),
+            is_default: stored.is_default,
+            order: stored.order,
+            state,
+            runtime_state,
+            cooldown_until: cooldown_until_str,
+            pool_enabled: stored.pool_enabled,
+            weekly_lock: stored.weekly_lock.clone(),
+            quota: stored.quota.clone(),
+            last_used_at: stored.last_used_at.clone(),
         }
     }
 }
 
-fn default_api_bind_host() -> String {
-    "127.0.0.1".to_string()
-}
-
-fn default_api_port() -> u16 {
-    8783
-}
-
-fn default_api_quota_threshold() -> f64 {
-    95.0
-}
-
-fn default_api_max_retries() -> u8 {
-    3
-}
-
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
-pub struct ApiGatewayStatus {
-    pub state: ApiGatewayServerState,
+pub struct AntigravityAccount {
+    pub id: String,
+    pub email: String,
+    pub name: String,
+    #[serde(default)]
+    pub initials: String,
+    #[serde(default)]
+    pub plan: Option<String>,
+    #[serde(default = "default_account_state_idle")]
+    pub state: AccountState,
+    #[serde(default)]
+    pub quota: Option<QuotaInfo>,
+    #[serde(default)]
+    pub last_used_at: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ProxyConfig {
+    #[serde(default = "default_bind_host")]
+    pub bind_host: String,
+    #[serde(default = "default_proxy_port")]
+    pub port: u16,
+    #[serde(default = "default_max_body_bytes")]
+    pub max_body_bytes: u64,
+    #[serde(default = "default_failover_pct")]
+    pub failover_remaining_pct: u8,
+    #[serde(default = "default_key_prefix")]
+    pub key_prefix: String,
+    #[serde(default)]
+    pub key_last4: String,
+}
+
+impl Default for ProxyConfig {
+    fn default() -> Self {
+        Self {
+            bind_host: default_bind_host(),
+            port: DEFAULT_PROXY_PORT,
+            max_body_bytes: DEFAULT_MAX_BODY_BYTES,
+            failover_remaining_pct: DEFAULT_FAILOVER_PCT,
+            key_prefix: default_key_prefix(),
+            key_last4: String::new(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ProxyStatus {
+    #[serde(default)]
+    pub state: ProxyServerState,
     pub base_url: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
+    pub serving_account_id: Option<String>,
+    #[serde(default)]
+    pub serving_account_name: Option<String>,
+    #[serde(default)]
     pub error: Option<String>,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ApiGatewaySnapshot {
-    pub config: ApiGatewayConfig,
-    pub status: ApiGatewayStatus,
-}
-
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ApiUsageReport {
-    pub generated_at: String,
-    pub total_requests: u64,
-    pub total: TokenBreakdown,
-    pub rows: Vec<ApiUsageRow>,
-}
-
-#[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ApiUsageRow {
-    #[serde(alias = "poolModel")]
-    pub combo_name: String,
-    pub key_id: String,
-    pub account_id: String,
-    pub tool_id: ToolId,
-    pub requests: u64,
-    pub tokens: TokenBreakdown,
-    pub last_used_at: String,
-}
-
-impl Default for ApiGatewayStatus {
+impl Default for ProxyStatus {
     fn default() -> Self {
         Self {
-            state: ApiGatewayServerState::Stopped,
-            base_url: "http://127.0.0.1:8783".to_string(),
+            state: ProxyServerState::Stopped,
+            base_url: format!("http://{DEFAULT_PROXY_BIND_HOST}:{DEFAULT_PROXY_PORT}/v1"),
+            serving_account_id: None,
+            serving_account_name: None,
             error: None,
         }
     }
 }
 
-impl Default for ApiGatewaySnapshot {
-    fn default() -> Self {
-        Self {
-            config: ApiGatewayConfig::default(),
-            status: ApiGatewayStatus::default(),
-        }
-    }
-}
-
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
-pub struct QuotaWindow {
-    pub label: String,
-    pub percent_used: Option<f64>,
-    pub reset_at: Option<String>,
-    /// Whether the provider reports this window as currently active. Backend-only confirm signal
-    /// for Claude (parsed from `limits[kind == "session"].is_active`): it flips to `true` the moment
-    /// a fresh 5h window opens, before `reset_at` propagates to a new value. `None` when the provider
-    /// doesn't report it (Codex/Antigravity, or older Claude payloads). Skipped from serialization so
-    /// the frontend `QuotaWindow` type is unaffected.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub is_active: Option<bool>,
-}
-
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct RateLimitResetCredit {
-    pub status: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub reset_type: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub granted_at: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub expires_at: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub redeemed_at: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub title: Option<String>,
-}
-
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct RateLimitResetCredits {
-    pub available_count: u32,
-    #[serde(default)]
-    pub credits: Vec<RateLimitResetCredit>,
-}
-
-#[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct QuotaInfo {
-    pub five_hour: QuotaWindow,
-    pub weekly: QuotaWindow,
-    /// Per-model quota detail (Antigravity). None for tools that only have a
-    /// single overall window (Claude, Codex).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub models: Option<Vec<QuotaWindow>>,
-    /// Subscription plan label parsed from the usage API (e.g. "Plus", "Pro", "Max").
-    /// None when the API doesn't report one. Shown as a small badge next to the name.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub plan: Option<String>,
-    /// Codex usage-limit reset credits. The live usage endpoint reports only the count; the
-    /// detail endpoint also reports each credit's grant and expiry timestamps.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub rate_limit_reset_credits: Option<RateLimitResetCredits>,
-    /// Whether the user can open a fresh 5h window right now ("Prime ngay").
-    ///
-    /// Provider-aware because the two endpoints report `reset_at` differently:
-    /// - Claude returns a fixed `reset_at` for a live window, and null once the window
-    ///   has fully ended (`used% 0`, no error). So `Some(true)` = ended-or-no-window.
-    /// - Codex's `/wham/usage` returns a ROLLING `reset_at` (≈ now + 5h) until a real
-    ///   request anchors the window; while rolling, the window isn't real, so priming
-    ///   is available even though `reset_at` looks like it's in the future.
-    ///
-    /// `None` = unknown (read error / quota not loaded) → frontend hides the button.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub prime_available: Option<bool>,
-    /// Set when the provider rate-limited the usage read (HTTP 429): the RFC 3339 time the app will
-    /// next try. `error` carries the message; the windows hold the last good numbers (if any), so
-    /// the UI can keep showing them, marked stale, instead of blanking the account.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub rate_limited_until: Option<String>,
-    pub updated_at: Option<String>,
-    pub error: Option<String>,
-}
-
-impl QuotaInfo {
-    /// Empty QuotaInfo with a custom error message (e.g. "Open Antigravity IDE…").
-    pub fn with_message(message: impl Into<String>) -> Self {
-        Self {
-            five_hour: QuotaWindow {
-                label: "5-hour limit".to_string(),
-                ..Default::default()
-            },
-            weekly: QuotaWindow {
-                label: "Weekly limit".to_string(),
-                ..Default::default()
-            },
-            models: None,
-            plan: None,
-            rate_limit_reset_credits: None,
-            prime_available: None,
-            rate_limited_until: None,
-            updated_at: Some(chrono::Utc::now().to_rfc3339()),
-            error: Some(message.into()),
-        }
-    }
-}
-
-/// API/proxy provider config for an account that runs a CLI tool through an external
-/// gateway (API key) instead of a subscription OAuth login. The API key itself is NOT
-/// stored here — it lives in a file inside the account's profile dir (`api_key`).
-///
-/// One account = one pinned gateway model: Codex's `/model` picker can't resolve gateway
-/// ids, so the launcher forces `-m <model>` and the account runs only this model. Use a
-/// separate account for a different model/effort.
-#[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ApiProvider {
-    /// Gateway base URL, e.g. `https://your-gateway.com/v1`. Models are listed at `{base_url}/models`.
-    pub base_url: String,
-    /// The gateway model id the account runs (written as `model = "…"` and forced via `-m`).
-    /// `alias` reads accounts saved by the earlier `defaultModel` schema; an unknown `modelMap`
-    /// key from that schema is simply ignored on load.
-    #[serde(alias = "defaultModel")]
-    pub model: String,
-    /// Add `--dangerously-bypass-approvals-and-sandbox` to the account's launcher. Default off.
-    #[serde(default)]
-    pub bypass: bool,
-}
-
-#[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct Account {
-    pub id: String,
-    pub tool_id: ToolId,
-    pub name: String,
-    pub state: AccountState,
-    pub fingerprint: String,
-    pub created_at: String,
-    pub updated_at: String,
-    pub last_used_at: Option<String>,
-    pub quota: Option<QuotaInfo>,
-    /// Custom command to use the account (e.g. `claude-work`). None for the Default
-    /// account (uses the bare `claude`/`codex` command).
-    #[serde(default)]
-    pub launcher_command: Option<String>,
-    /// true for the "Machine default" account pointing at ~/.claude (~/.codex) — read-only.
-    #[serde(default)]
-    pub is_default: bool,
-    /// Hidden accounts stay on disk (credentials, profile) but are treated as not added:
-    /// they leave the list, lose their launcher command, and cannot be switched to / auto-switched
-    /// / used by the API gateway until unhidden.
-    #[serde(default)]
-    pub hidden: bool,
-    /// Reserve-quota lock: once the weekly window reaches the threshold the account is locked
-    /// (stays on the list, but loses its launcher and can't be switched to / auto-switched / used
-    /// by the gateway) until the weekly window resets or the user unlocks it by hand.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub weekly_lock: Option<WeeklyLock>,
-    /// The account's Google avatar (Antigravity only) — shown instead of the
-    /// confusing fingerprint. Computed when building the snapshot, not stored in state.json.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub avatar_url: Option<String>,
-    /// Present when the account runs through an external API/proxy gateway instead of a
-    /// subscription login. Such accounts have no quota (the gateway exposes none).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub api_provider: Option<ApiProvider>,
-}
-
-impl Account {
-    /// Locked by the weekly reserve-quota setting — not usable until unlocked.
-    pub fn is_locked(&self) -> bool {
-        self.weekly_lock.as_ref().is_some_and(|lock| lock.locked)
-    }
-}
-
-#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
-#[serde(rename_all = "camelCase")]
-pub struct WeeklyLock {
-    /// Auto-lock is armed. Unlocking by hand turns it off; re-enabling checks again.
-    pub enabled: bool,
-    /// Weekly % used at which the account locks.
-    pub threshold: f64,
-    /// Currently locked.
-    #[serde(default)]
-    pub locked: bool,
-}
-
-#[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ToolStatus {
-    pub id: ToolId,
-    pub name: String,
-    pub installed: bool,
-    /// The account the plain command currently uses (Active state). None = Machine default.
-    pub active_account_id: Option<String>,
-    pub accounts: Vec<Account>,
-}
-
-#[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct AppSnapshot {
-    pub tools: Vec<ToolStatus>,
-    pub disclaimer_accepted: bool,
-    /// Legacy global switch fields kept for older UI/dev snapshots.
-    pub auto_switch: bool,
-    pub auto_switch_threshold: f64,
-    #[serde(default)]
-    pub auto_switch_settings: std::collections::BTreeMap<String, AutoSwitchSetting>,
-    #[serde(default)]
-    pub tool_setups: std::collections::BTreeMap<String, ToolSetup>,
-    #[serde(default)]
-    pub api_gateway: ApiGatewaySnapshot,
-}
-
-/// Saved geometry of the floating quota overlay window (screen coordinates, logical pixels).
-#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct OverlayRect {
-    pub x: f64,
-    pub y: f64,
-    pub width: f64,
-    pub height: f64,
-}
-
-impl Default for OverlayRect {
-    fn default() -> Self {
-        Self {
-            x: 40.0,
-            y: 60.0,
-            // Tall enough for the default rows (the account in use per CLI + Cursor + opencode)
-            // without scrolling; the user resizes from there.
-            width: 288.0,
-            height: 330.0,
-        }
-    }
-}
-
-/// Settings for the always-on-top quota overlay (a second, frameless window).
-///
-/// `accounts` holds `"<tool>:<accountId>"` keys instead of bare account ids so the same id
-/// under two tools can never collide. An empty list means "show the account in use of every
-/// installed CLI", which is what a fresh install gets.
-#[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct OverlaySettings {
-    /// Whether the overlay window is shown (restored on next app start).
-    pub enabled: bool,
-    /// `"<tool>:<accountId>"` rows to render. Empty = the active account of each CLI.
-    #[serde(default)]
-    pub accounts: Vec<String>,
-    /// Opacity while the pointer is elsewhere, 0.15..1.0. Low values let the overlay sit on top
-    /// of whatever the user is reading without getting in the way.
-    #[serde(default = "default_overlay_opacity")]
-    pub opacity: f64,
-    /// Opacity while the pointer is over the overlay, 0.15..1.0. Normally higher than `opacity`:
-    /// point at it to read the numbers, move away and it fades back out.
-    #[serde(default = "default_overlay_hover_opacity")]
-    pub hover_opacity: f64,
-    /// Hide the weekly bar and shrink each row to a single line.
-    #[serde(default)]
-    pub compact: bool,
-    /// Let clicks pass through to whatever is behind the overlay (view-only mode).
-    #[serde(default)]
-    pub click_through: bool,
-    /// Footer line with CPU / RAM and the heaviest app, to catch the machine bogging down early.
+pub struct AppSettings {
     #[serde(default = "default_true")]
-    pub show_system: bool,
-    /// Last position/size, so reopening puts it back where the user left it.
+    pub auto_start_proxy: bool,
+    #[serde(default = "default_true")]
+    pub auto_refresh_codex_oauth: bool,
     #[serde(default)]
-    pub rect: OverlayRect,
+    pub launch_on_startup: bool,
+    #[serde(default = "default_true")]
+    pub minimize_to_tray_on_close: bool,
 }
 
-fn default_overlay_opacity() -> f64 {
-    0.45
-}
-
-fn default_overlay_hover_opacity() -> f64 {
-    1.0
-}
-
-impl Default for OverlaySettings {
+impl Default for AppSettings {
     fn default() -> Self {
         Self {
-            enabled: false,
-            accounts: Vec::new(),
-            opacity: default_overlay_opacity(),
-            hover_opacity: default_overlay_hover_opacity(),
-            compact: false,
-            click_through: false,
-            show_system: true,
-            rect: OverlayRect::default(),
+            auto_start_proxy: true,
+            auto_refresh_codex_oauth: true,
+            launch_on_startup: false,
+            minimize_to_tray_on_close: true,
         }
     }
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
-pub struct AutoSwitchSetting {
-    pub enabled: bool,
-    pub threshold: f64,
-}
-
-impl Default for AutoSwitchSetting {
-    fn default() -> Self {
-        Self {
-            enabled: false,
-            threshold: 100.0,
-        }
-    }
-}
-
-#[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct PrimeNowInput {
+pub struct CliSetupInfo {
     pub tool_id: ToolId,
-    pub account_id: String,
+    #[serde(default)]
+    pub binary_path: Option<String>,
+    #[serde(default)]
+    pub default_config_dir: Option<String>,
+    #[serde(default)]
+    pub detected: bool,
+    #[serde(default)]
+    pub version: Option<String>,
+    #[serde(default = "default_cli_source_default")]
+    pub source: CliSetupSource,
 }
 
-/// Result of an on-demand "Prime ngay": a short message plus a kind the UI maps to a toast colour.
-/// `success` = a new window opened; `info` = nothing wrong but no new window (the old one is still
-/// running — a Hold); `error` = an actual failure (no token / send failed / unconfirmed).
-#[derive(Clone, Debug, Deserialize, Serialize)]
+impl CliSetupInfo {
+    pub fn empty(tool_id: ToolId) -> Self {
+        Self {
+            tool_id,
+            binary_path: None,
+            default_config_dir: None,
+            detected: false,
+            version: None,
+            source: CliSetupSource::Default,
+        }
+    }
+}
+
+fn default_codex_cli_setup() -> CliSetupInfo {
+    CliSetupInfo::empty(ToolId::Codex)
+}
+
+fn default_agy_cli_setup() -> CliSetupInfo {
+    CliSetupInfo::empty(ToolId::Antigravity)
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
-pub struct PrimeNowResult {
-    pub kind: String,
-    pub message: String,
+pub struct ToolSetupsSnapshot {
+    #[serde(default = "default_codex_cli_setup")]
+    pub codex: CliSetupInfo,
+    #[serde(default = "default_agy_cli_setup")]
+    pub antigravity: CliSetupInfo,
 }
 
-/// Payload of the `prime-now-done` event: the final outcome of a manual prime that ran on a
-/// background thread. `account_id` lets the UI match it to the button that started it.
-#[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct PrimeNowDone {
-    pub account_id: String,
-    pub kind: String,
-    pub message: String,
+impl Default for ToolSetupsSnapshot {
+    fn default() -> Self {
+        Self {
+            codex: default_codex_cli_setup(),
+            antigravity: default_agy_cli_setup(),
+        }
+    }
 }
 
-/// A leftover profile directory under `accounts/{tool}/` that belongs to no current account — e.g.
-/// an account deleted from the app, or a profile another CLI session uses directly. Surfaced by the
-/// "Clean up old account data" action so the user can reclaim disk, with an in-use warning so a live
-/// profile isn't deleted by accident.
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct OrphanAccountDir {
     pub tool_id: ToolId,
-    /// The directory name (the former account id).
     pub id: String,
-    /// Absolute path on disk.
     pub path: String,
-    /// Total size in bytes.
     pub size_bytes: u64,
-    /// Human-readable size (e.g. "4.0 KB", "12.3 MB").
     pub size_label: String,
-    /// True if the dir looks actively used — recently modified transcripts — so deleting it would
-    /// likely disrupt a running CLI session. The UI warns and does not pre-select these.
     pub in_use: bool,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
-pub enum DetectionSource {
-    Env,
-    Default,
-    Path,
-    AppManaged,
-    Manual,
-    Fallback,
-}
-
-#[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ToolSetup {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub binary_path: Option<PathBuf>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub default_config_dir: Option<PathBuf>,
-    pub binary_source: DetectionSource,
-    pub config_source: DetectionSource,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub validated_at: Option<String>,
+pub struct OrphanSummary {
     #[serde(default)]
-    pub validation_warnings: Vec<String>,
+    pub count: usize,
+    #[serde(default)]
+    pub total_size_bytes: u64,
+    #[serde(default = "default_zero_size_label")]
+    pub total_size_label: String,
 }
 
-impl Default for ToolSetup {
+fn default_zero_size_label() -> String {
+    "0 B".to_string()
+}
+
+impl Default for OrphanSummary {
     fn default() -> Self {
         Self {
-            binary_path: None,
-            default_config_dir: None,
-            binary_source: DetectionSource::Fallback,
-            config_source: DetectionSource::Fallback,
-            validated_at: None,
-            validation_warnings: Vec::new(),
+            count: 0,
+            total_size_bytes: 0,
+            total_size_label: default_zero_size_label(),
         }
     }
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
-pub struct ValidationEvidence {
-    pub label: String,
-    pub found: bool,
-}
-
-#[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ConfigCandidate {
-    pub path: PathBuf,
-    pub source: DetectionSource,
-    pub score: u32,
-    pub valid: bool,
-    pub is_app_managed: bool,
-    pub evidence: Vec<ValidationEvidence>,
-    pub warnings: Vec<String>,
-}
-
-#[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct BinaryCandidate {
-    pub path: PathBuf,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub resolved_path: Option<PathBuf>,
-    pub source: DetectionSource,
-    pub score: u32,
-    pub valid: bool,
-    pub is_app_launcher: bool,
-    pub evidence: Vec<ValidationEvidence>,
-    pub warnings: Vec<String>,
-}
-
-#[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub enum ResolutionKind {
-    Resolved,
-    NeedsUserChoice,
-    NeedsManualInput,
-}
-
-#[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct DetectionResolution {
-    pub kind: ResolutionKind,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub setup: Option<ToolSetup>,
-    pub reason: String,
-}
-
-#[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct DetectionReport {
+pub struct ModelRegistryEntry {
+    #[serde(default = "default_codex_tool_id")]
     pub tool_id: ToolId,
-    pub config_candidates: Vec<ConfigCandidate>,
-    pub binary_candidates: Vec<BinaryCandidate>,
-    pub resolution: DetectionResolution,
-}
-
-#[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SetToolSetupInput {
-    pub tool_id: ToolId,
-    pub binary_path: PathBuf,
-    pub default_config_dir: PathBuf,
-}
-
-#[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct AddAccountInput {
-    pub tool_id: ToolId,
-    pub name: String,
-    pub mode: AddMode,
-    /// Custom command name (e.g. `claude-work`) — required for Claude/Codex (Login mode).
     #[serde(default)]
-    pub launcher: Option<String>,
+    pub models: Vec<String>,
+    #[serde(default)]
+    pub updated_at: Option<String>,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub enum AddMode {
-    Import,
-    Login,
+fn default_codex_tool_id() -> ToolId {
+    ToolId::Codex
 }
 
-/// Add an account that runs the CLI through an external API/proxy gateway (no OAuth login).
-#[derive(Clone, Debug, Deserialize, Serialize)]
+impl Default for ModelRegistryEntry {
+    fn default() -> Self {
+        Self {
+            tool_id: ToolId::Codex,
+            models: Vec::new(),
+            updated_at: None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
-pub struct AddApiAccountInput {
+pub struct AppSnapshot {
+    pub codex_accounts: Vec<CodexAccount>,
+    pub antigravity_accounts: Vec<AntigravityAccount>,
+    pub active_antigravity_account_id: Option<String>,
+    pub enabled_pool_count: usize,
+    pub total_codex_count: usize,
+    pub proxy_config: ProxyConfig,
+    pub proxy_status: ProxyStatus,
+    pub settings: AppSettings,
+    pub tool_setups: ToolSetupsSnapshot,
+    pub orphan_summary: OrphanSummary,
+    #[serde(default)]
+    pub warnings: Vec<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct FailoverEvent {
+    pub from_account_id: String,
+    pub from_account_name: String,
+    pub to_account_id: Option<String>,
+    pub to_account_name: Option<String>,
+    pub reason: FailoverReason,
+    pub timestamp: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct PrimeNowDoneEvent {
+    pub account_id: String,
+    pub account_name: String,
+    pub kind: PrimeNowKind,
+    pub message: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct LoginDoneEvent {
+    pub pending_id: String,
     pub tool_id: ToolId,
-    pub name: String,
-    pub base_url: String,
-    pub api_key: String,
+    pub status: LoginStatus,
+    pub account_id: Option<String>,
+    pub previous_account_id: Option<String>,
+    pub error_code: Option<ErrorCode>,
+    pub message: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct NavigateTabEvent {
+    pub tab: AppTab,
+    pub focus_account_id: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ErrorPayload {
+    pub code: ErrorCode,
+    pub message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_after_seconds: Option<u64>,
+}
+
+impl ErrorPayload {
+    pub fn new(code: ErrorCode, message: impl Into<String>) -> Self {
+        Self {
+            code,
+            message: message.into(),
+            retry_after_seconds: None,
+        }
+    }
+
+    pub fn with_retry_after(
+        code: ErrorCode,
+        message: impl Into<String>,
+        retry_after_seconds: u64,
+    ) -> Self {
+        Self {
+            code,
+            message: message.into(),
+            retry_after_seconds: Some(retry_after_seconds),
+        }
+    }
+
+    pub fn to_openai_error_json(&self) -> Value {
+        serde_json::json!({
+            "error": {
+                "message": self.message,
+                "type": self.code,
+                "code": self.code,
+            }
+        })
+    }
+}
+
+impl fmt::Display for ErrorPayload {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{:?}: {}", self.code, self.message)
+    }
+}
+
+impl std::error::Error for ErrorPayload {}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ApiUsageTokens {
+    #[serde(default)]
+    pub input_tokens: u64,
+    #[serde(default)]
+    pub cache_read_tokens: u64,
+    #[serde(default)]
+    pub output_tokens: u64,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ApiUsageRow {
+    pub account_id: String,
     pub model: String,
-    /// Optional custom command (e.g. `codex-p`). Without one the account is used via the bare
-    /// command after pressing Use.
     #[serde(default)]
-    pub launcher: Option<String>,
+    pub requests: u64,
     #[serde(default)]
-    pub bypass: bool,
+    pub tokens: ApiUsageTokens,
+    #[serde(default)]
+    pub last_used_at: String,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
-pub struct StartApiGatewayInput {
-    pub bind_host: String,
-    pub port: u16,
-    pub quota_threshold: f64,
-    #[serde(default = "default_api_rotation_strategy")]
-    pub rotation_strategy: ApiRotationStrategy,
+pub struct ApiUsageReport {
+    #[serde(default = "default_schema_version")]
+    pub version: u32,
+    #[serde(default)]
+    pub updated_at: String,
+    #[serde(default)]
+    pub total_requests: u64,
+    #[serde(default)]
+    pub total: ApiUsageTokens,
+    #[serde(default)]
+    pub rows: Vec<ApiUsageRow>,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+impl Default for ApiUsageReport {
+    fn default() -> Self {
+        Self {
+            version: 1,
+            updated_at: String::new(),
+            total_requests: 0,
+            total: ApiUsageTokens::default(),
+            rows: Vec::new(),
+        }
+    }
+}
+
+pub type WhamUsagePassthroughJson = Map<String, Value>;
+pub type WhamAccountsCheckPassthroughJson = Map<String, Value>;
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
-pub struct CreateApiGatewayKeyInput {
-    pub name: String,
+pub struct ProxyHealthResponse {
+    pub ok: bool,
+    pub state: ProxyServerState,
+    pub serving_account_id: Option<String>,
+    pub enabled_pool_count: usize,
+    pub failover_remaining_pct: u8,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct ModelObject {
+    pub id: String,
+    pub object: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub expires_at: Option<String>,
+    pub created: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owned_by: Option<String>,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct OpenAiModelsListResponse {
+    pub object: String,
+    pub data: Vec<ModelObject>,
+}
+
+// ---------------------------------------------------------------------------
+// CMD-01..CMD-26 Request & Response DTOs
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
-pub struct CreateApiGatewayKeyResult {
-    pub snapshot: AppSnapshot,
+pub struct EmptyRequest {}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct EmptyResponse {}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct RefreshAllRequest {
+    #[serde(default)]
+    pub tool_id: Option<ToolId>,
+    #[serde(default)]
+    pub force: bool,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct RefreshAccountRequest {
+    pub tool_id: ToolId,
+    pub account_id: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ImportDefaultCodexRequest {
+    pub name: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct StartCodexLoginRequest {
+    pub mode: StartCodexLoginMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_id: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct LoginStartedResponse {
+    pub pending_id: String,
+    pub previous_account_id: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct CancelLoginRequest {
+    pub pending_id: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ReorderCodexRequest {
+    pub ordered_account_ids: Vec<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SetPoolEnabledRequest {
+    pub account_id: String,
+    pub enabled: bool,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SetWeeklyLockRequest {
+    pub account_id: String,
+    pub enabled: bool,
+    pub remaining_threshold: u8,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct PrimeNowRequest {
+    pub account_id: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct PrimeNowAcceptedResponse {
+    pub kind: String,
+    pub message: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct RenameAccountRequest {
+    pub tool_id: ToolId,
+    pub account_id: String,
+    pub name: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct DeleteAccountRequest {
+    pub tool_id: ToolId,
+    pub account_id: String,
+    pub delete_profile_data: bool,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SetFailoverRequest {
+    pub failover_remaining_pct: u8,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct RevealProxyKeyResponse {
     pub secret: String,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
-pub struct SaveApiGatewayComboInput {
+pub struct RotateProxyKeyResponse {
+    pub secret: String,
+    pub snapshot: AppSnapshot,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SwapAntigravityRequest {
+    pub account_id: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct SwapAntigravityResponse {
+    pub snapshot: AppSnapshot,
+    pub handoff_reminder: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct StartAgyLoginRequest {
+    pub mode: StartAgyLoginMode,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub id: Option<String>,
-    pub name: String,
-    /// Ordered list of member model names.
-    pub members: Vec<String>,
+    pub account_id: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateSettingsRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub strategy: Option<ApiRotationStrategy>,
-}
-
-#[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct DeleteApiGatewayKeyInput {
-    pub key_id: String,
-}
-
-#[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct DeleteApiGatewayComboInput {
-    pub combo_id: String,
-}
-
-#[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SetApiGatewayAccountInput {
-    pub tool_id: ToolId,
-    pub account_id: String,
-    pub enabled: bool,
-}
-
-#[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct CreateVirtualApiAccountInput {
-    pub tool_id: ToolId,
-    /// Combo (model id) to bind the virtual account to. None = first enabled combo.
+    pub codex_binary_patch: Option<BinaryPathPatch>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub model: Option<String>,
+    pub agy_binary_patch: Option<BinaryPathPatch>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proxy_port: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proxy_max_body_mb: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_start_proxy: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_refresh_codex_oauth: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub launch_on_startup: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub minimize_to_tray_on_close: Option<bool>,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
-pub struct RenameAccountInput {
-    pub tool_id: ToolId,
-    pub account_id: String,
-    pub name: String,
+pub struct OrphanScanResponse {
+    pub items: Vec<OrphanAccountDir>,
+    pub summary: OrphanSummary,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
-pub struct SwitchAccountInput {
+pub struct DeleteOrphanRequest {
     pub tool_id: ToolId,
-    pub account_id: String,
+    pub id: String,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
-pub struct SetLauncherInput {
-    pub tool_id: ToolId,
-    pub account_id: String,
-    pub name: String,
-}
-
-#[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SetWeeklyLockInput {
-    pub tool_id: ToolId,
-    pub account_id: String,
-    pub enabled: bool,
-    pub threshold: f64,
-}
-
-#[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SetAccountHiddenInput {
-    pub tool_id: ToolId,
-    pub account_id: String,
-    pub hidden: bool,
+pub struct WindowControlRequest {
+    pub action: WindowControlAction,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub initial_tab: Option<AppTab>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub focus_account_id: Option<String>,
 }
 
 // ---------------------------------------------------------------------------
-// Token usage tracking (Usage tab) — aggregates token counts + cost from the
-// CLIs' local JSONL logs. Claude's logs undercount badly (see usage.rs), so its
-// numbers are flagged `estimate: true`; Codex's cumulative token_count is accurate.
+// Shared Validators, Normalizers & Dynamic State Derivation
 // ---------------------------------------------------------------------------
 
-/// A split of tokens by billing category (unified across Claude + Codex).
-/// For Codex `cache_creation` is always 0 (it has no prompt-cache-write tier);
-/// `input` is the non-cached input (cached input is counted in `cache_read`).
-#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct TokenBreakdown {
-    pub input: u64,
-    pub output: u64,
-    pub cache_read: u64,
-    pub cache_creation: u64,
+pub fn validate_account_id(id: &str) -> Result<&str, ErrorPayload> {
+    if !id.is_empty()
+        && id.len() <= 64
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
+        Ok(id)
+    } else {
+        Err(ErrorPayload::new(
+            ErrorCode::ErrValidation,
+            "Invalid accountId format",
+        ))
+    }
 }
 
-impl TokenBreakdown {
-    pub fn total(&self) -> u64 {
-        self.input + self.output + self.cache_read + self.cache_creation
+pub fn validate_account_name(name: &str) -> Result<String, ErrorPayload> {
+    if name.chars().any(char::is_control) {
+        return Err(ErrorPayload::new(
+            ErrorCode::ErrValidation,
+            MSG01_INVALID_NAME,
+        ));
     }
-
-    pub fn add(&mut self, other: &TokenBreakdown) {
-        self.input += other.input;
-        self.output += other.output;
-        self.cache_read += other.cache_read;
-        self.cache_creation += other.cache_creation;
+    let trimmed = name.trim();
+    let len = trimmed.chars().count();
+    if !(1..=64).contains(&len) {
+        return Err(ErrorPayload::new(
+            ErrorCode::ErrValidation,
+            MSG01_INVALID_NAME,
+        ));
     }
+    Ok(trimmed.to_string())
+}
 
-    /// Per-field `self - already`, floored at zero. Used to top up a message whose usage was
-    /// partly counted in an earlier scan, so the same tokens are never added twice.
-    pub fn saturating_delta(&self, already: &TokenBreakdown) -> TokenBreakdown {
-        TokenBreakdown {
-            input: self.input.saturating_sub(already.input),
-            output: self.output.saturating_sub(already.output),
-            cache_read: self.cache_read.saturating_sub(already.cache_read),
-            cache_creation: self.cache_creation.saturating_sub(already.cache_creation),
+pub fn validate_weekly_threshold(v: u8) -> Result<u8, ErrorPayload> {
+    if (1..=99).contains(&v) {
+        Ok(v)
+    } else {
+        Err(ErrorPayload::new(
+            ErrorCode::ErrValidation,
+            MSG02_INVALID_WEEKLY_THRESHOLD,
+        ))
+    }
+}
+
+pub fn validate_failover_pct(v: u8) -> Result<u8, ErrorPayload> {
+    if matches!(v, 10 | 5 | 0) {
+        Ok(v)
+    } else {
+        Err(ErrorPayload::new(
+            ErrorCode::ErrValidation,
+            MSG03_INVALID_FAILOVER_PCT,
+        ))
+    }
+}
+
+pub fn validate_proxy_port(port: u16) -> Result<u16, ErrorPayload> {
+    if (MIN_PROXY_PORT..=MAX_PROXY_PORT).contains(&port) {
+        Ok(port)
+    } else {
+        Err(ErrorPayload::new(
+            ErrorCode::ErrValidation,
+            MSG14_INVALID_PORT,
+        ))
+    }
+}
+
+pub fn validate_max_body_mb(mb: u32) -> Result<u64, ErrorPayload> {
+    if (MIN_MAX_BODY_MB..=MAX_MAX_BODY_MB).contains(&mb) {
+        Ok(u64::from(mb) * BYTES_PER_MIB)
+    } else {
+        Err(ErrorPayload::new(
+            ErrorCode::ErrValidation,
+            MSG29_INVALID_MAX_BODY_MB,
+        ))
+    }
+}
+
+pub fn normalize_proxy_port(port: u16) -> u16 {
+    if (MIN_PROXY_PORT..=MAX_PROXY_PORT).contains(&port) {
+        port
+    } else {
+        DEFAULT_PROXY_PORT
+    }
+}
+
+pub fn normalize_max_body_bytes(bytes: u64) -> u64 {
+    if bytes == 0 {
+        return DEFAULT_MAX_BODY_BYTES;
+    }
+    let clamped = bytes.clamp(MIN_MAX_BODY_BYTES, MAX_MAX_BODY_BYTES);
+    let rounded = ((clamped + (BYTES_PER_MIB / 2)) / BYTES_PER_MIB) * BYTES_PER_MIB;
+    rounded.clamp(MIN_MAX_BODY_BYTES, MAX_MAX_BODY_BYTES)
+}
+
+pub fn normalize_failover_pct(pct: u8) -> u8 {
+    if matches!(pct, 10 | 5 | 0) {
+        pct
+    } else {
+        DEFAULT_FAILOVER_PCT
+    }
+}
+
+pub fn compute_initials(name_or_email: &str) -> String {
+    let trimmed = name_or_email.trim();
+    let base = if trimmed.contains('@') && !trimmed.contains(' ') {
+        trimmed.split('@').next().unwrap_or(trimmed)
+    } else {
+        trimmed
+    };
+    let initials: String = base
+        .chars()
+        .filter(|c| c.is_alphanumeric())
+        .flat_map(char::to_uppercase)
+        .take(2)
+        .collect();
+    if initials.is_empty() {
+        "AG".to_string()
+    } else {
+        initials
+    }
+}
+
+fn transliterate_to_ascii(c: char) -> Option<char> {
+    if (' '..='~').contains(&c) {
+        return Some(c);
+    }
+    let mapped = match c {
+        'á' | 'à' | 'ả' | 'ã' | 'ạ' | 'ă' | 'ắ' | 'ằ' | 'ẳ' | 'ẵ' | 'ặ' | 'â' | 'ấ' | 'ầ'
+        | 'ẩ' | 'ẫ' | 'ậ' | 'ä' | 'å' => 'a',
+        'Á' | 'À' | 'Ả' | 'Ã' | 'Ạ' | 'Ă' | 'Ắ' | 'Ằ' | 'Ẳ' | 'Ẵ' | 'Ặ' | 'Â' | 'Ấ' | 'Ầ'
+        | 'Ẩ' | 'Ẫ' | 'Ậ' | 'Ä' | 'Å' => 'A',
+        'đ' => 'd',
+        'Đ' => 'D',
+        'é' | 'è' | 'ẻ' | 'ẽ' | 'ẹ' | 'ê' | 'ế' | 'ề' | 'ể' | 'ễ' | 'ệ' | 'ë' => 'e',
+        'É' | 'È' | 'Ẻ' | 'Ẽ' | 'Ẹ' | 'Ê' | 'Ế' | 'Ề' | 'Ể' | 'Ễ' | 'Ệ' | 'Ë' => 'E',
+        'í' | 'ì' | 'ỉ' | 'ĩ' | 'ị' | 'î' | 'ï' => 'i',
+        'Í' | 'Ì' | 'Ỉ' | 'Ĩ' | 'Ị' | 'Î' | 'Ï' => 'I',
+        'ó' | 'ò' | 'ỏ' | 'õ' | 'ọ' | 'ô' | 'ố' | 'ồ' | 'ổ' | 'ỗ' | 'ộ' | 'ơ' | 'ớ' | 'ờ'
+        | 'ở' | 'ỡ' | 'ợ' | 'ö' | 'ø' => 'o',
+        'Ó' | 'Ò' | 'Ỏ' | 'Õ' | 'Ọ' | 'Ô' | 'Ố' | 'Ồ' | 'Ổ' | 'Ỗ' | 'Ộ' | 'Ơ' | 'Ớ' | 'Ờ'
+        | 'Ở' | 'Ỡ' | 'Ợ' | 'Ö' | 'Ø' => 'O',
+        'ú' | 'ù' | 'ủ' | 'ũ' | 'ụ' | 'ư' | 'ứ' | 'ừ' | 'ử' | 'ữ' | 'ự' | 'û' | 'ü' => 'u',
+        'Ú' | 'Ù' | 'Ủ' | 'Ũ' | 'Ụ' | 'Ư' | 'Ứ' | 'Ừ' | 'Ử' | 'Ữ' | 'Ự' | 'Û' | 'Ü' => 'U',
+        'ý' | 'ỳ' | 'ỷ' | 'ỹ' | 'ỵ' | 'ÿ' => 'y',
+        'Ý' | 'Ỳ' | 'Ỷ' | 'Ỹ' | 'Ỵ' => 'Y',
+        'ñ' => 'n',
+        'Ñ' => 'N',
+        'ç' => 'c',
+        'Ç' => 'C',
+        _ => return None,
+    };
+    Some(mapped)
+}
+
+pub fn sanitize_slot_name_header(name: &str) -> Option<String> {
+    let mut ascii: String = name
+        .chars()
+        .filter(|c| !c.is_control())
+        .filter_map(transliterate_to_ascii)
+        .collect();
+    let trimmed = ascii.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    ascii = trimmed.chars().take(64).collect();
+    let final_trimmed = ascii.trim();
+    if final_trimmed.is_empty() {
+        None
+    } else {
+        Some(final_trimmed.to_string())
+    }
+}
+
+pub fn derive_codex_runtime_state(
+    account: &StoredCodexAccount,
+    failover_remaining_pct: u8,
+    cooldown_until: Option<DateTime<Utc>>,
+    errored_until: Option<DateTime<Utc>>,
+    now: DateTime<Utc>,
+) -> PoolMemberRuntimeState {
+    if !account.pool_enabled
+        || account
+            .weekly_lock
+            .as_ref()
+            .is_some_and(|w| w.enabled && w.locked)
+        || account.state == AccountState::NeedsLogin
+    {
+        return PoolMemberRuntimeState::Excluded;
+    }
+    let quota = account.quota.as_ref();
+    let five_hour_exhausted = quota
+        .and_then(|q| q.five_hour.remaining_pct)
+        .is_some_and(|pct| pct <= f64::from(failover_remaining_pct));
+    let weekly_exhausted = quota
+        .and_then(|q| q.weekly.remaining_pct)
+        .is_some_and(|pct| pct <= 0.0);
+    if five_hour_exhausted || weekly_exhausted {
+        return PoolMemberRuntimeState::Exhausted;
+    }
+    if cooldown_until.is_some_and(|until| until > now) {
+        return PoolMemberRuntimeState::CoolingDown;
+    }
+    if errored_until.is_some_and(|until| until > now) {
+        return PoolMemberRuntimeState::Errored;
+    }
+    PoolMemberRuntimeState::Available
+}
+
+pub fn derive_snapshot_codex_state(
+    persisted_state: &AccountState,
+    proxy_running: bool,
+    serving_id: Option<&str>,
+    account_id: &str,
+) -> AccountState {
+    match persisted_state {
+        AccountState::NeedsLogin => AccountState::NeedsLogin,
+        AccountState::Exhausted => AccountState::Exhausted,
+        AccountState::Idle | AccountState::Active => {
+            if proxy_running && serving_id == Some(account_id) {
+                AccountState::Active
+            } else {
+                AccountState::Idle
+            }
         }
     }
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct DayUsage {
-    /// Local date `YYYY-MM-DD`.
-    pub date: String,
-    pub tokens: TokenBreakdown,
-    pub cost_usd: Option<f64>,
+pub fn derive_snapshot_agy_state(
+    persisted_state: &AccountState,
+    quota: Option<&QuotaInfo>,
+    active_agy_id: Option<&str>,
+    account_id: &str,
+) -> AccountState {
+    if *persisted_state == AccountState::NeedsLogin {
+        return AccountState::NeedsLogin;
+    }
+    if active_agy_id == Some(account_id) {
+        return AccountState::Active;
+    }
+    let quota_exhausted = quota.is_some_and(|q| {
+        q.error.is_none()
+            && (q.five_hour.remaining_pct.is_some_and(|p| p <= 0.0)
+                || q.weekly.remaining_pct.is_some_and(|p| p <= 0.0))
+    });
+    if *persisted_state == AccountState::Exhausted || quota_exhausted {
+        AccountState::Exhausted
+    } else {
+        AccountState::Idle
+    }
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ModelUsage {
-    pub model: String,
-    pub tokens: TokenBreakdown,
-    pub cost_usd: Option<f64>,
-}
-
-#[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SessionUsage {
-    /// Short session id (the JSONL file stem).
-    pub id: String,
-    /// Local date `YYYY-MM-DD` of the last activity in the session.
-    pub date: String,
-    pub model: String,
-    pub tokens: TokenBreakdown,
-    pub cost_usd: Option<f64>,
-}
-
-#[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ProjectUsage {
-    /// Absolute working directory recorded by the CLI session.
-    pub path: String,
-    pub tokens: TokenBreakdown,
-    pub cost_usd: Option<f64>,
-    pub session_count: u32,
-    pub last_active: String,
-    pub daily: Vec<DayUsage>,
-    pub by_model: Vec<ModelUsage>,
-    pub sessions: Vec<SessionUsage>,
-}
-
-#[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ToolUsage {
-    pub tool_id: ToolId,
-    pub display_name: String,
-    /// true = the numbers are an estimate (Claude's JSONL undercounts tokens).
-    pub estimate: bool,
-    pub total: TokenBreakdown,
-    pub total_cost_usd: Option<f64>,
-    pub today: TokenBreakdown,
-    pub today_cost_usd: Option<f64>,
-    /// Per local-day totals, oldest → newest.
-    pub daily: Vec<DayUsage>,
-    /// Per-model totals, most tokens first.
-    pub by_model: Vec<ModelUsage>,
-    /// Recent sessions, newest first (capped).
-    pub sessions: Vec<SessionUsage>,
-    /// Per-working-directory totals, highest cost/token usage first.
-    pub projects: Vec<ProjectUsage>,
-    /// Models that produced tokens but have no price in the LiteLLM cache. When this is non-empty
-    /// every `*_cost_usd` above is a LOWER BOUND, not the full cost — the UI must say so instead of
-    /// presenting the number as complete.
-    #[serde(default)]
-    pub unpriced_models: Vec<String>,
-    /// Claude only: usage split by the Claude organization (= subscription account) that ran it,
-    /// read from the `credential_org` markers in the session JSONL. Includes accounts that were
-    /// removed from the app, plus one row with `org_uuid == ""` for usage logged before markers
-    /// existed. Empty for other tools. Highest cost/token usage first.
-    #[serde(default)]
-    pub accounts: Vec<AccountUsage>,
-}
-
-/// Token usage attributed to one Claude organization (one subscription login).
-#[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct AccountUsage {
-    /// `organizationUuid` from the JSONL `credential_org` marker; "" = not attributable.
-    pub org_uuid: String,
-    /// Human label: account email when known, else the org name, else a short uuid.
-    pub label: String,
-    /// Names of the app accounts (current or removed) that were logged in to this org.
-    pub account_names: Vec<String>,
-    /// true when no account currently in the app maps to this org (deleted, or never added).
-    pub removed: bool,
-    pub tokens: TokenBreakdown,
-    pub cost_usd: Option<f64>,
-    pub session_count: u32,
-    pub last_active: String,
-    pub daily: Vec<DayUsage>,
-    pub by_model: Vec<ModelUsage>,
-    pub sessions: Vec<SessionUsage>,
-    /// This account's usage split per working directory (same shape and rules as
-    /// `ToolUsage::projects`, restricted to this account), highest cost/tokens first. Lets the UI
-    /// filter an account's numbers by project.
-    #[serde(default)]
-    pub projects: Vec<ProjectUsage>,
-}
-
-/// How the usage report should label one org — built by app_state from `StoredState::claude_orgs`
-/// + the current accounts, consumed by `usage::build_report`. Not serialized to the UI.
-#[derive(Clone, Debug, Default)]
-pub struct UsageOrgLabel {
-    pub label: String,
-    /// Login email of the org, used to fold email-only usage (logs from before `credential_org`
-    /// markers) into the same row.
-    pub email: Option<String>,
-    pub account_names: Vec<String>,
-    pub removed: bool,
-}
-
-/// Persistent registry entry (state.json `claudeOrgs`, keyed by organization uuid). Survives
-/// account deletion so usage of a removed account keeps its name; re-adding the same login maps
-/// back to the same record.
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ClaudeOrgRecord {
-    #[serde(default)]
-    pub email: Option<String>,
-    #[serde(default)]
-    pub organization_name: Option<String>,
-    /// App account ids ever resolved to this org.
-    #[serde(default)]
-    pub account_ids: Vec<String>,
-    /// Their names (kept after deletion), same order as `account_ids`.
-    #[serde(default)]
-    pub account_names: Vec<String>,
-    #[serde(default)]
-    pub last_seen: String,
-}
-
-#[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct UsageReport {
-    pub tools: Vec<ToolUsage>,
-    pub generated_at: String,
-    /// "live" (just fetched), "cached" (LiteLLM cache on disk), or "unavailable".
-    pub price_status: String,
-    pub price_updated_at: Option<String>,
+pub fn compute_enabled_pool_count(accounts: &[CodexAccount]) -> usize {
+    accounts
+        .iter()
+        .filter(|acc| {
+            acc.pool_enabled
+                && acc.state != AccountState::NeedsLogin
+                && !acc.weekly_lock.as_ref().is_some_and(|w| w.enabled && w.locked)
+        })
+        .count()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use chrono::Duration;
 
     #[test]
-    fn account_hidden_defaults_to_false_on_old_state() {
-        let json = r#"{
-            "id": "c2",
-            "toolId": "claude",
-            "name": "Work",
-            "state": "idle",
-            "fingerprint": "profile:c2",
-            "createdAt": "2026-05-21T10:00:00Z",
-            "updatedAt": "2026-05-30T08:00:00Z",
-            "lastUsedAt": null,
-            "quota": null
-        }"#;
-        let account: Account = serde_json::from_str(json).unwrap();
-        assert!(!account.hidden);
-        assert!(!account.is_default);
+    fn camel_case_roundtrip_and_enum_serialization() {
+        assert_eq!(serde_json::to_string(&ToolId::Codex).unwrap(), "\"codex\"");
+        assert_eq!(
+            serde_json::to_string(&ToolId::Antigravity).unwrap(),
+            "\"antigravity\""
+        );
+        assert_eq!(
+            serde_json::to_string(&AccountState::NeedsLogin).unwrap(),
+            "\"needs-login\""
+        );
+        assert_eq!(
+            serde_json::to_string(&PoolMemberRuntimeState::CoolingDown).unwrap(),
+            "\"coolingDown\""
+        );
+        assert_eq!(
+            serde_json::to_string(&AntigravityBucketGroupId::ClaudeGpt).unwrap(),
+            "\"claude_gpt\""
+        );
+        assert_eq!(
+            serde_json::to_string(&FailoverReason::RateLimit429).unwrap(),
+            "\"rate_limit_429\""
+        );
+        assert_eq!(
+            serde_json::to_string(&FailoverReason::Upstream5xx).unwrap(),
+            "\"upstream_5xx\""
+        );
+        assert_eq!(
+            serde_json::to_string(&FailoverReason::Auth401).unwrap(),
+            "\"auth_401\""
+        );
+        assert_eq!(
+            serde_json::to_string(&ErrorCode::ErrPayloadTooLarge).unwrap(),
+            "\"ERR_PAYLOAD_TOO_LARGE\""
+        );
+
+        let patch = BinaryPathPatch::Manual {
+            path: r"C:\Tools\codex.exe".to_string(),
+        };
+        let patch_json = serde_json::to_value(&patch).unwrap();
+        assert_eq!(patch_json["action"], "manual");
+        assert_eq!(patch_json["path"], r"C:\Tools\codex.exe");
+        let parsed_patch: BinaryPathPatch = serde_json::from_value(patch_json).unwrap();
+        assert_eq!(parsed_patch, patch);
+
+        let err = ErrorPayload::with_retry_after(ErrorCode::ErrRateLimited, "rate limited", 42);
+        let err_json = serde_json::to_value(&err).unwrap();
+        assert_eq!(err_json["code"], "ERR_RATE_LIMITED");
+        assert_eq!(err_json["retryAfterSeconds"], 42);
+        let openai = err.to_openai_error_json();
+        assert_eq!(openai["error"]["code"], "ERR_RATE_LIMITED");
+        assert_eq!(openai["error"]["type"], "ERR_RATE_LIMITED");
+        assert_eq!(openai["error"]["message"], "rate limited");
+    }
+
+    #[test]
+    fn schema_resilience_default_on_missing_and_ignore_unknown() {
+        let proxy: ProxyConfig =
+            serde_json::from_str(r#"{"port": 9000, "extraFutureField": true}"#).unwrap();
+        assert_eq!(proxy.bind_host, "127.0.0.1");
+        assert_eq!(proxy.port, 9000);
+        assert_eq!(proxy.max_body_bytes, 67_108_864);
+        assert_eq!(proxy.failover_remaining_pct, 5);
+        assert_eq!(proxy.key_prefix, "aisw_");
+
+        let settings: AppSettings =
+            serde_json::from_str(r#"{"launchOnStartup": true, "unknownFlag": 123}"#).unwrap();
+        assert!(settings.auto_start_proxy);
+        assert!(settings.auto_refresh_codex_oauth);
+        assert!(settings.launch_on_startup);
+        assert!(settings.minimize_to_tray_on_close);
+
+        let report: ApiUsageReport =
+            serde_json::from_str(r#"{"unknownMetric": "ignored"}"#).unwrap();
+        assert_eq!(report.version, 1);
+        assert_eq!(report.total_requests, 0);
+        assert!(report.rows.is_empty());
+    }
+
+    #[test]
+    fn validators_enforce_boundaries_and_reject_control_chars() {
+        assert_eq!(validate_account_id("cdx_1a2b-3c").unwrap(), "cdx_1a2b-3c");
+        assert!(validate_account_id("").is_err());
+        assert!(validate_account_id("../etc").is_err());
+        assert!(validate_account_id(&"a".repeat(65)).is_err());
+
+        assert_eq!(validate_account_name("  Work Slot  ").unwrap(), "Work Slot");
+        assert!(validate_account_name("   ").is_err());
+        assert!(validate_account_name("bad\nname").is_err());
+        assert!(validate_account_name("bad\rname").is_err());
+        assert!(validate_account_name("bad\0name").is_err());
+        assert!(validate_account_name(&"x".repeat(65)).is_err());
+
+        assert_eq!(validate_weekly_threshold(1).unwrap(), 1);
+        assert_eq!(validate_weekly_threshold(99).unwrap(), 99);
+        assert!(validate_weekly_threshold(0).is_err());
+        assert!(validate_weekly_threshold(100).is_err());
+
+        assert_eq!(validate_failover_pct(10).unwrap(), 10);
+        assert_eq!(validate_failover_pct(5).unwrap(), 5);
+        assert_eq!(validate_failover_pct(0).unwrap(), 0);
+        assert!(validate_failover_pct(15).is_err());
+
+        assert_eq!(validate_proxy_port(1024).unwrap(), 1024);
+        assert_eq!(validate_proxy_port(65535).unwrap(), 65535);
+        assert!(validate_proxy_port(1023).is_err());
+
+        assert_eq!(validate_max_body_mb(2).unwrap(), 2_097_152);
+        assert_eq!(validate_max_body_mb(64).unwrap(), 67_108_864);
+        assert_eq!(validate_max_body_mb(256).unwrap(), 268_435_456);
+        assert!(validate_max_body_mb(1).is_err());
+        assert!(validate_max_body_mb(257).is_err());
+    }
+
+    #[test]
+    fn normalizers_and_header_sanitizers() {
+        assert_eq!(normalize_proxy_port(80), 8783);
+        assert_eq!(normalize_proxy_port(9999), 9999);
+
+        assert_eq!(normalize_max_body_bytes(0), 67_108_864);
+        assert_eq!(normalize_max_body_bytes(1024), 2_097_152);
+        assert_eq!(normalize_max_body_bytes(10_000_000), 10_485_760);
+        assert_eq!(normalize_max_body_bytes(500_000_000), 268_435_456);
+        assert_eq!(normalize_max_body_bytes(67_108_864), 67_108_864);
+
+        assert_eq!(normalize_failover_pct(25), 5);
+        assert_eq!(normalize_failover_pct(10), 10);
+
+        assert_eq!(compute_initials("alice.smith@example.com"), "AL");
+        assert_eq!(compute_initials("a@example.com"), "A");
+        assert_eq!(compute_initials("Work"), "WO");
+
+        assert_eq!(
+            sanitize_slot_name_header("Tài khoản\nChính\r\t🚀"),
+            Some("Tai khoanChinh".to_string())
+        );
+        assert_eq!(sanitize_slot_name_header(&"A".repeat(80)).unwrap().len(), 64);
+        assert_eq!(sanitize_slot_name_header("\r\n\t🚀"), None);
+    }
+
+    #[test]
+    fn runtime_and_snapshot_state_derivation() {
+        let now = Utc::now();
+        let future = Some(now + Duration::seconds(60));
+        let past = Some(now - Duration::seconds(1));
+
+        let locked = WeeklyLock {
+            enabled: true,
+            remaining_threshold: 20,
+            locked: true,
+        };
+        let low_quota = QuotaInfo {
+            five_hour: QuotaWindow {
+                label: "5h".into(),
+                remaining_pct: Some(5.0),
+                reset_at: None,
+            },
+            weekly: QuotaWindow {
+                label: "weekly".into(),
+                remaining_pct: Some(50.0),
+                reset_at: None,
+            },
+            ..Default::default()
+        };
+
+        let make_stored = |state: AccountState,
+                           pool_enabled: bool,
+                           weekly_lock: Option<WeeklyLock>,
+                           quota: Option<QuotaInfo>| StoredCodexAccount {
+            id: "cdx_1".into(),
+            name: "Slot 1".into(),
+            plan: Some("plus".into()),
+            is_default: false,
+            order: 1,
+            state,
+            pool_enabled,
+            weekly_lock,
+            quota,
+            last_used_at: None,
+        };
+
+        assert_eq!(
+            derive_codex_runtime_state(
+                &make_stored(AccountState::NeedsLogin, true, None, None),
+                5,
+                future,
+                future,
+                now
+            ),
+            PoolMemberRuntimeState::Excluded
+        );
+        assert_eq!(
+            derive_codex_runtime_state(
+                &make_stored(AccountState::Idle, false, None, None),
+                5,
+                None,
+                None,
+                now
+            ),
+            PoolMemberRuntimeState::Excluded
+        );
+        assert_eq!(
+            derive_codex_runtime_state(
+                &make_stored(
+                    AccountState::Idle,
+                    true,
+                    Some(locked.clone()),
+                    Some(low_quota.clone())
+                ),
+                5,
+                future,
+                None,
+                now
+            ),
+            PoolMemberRuntimeState::Excluded
+        );
+        assert_eq!(
+            derive_codex_runtime_state(
+                &make_stored(AccountState::Idle, true, None, Some(low_quota.clone())),
+                5,
+                future,
+                future,
+                now
+            ),
+            PoolMemberRuntimeState::Exhausted
+        );
+        assert_eq!(
+            derive_codex_runtime_state(
+                &make_stored(AccountState::Idle, true, None, None),
+                5,
+                future,
+                future,
+                now
+            ),
+            PoolMemberRuntimeState::CoolingDown
+        );
+        assert_eq!(
+            derive_codex_runtime_state(
+                &make_stored(AccountState::Idle, true, None, None),
+                5,
+                past,
+                future,
+                now
+            ),
+            PoolMemberRuntimeState::Errored
+        );
+        assert_eq!(
+            derive_codex_runtime_state(
+                &make_stored(AccountState::Idle, true, None, None),
+                5,
+                past,
+                past,
+                now
+            ),
+            PoolMemberRuntimeState::Available
+        );
+
+        let cooling_account = CodexAccount::from_stored(
+            &make_stored(AccountState::Idle, true, None, None),
+            true,
+            Some("cdx_1"),
+            future,
+            None,
+            5,
+            now,
+        );
+        assert_eq!(cooling_account.state, AccountState::Active);
+        assert_eq!(
+            cooling_account.runtime_state,
+            PoolMemberRuntimeState::CoolingDown
+        );
+        assert!(cooling_account.cooldown_until.is_some());
+
+        let snapshot = AppSnapshot {
+            codex_accounts: vec![cooling_account],
+            antigravity_accounts: vec![AntigravityAccount {
+                id: "agy_12345678".into(),
+                email: "dev@example.com".into(),
+                name: "Dev".into(),
+                initials: "DE".into(),
+                plan: None,
+                state: AccountState::Active,
+                quota: None,
+                last_used_at: None,
+            }],
+            active_antigravity_account_id: Some("agy_12345678".into()),
+            enabled_pool_count: 1,
+            total_codex_count: 1,
+            proxy_config: ProxyConfig::default(),
+            proxy_status: ProxyStatus::default(),
+            settings: AppSettings::default(),
+            tool_setups: ToolSetupsSnapshot::default(),
+            orphan_summary: OrphanSummary::default(),
+            warnings: vec![],
+        };
+        let snap_json = serde_json::to_string(&snapshot).unwrap();
+        let snap_roundtrip: AppSnapshot = serde_json::from_str(&snap_json).unwrap();
+        assert_eq!(snap_roundtrip, snapshot);
+
+        assert_eq!(
+            derive_snapshot_codex_state(&AccountState::Idle, true, Some("cdx_1"), "cdx_1"),
+            AccountState::Active
+        );
+        assert_eq!(
+            derive_snapshot_codex_state(&AccountState::Active, false, None, "cdx_1"),
+            AccountState::Idle
+        );
+        assert_eq!(
+            derive_snapshot_codex_state(&AccountState::Exhausted, true, Some("cdx_1"), "cdx_1"),
+            AccountState::Exhausted
+        );
+        assert_eq!(
+            derive_snapshot_codex_state(&AccountState::NeedsLogin, true, Some("cdx_1"), "cdx_1"),
+            AccountState::NeedsLogin
+        );
+
+        assert_eq!(
+            derive_snapshot_agy_state(&AccountState::Idle, Some(&low_quota), Some("agy_1"), "agy_1"),
+            AccountState::Active
+        );
+        assert_eq!(
+            derive_snapshot_agy_state(
+                &AccountState::NeedsLogin,
+                Some(&low_quota),
+                Some("agy_1"),
+                "agy_1"
+            ),
+            AccountState::NeedsLogin
+        );
+
+        let snap_accounts = vec![
+            CodexAccount {
+                id: "1".into(),
+                name: "A".into(),
+                plan: None,
+                is_default: true,
+                order: 1,
+                state: AccountState::Active,
+                runtime_state: PoolMemberRuntimeState::Available,
+                cooldown_until: None,
+                pool_enabled: true,
+                weekly_lock: None,
+                quota: None,
+                last_used_at: None,
+            },
+            CodexAccount {
+                id: "2".into(),
+                name: "B".into(),
+                plan: None,
+                is_default: false,
+                order: 2,
+                state: AccountState::Idle,
+                runtime_state: PoolMemberRuntimeState::Excluded,
+                cooldown_until: None,
+                pool_enabled: true,
+                weekly_lock: Some(locked),
+                quota: None,
+                last_used_at: None,
+            },
+            CodexAccount {
+                id: "3".into(),
+                name: "C".into(),
+                plan: None,
+                is_default: false,
+                order: 3,
+                state: AccountState::NeedsLogin,
+                runtime_state: PoolMemberRuntimeState::Excluded,
+                cooldown_until: None,
+                pool_enabled: true,
+                weekly_lock: None,
+                quota: None,
+                last_used_at: None,
+            },
+        ];
+        assert_eq!(compute_enabled_pool_count(&snap_accounts), 1);
     }
 }
