@@ -142,7 +142,6 @@ export function ProxyControlDeck({
           >
             <RotateCw size={13} />
           </button>
-          <span className="patchbay-tag">For Synara Codex</span>
         </div>
       </div>
     </section>

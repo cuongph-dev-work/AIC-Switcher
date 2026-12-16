@@ -78,7 +78,7 @@ Tài liệu đặc tả 4 màn hình chính của ứng dụng desktop **AI Swit
 - **Page Header:** Tiêu đề `Codex proxy`, phụ đề **`Fill-first queue · OAuth auto-refresh ON`** hoặc **`Fill-first queue · OAuth auto-refresh OFF`** theo `settings.autoRefreshCodexOauth`, nút `Refresh all` (`codex-refresh-btn`) và `+ Add account` (`codex-add-account-btn`).
 - **Proxy Control Deck:**
   - Chấm trạng thái + nhãn `Proxy running` / `Proxy stopped` / `Proxy errored` + `Serving {servingAccountName}` (hoặc `No eligible slot`). Bên phải: `Failover at` (`10%`, `5%`, `0%`) và `Stop` / `Start`.
-  - **Patchbay Strip (`#EAECEF`):** `Endpoint http://127.0.0.1:{port}/v1` + `codex-copy-endpoint-btn`; `API key aisw_••••{keyLast4}` + `codex-reveal-key-btn` + `codex-copy-key-btn` + `codex-rotate-key-btn` + `For Synara Codex`.
+  - **Patchbay Strip (`#EAECEF`):** `Endpoint http://127.0.0.1:{port}/v1` + `codex-copy-endpoint-btn`; `API key aisw_••••{keyLast4}` + `codex-reveal-key-btn` + `codex-copy-key-btn` + `codex-rotate-key-btn`.
 - **Fill-First Queue Table:**
   - Mỗi dòng đánh giá **đúng 1 trạng thái chính** theo thứ tự ưu tiên từ cao xuống thấp:
     1. `state == "needs-login"` → `Needs login` (`#C53030`) + nút `Re-login` (`codex-row-{id}-relogin-btn`); switch Pool tắt (`disabled`).
