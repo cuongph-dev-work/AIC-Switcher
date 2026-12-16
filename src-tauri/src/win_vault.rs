@@ -769,10 +769,17 @@ pub fn redact_sensitive_text(input: &str) -> String {
                 let after_end = i + 11 + end_rel + 9;
                 let line_end = input[after_end..]
                     .find('\n')
-                    .map(|n| after_end + n + 1)
+                    .map(|n| after_end + n)
                     .unwrap_or(len);
+                let pem_end = if let Some(dash_rel) = input[after_end..line_end].find("-----") {
+                    after_end + dash_rel + 5
+                } else if line_end < len {
+                    line_end + 1
+                } else {
+                    len
+                };
                 out.push_str("[REDACTED_PEM]");
-                i = line_end;
+                i = pem_end;
                 continue;
             } else {
                 out.push_str("[REDACTED_PEM]");
@@ -856,7 +863,7 @@ pub fn redact_sensitive_text(input: &str) -> String {
                 key_end += 1;
             }
             let full_key = &input[i..key_end];
-            let key_kind = if key_end > i && (key_end == len || is_key_boundary(bytes[key_end])) {
+            let key_kind = if key_end > i {
                 classify_sensitive_key(full_key)
             } else {
                 SensitiveKeyKind::None
@@ -884,6 +891,29 @@ pub fn redact_sensitive_text(input: &str) -> String {
                     while pos < len && matches!(bytes[pos], b' ' | b'\t') {
                         pos += 1;
                     }
+                    let pem_start = if input[pos..].starts_with("-----BEGIN ") {
+                        Some(pos)
+                    } else if pos + 1 < len
+                        && matches!(bytes[pos], b'"' | b'\'')
+                        && input[pos + 1..].starts_with("-----BEGIN ")
+                    {
+                        Some(pos + 1)
+                    } else if pos + 2 < len
+                        && bytes[pos] == b'\\'
+                        && matches!(bytes[pos + 1], b'"' | b'\'')
+                        && input[pos + 2..].starts_with("-----BEGIN ")
+                    {
+                        Some(pos + 2)
+                    } else {
+                        None
+                    };
+                    if let Some(pstart) = pem_start {
+                        out.push_str(&input[i..pstart]);
+                        i = pstart;
+                        open_quote = None;
+                        trailing_backslashes = 0;
+                        continue;
+                    }
                     if let Some((val_start, val_end, next_i)) = parse_quoted_value_span(bytes, pos) {
                         out.push_str(&input[i..val_start]);
                         out.push_str("[REDACTED]");
@@ -897,8 +927,12 @@ pub fn redact_sensitive_text(input: &str) -> String {
                             scan_unquoted_token_end(bytes, pos, inside_escaped_quote);
                         if val_end > pos {
                             let first_tok = &input[pos..val_end];
-                            let is_auth_header = full_key.eq_ignore_ascii_case("authorization")
-                                || full_key.eq_ignore_ascii_case("proxy-authorization");
+                            let lower_key = full_key.to_ascii_lowercase();
+                            let is_auth_header = lower_key == "authorization"
+                                || lower_key == "proxy-authorization"
+                                || lower_key == "proxy_authorization"
+                                || lower_key.ends_with("-authorization")
+                                || lower_key.ends_with("_authorization");
                             if is_auth_scheme_word(first_tok, is_auth_header) {
                                 let mut ws = val_end;
                                 while ws < len && matches!(bytes[ws], b' ' | b'\t') {
@@ -1323,6 +1357,12 @@ mod tests {
             (r#"\"{\"err\": \"Bearer tok-esc\"}\""#, r#"\"{\"err\": \"Bearer [REDACTED]\"}\""#, &["tok-esc"][..]),
             (r#"\"api_key\": \"abc\\\\\""#, r#"\"api_key\": \"[REDACTED]\""#, &["abc"][..]),
             (r#"{"err": "{\"api_key\": \"abc\\"}"}"#, r#"{"err": "{\"api_key\": \"[REDACTED]"}"}"#, &["abc"][..]),
+            ("private_key=\"-----BEGIN PRIVATE KEY-----\nMIIEsecret\n-----END PRIVATE KEY-----\", ok=1", "private_key=\"[REDACTED_PEM]\", ok=1", &["MIIEsecret"][..]),
+            ("private_key=-----BEGIN PRIVATE KEY-----\nMIIEsecret\n-----END PRIVATE KEY-----", "private_key=[REDACTED_PEM]", &["MIIEsecret"][..]),
+            ("key=\"-----BEGIN RSA PRIVATE KEY-----\nMIIEsecret\n-----END RSA PRIVATE KEY-----\"", "key=\"[REDACTED_PEM]\"", &["MIIEsecret"][..]),
+            ("{\"private_key\": \"-----BEGIN PRIVATE KEY-----\nMIIEsecret\n-----END PRIVATE KEY-----\", \"ok\": true}", "{\"private_key\": \"[REDACTED_PEM]\", \"ok\": true}", &["MIIEsecret"][..]),
+            ("private_key=\"-----BEGIN PRIVATE KEY-----\nMIIEsecret", "private_key=\"[REDACTED_PEM]", &["MIIEsecret"][..]),
+            ("Proxy_Authorization: CustomScheme secret-xyz", "Proxy_Authorization: [REDACTED]", &["secret-xyz", "CustomScheme"][..]),
         ];
         for (input, expected, forbidden) in secret_cases {
             let out = redact_sensitive_text(input);
