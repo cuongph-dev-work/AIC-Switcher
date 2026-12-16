@@ -1,728 +1,998 @@
-//! "Prime ngay" — send one lightweight HTTP request to a subscription account so a fresh 5-hour
-//! window opens right now, on the user's demand. One bounded attempt per button press: check the
-//! token, classify the current window, send once, then poll briefly to confirm the new window.
-//!
-//! The old auto session prime (daily scheduler, extend reminders, pmset wake daemons) was removed —
-//! its background paths were the source of every /login + folder-permission incident. This module
-//! deliberately has NO background retries and NEVER spawns a CLI: everything is plain HTTP with the
-//! account's existing token, so it cannot rotate a token or invalidate a live `claude` session.
-//!
-//! Verified upstream facts (see the prototype `scripts/session-prime-today.sh`):
-//!   - Claude: POST /v1/messages with the Claude Code system preamble, model haiku.
-//!   - Codex:  POST /backend-api/codex/responses, model gpt-5.5, needs ChatGPT-Account-Id.
-//!   - A prime only opens a NEW window if the old one already reset; otherwise the request
-//!     falls into the running window (→ D2 HOLD). So we read `reset_at` before sending.
+use crate::models::{
+    AppEventSink, ErrorCode, ErrorPayload, PrimeNowDoneEvent, PrimeNowKind, QuotaWindow, ToolId,
+};
+use crate::quota::{
+    parse_codex_wham_usage, run_quota_tick, AgyCliBackend, QuotaTrigger, WorkerQuotaTickPayload,
+};
+use crate::redact::redact_and_truncate;
+use crate::refresh::{
+    read_codex_auth_info, run_isolated_refresh, CodexAuthInfo, IsolatedRefreshJob,
+    IsolatedRefreshStatus, RefreshReason, TOKEN_PRE_EXPIRY_SKEW_SECS,
+};
+use crate::runtime::{
+    apply_codex_upstream_headers, build_no_redirect_http_client, drain_response_bounded,
+    emit_latest_snapshot_and_tray_async, persist_codex_needs_login, read_response_bytes_bounded,
+    AppLocks, CodexForwardHeaders, ProxyRuntimeState,
+};
+use crate::store::Store;
+use chrono::{DateTime, Utc};
+use serde_json::{json, Value};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
-use crate::models::ToolId;
-use crate::quota;
-use serde_json::json;
-use std::path::Path;
-use std::time::Duration;
-
-/// The cheapest model that the subscription endpoint accepts for each tool.
-const CLAUDE_PRIME_MODEL: &str = "claude-haiku-4-5-20251001";
 const CODEX_PRIME_MODEL: &str = "gpt-5.5";
-const CLAUDE_CODE_SYSTEM_PREAMBLE: &str =
-    "You are Claude Code, Anthropic's official CLI for Claude.";
+const CODEX_FIVE_HOUR_SECS: i64 = 18_000;
+const CODEX_ROLLING_TOLERANCE_SECS: i64 = 90;
+const MAX_PRIME_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 
-/// Claude confirm (D4): after a 2xx send, poll the live window until it proves a freshly anchored
-/// session. Two signals (preferred → fallback):
-///   1. `limits[kind == "session"].is_active == true` with a future `reset_at` — the provider flips
-///      this the moment the new 5h window opens, BEFORE `reset_at` settles to a new value. Fast and
-///      reliable. (D2 only sends when no real window was anchored, so an active session here is the
-///      one our prime request just opened.)
-///   2. `reset_at` moved to a new future value vs the pre-send baseline — the original signal, kept as
-///      a fallback for payloads that don't carry `is_active`.
-///
-/// Read FIRST, then sleep only if not yet confirmed, so the common "opened instantly" case returns in
-/// one read instead of after a fixed delay. Bounded by a max poll count AND a wall-clock budget (each
-/// read is a ~1s HTTP call) so the backgrounded button press finishes in bounded time.
-pub const CONFIRM_MAX_TRIES: u32 = 8;
-pub const CONFIRM_RETRY_DELAY: Duration = Duration::from_secs(10);
-pub const CONFIRM_TOTAL_BUDGET: Duration = Duration::from_secs(90);
-/// Codex confirm (D4): after a 2xx send, poll the live window until it reads as a clearly-anchored
-/// real session, tolerating a still-rolling reset or a transient read failure. Bounded by BOTH a max
-/// poll count AND a hard wall-clock budget — each `read_live_five_hour` makes a `curl` call (up to
-/// 20s), so counting sleeps alone undercounts.
-///
-/// Codex anchors a window after a tiny completed response (verified live: a completed 1% request can
-/// anchor immediately), but the `reset_at` snap from rolling → fixed has a HIGHLY variable delay —
-/// some sends never settle within a couple minutes. So we poll DENSELY (every 10s). If the budget
-/// runs out unconfirmed, the send itself may still have anchored the window — the UI message tells
-/// the user to re-check rather than claiming failure.
-pub const CODEX_CONFIRM_POLL_DELAY: Duration = Duration::from_secs(10);
-pub const CODEX_CONFIRM_MAX_POLLS: u32 = 12;
-pub const CODEX_CONFIRM_TOTAL_BUDGET: Duration = Duration::from_secs(125);
-
-/// The outcome of one prime attempt.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum PrimeOutcome {
-    /// Sent + confirmed the 5h window moved to a new reset. Carries the new `reset_at` (ISO).
-    Success { new_reset_at: String },
-    /// The old 5h window is still active; do not prime yet. Carries that window's `reset_at`.
-    Hold { reset_at: String },
-    /// Account has no valid token (expired / logged out).
-    SkipNoToken,
-    /// Couldn't establish the current window state (read error / unparseable / inconclusive data),
-    /// so we did NOT send — failing closed rather than priming into an unknown window.
-    SkipUnknownState,
-    /// The send failed (network / HTTP error).
-    FailSend { reason: String },
-    /// Send was OK but the window never confirmed within the poll budget.
-    FailUnconfirmed,
+#[derive(Clone, Copy, Debug)]
+pub struct PrimeTimingConfig {
+    pub poll_delay: Duration,
+    pub max_polls: u32,
+    pub wall_budget: Duration,
 }
 
-/// True when this account can be primed at all: subscription (OAuth) Claude/Codex only.
-/// API-proxy accounts have no 5h window; Antigravity is unsupported.
-pub fn is_prime_eligible(tool_id: &ToolId, has_api_provider: bool) -> bool {
-    !has_api_provider && matches!(tool_id, ToolId::Claude | ToolId::Codex)
-}
-
-/// Run ONE bounded prime attempt (send once, confirm with a bounded poll), emitting a one-line
-/// `trace(...)` at every action (D1 token check, D2 window classification, D3 send, D4 confirm) so
-/// the activity log records the full story of the attempt.
-pub fn prime_account_traced(
-    tool_id: &ToolId,
-    config_dir: &Path,
-    mut sleeper: impl FnMut(Duration),
-    mut trace: impl FnMut(&str),
-) -> PrimeOutcome {
-    // Hold the Mac awake for the whole attempt (the confirm poll can run ~2 minutes) so an
-    // idle-sleep can't cut it off. Dropped at function exit (any return path). No-op when
-    // caffeinate is missing (non-macOS / stripped).
-    let _awake = CaffeinateGuard::start();
-
-    // D1 — token must be present AND unexpired. The app NEVER refreshes a Claude token itself —
-    // neither directly nor by spawning the `claude` CLI to do it. Anthropic's grant rotates the
-    // one-time-use refresh token, and ANY rotation (app-side or CLI-side) invalidates the chain a
-    // live/overnight `claude` session still holds → that session's next refresh 401s → "/login" (the
-    // exact pain this app exists to remove). Verified live 2026-07-08/09: even the CLI's own
-    // background refresh is NOT multi-session-safe. So an expired token is always a SkipNoToken:
-    // the user opens that account's `claude` CLI themselves (interactively, the one thing proven
-    // safe) and presses the button again.
-    if matches!(tool_id, ToolId::Claude) {
-        trace("D1 kiểm tra token Claude");
-        let exp_hhmm = quota::claude_token_expiry_hhmm(config_dir);
-        match quota::claude_token_state(config_dir) {
-            quota::ClaudeTokenState::Valid => trace(&format!(
-                "D1 token còn hạn (tới {exp_hhmm}) → prime thẳng qua HTTP"
-            )),
-            quota::ClaudeTokenState::Missing => {
-                trace("D1 không đọc được token (chưa đăng nhập) → SkipNoToken");
-                return PrimeOutcome::SkipNoToken;
-            }
-            quota::ClaudeTokenState::Expired => {
-                trace(&format!(
-                    "D1 token đã hết hạn ({exp_hhmm}) → SkipNoToken (KHÔNG tự làm mới — mở `claude` trên account này để đăng nhập lại rồi bấm lại)"
-                ));
-                return PrimeOutcome::SkipNoToken;
-            }
-        }
-    } else {
-        trace("D1 kiểm tra token");
-        if read_token(tool_id, config_dir).is_none() {
-            trace("D1 không có token → SkipNoToken");
-            return PrimeOutcome::SkipNoToken;
+impl Default for PrimeTimingConfig {
+    fn default() -> Self {
+        Self {
+            poll_delay: Duration::from_secs(10),
+            max_polls: 12,
+            wall_budget: Duration::from_secs(125),
         }
     }
+}
 
-    // D2 — if a REAL 5h window is still running, the prime would land inside it → HOLD.
-    // Single-snapshot classification (no probe): sending a tiny request is as cheap and harmless as typing it
-    // in the terminal, so we only HOLD when the window is DEFINITELY a real anchored one. Codex's
-    // `Ambiguous` (reset ≈ now + 5h — rolling for a low-usage account, which never anchors from a
-    // bare prompt) falls through to send, matching the terminal's behaviour.
-    trace("D2 đọc trạng thái window hiện tại");
-    let before = match quota::read_live_five_hour(tool_id, config_dir) {
-        Ok(window) => window,
-        Err(_) => {
-            trace("D2 đọc window lỗi → SkipUnknownState");
-            return PrimeOutcome::SkipUnknownState;
-        }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PrimeWindowClass {
+    Primeable,
+    Ambiguous,
+    Anchored,
+    Unknown,
+}
+
+pub fn classify_five_hour_window(window: &QuotaWindow, now: DateTime<Utc>) -> PrimeWindowClass {
+    if window.remaining_pct == Some(100.0) {
+        return PrimeWindowClass::Primeable;
+    }
+    let Some(ref reset_str) = window.reset_at else {
+        return PrimeWindowClass::Primeable;
     };
-    let before_reset = before.reset_at.clone();
-    let before_active = before.is_active;
-    let state = quota::classify_five_hour(tool_id, &before);
-    match state {
-        // A real anchored window is running → don't pile a prime into it. `Anchored` is only
-        // produced from a parseable future reset, so `before_reset` is present.
-        quota::WindowState::Anchored => match &before_reset {
-            Some(reset_at) => {
-                trace(&format!(
-                    "D2 window đang chạy (anchored, reset {reset_at}) → HOÃN"
-                ));
-                return PrimeOutcome::Hold {
-                    reset_at: reset_at.clone(),
-                };
-            }
-            None => {
-                trace("D2 anchored nhưng thiếu reset → SkipUnknownState");
-                return PrimeOutcome::SkipUnknownState;
-            }
-        },
-        // We can't establish the window state → fail CLOSED: do NOT send blindly.
-        quota::WindowState::Unknown => {
-            trace("D2 không xác định được window → SkipUnknownState");
-            return PrimeOutcome::SkipUnknownState;
-        }
-        // Primeable (ended/no window) or Ambiguous (Codex rolling) → send.
-        quota::WindowState::Primeable => trace("D2 window đã hết/chưa có → gửi prime request"),
-        quota::WindowState::Ambiguous => trace("D2 window rolling (Codex) → gửi prime request"),
-    }
-
-    // D3 — send the prime request ONCE. No retry burst: this is a user-triggered button; a failure
-    // returns quickly and the user can simply tap again.
-    trace("D3 gửi prime request");
-    if let Err(reason) = send_hi_http(tool_id, config_dir) {
-        trace(&format!("D3 gửi prime request lỗi: {reason}"));
-        return PrimeOutcome::FailSend { reason };
-    }
-    trace("D3 gửi prime request OK (HTTP 2xx + body hoàn tất)");
-
-    // D4 — confirm the prime took.
-    //
-    // Provider-aware:
-    //   - Codex: a completed lightweight response anchors the 5h window, but the anchor lands with a
-    //     variable delay: the `/wham/usage` reset stays "rolling" (≈ now + 5h, advancing with wall
-    //     time) for a moment, then snaps to a FIXED epoch that counts down. We confirm by POLLING the
-    //     window until it reads as `Anchored` (reset clearly inside now+5h, i.e. not the rolling
-    //     signature). This is robust to both a slow anchor and a transient read failure — a failed
-    //     read just retries on the next poll instead of aborting the whole confirmation.
-    //   - Claude: `reset_at` is a stable anchor, so we confirm the window actually moved to a new
-    //     future reset before claiming success. Poll a few times — the provider may take a few
-    //     seconds to refresh.
-    trace("D4 bắt đầu xác nhận window mới");
-    if matches!(tool_id, ToolId::Codex) {
-        return match codex_confirm_anchored(config_dir, &mut sleeper, &mut trace) {
-            Some(new_reset_at) => {
-                trace(&format!("D4 xác nhận OK, reset mới {new_reset_at}"));
-                PrimeOutcome::Success { new_reset_at }
-            }
-            None => {
-                trace("D4 hết budget chưa xác nhận → FailUnconfirmed");
-                PrimeOutcome::FailUnconfirmed
-            }
-        };
-    }
-    match claude_confirm_anchored(
-        config_dir,
-        before_reset.as_deref(),
-        before_active,
-        &mut sleeper,
-        &mut trace,
-    ) {
-        Some(new_reset_at) => {
-            trace(&format!("D4 xác nhận OK, reset mới {new_reset_at}"));
-            PrimeOutcome::Success { new_reset_at }
-        }
-        None => {
-            trace("D4 hết budget chưa xác nhận → FailUnconfirmed");
-            PrimeOutcome::FailUnconfirmed
-        }
+    let Ok(reset_dt) = DateTime::parse_from_rfc3339(reset_str) else {
+        return PrimeWindowClass::Unknown;
+    };
+    let reset_ts = reset_dt.timestamp();
+    let now_ts = now.timestamp();
+    if reset_ts <= now_ts + CODEX_ROLLING_TOLERANCE_SECS {
+        PrimeWindowClass::Primeable
+    } else if (reset_ts - (now_ts + CODEX_FIVE_HOUR_SECS)).abs() <= CODEX_ROLLING_TOLERANCE_SECS {
+        PrimeWindowClass::Ambiguous
+    } else {
+        PrimeWindowClass::Anchored
     }
 }
 
-/// Poll the Claude 5h window until it proves a freshly anchored session, or the inline budget runs
-/// out. See `CONFIRM_MAX_TRIES` for the two success signals and the read-first rationale. Returns the
-/// new window's `reset_at` on success.
-fn claude_confirm_anchored(
-    config_dir: &Path,
-    baseline_reset_at: Option<&str>,
-    baseline_active: Option<bool>,
-    mut sleeper: impl FnMut(Duration),
-    mut trace: impl FnMut(&str),
-) -> Option<String> {
-    // One summary line at the end, not one per poll (Claude usually anchors in 1–2 polls, but a
-    // failing burst shouldn't spam the log either).
-    let started = std::time::Instant::now();
-    let mut polls_done = 0u32;
-    for poll in 0..CONFIRM_MAX_TRIES {
-        if poll > 0 {
-            // Stop before a sleep that would push us past the wall-clock budget (each read below also
-            // makes an HTTP call), then take one final read after the loop is no longer worth sleeping.
-            if started.elapsed() + CONFIRM_RETRY_DELAY >= CONFIRM_TOTAL_BUDGET {
-                break;
-            }
-            sleeper(CONFIRM_RETRY_DELAY);
-        }
-        polls_done += 1;
-        if let Some(reset_at) =
-            claude_anchored_reset(config_dir, baseline_reset_at, baseline_active)
-        {
-            trace(&format!(
-                "D4 window đã neo sau {} lần đọc / {}s",
-                polls_done,
-                started.elapsed().as_secs()
+pub struct PrimeLockGuard {
+    locks: Arc<AppLocks>,
+}
+
+impl PrimeLockGuard {
+    pub fn try_acquire(locks: Arc<AppLocks>, account_id: &str) -> Result<Self, ErrorPayload> {
+        let mut guard = locks
+            .prime_in_flight_account
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if guard.is_some() {
+            return Err(ErrorPayload::new(
+                ErrorCode::ErrConflict,
+                "Đang có tác vụ Prime now khác đang chạy, vui lòng đợi hoàn tất.",
             ));
-            return Some(reset_at);
         }
-        if started.elapsed() >= CONFIRM_TOTAL_BUDGET {
-            break;
+        *guard = Some(account_id.to_string());
+        drop(guard);
+        Ok(Self { locks })
+    }
+}
+
+impl Drop for PrimeLockGuard {
+    fn drop(&mut self) {
+        *self
+            .locks
+            .prime_in_flight_account
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct PrimeNowJob {
+    pub account_id: String,
+    pub account_name: String,
+    pub config_dir: PathBuf,
+    pub is_default: bool,
+    pub auto_refresh_codex_oauth: bool,
+}
+
+async fn log_prime_stage_async(store: &Store, account_id: &str, stage: &str, result: &str) {
+    let store = store.clone();
+    let account_id = account_id.to_string();
+    let stage = stage.to_string();
+    let ts = Utc::now().to_rfc3339();
+    let clean_res = redact_and_truncate(result, 120);
+    let _ = tokio::task::spawn_blocking(move || {
+        let _ = store.append_auto_prime_log(&format!("{ts} | {account_id} | {stage} | {clean_res}"));
+    })
+    .await;
+}
+
+async fn read_codex_auth_info_async(config_dir: &Path) -> Option<CodexAuthInfo> {
+    let dir = config_dir.to_path_buf();
+    tokio::task::spawn_blocking(move || read_codex_auth_info(&dir))
+        .await
+        .ok()
+        .flatten()
+}
+
+fn emit_prime_done(
+    sink: &dyn AppEventSink,
+    job: &PrimeNowJob,
+    kind: PrimeNowKind,
+    message: impl Into<String>,
+) {
+    sink.emit_prime_now_done(&PrimeNowDoneEvent {
+        account_id: job.account_id.clone(),
+        account_name: job.account_name.clone(),
+        kind,
+        message: message.into(),
+    });
+}
+
+async fn send_prime_prompt(
+    client: &reqwest::Client,
+    url: &str,
+    access_token: &str,
+    account_id_hdr: Option<&str>,
+) -> Result<u16, String> {
+    let body = json!({
+        "model": CODEX_PRIME_MODEL,
+        "instructions": "Reply exactly OK.",
+        "input": "OK",
+        "stream": true,
+        "store": false
+    });
+    let req = apply_codex_upstream_headers(
+        client.post(url),
+        access_token,
+        "text/event-stream",
+        account_id_hdr,
+        CodexForwardHeaders::default(),
+    )
+    .header(reqwest::header::CONTENT_TYPE, "application/json")
+    .json(&body);
+
+    let resp = req.send().await.map_err(|e| format!("network: {e}"))?;
+    let status = resp.status().as_u16();
+    // Drain entire SSE body cleanly when 2xx so provider registers completed turn
+    if (200..300).contains(&status) {
+        drain_response_bounded(resp, MAX_PRIME_RESPONSE_BYTES)
+            .await
+            .map_err(|e| format!("stream drain: {}", e.message))?;
+    }
+    Ok(status)
+}
+
+async fn fetch_wham_usage_once(
+    client: &reqwest::Client,
+    url: &str,
+    access_token: &str,
+    account_id_hdr: Option<&str>,
+) -> Result<(u16, Option<Value>), String> {
+    let req = apply_codex_upstream_headers(
+        client.get(url),
+        access_token,
+        "application/json",
+        account_id_hdr,
+        CodexForwardHeaders::default(),
+    );
+    let resp = req.send().await.map_err(|e| format!("network: {e}"))?;
+    let status = resp.status().as_u16();
+    if (200..300).contains(&status) {
+        let bytes = read_response_bytes_bounded(resp, MAX_PRIME_RESPONSE_BYTES)
+            .await
+            .map_err(|e| format!("body: {}", e.message))?;
+        let val = serde_json::from_slice::<Value>(&bytes)
+            .map_err(|_| "invalid JSON from /wham/usage".to_string())?;
+        Ok((status, Some(val)))
+    } else {
+        Ok((status, None))
+    }
+}
+
+pub struct PrimeJobDeps {
+    pub store: Store,
+    pub runtime: Arc<ProxyRuntimeState>,
+    pub locks: Arc<AppLocks>,
+    pub sink: Arc<dyn AppEventSink>,
+    pub agy_backend: Arc<dyn AgyCliBackend>,
+}
+
+pub async fn run_prime_now_job(
+    _guard: PrimeLockGuard,
+    deps: PrimeJobDeps,
+    job: PrimeNowJob,
+    timing: PrimeTimingConfig,
+) {
+    let PrimeJobDeps {
+        store,
+        runtime,
+        locks,
+        sink,
+        agy_backend,
+    } = deps;
+    // D1: Token check & optional pre_expiry refresh
+    log_prime_stage_async(&store, &job.account_id, "D1", "checking token").await;
+    let pre_auth = read_codex_auth_info_async(&job.config_dir).await;
+    if let Some(ref info) = pre_auth {
+        if !job.is_default
+            && job.auto_refresh_codex_oauth
+            && info
+                .jwt_exp
+                .is_some_and(|exp| exp <= Utc::now().timestamp() + TOKEN_PRE_EXPIRY_SKEW_SECS)
+        {
+            let refresh_res = run_isolated_refresh(
+                &store,
+                &runtime,
+                &locks,
+                sink.as_ref(),
+                IsolatedRefreshJob {
+                    account_id: job.account_id.clone(),
+                    config_dir: job.config_dir.clone(),
+                    is_default: job.is_default,
+                    reason: RefreshReason::PreExpiry,
+                    known_last_refresh: info.last_refresh.clone(),
+                },
+            )
+            .await;
+            match refresh_res.status {
+                IsolatedRefreshStatus::NeedsLogin => {
+                    log_prime_stage_async(&store, &job.account_id, "D1", "needs_login").await;
+                    emit_prime_done(
+                        sink.as_ref(),
+                        &job,
+                        PrimeNowKind::Error,
+                        "Không thể Prime now: Phiên đăng nhập đã hết hạn.",
+                    );
+                    return;
+                }
+                IsolatedRefreshStatus::TransientError => {
+                    log_prime_stage_async(&store, &job.account_id, "D1", "transient_error").await;
+                    runtime.set_cooldown(&job.account_id, 60);
+                    emit_latest_snapshot_and_tray_async(&store, &runtime, sink.as_ref()).await;
+                    emit_prime_done(
+                        sink.as_ref(),
+                        &job,
+                        PrimeNowKind::Error,
+                        "Không thể Prime now: Làm mới OAuth gặp lỗi tạm thời.",
+                    );
+                    return;
+                }
+                _ => {}
+            }
         }
     }
-    trace(&format!(
-        "D4 window chưa neo sau {} lần đọc / {}s (reset chưa đổi / chưa active)",
-        polls_done,
-        started.elapsed().as_secs()
-    ));
-    None
-}
 
-/// One read of the Claude window → `Some(reset_at)` if it proves a freshly anchored session.
-fn claude_anchored_reset(
-    config_dir: &Path,
-    baseline_reset_at: Option<&str>,
-    baseline_active: Option<bool>,
-) -> Option<String> {
-    let window = quota::read_live_five_hour(&ToolId::Claude, config_dir).ok()?;
-    let reset_at = window.reset_at?;
-    claude_reset_confirms(
-        baseline_reset_at,
-        baseline_active,
-        &reset_at,
-        window.is_active,
+    let Some(auth) = read_codex_auth_info_async(&job.config_dir).await else {
+        log_prime_stage_async(&store, &job.account_id, "D1", "missing_auth").await;
+        persist_codex_needs_login(&store, &runtime, sink.as_ref(), &job.account_id).await;
+        emit_prime_done(
+            sink.as_ref(),
+            &job,
+            PrimeNowKind::Error,
+            "Không thể Prime now: Thiếu thông tin đăng nhập Codex.",
+        );
+        return;
+    };
+    let Some(access_token) = auth.access_token.clone() else {
+        log_prime_stage_async(&store, &job.account_id, "D1", "missing_access_token").await;
+        persist_codex_needs_login(&store, &runtime, sink.as_ref(), &job.account_id).await;
+        emit_prime_done(
+            sink.as_ref(),
+            &job,
+            PrimeNowKind::Error,
+            "Không thể Prime now: Thiếu access token.",
+        );
+        return;
+    };
+
+    let usage_client = match build_no_redirect_http_client(
+        Duration::from_secs(15),
+        Duration::from_secs(20),
+    ) {
+        Ok(c) => c,
+        Err(e) => {
+            log_prime_stage_async(&store, &job.account_id, "D2", &e.message).await;
+            emit_prime_done(
+                sink.as_ref(),
+                &job,
+                PrimeNowKind::Error,
+                "Không thể Prime now: Không thể khởi tạo HTTP client an toàn.",
+            );
+            return;
+        }
+    };
+
+    // D2: Read /wham/usage & classify 5h window
+    let d2_res = fetch_wham_usage_once(
+        &usage_client,
+        &runtime.endpoints.wham_usage_url,
+        &access_token,
+        auth.account_id.as_deref(),
     )
-    .then_some(reset_at)
-}
+    .await;
+    let d2_val = match d2_res {
+        Ok((200..=299, Some(val))) => val,
+        Ok((code, _)) => {
+            log_prime_stage_async(&store, &job.account_id, "D2", &format!("http_{code}")).await;
+            emit_prime_done(
+                sink.as_ref(),
+                &job,
+                PrimeNowKind::Error,
+                format!("Không thể Prime now: Lỗi đọc trạng thái ({code})."),
+            );
+            return;
+        }
+        Err(e) => {
+            log_prime_stage_async(&store, &job.account_id, "D2", &e).await;
+            emit_prime_done(
+                sink.as_ref(),
+                &job,
+                PrimeNowKind::Error,
+                "Không thể Prime now: Không thể kết nối máy chủ kiểm tra quota.",
+            );
+            return;
+        }
+    };
 
-/// Whether a Claude window read proves a session that THIS prime freshly opened.
-///
-/// Signal 1 — newly active: the session is now active with a future reset AND it was NOT already
-/// active before we sent (`baseline_active != Some(true)`). The transition is what proves our prime
-/// request opened the window; an already-active baseline with an unmoved reset must NOT count, or
-/// clicking "Prime now" on a still-running window would falsely report a fresh window and persist the
-/// old reset. (D2 already HOLDs a clearly-anchored window upstream; this is defense in depth so the
-/// predicate is correct regardless of caller.)
-/// Signal 2 — reset moved: the reset advanced to a new future value vs the pre-send baseline. This
-/// stands on its own (a moved reset is unambiguous proof) even if `is_active` is absent.
-fn claude_reset_confirms(
-    baseline: Option<&str>,
-    baseline_active: Option<bool>,
-    reset_at: &str,
-    is_active: Option<bool>,
-) -> bool {
-    let newly_active =
-        is_active == Some(true) && baseline_active != Some(true) && is_future(reset_at);
-    newly_active || window_moved(baseline, reset_at)
-}
+    let now = Utc::now();
+    let Ok(parsed_quota) = parse_codex_wham_usage(&d2_val, now) else {
+        log_prime_stage_async(&store, &job.account_id, "D2", "parse_error").await;
+        emit_prime_done(
+            sink.as_ref(),
+            &job,
+            PrimeNowKind::Error,
+            "Không thể Prime now: Dữ liệu quota không hợp lệ.",
+        );
+        return;
+    };
 
-/// Poll the Codex 5h window until it proves a real anchored session, or the inline budget runs out.
-///
-/// Two independent success signals (verified live 2026-06-23):
-///   1. `WindowState::Anchored` — the reset is clearly inside now+5h (a window that started a while
-///      ago). Fast path when a real session was already running.
-///   2. **Stable reset across consecutive reads** — a freshly anchored window's reset is a FIXED epoch
-///      ≈ `send_time + 5h`, so for the first ~90s it is still "near now+5h" and classifies as
-///      `Ambiguous`, indistinguishable from rolling by a single snapshot. But a ROLLING reset ADVANCES
-///      with wall time (`now + 5h` recomputed every read) while an ANCHORED reset stays put. So if two
-///      consecutive reads (≥ one poll interval apart) report the SAME future reset epoch, the window
-///      is anchored — even while still numerically near now+5h. This catches the common "hi just
-///      anchored it" case in ~one poll interval instead of waiting the full 90s for signal (1).
-///
-/// A rolling window or a transient read failure simply keeps polling. Bounded by BOTH a max poll
-/// count and a hard wall-clock budget (each read costs up to a 20s curl).
-fn codex_confirm_anchored(
-    config_dir: &Path,
-    mut sleeper: impl FnMut(Duration),
-    mut trace: impl FnMut(&str),
-) -> Option<String> {
-    // Consolidated logging: one summary line at the end, not two per poll — a full rolling burst is
-    // 12 polls, and the old per-poll "đọc window"/"vẫn rolling" pair flooded the log.
-    let started = std::time::Instant::now();
-    let mut previous_epoch: Option<i64> = None;
-    let mut polls_done = 0u32;
-    let mut read_errors = 0u32;
-    for poll in 0..CODEX_CONFIRM_MAX_POLLS {
-        if poll > 0 {
-            // Stop before a sleep that would push us past the wall-clock budget. Each read below also
-            // costs up to a 20s curl, so the count cap alone is not enough to bound real elapsed time.
-            if started.elapsed() + CODEX_CONFIRM_POLL_DELAY >= CODEX_CONFIRM_TOTAL_BUDGET {
+    match classify_five_hour_window(&parsed_quota.five_hour, now) {
+        PrimeWindowClass::Anchored => {
+            log_prime_stage_async(&store, &job.account_id, "D2", "anchored").await;
+            emit_prime_done(
+                sink.as_ref(),
+                &job,
+                PrimeNowKind::Info,
+                "Cửa sổ 5 giờ đã được kích hoạt sẵn",
+            );
+            return;
+        }
+        PrimeWindowClass::Unknown => {
+            log_prime_stage_async(&store, &job.account_id, "D2", "unknown").await;
+            emit_prime_done(
+                sink.as_ref(),
+                &job,
+                PrimeNowKind::Error,
+                "Không thể Prime now: Không xác định được trạng thái cửa sổ 5 giờ.",
+            );
+            return;
+        }
+        PrimeWindowClass::Primeable => {
+            log_prime_stage_async(&store, &job.account_id, "D2", "primeable").await;
+        }
+        PrimeWindowClass::Ambiguous => {
+            log_prime_stage_async(&store, &job.account_id, "D2", "ambiguous").await;
+        }
+    }
+
+    // D3: Send minimal prompt
+    let send_client = match build_no_redirect_http_client(
+        Duration::from_secs(15),
+        Duration::from_secs(60),
+    ) {
+        Ok(c) => c,
+        Err(e) => {
+            log_prime_stage_async(&store, &job.account_id, "D3", &e.message).await;
+            emit_prime_done(
+                sink.as_ref(),
+                &job,
+                PrimeNowKind::Error,
+                "Không thể Prime now: Không thể khởi tạo HTTP client an toàn.",
+            );
+            return;
+        }
+    };
+
+    let mut d3_retried = false;
+    loop {
+        let Some(curr_auth) = read_codex_auth_info_async(&job.config_dir).await else {
+            log_prime_stage_async(&store, &job.account_id, "D3", "missing_auth").await;
+            persist_codex_needs_login(&store, &runtime, sink.as_ref(), &job.account_id).await;
+            emit_prime_done(
+                sink.as_ref(),
+                &job,
+                PrimeNowKind::Error,
+                "Không thể Prime now: Thiếu thông tin đăng nhập.",
+            );
+            return;
+        };
+        let Some(curr_token) = curr_auth.access_token.clone() else {
+            log_prime_stage_async(&store, &job.account_id, "D3", "missing_token").await;
+            persist_codex_needs_login(&store, &runtime, sink.as_ref(), &job.account_id).await;
+            emit_prime_done(
+                sink.as_ref(),
+                &job,
+                PrimeNowKind::Error,
+                "Không thể Prime now: Thiếu access token.",
+            );
+            return;
+        };
+
+        match send_prime_prompt(
+            &send_client,
+            &runtime.endpoints.codex_responses_url,
+            &curr_token,
+            curr_auth.account_id.as_deref(),
+        )
+        .await
+        {
+            Ok(status) if (200..300).contains(&status) => {
+                log_prime_stage_async(&store, &job.account_id, "D3", "ok").await;
                 break;
             }
-            sleeper(CODEX_CONFIRM_POLL_DELAY);
-        }
-        polls_done += 1;
-        if let Ok(window) = quota::read_live_five_hour(&ToolId::Codex, config_dir) {
-            // Signal 1: clearly anchored (reset far from now+5h).
-            if matches!(
-                quota::classify_five_hour(&ToolId::Codex, &window),
-                quota::WindowState::Anchored
-            ) {
-                // `Anchored` is only produced from a parseable future reset, so this is present.
-                if let Some(reset_at) = window.reset_at {
-                    trace(&format!(
-                        "D4 Codex neo rõ (anchored) sau {} poll / {}s",
-                        polls_done,
-                        started.elapsed().as_secs()
-                    ));
-                    return Some(reset_at);
+            Ok(401) if !job.is_default && job.auto_refresh_codex_oauth && !d3_retried => {
+                d3_retried = true;
+                let res = run_isolated_refresh(
+                    &store,
+                    &runtime,
+                    &locks,
+                    sink.as_ref(),
+                    IsolatedRefreshJob {
+                        account_id: job.account_id.clone(),
+                        config_dir: job.config_dir.clone(),
+                        is_default: job.is_default,
+                        reason: RefreshReason::Reactive401,
+                        known_last_refresh: curr_auth.last_refresh.clone(),
+                    },
+                )
+                .await;
+                match res.status {
+                    IsolatedRefreshStatus::Refreshed | IsolatedRefreshStatus::AlreadyFresh => {
+                        continue;
+                    }
+                    IsolatedRefreshStatus::NeedsLogin | IsolatedRefreshStatus::SkippedDefault => {
+                        log_prime_stage_async(&store, &job.account_id, "D3", "401_needs_login")
+                            .await;
+                        emit_prime_done(
+                            sink.as_ref(),
+                            &job,
+                            PrimeNowKind::Error,
+                            "Không thể Prime now: Cần đăng nhập lại tài khoản.",
+                        );
+                        return;
+                    }
+                    IsolatedRefreshStatus::TransientError => {
+                        log_prime_stage_async(
+                            &store,
+                            &job.account_id,
+                            "D3",
+                            "401_transient_error",
+                        )
+                        .await;
+                        runtime.set_cooldown(&job.account_id, 60);
+                        emit_latest_snapshot_and_tray_async(&store, &runtime, sink.as_ref()).await;
+                        emit_prime_done(
+                            sink.as_ref(),
+                            &job,
+                            PrimeNowKind::Error,
+                            "Không thể Prime now: Lỗi tạm thời khi làm mới OAuth.",
+                        );
+                        return;
+                    }
                 }
             }
-            // Signal 2: a future reset whose epoch is UNCHANGED since the previous poll → fixed →
-            // anchored. (A rolling reset would have advanced by ≈ the poll interval.)
-            if let Some(reset_epoch) = window
-                .reset_at
-                .as_deref()
-                .and_then(codex_reset_epoch_if_future)
-            {
-                if previous_epoch == Some(reset_epoch) {
-                    trace(&format!(
-                        "D4 Codex reset cố định 2 lần đọc → đã neo (sau {} poll / {}s)",
-                        polls_done,
-                        started.elapsed().as_secs()
-                    ));
-                    return window.reset_at;
-                }
-                previous_epoch = Some(reset_epoch);
+            Ok(401 | 403) => {
+                log_prime_stage_async(&store, &job.account_id, "D3", "auth_rejected").await;
+                persist_codex_needs_login(&store, &runtime, sink.as_ref(), &job.account_id).await;
+                emit_prime_done(
+                    sink.as_ref(),
+                    &job,
+                    PrimeNowKind::Error,
+                    "Không thể Prime now: Phiên đăng nhập bị từ chối.",
+                );
+                return;
             }
-        } else {
-            read_errors += 1;
+            Ok(code @ (400 | 404 | 422)) => {
+                log_prime_stage_async(&store, &job.account_id, "D3", &format!("client_{code}"))
+                    .await;
+                emit_prime_done(
+                    sink.as_ref(),
+                    &job,
+                    PrimeNowKind::Error,
+                    format!("Không thể Prime now: Yêu cầu bị từ chối (HTTP {code})."),
+                );
+                return;
+            }
+            Ok(code) => {
+                log_prime_stage_async(&store, &job.account_id, "D3", &format!("upstream_{code}"))
+                    .await;
+                runtime.set_cooldown(&job.account_id, 60);
+                emit_latest_snapshot_and_tray_async(&store, &runtime, sink.as_ref()).await;
+                emit_prime_done(
+                    sink.as_ref(),
+                    &job,
+                    PrimeNowKind::Error,
+                    format!("Không thể Prime now: Lỗi upstream (HTTP {code})."),
+                );
+                return;
+            }
+            Err(err) => {
+                log_prime_stage_async(&store, &job.account_id, "D3", &err).await;
+                runtime.set_cooldown(&job.account_id, 60);
+                emit_latest_snapshot_and_tray_async(&store, &runtime, sink.as_ref()).await;
+                emit_prime_done(
+                    sink.as_ref(),
+                    &job,
+                    PrimeNowKind::Error,
+                    "Không thể Prime now: Mất kết nối upstream.",
+                );
+                return;
+            }
         }
-        if started.elapsed() >= CODEX_CONFIRM_TOTAL_BUDGET {
+    }
+
+    // D4: Poll up to 12 times x 10s under 125s wall-clock budget
+    let started = Instant::now();
+    let mut previous_future_epoch: Option<i64> = None;
+    let mut confirmed = false;
+
+    for poll in 0..timing.max_polls {
+        if poll > 0 {
+            if started.elapsed() + timing.poll_delay >= timing.wall_budget {
+                break;
+            }
+            tokio::time::sleep(timing.poll_delay).await;
+        }
+        if started.elapsed() >= timing.wall_budget {
             break;
         }
-    }
-    let err_note = if read_errors > 0 {
-        format!(", {read_errors} lần đọc lỗi tạm")
-    } else {
-        String::new()
-    };
-    trace(&format!(
-        "D4 Codex window vẫn rolling sau {} poll / {}s{} → chưa neo",
-        polls_done,
-        started.elapsed().as_secs(),
-        err_note
-    ));
-    None
-}
 
-/// Parse a Codex `reset_at` (RFC3339) to a unix epoch, but only if it is in the future. A past or
-/// unparseable reset is not a live window to confirm against.
-fn codex_reset_epoch_if_future(reset_at: &str) -> Option<i64> {
-    let reset = chrono::DateTime::parse_from_rfc3339(reset_at).ok()?;
-    (reset > chrono::Utc::now()).then(|| reset.timestamp())
-}
+        let Some(curr_auth) = read_codex_auth_info_async(&job.config_dir).await else {
+            persist_codex_needs_login(&store, &runtime, sink.as_ref(), &job.account_id).await;
+            emit_prime_done(
+                sink.as_ref(),
+                &job,
+                PrimeNowKind::Error,
+                "Không thể Prime now: Thiếu auth.json khi xác nhận.",
+            );
+            return;
+        };
+        let Some(mut curr_token) = curr_auth.access_token.clone() else {
+            persist_codex_needs_login(&store, &runtime, sink.as_ref(), &job.account_id).await;
+            emit_prime_done(
+                sink.as_ref(),
+                &job,
+                PrimeNowKind::Error,
+                "Không thể Prime now: Thiếu access token khi xác nhận.",
+            );
+            return;
+        };
 
-/// Keeps the Mac awake (no idle sleep) for as long as it is alive, by holding a child
-/// `caffeinate` process. Dropping it kills the child, letting the Mac sleep normally again.
-struct CaffeinateGuard(Option<std::process::Child>);
+        let mut poll_res = fetch_wham_usage_once(
+            &usage_client,
+            &runtime.endpoints.wham_usage_url,
+            &curr_token,
+            curr_auth.account_id.as_deref(),
+        )
+        .await;
 
-impl CaffeinateGuard {
-    /// Spawn `caffeinate -i -w <our pid>` (prevent idle system sleep, and self-exit if we die).
-    /// The `-w` watch is belt-and-suspenders against an orphaned caffeinate holding the Mac awake
-    /// forever should the app crash before Drop runs. On any failure — including non-macOS where
-    /// the binary doesn't exist — returns an inert guard so callers stay unconditional.
-    fn start() -> Self {
-        let child = std::process::Command::new("caffeinate")
-            .args(["-i", "-w", &std::process::id().to_string()])
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-            .ok();
-        CaffeinateGuard(child)
-    }
-}
-
-impl Drop for CaffeinateGuard {
-    fn drop(&mut self) {
-        if let Some(mut child) = self.0.take() {
-            let _ = child.kill();
-            let _ = child.wait();
-        }
-    }
-}
-
-fn read_token(tool_id: &ToolId, config_dir: &Path) -> Option<String> {
-    match tool_id {
-        ToolId::Claude => quota::claude_oauth_token_fresh(config_dir),
-        ToolId::Codex => quota::codex_access_token_fresh(config_dir),
-        // Priming opens a fresh 5-hour window, which only Claude and Codex have.
-        ToolId::Cursor | ToolId::Opencode | ToolId::Antigravity => None,
-    }
-}
-
-/// POST a lightweight request directly. Returns Ok(()) only after the HTTP status is 2xx AND the
-/// response body has been fully consumed.
-///
-/// This matters for Codex because `/backend-api/codex/responses` is SSE. A 2xx response means the
-/// response stream was created; dropping it immediately can cancel the tiny turn before provider
-/// accounting turns it into a real anchored window. Draining the body mirrors a normal completed CLI
-/// turn and avoids false "sent OK" entries that never move `reset_at`.
-fn send_hi_http(tool_id: &ToolId, config_dir: &Path) -> Result<(), String> {
-    let client = reqwest::blocking::Client::builder()
-        .timeout(Duration::from_secs(60))
-        .build()
-        .map_err(|e| format!("client: {e}"))?;
-
-    let response = match tool_id {
-        ToolId::Claude => {
-            // Reached only on the VALID-token fast path (D1 classified the token as usable), so this
-            // is a plain read of the current (still-valid) access token — no refresh.
-            let token =
-                quota::claude_oauth_token_fresh(config_dir).ok_or_else(|| "token".to_string())?;
-            let version = quota::claude_version().unwrap_or_else(|| "2.0.0".to_string());
-            let body = json!({
-                "model": CLAUDE_PRIME_MODEL,
-                "max_tokens": 1,
-                "system": [{"type": "text", "text": CLAUDE_CODE_SYSTEM_PREAMBLE}],
-                "messages": [{"role": "user", "content": "hi"}],
-            });
-            client
-                .post("https://api.anthropic.com/v1/messages")
-                .bearer_auth(token)
-                .header("anthropic-version", "2023-06-01")
-                .header("anthropic-beta", "claude-code-20250219,oauth-2025-04-20")
-                .header(
-                    "User-Agent",
-                    format!("claude-cli/{version} (external, sdk-cli)"),
-                )
-                .header("Content-Type", "application/json")
-                .json(&body)
-                .send()
-        }
-        ToolId::Codex => {
-            let token =
-                quota::codex_access_token_fresh(config_dir).ok_or_else(|| "token".to_string())?;
-            let body = codex_prime_body();
-            let mut request = client
-                .post("https://chatgpt.com/backend-api/codex/responses")
-                .bearer_auth(token)
-                .header("Accept", "text/event-stream")
-                .header("User-Agent", "codex_cli_rs/0.0.0")
-                .header("OpenAI-Beta", "responses=experimental")
-                .header("originator", "codex_cli_rs")
-                .header("Content-Type", "application/json")
-                .json(&body);
-            if let Some(account_id) = quota::codex_account_id(config_dir) {
-                request = request.header("ChatGPT-Account-Id", account_id);
+        if matches!(poll_res, Ok((401, _))) && !job.is_default && job.auto_refresh_codex_oauth {
+            let res = run_isolated_refresh(
+                &store,
+                &runtime,
+                &locks,
+                sink.as_ref(),
+                IsolatedRefreshJob {
+                    account_id: job.account_id.clone(),
+                    config_dir: job.config_dir.clone(),
+                    is_default: job.is_default,
+                    reason: RefreshReason::Reactive401,
+                    known_last_refresh: curr_auth.last_refresh.clone(),
+                },
+            )
+            .await;
+            match res.status {
+                IsolatedRefreshStatus::Refreshed | IsolatedRefreshStatus::AlreadyFresh => {
+                    if let Some(fresh_auth) = read_codex_auth_info_async(&job.config_dir).await {
+                        if let Some(ref t) = fresh_auth.access_token {
+                            curr_token = t.clone();
+                            poll_res = fetch_wham_usage_once(
+                                &usage_client,
+                                &runtime.endpoints.wham_usage_url,
+                                &curr_token,
+                                fresh_auth.account_id.as_deref(),
+                            )
+                            .await;
+                        }
+                    }
+                }
+                IsolatedRefreshStatus::NeedsLogin | IsolatedRefreshStatus::SkippedDefault => {
+                    log_prime_stage_async(&store, &job.account_id, "D4", "needs_login").await;
+                    emit_prime_done(
+                        sink.as_ref(),
+                        &job,
+                        PrimeNowKind::Error,
+                        "Không thể Prime now: Phiên hết hạn khi xác nhận.",
+                    );
+                    return;
+                }
+                IsolatedRefreshStatus::TransientError => {
+                    log_prime_stage_async(&store, &job.account_id, "D4", "refresh_transient")
+                        .await;
+                    continue;
+                }
             }
-            request.send()
         }
-        other => return Err(format!("{} unsupported", other.as_str())),
-    };
 
-    match response {
-        Ok(resp) => consume_prime_response(resp),
-        Err(e) if e.is_timeout() => Err("timeout".to_string()),
-        Err(e) => Err(format!("network: {e}")),
-    }
-}
-
-fn codex_prime_body() -> serde_json::Value {
-    json!({
-        "model": CODEX_PRIME_MODEL,
-        "instructions": "Reply exactly OK. Do not inspect files or use tools.",
-        "input": [{
-            "type": "message",
-            "role": "user",
-            "content": [{"type": "input_text", "text": "Open a lightweight Codex session window. Reply exactly OK."}],
-        }],
-        "store": false,
-        "stream": true,
-    })
-}
-
-fn consume_prime_response(resp: reqwest::blocking::Response) -> Result<(), String> {
-    let status = resp.status();
-    if !status.is_success() {
-        return Err(format!("HTTP {}", status.as_u16()));
-    }
-    resp.bytes().map(|_| ()).map_err(|e| {
-        if e.is_timeout() {
-            "body timeout".to_string()
-        } else {
-            format!("body: {e}")
+        match poll_res {
+            Ok((401 | 403, _)) => {
+                log_prime_stage_async(&store, &job.account_id, "D4", "auth_rejected").await;
+                persist_codex_needs_login(&store, &runtime, sink.as_ref(), &job.account_id).await;
+                emit_prime_done(
+                    sink.as_ref(),
+                    &job,
+                    PrimeNowKind::Error,
+                    "Không thể Prime now: Xác thực bị từ chối khi xác nhận.",
+                );
+                return;
+            }
+            Ok((code, _)) if !(200..300).contains(&code) => {
+                // 429 or 5xx: tolerate and continue within 125s wall-clock budget
+                log_prime_stage_async(
+                    &store,
+                    &job.account_id,
+                    "D4",
+                    &format!("transient_http_{code}"),
+                )
+                .await;
+            }
+            Err(e) => {
+                log_prime_stage_async(&store, &job.account_id, "D4", &format!("transient_{e}"))
+                    .await;
+            }
+            Ok((_, Some(val))) => {
+                let poll_now = Utc::now();
+                if let Ok(q) = parse_codex_wham_usage(&val, poll_now) {
+                    if classify_five_hour_window(&q.five_hour, poll_now)
+                        == PrimeWindowClass::Anchored
+                    {
+                        log_prime_stage_async(&store, &job.account_id, "D4", "confirmed_anchored")
+                            .await;
+                        confirmed = true;
+                        break;
+                    }
+                    if let Some(epoch) = q
+                        .five_hour
+                        .reset_at
+                        .as_deref()
+                        .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+                        .filter(|dt| *dt > poll_now)
+                        .map(|dt| dt.timestamp())
+                    {
+                        if previous_future_epoch == Some(epoch) {
+                            log_prime_stage_async(
+                                &store,
+                                &job.account_id,
+                                "D4",
+                                "confirmed_stable_reset",
+                            )
+                            .await;
+                            confirmed = true;
+                            break;
+                        }
+                        previous_future_epoch = Some(epoch);
+                    }
+                }
+            }
+            Ok((_, None)) => {}
         }
-    })
-}
-
-/// `reset_at` (ISO 8601) is strictly after now.
-fn is_future(reset_at: &str) -> bool {
-    chrono::DateTime::parse_from_rfc3339(reset_at)
-        .map(|t| t > chrono::Utc::now())
-        .unwrap_or(false)
-}
-
-/// The window moved to a new reset: it's in the future AND differs from the pre-prime value.
-fn window_moved(before: Option<&str>, after: &str) -> bool {
-    if !is_future(after) {
-        return false;
     }
-    match before {
-        Some(before) => before != after,
-        None => true,
+
+    let _ = run_quota_tick(
+        &store,
+        &runtime,
+        &locks,
+        sink.as_ref(),
+        &agy_backend,
+        WorkerQuotaTickPayload {
+            tool_id: Some(ToolId::Codex),
+            account_id: Some(job.account_id.clone()),
+            trigger: QuotaTrigger::PrimeConfirm,
+            force: true,
+            discover_models: false,
+        },
+    )
+    .await;
+
+    if confirmed {
+        emit_prime_done(
+            sink.as_ref(),
+            &job,
+            PrimeNowKind::Success,
+            format!("Đã mở cửa sổ 5 giờ mới thành công cho {}.", job.account_name),
+        );
+    } else {
+        log_prime_stage_async(
+            &store,
+            &job.account_id,
+            "D4",
+            "unconfirmed_budget_elapsed",
+        )
+        .await;
+        emit_prime_done(
+            sink.as_ref(),
+            &job,
+            PrimeNowKind::Info,
+            "Đã gửi lượt kích hoạt nhưng chưa xác nhận được mốc reset mới sau 125 giây; hãy làm mới lại sau ít phút.",
+        );
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::models::{AccountState, AppSnapshot, StoredCodexAccount};
+    use crate::quota::RealAgyCliBackend;
+    use crate::store::StoredState;
+    use axum::response::IntoResponse;
+    use axum::{routing::{get, post}, Json, Router};
+    use chrono::Duration as ChronoDuration;
+    use std::sync::atomic::{AtomicUsize, Ordering as StdOrdering};
+    use std::sync::Mutex as StdMutex;
+    use tokio::net::TcpListener;
+    use uuid::Uuid;
 
-    #[test]
-    fn eligibility_excludes_api_and_antigravity() {
-        assert!(is_prime_eligible(&ToolId::Claude, false));
-        assert!(is_prime_eligible(&ToolId::Codex, false));
-        assert!(!is_prime_eligible(&ToolId::Claude, true)); // API-proxy account
-        assert!(!is_prime_eligible(&ToolId::Antigravity, false));
+    #[derive(Default)]
+    struct TestSink {
+        prime_events: StdMutex<Vec<PrimeNowDoneEvent>>,
+        snapshots: StdMutex<Vec<AppSnapshot>>,
+    }
+
+    impl AppEventSink for TestSink {
+        fn emit_snapshot_changed(&self, snapshot: &AppSnapshot) {
+            self.snapshots.lock().unwrap().push(snapshot.clone());
+        }
+        fn emit_auto_switched(&self, _event: &crate::models::FailoverEvent) {}
+        fn emit_prime_now_done(&self, event: &PrimeNowDoneEvent) {
+            self.prime_events.lock().unwrap().push(event.clone());
+        }
+        fn emit_codex_login_done(&self, _event: &crate::models::LoginDoneEvent) {}
+        fn emit_agy_login_done(&self, _event: &crate::models::LoginDoneEvent) {}
+        fn emit_navigate_tab(&self, _event: &crate::models::NavigateTabEvent) {}
+        fn rebuild_tray(&self) {}
     }
 
     #[test]
-    fn codex_prime_body_is_streamed_and_brief() {
-        let body = codex_prime_body();
-        assert_eq!(
-            body.get("model").and_then(serde_json::Value::as_str),
-            Some(CODEX_PRIME_MODEL)
-        );
-        assert_eq!(
-            body.get("stream").and_then(serde_json::Value::as_bool),
-            Some(true)
-        );
-        assert_eq!(
-            body.get("store").and_then(serde_json::Value::as_bool),
-            Some(false)
-        );
-        assert!(
-            body.get("instructions")
-                .and_then(serde_json::Value::as_str)
-                .is_some_and(|text| text.contains("Reply exactly OK")),
-            "prime should request a short completion so draining SSE stays cheap"
-        );
-        let prompt = body
-            .get("input")
-            .and_then(serde_json::Value::as_array)
-            .and_then(|items| items.first())
-            .and_then(|item| item.get("content"))
-            .and_then(serde_json::Value::as_array)
-            .and_then(|items| items.first())
-            .and_then(|item| item.get("text"))
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or("");
-        assert!(prompt.contains("Reply exactly OK"));
-        assert!(prompt.len() < 120);
-    }
-
-    #[test]
-    fn window_moved_detects_new_reset() {
-        let past = "2000-01-01T00:00:00Z";
-        let future_a = "2999-01-01T00:00:00Z";
-        let future_b = "2999-06-01T00:00:00Z";
-        // No prior window → any future reset counts as moved.
-        assert!(window_moved(None, future_a));
-        // Same future reset → not moved (window didn't change).
-        assert!(!window_moved(Some(future_a), future_a));
-        // Different future reset → moved.
-        assert!(window_moved(Some(future_a), future_b));
-        // New value in the past → not a valid new window.
-        assert!(!window_moved(Some(future_a), past));
-    }
-
-    #[test]
-    fn codex_confirm_uses_anchored_signature_not_rolling() {
-        // The Codex confirm relies on `classify_five_hour`: a rolling reset (≈ now+5h) must NOT count
-        // as confirmation, while a reset clearly inside the window (anchored) must. This is the exact
-        // signal `codex_confirm_anchored` polls for.
-        use crate::models::QuotaWindow;
-        let now = chrono::Utc::now();
-        let rolling = QuotaWindow {
+    fn classifies_primeable_ambiguous_and_anchored_windows() {
+        let now = Utc::now();
+        let primeable_full = QuotaWindow {
             label: "5h".into(),
-            percent_used: Some(1.0),
-            reset_at: Some((now + chrono::Duration::seconds(18000)).to_rfc3339()),
-            is_active: None,
+            remaining_pct: Some(100.0),
+            reset_at: Some((now + ChronoDuration::seconds(5000)).to_rfc3339()),
         };
+        assert_eq!(
+            classify_five_hour_window(&primeable_full, now),
+            PrimeWindowClass::Primeable
+        );
+
+        let primeable_null = QuotaWindow {
+            label: "5h".into(),
+            remaining_pct: Some(50.0),
+            reset_at: None,
+        };
+        assert_eq!(
+            classify_five_hour_window(&primeable_null, now),
+            PrimeWindowClass::Primeable
+        );
+
+        let ambiguous = QuotaWindow {
+            label: "5h".into(),
+            remaining_pct: Some(98.0),
+            reset_at: Some((now + ChronoDuration::seconds(18_000)).to_rfc3339()),
+        };
+        assert_eq!(
+            classify_five_hour_window(&ambiguous, now),
+            PrimeWindowClass::Ambiguous
+        );
+
         let anchored = QuotaWindow {
             label: "5h".into(),
-            percent_used: Some(1.0),
-            // Anchored a while ago → reset is well inside now+5h (verified live: reset−now shrinks).
-            reset_at: Some((now + chrono::Duration::seconds(16000)).to_rfc3339()),
-            is_active: None,
+            remaining_pct: Some(90.0),
+            reset_at: Some((now + ChronoDuration::seconds(14_000)).to_rfc3339()),
         };
         assert_eq!(
-            quota::classify_five_hour(&ToolId::Codex, &rolling),
-            quota::WindowState::Ambiguous
+            classify_five_hour_window(&anchored, now),
+            PrimeWindowClass::Anchored
         );
+    }
+
+    #[tokio::test]
+    async fn d3_400_no_cooldown_and_d4_tolerates_429_5xx_within_budget() {
+        let dir = std::env::temp_dir().join(format!("aisw-prime-{}", Uuid::new_v4()));
+        let store = Store::for_test(dir.clone()).unwrap();
+        let mut state = StoredState::default();
+        state.codex_accounts.push(StoredCodexAccount {
+            id: "cdx_p".into(),
+            name: "Prime Slot".into(),
+            plan: None,
+            is_default: false,
+            order: 1,
+            state: AccountState::Idle,
+            pool_enabled: true,
+            weekly_lock: None,
+            quota: None,
+            last_used_at: None,
+        });
+        store.save_state(&state).unwrap();
+
+        let acc_dir = store.account_dir(&ToolId::Codex, "cdx_p").unwrap();
+        std::fs::create_dir_all(&acc_dir).unwrap();
+        std::fs::write(
+            acc_dir.join("auth.json"),
+            serde_json::to_vec(&json!({
+                "tokens": { "access_token": "tok_prime", "refresh_token": "rt_prime" }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let d3_status = Arc::new(AtomicUsize::new(400));
+        let d4_calls = Arc::new(AtomicUsize::new(0));
+        let d3_status_srv = Arc::clone(&d3_status);
+        let d4_calls_srv = Arc::clone(&d4_calls);
+
+        let mock_app = Router::new()
+            .route(
+                "/backend-api/codex/responses",
+                post(move || {
+                    let st = Arc::clone(&d3_status_srv);
+                    async move {
+                        let code = st.load(StdOrdering::Acquire);
+                        if code == 200 {
+                            (
+                                axum::http::StatusCode::OK,
+                                "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"ok\"}}\n\ndata: [DONE]\n\n",
+                            )
+                        } else {
+                            (axum::http::StatusCode::BAD_REQUEST, "bad model")
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/backend-api/wham/usage",
+                get(move || {
+                    let calls = Arc::clone(&d4_calls_srv);
+                    async move {
+                        let idx = calls.fetch_add(1, StdOrdering::AcqRel);
+                        let now = Utc::now().timestamp();
+                        match idx {
+                            // D2: Primeable (used_percent = 0 -> remaining = 100)
+                            0 => (
+                                axum::http::StatusCode::OK,
+                                Json(json!({
+                                    "rate_limit": { "primary_window": { "used_percent": 0.0, "limit_window_seconds": 18000, "reset_at": now } }
+                                })),
+                            )
+                                .into_response(),
+                            // D4 poll 0: 429 (tolerated!)
+                            1 => (axum::http::StatusCode::TOO_MANY_REQUESTS, "rate limited").into_response(),
+                            // D4 poll 1: 502 (tolerated!)
+                            2 => (axum::http::StatusCode::BAD_GATEWAY, "upstream err").into_response(),
+                            // D4 poll 2 & PrimeConfirm WRK-01: Anchored! (now + 10000)
+                            _ => (
+                                axum::http::StatusCode::OK,
+                                Json(json!({
+                                    "rate_limit": { "primary_window": { "used_percent": 1.0, "limit_window_seconds": 18000, "reset_at": now + 10_000 } }
+                                })),
+                            )
+                                .into_response(),
+                        }
+                    }
+                }),
+            );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, mock_app).await;
+        });
+
+        let mut runtime = ProxyRuntimeState::from_stored(&state, "aisw_test123456".into());
+        runtime.endpoints.codex_responses_url =
+            format!("http://127.0.0.1:{port}/backend-api/codex/responses");
+        runtime.endpoints.wham_usage_url = format!("http://127.0.0.1:{port}/backend-api/wham/usage");
+        runtime.endpoints.wham_reset_credits_url = format!("http://127.0.0.1:{port}/missing");
+        let runtime = Arc::new(runtime);
+        let locks = Arc::new(AppLocks::default());
+        let sink = Arc::new(TestSink::default());
+        let agy_backend: Arc<dyn AgyCliBackend> = Arc::new(RealAgyCliBackend);
+
+        let fast_timing = PrimeTimingConfig {
+            poll_delay: Duration::from_millis(10),
+            max_polls: 6,
+            wall_budget: Duration::from_secs(5),
+        };
+
+        // 1. D3 returns 400 -> error event, NO cooldown, NO needs-login
+        let guard1 = PrimeLockGuard::try_acquire(Arc::clone(&locks), "cdx_p").unwrap();
+        run_prime_now_job(
+            guard1,
+            PrimeJobDeps {
+                store: store.clone(),
+                runtime: Arc::clone(&runtime),
+                locks: Arc::clone(&locks),
+                sink: sink.clone(),
+                agy_backend: Arc::clone(&agy_backend),
+            },
+            PrimeNowJob {
+                account_id: "cdx_p".into(),
+                account_name: "Prime Slot".into(),
+                config_dir: acc_dir.clone(),
+                is_default: false,
+                auto_refresh_codex_oauth: true,
+            },
+            fast_timing,
+        )
+        .await;
+        assert!(runtime.cooldowns.lock().unwrap().is_empty());
         assert_eq!(
-            quota::classify_five_hour(&ToolId::Codex, &anchored),
-            quota::WindowState::Anchored
+            store.load_state_resilient().unwrap().state.codex_accounts[0].state,
+            AccountState::Idle
         );
-    }
+        assert_eq!(sink.prime_events.lock().unwrap()[0].kind, PrimeNowKind::Error);
 
-    #[test]
-    fn codex_reset_epoch_if_future_rejects_past_and_unparseable() {
-        let future = (chrono::Utc::now() + chrono::Duration::hours(5)).to_rfc3339();
-        let past = (chrono::Utc::now() - chrono::Duration::hours(1)).to_rfc3339();
-        assert!(codex_reset_epoch_if_future(&future).is_some());
-        assert!(codex_reset_epoch_if_future(&past).is_none());
-        assert!(codex_reset_epoch_if_future("not-a-timestamp").is_none());
-    }
+        // 2. D3 returns 200 OK; D4 tolerates 429 & 502 then confirms Anchored -> Success!
+        d4_calls.store(0, StdOrdering::Release);
+        d3_status.store(200, StdOrdering::Release);
+        let guard2 = PrimeLockGuard::try_acquire(Arc::clone(&locks), "cdx_p").unwrap();
+        run_prime_now_job(
+            guard2,
+            PrimeJobDeps {
+                store: store.clone(),
+                runtime: Arc::clone(&runtime),
+                locks: Arc::clone(&locks),
+                sink: sink.clone(),
+                agy_backend,
+            },
+            PrimeNowJob {
+                account_id: "cdx_p".into(),
+                account_name: "Prime Slot".into(),
+                config_dir: acc_dir,
+                is_default: false,
+                auto_refresh_codex_oauth: true,
+            },
+            fast_timing,
+        )
+        .await;
+        let events = sink.prime_events.lock().unwrap();
+        assert_eq!(events.last().unwrap().kind, PrimeNowKind::Success);
+        let log_txt = std::fs::read_to_string(store.auto_prime_log_path()).unwrap();
+        assert!(log_txt.contains("D4 | transient_http_429"));
+        assert!(log_txt.contains("D4 | transient_http_502"));
+        assert!(log_txt.contains("D4 | confirmed_anchored"));
+        assert!(!log_txt.contains("tok_prime"));
 
-    #[test]
-    fn codex_stable_future_reset_proves_anchor_while_still_near_full_window() {
-        // The core of the stable-epoch signal: a freshly anchored reset sits ≈ now+5h (so the
-        // single-snapshot classifier still says Ambiguous), yet because the epoch is FIXED, two reads
-        // a poll apart return the SAME value — whereas a rolling reset advances by the elapsed time.
-        let now = chrono::Utc::now();
-        let anchored_epoch = (now + chrono::Duration::seconds(17_990)).to_rfc3339();
-        // Same epoch read twice → equal → anchored.
-        let e1 = codex_reset_epoch_if_future(&anchored_epoch).unwrap();
-        let e2 = codex_reset_epoch_if_future(&anchored_epoch).unwrap();
-        assert_eq!(e1, e2, "fixed reset must read identically across polls");
-        // A rolling reset 15s later would be 15s larger → not equal.
-        let rolling_later = (now + chrono::Duration::seconds(17_990 + 15)).to_rfc3339();
-        assert_ne!(e1, codex_reset_epoch_if_future(&rolling_later).unwrap());
-    }
-
-    #[test]
-    fn claude_confirm_accepts_newly_active_session_or_moved_reset() {
-        let baseline = (chrono::Utc::now() + chrono::Duration::hours(2)).to_rfc3339();
-        let same = baseline.clone();
-        let moved = (chrono::Utc::now() + chrono::Duration::hours(5)).to_rfc3339();
-        let past = "2000-01-01T00:00:00Z";
-
-        // Signal 1 (newly active): inactive-before → active-now with a future reset confirms even when
-        // the reset value hasn't changed yet — the case the old reset-must-move check missed.
-        assert!(claude_reset_confirms(
-            Some(&baseline),
-            Some(false),
-            &same,
-            Some(true)
-        ));
-        // Unknown baseline active state also counts as "not already active".
-        assert!(claude_reset_confirms(
-            Some(&baseline),
-            None,
-            &same,
-            Some(true)
-        ));
-
-        // P0 GUARD: already-active before + unmoved reset must NOT confirm — otherwise priming a
-        // still-running window would falsely report a fresh one and persist the stale reset.
-        assert!(!claude_reset_confirms(
-            Some(&baseline),
-            Some(true),
-            &same,
-            Some(true)
-        ));
-
-        // Active flag only counts with a future reset (a stale flag on a past reset is not live).
-        assert!(!claude_reset_confirms(None, Some(false), past, Some(true)));
-
-        // Signal 2 (fallback): reset moved to a new future value — stands alone, even if it was
-        // already active before and `is_active` is absent now.
-        assert!(claude_reset_confirms(
-            Some(&baseline),
-            Some(true),
-            &moved,
-            None
-        ));
-        assert!(claude_reset_confirms(None, None, &moved, Some(false))); // valid empty precheck
-
-        // Neither signal: inactive/unknown and the reset didn't move → not confirmed.
-        assert!(!claude_reset_confirms(
-            Some(&baseline),
-            Some(false),
-            &same,
-            Some(false)
-        ));
-        assert!(!claude_reset_confirms(Some(&baseline), None, &same, None));
+        srv.abort();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

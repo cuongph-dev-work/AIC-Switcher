@@ -1,734 +1,562 @@
-mod api_gateway;
-mod app_state;
-mod detection;
-mod models;
-mod overlay;
-mod prime;
-mod pricing;
-mod quota;
-mod statusline;
-mod store;
-mod sysload;
-mod tools;
-mod tray;
-mod updater;
-mod usage;
-mod wake;
+pub mod app_state;
+pub mod login_watch;
+pub mod models;
+pub mod prime;
+pub mod proxy;
+pub mod quota;
+pub mod redact;
+pub mod refresh;
+pub mod runtime;
+pub mod store;
+pub mod tray;
+pub mod win_cli;
+pub mod win_junction;
+pub mod win_registry;
+pub mod win_vault;
 
-use app_state::ManagedState;
+use app_state::AppController;
 use models::{
-    AddAccountInput, AddApiAccountInput, ApiUsageReport, AppSnapshot, CreateApiGatewayKeyInput,
-    CreateApiGatewayKeyResult, CreateVirtualApiAccountInput, DeleteApiGatewayComboInput,
-    DeleteApiGatewayKeyInput, DetectionReport, OverlayRect, OverlaySettings, PrimeNowInput,
-    RenameAccountInput, SaveApiGatewayComboInput, SetAccountHiddenInput, SetApiGatewayAccountInput,
-    SetLauncherInput, SetToolSetupInput, SetWeeklyLockInput, StartApiGatewayInput,
-    SwitchAccountInput, ToolId, UsageReport,
+    AppEventSink, AppSnapshot, CancelLoginRequest, DeleteAccountRequest, DeleteOrphanRequest,
+    EmptyResponse, ErrorCode, ErrorPayload, FailoverEvent, ImportDefaultCodexRequest,
+    LoginDoneEvent, LoginStartedResponse, NavigateTabEvent, OrphanScanResponse,
+    PrimeNowAcceptedResponse, PrimeNowDoneEvent, RefreshAccountRequest, RefreshAllRequest,
+    RenameAccountRequest, ReorderCodexRequest, RevealProxyKeyResponse, RotateProxyKeyResponse,
+    SetFailoverRequest, SetPoolEnabledRequest, SetWeeklyLockRequest, StartAgyLoginRequest,
+    StartCodexLoginRequest, SwapAntigravityRequest, SwapAntigravityResponse, UpdateCliRequest,
+    UpdateCliResponse, UpdateSettingsRequest, WindowControlAction, WindowControlRequest,
 };
-use tauri::{Emitter, Manager, State};
+use quota::{run_quota_tick, QuotaTrigger, RealAgyCliBackend, WorkerQuotaTickPayload};
+use serde::de::DeserializeOwned;
+use serde_json::Value;
+use std::sync::Arc;
+use std::time::Duration;
+use store::Store;
+use tauri::ipc::InvokeBody;
+use tauri::{AppHandle, Emitter, Manager, State, WindowEvent};
 
-#[tauri::command]
-fn update_status(app: tauri::AppHandle) -> updater::UpdateState {
-    updater::status(&app)
+struct TauriEventSink {
+    app: AppHandle,
 }
 
-#[tauri::command]
-async fn update_check(app: tauri::AppHandle) -> updater::UpdateState {
-    updater::check(&app).await
+impl AppEventSink for TauriEventSink {
+    fn emit_snapshot_changed(&self, snapshot: &AppSnapshot) {
+        let _ = self.app.emit("snapshot-changed", snapshot);
+    }
+
+    fn emit_auto_switched(&self, event: &FailoverEvent) {
+        let _ = self.app.emit("auto-switched", event);
+    }
+
+    fn emit_prime_now_done(&self, event: &PrimeNowDoneEvent) {
+        let _ = self.app.emit("prime-now-done", event);
+    }
+
+    fn emit_codex_login_done(&self, event: &LoginDoneEvent) {
+        let _ = self.app.emit("codex-login-done", event);
+    }
+
+    fn emit_agy_login_done(&self, event: &LoginDoneEvent) {
+        let _ = self.app.emit("agy-login-done", event);
+    }
+
+    fn emit_navigate_tab(&self, event: &NavigateTabEvent) {
+        let _ = self.app.emit("navigate-tab", event);
+    }
+
+    fn rebuild_tray(&self) {
+        tray::rebuild(&self.app);
+    }
 }
 
-#[tauri::command]
-async fn update_install(app: tauri::AppHandle) -> Result<(), String> {
-    updater::install(&app).await
-}
-
-#[tauri::command]
-fn update_seen(app: tauri::AppHandle) -> updater::UpdateState {
-    updater::seen(&app)
-}
-
-#[tauri::command]
-fn load_snapshot(state: State<'_, ManagedState>) -> Result<AppSnapshot, String> {
-    // App just opened: update accounts that finished logging in while it was closed.
-    let _ = state.recheck_pending_logins();
-    state.snapshot().map_err(display_error)
-}
-
-#[tauri::command]
-async fn refresh_tool(
-    app: tauri::AppHandle,
-    tool_id: ToolId,
-    // true = somebody pressed refresh; absent/false = automatic (focus, timers), which reuses
-    // recently read numbers instead of asking the provider again.
-    force: Option<bool>,
-) -> Result<AppSnapshot, String> {
-    let app2 = app.clone();
-    let result = tauri::async_runtime::spawn_blocking(move || {
-        let state = app2.state::<ManagedState>();
-        if force.unwrap_or(false) {
-            state.refresh_tool(tool_id, Some(&app2))
-        } else {
-            state.refresh_tool_auto(tool_id, Some(&app2))
+fn parse_ipc_arg<T: DeserializeOwned>(req: tauri::ipc::Request<'_>) -> Result<T, ErrorPayload> {
+    let raw_val = match req.body() {
+        InvokeBody::Json(val) => val.clone(),
+        InvokeBody::Raw(bytes) => {
+            if bytes.is_empty() {
+                Value::Object(serde_json::Map::new())
+            } else {
+                serde_json::from_slice::<Value>(bytes).map_err(|e| {
+                    ErrorPayload::new(
+                        ErrorCode::ErrValidation,
+                        format!("Invalid IPC JSON payload: {e}"),
+                    )
+                })?
+            }
         }
-        .map_err(display_error)
+    };
+
+    let candidate = if let Some(obj) = raw_val.as_object() {
+        if obj.len() == 1 {
+            if let Some(inner) = obj
+                .get("input")
+                .or_else(|| obj.get("request"))
+                .or_else(|| obj.get("req"))
+            {
+                inner.clone()
+            } else {
+                raw_val
+            }
+        } else {
+            raw_val
+        }
+    } else if raw_val.is_null() {
+        Value::Object(serde_json::Map::new())
+    } else {
+        raw_val
+    };
+
+    serde_json::from_value::<T>(candidate).map_err(|e| {
+        ErrorPayload::new(
+            ErrorCode::ErrValidation,
+            format!("Invalid command parameters: {e}"),
+        )
     })
-    .await
-    .map_err(|e| e.to_string())?;
-    tray::rebuild(&app);
-    result
 }
 
 #[tauri::command]
-async fn refresh_account(
-    app: tauri::AppHandle,
-    tool_id: ToolId,
-    account_id: String,
-) -> Result<AppSnapshot, String> {
-    let app2 = app.clone();
-    let result = tauri::async_runtime::spawn_blocking(move || {
-        app2.state::<ManagedState>()
-            .refresh_single_account(&tool_id, &account_id, Some(&app2))
-            .map_err(display_error)
-    })
-    .await
-    .map_err(|e| e.to_string())?;
-    tray::rebuild(&app);
-    result
+async fn load_snapshot(
+    ctrl: State<'_, Arc<AppController>>,
+) -> Result<AppSnapshot, ErrorPayload> {
+    ctrl.load_snapshot().await
 }
 
 #[tauri::command]
-fn add_account(
-    app: tauri::AppHandle,
-    state: State<'_, ManagedState>,
-    input: AddAccountInput,
-) -> Result<AppSnapshot, String> {
-    let snapshot = state.add_account(&app, input).map_err(display_error)?;
-    tray::rebuild(&app);
-    Ok(snapshot)
+async fn get_snapshot(ctrl: State<'_, Arc<AppController>>) -> Result<AppSnapshot, ErrorPayload> {
+    ctrl.get_snapshot().await
 }
 
 #[tauri::command]
-fn add_api_account(
-    app: tauri::AppHandle,
-    state: State<'_, ManagedState>,
-    input: AddApiAccountInput,
-) -> Result<AppSnapshot, String> {
-    let snapshot = state.add_api_account(input).map_err(display_error)?;
-    tray::rebuild(&app);
-    Ok(snapshot)
-}
-
-/// List the gateway's models (`{base_url}/models`) so the Add dialog can offer a default model +
-/// mapping targets. Stateless — just proxies the HTTP call.
-#[tauri::command]
-fn fetch_gateway_models(base_url: String, api_key: String) -> Result<Vec<String>, String> {
-    tools::fetch_gateway_models(&base_url, &api_key).map_err(display_error)
+async fn refresh_all_quotas(
+    ctrl: State<'_, Arc<AppController>>,
+    req: tauri::ipc::Request<'_>,
+) -> Result<AppSnapshot, ErrorPayload> {
+    let payload: RefreshAllRequest = parse_ipc_arg(req)?;
+    ctrl.refresh_all_quotas(payload).await
 }
 
 #[tauri::command]
-fn rename_account(
-    app: tauri::AppHandle,
-    state: State<'_, ManagedState>,
-    input: RenameAccountInput,
-) -> Result<AppSnapshot, String> {
-    let snapshot = state.rename_account(input).map_err(display_error)?;
-    tray::rebuild(&app);
-    Ok(snapshot)
+async fn refresh_single_account(
+    ctrl: State<'_, Arc<AppController>>,
+    req: tauri::ipc::Request<'_>,
+) -> Result<AppSnapshot, ErrorPayload> {
+    let payload: RefreshAccountRequest = parse_ipc_arg(req)?;
+    ctrl.refresh_single_account(payload).await
 }
 
 #[tauri::command]
-fn switch_account(
-    app: tauri::AppHandle,
-    state: State<'_, ManagedState>,
-    input: SwitchAccountInput,
-) -> Result<AppSnapshot, String> {
-    let snapshot = state.switch_account(input).map_err(display_error)?;
-    tray::rebuild(&app);
-    Ok(snapshot)
+async fn import_default_codex_account(
+    ctrl: State<'_, Arc<AppController>>,
+    req: tauri::ipc::Request<'_>,
+) -> Result<AppSnapshot, ErrorPayload> {
+    let payload: ImportDefaultCodexRequest = parse_ipc_arg(req)?;
+    ctrl.import_default_codex_account(payload).await
 }
 
 #[tauri::command]
-fn set_launcher(
-    state: State<'_, ManagedState>,
-    input: SetLauncherInput,
-) -> Result<AppSnapshot, String> {
-    state.set_launcher(input).map_err(display_error)
+async fn start_codex_login(
+    ctrl: State<'_, Arc<AppController>>,
+    req: tauri::ipc::Request<'_>,
+) -> Result<LoginStartedResponse, ErrorPayload> {
+    let payload: StartCodexLoginRequest = parse_ipc_arg(req)?;
+    ctrl.start_codex_login(payload).await
 }
 
 #[tauri::command]
-fn set_account_hidden(
-    app: tauri::AppHandle,
-    state: State<'_, ManagedState>,
-    input: SetAccountHiddenInput,
-) -> Result<AppSnapshot, String> {
-    let snapshot = state.set_account_hidden(input).map_err(display_error)?;
-    tray::rebuild(&app);
-    Ok(snapshot)
+async fn cancel_codex_login(
+    ctrl: State<'_, Arc<AppController>>,
+    req: tauri::ipc::Request<'_>,
+) -> Result<AppSnapshot, ErrorPayload> {
+    let payload: CancelLoginRequest = parse_ipc_arg(req)?;
+    ctrl.cancel_codex_login(&payload.pending_id).await
 }
 
 #[tauri::command]
-fn set_weekly_lock(
-    app: tauri::AppHandle,
-    state: State<'_, ManagedState>,
-    input: SetWeeklyLockInput,
-) -> Result<AppSnapshot, String> {
-    let snapshot = state.set_weekly_lock(input).map_err(display_error)?;
-    tray::rebuild(&app);
-    Ok(snapshot)
+async fn reorder_codex_queue(
+    ctrl: State<'_, Arc<AppController>>,
+    req: tauri::ipc::Request<'_>,
+) -> Result<AppSnapshot, ErrorPayload> {
+    let payload: ReorderCodexRequest = parse_ipc_arg(req)?;
+    ctrl.reorder_codex_queue(payload.ordered_account_ids).await
 }
 
 #[tauri::command]
-fn delete_account(
-    app: tauri::AppHandle,
-    state: State<'_, ManagedState>,
-    tool_id: ToolId,
-    account_id: String,
-) -> Result<AppSnapshot, String> {
-    let snapshot = state
-        .delete_account(tool_id, account_id)
-        .map_err(display_error)?;
-    tray::rebuild(&app);
-    Ok(snapshot)
+async fn set_codex_pool_enabled(
+    ctrl: State<'_, Arc<AppController>>,
+    req: tauri::ipc::Request<'_>,
+) -> Result<AppSnapshot, ErrorPayload> {
+    let payload: SetPoolEnabledRequest = parse_ipc_arg(req)?;
+    ctrl.set_codex_pool_enabled(payload).await
 }
 
 #[tauri::command]
-fn accept_disclaimer(state: State<'_, ManagedState>) -> Result<AppSnapshot, String> {
-    state.accept_disclaimer().map_err(display_error)
+async fn set_codex_weekly_lock(
+    ctrl: State<'_, Arc<AppController>>,
+    req: tauri::ipc::Request<'_>,
+) -> Result<AppSnapshot, ErrorPayload> {
+    let payload: SetWeeklyLockRequest = parse_ipc_arg(req)?;
+    ctrl.set_codex_weekly_lock(payload).await
 }
 
 #[tauri::command]
-fn antigravity_new_login(state: State<'_, ManagedState>) -> Result<AppSnapshot, String> {
-    state.antigravity_new_login().map_err(display_error)
+async fn prime_codex_now(
+    ctrl: State<'_, Arc<AppController>>,
+    req: tauri::ipc::Request<'_>,
+) -> Result<PrimeNowAcceptedResponse, ErrorPayload> {
+    let payload: models::PrimeNowRequest = parse_ipc_arg(req)?;
+    ctrl.prime_codex_now(&payload.account_id).await
 }
 
 #[tauri::command]
-fn set_auto_switch(
-    state: State<'_, ManagedState>,
-    enabled: bool,
-    threshold: f64,
-) -> Result<AppSnapshot, String> {
-    state
-        .set_auto_switch(enabled, threshold)
-        .map_err(display_error)
+async fn rename_account(
+    ctrl: State<'_, Arc<AppController>>,
+    req: tauri::ipc::Request<'_>,
+) -> Result<AppSnapshot, ErrorPayload> {
+    let payload: RenameAccountRequest = parse_ipc_arg(req)?;
+    ctrl.rename_account(payload).await
 }
 
 #[tauri::command]
-fn set_auto_switch_setting(
-    state: State<'_, ManagedState>,
-    tool_id: ToolId,
-    enabled: bool,
-    threshold: f64,
-) -> Result<AppSnapshot, String> {
-    state
-        .set_auto_switch_setting(tool_id, enabled, threshold)
-        .map_err(display_error)
-}
-
-/// On-demand "Prime ngay": open a fresh 5h window for one account right now. Runs on a blocking
-/// worker (the prime can take tens of seconds) and returns a short status message for a UI toast.
-#[tauri::command]
-async fn prime_now(
-    app: tauri::AppHandle,
-    input: PrimeNowInput,
-) -> Result<models::PrimeNowResult, String> {
-    let app2 = app.clone();
-    tauri::async_runtime::spawn_blocking(move || {
-        app2.state::<ManagedState>()
-            .prime_now(input.tool_id, input.account_id, Some(&app2))
-            .map_err(display_error)
-    })
-    .await
-    .map_err(|e| e.to_string())?
-}
-
-/// On-demand "Làm mới token": renew a Claude account's expired OAuth token so its quota reads again.
-/// Runs on a blocking worker (the refresh-token grant is a network call) and returns a status
-/// message for a UI toast.
-#[tauri::command]
-async fn refresh_token_now(
-    app: tauri::AppHandle,
-    input: PrimeNowInput,
-) -> Result<models::PrimeNowResult, String> {
-    let app2 = app.clone();
-    tauri::async_runtime::spawn_blocking(move || {
-        app2.state::<ManagedState>()
-            .refresh_token_now(input.tool_id, input.account_id, Some(&app2))
-            .map_err(display_error)
-    })
-    .await
-    .map_err(|e| e.to_string())?
-}
-
-/// List leftover profile directories from deleted accounts (read-only; surfaces size + in-use).
-#[tauri::command]
-fn list_orphan_account_dirs(
-    state: State<'_, ManagedState>,
-) -> Result<Vec<models::OrphanAccountDir>, String> {
-    state.list_orphan_account_dirs().map_err(display_error)
-}
-
-/// Delete one orphan profile directory the user picked in "Clean up old account data".
-/// Identified by directory name (the former account id), never a full path.
-#[tauri::command]
-fn delete_orphan_account_dir(
-    state: State<'_, ManagedState>,
-    tool_id: ToolId,
-    id: String,
-) -> Result<(), String> {
-    state
-        .delete_orphan_account_dir(tool_id, id)
-        .map_err(display_error)
-}
-
-/// Whether leftover auto-prime LaunchDaemons (from the removed auto session feature) are still
-/// installed on this Mac — the UI offers a one-tap cleanup when true.
-#[tauri::command]
-fn claude_statusline_status(state: State<'_, ManagedState>) -> bool {
-    state.claude_statusline_enabled()
-}
-
-/// Turn the statusline quota feed on/off: running Claude Code sessions save the quota numbers they
-/// already have, so the app reads a file instead of calling the usage endpoint.
-#[tauri::command]
-fn set_claude_statusline(state: State<'_, ManagedState>, enabled: bool) -> Result<bool, String> {
-    state.set_claude_statusline(enabled).map_err(display_error)
+async fn delete_account(
+    ctrl: State<'_, Arc<AppController>>,
+    req: tauri::ipc::Request<'_>,
+) -> Result<AppSnapshot, ErrorPayload> {
+    let payload: DeleteAccountRequest = parse_ipc_arg(req)?;
+    ctrl.delete_account(payload).await
 }
 
 #[tauri::command]
-fn wake_helper_status() -> bool {
-    wake::legacy_daemons_installed()
-}
-
-/// Remove every leftover auto-prime LaunchDaemon (one admin prompt). Returns the resulting
-/// installed state (false = clean).
-#[tauri::command]
-fn uninstall_wake_helper() -> Result<bool, String> {
-    wake::uninstall_legacy_daemons().map_err(|e| e.to_string())?;
-    Ok(wake::legacy_daemons_installed())
+async fn start_codex_proxy(
+    ctrl: State<'_, Arc<AppController>>,
+) -> Result<AppSnapshot, ErrorPayload> {
+    ctrl.start_codex_proxy().await
 }
 
 #[tauri::command]
-fn open_auto_prime_log(app: tauri::AppHandle) -> Result<(), String> {
-    use tauri_plugin_opener::OpenerExt;
-    let path = app.state::<ManagedState>().store.auto_prime_log_path();
-    // Ensure the file exists so the OS has something to open.
-    if !path.exists() {
-        let _ = std::fs::write(&path, "");
+async fn stop_codex_proxy(
+    ctrl: State<'_, Arc<AppController>>,
+) -> Result<AppSnapshot, ErrorPayload> {
+    ctrl.stop_codex_proxy().await
+}
+
+#[tauri::command]
+async fn set_proxy_failover_threshold(
+    ctrl: State<'_, Arc<AppController>>,
+    req: tauri::ipc::Request<'_>,
+) -> Result<AppSnapshot, ErrorPayload> {
+    let payload: SetFailoverRequest = parse_ipc_arg(req)?;
+    ctrl.set_proxy_failover_threshold(payload).await
+}
+
+#[tauri::command]
+async fn reveal_proxy_api_key(
+    ctrl: State<'_, Arc<AppController>>,
+) -> Result<RevealProxyKeyResponse, ErrorPayload> {
+    ctrl.reveal_proxy_api_key().await
+}
+
+#[tauri::command]
+async fn rotate_proxy_api_key(
+    ctrl: State<'_, Arc<AppController>>,
+) -> Result<RotateProxyKeyResponse, ErrorPayload> {
+    ctrl.rotate_proxy_api_key().await
+}
+
+#[tauri::command]
+async fn swap_antigravity_account(
+    ctrl: State<'_, Arc<AppController>>,
+    req: tauri::ipc::Request<'_>,
+) -> Result<SwapAntigravityResponse, ErrorPayload> {
+    let payload: SwapAntigravityRequest = parse_ipc_arg(req)?;
+    ctrl.swap_antigravity_account(payload).await
+}
+
+#[tauri::command]
+async fn start_antigravity_login(
+    ctrl: State<'_, Arc<AppController>>,
+    req: tauri::ipc::Request<'_>,
+) -> Result<LoginStartedResponse, ErrorPayload> {
+    let payload: StartAgyLoginRequest = parse_ipc_arg(req)?;
+    ctrl.start_antigravity_login(payload).await
+}
+
+#[tauri::command]
+async fn cancel_antigravity_login(
+    ctrl: State<'_, Arc<AppController>>,
+    req: tauri::ipc::Request<'_>,
+) -> Result<AppSnapshot, ErrorPayload> {
+    let payload: CancelLoginRequest = parse_ipc_arg(req)?;
+    ctrl.cancel_antigravity_login(&payload.pending_id).await
+}
+
+#[tauri::command]
+async fn detect_cli_setups(
+    ctrl: State<'_, Arc<AppController>>,
+) -> Result<AppSnapshot, ErrorPayload> {
+    ctrl.detect_cli_setups().await
+}
+
+#[tauri::command]
+async fn update_app_settings(
+    ctrl: State<'_, Arc<AppController>>,
+    req: tauri::ipc::Request<'_>,
+) -> Result<AppSnapshot, ErrorPayload> {
+    let payload: UpdateSettingsRequest = parse_ipc_arg(req)?;
+    ctrl.update_app_settings(payload).await
+}
+
+#[tauri::command]
+async fn scan_orphan_profile_dirs(
+    ctrl: State<'_, Arc<AppController>>,
+) -> Result<OrphanScanResponse, ErrorPayload> {
+    ctrl.scan_orphan_profile_dirs().await
+}
+
+#[tauri::command]
+async fn delete_orphan_profile_dir(
+    ctrl: State<'_, Arc<AppController>>,
+    req: tauri::ipc::Request<'_>,
+) -> Result<OrphanScanResponse, ErrorPayload> {
+    let payload: DeleteOrphanRequest = parse_ipc_arg(req)?;
+    ctrl.delete_orphan_profile_dir(payload).await
+}
+
+#[tauri::command]
+async fn update_cli_tool(
+    ctrl: State<'_, Arc<AppController>>,
+    req: tauri::ipc::Request<'_>,
+) -> Result<UpdateCliResponse, ErrorPayload> {
+    let payload: UpdateCliRequest = parse_ipc_arg(req)?;
+    ctrl.update_cli_tool(payload).await
+}
+
+#[tauri::command]
+async fn window_control(
+    app: AppHandle,
+    ctrl: State<'_, Arc<AppController>>,
+    req: tauri::ipc::Request<'_>,
+) -> Result<EmptyResponse, ErrorPayload> {
+    let payload: WindowControlRequest = parse_ipc_arg(req)?;
+    match payload.action {
+        WindowControlAction::Minimize => {
+            if let Some(w) = app.get_webview_window("main") {
+                let _ = w.minimize();
+            }
+        }
+        WindowControlAction::MaximizeToggle => {
+            if let Some(w) = app.get_webview_window("main") {
+                if w.is_maximized().unwrap_or(false) {
+                    let _ = w.unmaximize();
+                } else {
+                    let _ = w.maximize();
+                }
+            }
+        }
+        WindowControlAction::Close => {
+            if ctrl.should_minimize_to_tray_on_close() {
+                if let Some(w) = app.get_webview_window("main") {
+                    let _ = w.hide();
+                }
+            } else {
+                ctrl.shutdown_gracefully().await;
+                app.exit(0);
+            }
+        }
+        WindowControlAction::HideToTray => {
+            if let Some(w) = app.get_webview_window("main") {
+                let _ = w.hide();
+            }
+        }
+        WindowControlAction::OpenMain => {
+            tray::show_main_window(&app);
+            if let Some(ev) =
+                AppController::build_navigate_event(payload.initial_tab, payload.focus_account_id)
+            {
+                ctrl.sink.emit_navigate_tab(&ev);
+            }
+        }
+        WindowControlAction::HideTray => {
+            if let Some(w) = app.get_webview_window("tray") {
+                let _ = w.hide();
+            }
+        }
+        WindowControlAction::QuitApp => {
+            ctrl.shutdown_gracefully().await;
+            app.exit(0);
+        }
     }
-    app.opener()
-        .open_path(path.to_string_lossy().to_string(), None::<String>)
-        .map_err(|e| e.to_string())
+    Ok(EmptyResponse {})
 }
-
-#[tauri::command]
-fn open_auto_prime_log_folder(app: tauri::AppHandle) -> Result<(), String> {
-    use tauri_plugin_opener::OpenerExt;
-    let path = app.state::<ManagedState>().store.auto_prime_log_path();
-    if !path.exists() {
-        let _ = std::fs::write(&path, "");
-    }
-    app.opener()
-        .reveal_item_in_dir(path)
-        .map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-fn detect_tool_setup(state: State<'_, ManagedState>, tool_id: ToolId) -> DetectionReport {
-    state.detect_tool_setup(tool_id)
-}
-
-#[tauri::command]
-fn validate_tool_setup(
-    state: State<'_, ManagedState>,
-    input: SetToolSetupInput,
-) -> DetectionReport {
-    state.validate_tool_setup(input)
-}
-
-#[tauri::command]
-fn set_tool_setup(
-    state: State<'_, ManagedState>,
-    input: SetToolSetupInput,
-) -> Result<AppSnapshot, String> {
-    state.set_tool_setup(input).map_err(display_error)
-}
-
-/// Token usage + cost report for the Usage tab (Claude + Codex, aggregated per tool).
-/// `range_days` limits the totals to the last N local days (0 = all time).
-#[tauri::command]
-async fn get_usage(app: tauri::AppHandle, range_days: u32) -> Result<UsageReport, String> {
-    tauri::async_runtime::spawn_blocking(move || {
-        app.state::<ManagedState>().usage_report(range_days)
-    })
-    .await
-    .map_err(|error| error.to_string())
-}
-
-#[tauri::command]
-fn get_api_usage(state: State<'_, ManagedState>) -> ApiUsageReport {
-    state.api_usage_report()
-}
-
-#[tauri::command]
-async fn start_api_gateway(
-    app: tauri::AppHandle,
-    input: StartApiGatewayInput,
-) -> Result<AppSnapshot, String> {
-    tauri::async_runtime::spawn_blocking(move || {
-        app.state::<ManagedState>()
-            .start_api_gateway(input)
-            .map_err(display_error)
-    })
-    .await
-    .map_err(|error| error.to_string())?
-}
-
-#[tauri::command]
-fn stop_api_gateway(state: State<'_, ManagedState>) -> Result<AppSnapshot, String> {
-    state.stop_api_gateway().map_err(display_error)
-}
-
-#[tauri::command]
-fn create_api_gateway_key(
-    state: State<'_, ManagedState>,
-    input: CreateApiGatewayKeyInput,
-) -> Result<CreateApiGatewayKeyResult, String> {
-    state.create_api_gateway_key(input).map_err(display_error)
-}
-
-#[tauri::command]
-fn delete_api_gateway_key(
-    state: State<'_, ManagedState>,
-    input: DeleteApiGatewayKeyInput,
-) -> Result<AppSnapshot, String> {
-    state.delete_api_gateway_key(input).map_err(display_error)
-}
-
-#[tauri::command]
-fn reveal_api_gateway_key(
-    state: State<'_, ManagedState>,
-    key_id: String,
-) -> Result<String, String> {
-    state.reveal_api_gateway_key(key_id).map_err(display_error)
-}
-
-#[tauri::command]
-fn save_api_gateway_combo(
-    state: State<'_, ManagedState>,
-    input: SaveApiGatewayComboInput,
-) -> Result<AppSnapshot, String> {
-    state.save_api_gateway_combo(input).map_err(display_error)
-}
-
-#[tauri::command]
-fn delete_api_gateway_combo(
-    state: State<'_, ManagedState>,
-    input: DeleteApiGatewayComboInput,
-) -> Result<AppSnapshot, String> {
-    state.delete_api_gateway_combo(input).map_err(display_error)
-}
-
-#[tauri::command]
-fn set_api_gateway_account(
-    state: State<'_, ManagedState>,
-    input: SetApiGatewayAccountInput,
-) -> Result<AppSnapshot, String> {
-    state.set_api_gateway_account(input).map_err(display_error)
-}
-
-#[tauri::command]
-async fn refresh_api_gateway_models(
-    app: tauri::AppHandle,
-) -> Result<AppSnapshot, String> {
-    tauri::async_runtime::spawn_blocking(move || {
-        app.state::<ManagedState>()
-            .refresh_api_gateway_models()
-            .map_err(display_error)
-    })
-    .await
-    .map_err(|error| error.to_string())?
-}
-
-#[tauri::command]
-fn create_virtual_api_account(
-    app: tauri::AppHandle,
-    state: State<'_, ManagedState>,
-    input: CreateVirtualApiAccountInput,
-) -> Result<AppSnapshot, String> {
-    let snapshot = state
-        .create_virtual_api_account(input)
-        .map_err(display_error)?;
-    tray::rebuild(&app);
-    Ok(snapshot)
-}
-
-/// Snapshot without the pending-login recheck `load_snapshot` does — used by the overlay window,
-/// which polls often and only needs the cached account/quota state.
-#[tauri::command]
-fn get_snapshot(state: State<'_, ManagedState>) -> Result<AppSnapshot, String> {
-    state.snapshot().map_err(display_error)
-}
-
-/// CPU / RAM / heaviest app for the overlay footer. Off the main thread: walking every process
-/// takes a few milliseconds.
-#[tauri::command]
-async fn get_system_load() -> Result<sysload::SystemLoad, String> {
-    tauri::async_runtime::spawn_blocking(sysload::read)
-        .await
-        .map_err(|error| error.to_string())
-}
-
-#[tauri::command]
-fn get_overlay_settings(state: State<'_, ManagedState>) -> Result<OverlaySettings, String> {
-    state.overlay_settings().map_err(display_error)
-}
-
-/// Save the overlay settings and apply them right away (open/close the window, click-through),
-/// then broadcast them so an already-open overlay re-renders without a reload.
-#[tauri::command]
-fn set_overlay_settings(
-    app: tauri::AppHandle,
-    state: State<'_, ManagedState>,
-    input: OverlaySettings,
-) -> Result<OverlaySettings, String> {
-    let saved = state.save_overlay_settings(input).map_err(display_error)?;
-    overlay::apply(&app, &saved);
-    Ok(saved)
-}
-
-/// Show/hide the overlay window (tray item, Settings switch, overlay's own ✕).
-#[tauri::command]
-fn set_overlay_enabled(
-    app: tauri::AppHandle,
-    state: State<'_, ManagedState>,
-    enabled: bool,
-) -> Result<OverlaySettings, String> {
-    let saved = state.set_overlay_enabled(enabled).map_err(display_error)?;
-    overlay::apply(&app, &saved);
-    tray::rebuild(&app);
-    Ok(saved)
-}
-
-/// CLIs whose quota the background poller refreshes. Antigravity is excluded: its quota can only
-/// be read while the IDE is open, via a local language server.
-const POLLED_TOOLS: [ToolId; 4] = [
-    ToolId::Claude,
-    ToolId::Codex,
-    ToolId::Cursor,
-    ToolId::Opencode,
-];
 
 pub fn run() {
-    // Legacy stub: older versions installed a LaunchDaemon that launches this binary with
-    // `--prime-headless` every 60 seconds. The auto session prime feature is removed, but until
-    // the user runs the daemon cleanup (Settings) that daemon may still fire — exit immediately
-    // instead of falling through to the GUI (which would pop the main window once a minute via
-    // the single-instance plugin).
-    if std::env::args().any(|a| a == "--prime-headless") {
-        eprintln!("[prime-headless] auto session prime đã bị gỡ khỏi app; hãy mở app → Settings → gỡ daemon cũ.");
-        return;
-    }
-
-    let state = ManagedState::new().expect("failed to initialize app state");
     tauri::Builder::default()
-        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
-            if let Some(window) = app.get_webview_window("main") {
-                let _ = window.show();
-                let _ = window.set_focus();
+        .plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
+            if !args.iter().any(|a| a == "--minimized") {
+                tray::show_main_window(app);
             }
         }))
+        .plugin(
+            tauri::plugin::Builder::<tauri::Wry, ()>::new("ai-switcher-state")
+                .setup(|app, _api| {
+                    let store = Store::new()?;
+                    let sink: Arc<dyn AppEventSink> = Arc::new(TauriEventSink { app: app.clone() });
+                    let controller = Arc::new(AppController::new(store, sink));
+                    app.manage(controller);
+                    app.manage(tray::TrayVisibilityState::default());
+                    Ok(())
+                })
+                .build(),
+        )
         .plugin(tauri_plugin_clipboard_manager::init())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_notification::init())
-        .plugin(tauri_plugin_opener::init())
-        .plugin(tauri_plugin_updater::Builder::new().build())
-        .manage(state)
-        .invoke_handler(tauri::generate_handler![
-            load_snapshot,
-            get_snapshot,
-            get_system_load,
-            get_overlay_settings,
-            set_overlay_settings,
-            set_overlay_enabled,
-            refresh_tool,
-            refresh_account,
-            claude_statusline_status,
-            set_claude_statusline,
-            add_account,
-            add_api_account,
-            fetch_gateway_models,
-            rename_account,
-            switch_account,
-            set_launcher,
-            set_account_hidden,
-            set_weekly_lock,
-            delete_account,
-            accept_disclaimer,
-            antigravity_new_login,
-            set_auto_switch,
-            set_auto_switch_setting,
-            prime_now,
-            refresh_token_now,
-            list_orphan_account_dirs,
-            delete_orphan_account_dir,
-            open_auto_prime_log,
-            open_auto_prime_log_folder,
-            wake_helper_status,
-            uninstall_wake_helper,
-            detect_tool_setup,
-            validate_tool_setup,
-            set_tool_setup,
-            get_usage,
-            get_api_usage,
-            start_api_gateway,
-            stop_api_gateway,
-            create_api_gateway_key,
-            delete_api_gateway_key,
-            reveal_api_gateway_key,
-            save_api_gateway_combo,
-            delete_api_gateway_combo,
-            set_api_gateway_account,
-            refresh_api_gateway_models,
-            create_virtual_api_account,
-            update_status,
-            update_check,
-            update_install,
-            update_seen
-        ])
         .setup(|app| {
-            // Menu-bar (tray) icon for quick account switching without opening the window.
+            let controller = Arc::clone(&*app.state::<Arc<AppController>>());
+            let store = controller.store.clone();
+            let sink = Arc::clone(&controller.sink);
+
             tray::create(app.handle())?;
+            tray::rebuild(app.handle());
 
-            // In-app updates: first check shortly after start, then every few hours.
-            updater::init(app.handle());
-
-            // Reopen the floating quota overlay if it was left on last time. Going through
-            // `apply` (not `show`) also restores click-through and starts the pointer watcher.
-            if let Ok(settings) = app.state::<ManagedState>().overlay_settings() {
-                if settings.enabled {
-                    overlay::apply(app.handle(), &settings);
+            if std::env::args().any(|a| a == "--minimized") {
+                if let Some(window) = app.get_webview_window("main") {
+                    let _ = window.hide();
                 }
             }
 
-            app.state::<ManagedState>().heal_claude_statusline();
+            // Background WRK-01 poller (500ms warm-up, then 300s periodic)
+            let ctrl_poller = Arc::clone(&controller);
+            let sink_poller = Arc::clone(&sink);
+            tauri::async_runtime::spawn(async move {
+                let mut shutdown_rx = ctrl_poller.runtime.subscribe_shutdown();
+                tokio::select! {
+                    biased;
+                    _ = shutdown_rx.changed() => return,
+                    _ = tokio::time::sleep(Duration::from_millis(500)) => {}
+                }
+                if *shutdown_rx.borrow() {
+                    return;
+                }
+                let agy_backend: Arc<dyn quota::AgyCliBackend> = Arc::new(RealAgyCliBackend);
+                let _ = run_quota_tick(
+                    &ctrl_poller.store,
+                    &ctrl_poller.runtime,
+                    &ctrl_poller.locks,
+                    sink_poller.as_ref(),
+                    &agy_backend,
+                    WorkerQuotaTickPayload {
+                        tool_id: None,
+                        account_id: None,
+                        trigger: QuotaTrigger::Startup,
+                        force: false,
+                        discover_models: true,
+                    },
+                )
+                .await;
 
-            // First quota read for every CLI, off the startup path so a slow network can't
-            // delay the window appearing.
-            let warm_handle = app.handle().clone();
-            std::thread::spawn(move || {
-                let state = warm_handle.state::<ManagedState>();
-                let mut latest = None;
-                for tool_id in POLLED_TOOLS {
-                    if let Ok(snapshot) = state.refresh_tool_auto(tool_id, Some(&warm_handle)) {
-                        latest = Some(snapshot);
+                loop {
+                    tokio::select! {
+                        biased;
+                        _ = shutdown_rx.changed() => break,
+                        _ = tokio::time::sleep(Duration::from_secs(300)) => {}
                     }
+                    if *shutdown_rx.borrow() {
+                        break;
+                    }
+                    let _ = run_quota_tick(
+                        &ctrl_poller.store,
+                        &ctrl_poller.runtime,
+                        &ctrl_poller.locks,
+                        sink_poller.as_ref(),
+                        &agy_backend,
+                        WorkerQuotaTickPayload {
+                            tool_id: None,
+                            account_id: None,
+                            trigger: QuotaTrigger::Timer,
+                            force: false,
+                            discover_models: false,
+                        },
+                    )
+                    .await;
                 }
-                if let Some(snapshot) = latest {
-                    let _ = warm_handle.emit("snapshot-changed", snapshot);
-                }
-                tray::rebuild(&warm_handle);
             });
 
-            // Background poller: periodically refresh quota + auto-switch if enabled.
-            // Tick every 5 minutes (Claude's quota endpoint is rate-limited hard; the 5h/weekly
-            // quota changes slowly). A tick is not a request per account: `refresh_tool_auto`
-            // skips expired tokens and reads idle accounts only every 2nd–4th tick.
-            let handle = app.handle().clone();
-            std::thread::spawn(move || loop {
-                std::thread::sleep(std::time::Duration::from_secs(300));
-                let state = handle.state::<ManagedState>();
-                let mut latest = None;
-                for tool_id in POLLED_TOOLS {
-                    if let Ok(snapshot) = state.refresh_tool_auto(tool_id, Some(&handle)) {
-                        latest = Some(snapshot);
+            // Background 60s lastUsedAt flush task
+            let runtime_flush = Arc::clone(&controller.runtime);
+            tauri::async_runtime::spawn(async move {
+                let mut shutdown_rx = runtime_flush.subscribe_shutdown();
+                loop {
+                    tokio::select! {
+                        biased;
+                        _ = shutdown_rx.changed() => break,
+                        _ = tokio::time::sleep(Duration::from_secs(60)) => {}
                     }
+                    if *shutdown_rx.borrow() {
+                        break;
+                    }
+                    let rt = Arc::clone(&runtime_flush);
+                    let st = store.clone();
+                    let _ = tokio::task::spawn_blocking(move || {
+                        let _ = rt.flush_last_used_to_store(&st);
+                    })
+                    .await;
                 }
-                // Push the fresh quota to every open window (main + overlay).
-                if let Some(snapshot) = latest {
-                    let _ = handle.emit("snapshot-changed", snapshot);
-                }
-                // Keep the token-usage cache warm and nudge any open Usage tab to refetch
-                // (with whatever range the user has selected).
-                let _ = state.usage_report(0);
-                let _ = handle.emit("usage-changed", ());
-                // Refresh the tray menu's quota %/checkmarks with the new snapshot.
-                tray::rebuild(&handle);
             });
 
             Ok(())
         })
         .on_window_event(|window, event| {
-            // Close (✕) hides the main window to the tray instead of quitting — the poller and
-            // tray stay alive so quick-switch keeps working. Quit is via the tray menu.
-            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
-                if window.label() == "main" {
-                    api.prevent_close();
+            let label = window.label();
+            if label == "tray" {
+                if let WindowEvent::Focused(false) = event {
+                    if let Some(vis) = window.app_handle().try_state::<tray::TrayVisibilityState>() {
+                        vis.mark_blurred();
+                    }
                     let _ = window.hide();
                 }
-            }
-
-            if window.label() != overlay::LABEL {
-                return;
-            }
-            // Remember where the user dragged/resized the overlay to, in logical pixels so the
-            // saved rect means the same thing on a Retina and a non-Retina screen.
-            let state = window.state::<ManagedState>();
-            let scale = window.scale_factor().unwrap_or(1.0);
-            match event {
-                tauri::WindowEvent::Moved(position) => {
-                    if let Ok(current) = state.overlay_settings() {
-                        let logical = position.to_logical::<f64>(scale);
-                        let _ = state.set_overlay_rect(OverlayRect {
-                            x: logical.x,
-                            y: logical.y,
-                            ..current.rect
-                        });
+            } else if label == "main" {
+                if let WindowEvent::CloseRequested { api, .. } = event {
+                    api.prevent_close();
+                    let app = window.app_handle();
+                    let minimize = app
+                        .try_state::<Arc<AppController>>()
+                        .is_none_or(|c| c.should_minimize_to_tray_on_close());
+                    if minimize {
+                        let _ = window.hide();
+                    } else {
+                        tray::trigger_quit(app);
                     }
                 }
-                tauri::WindowEvent::Resized(size) => {
-                    if let Ok(current) = state.overlay_settings() {
-                        let logical = size.to_logical::<f64>(scale);
-                        let _ = state.set_overlay_rect(OverlayRect {
-                            width: logical.width,
-                            height: logical.height,
-                            ..current.rect
-                        });
-                    }
-                }
-                // Closed by the user (⌘W / the overlay's own ✕): remember it as off so the next
-                // launch doesn't bring it back unasked. Quitting the app destroys the window
-                // without a CloseRequested, so the setting survives a normal quit.
-                tauri::WindowEvent::CloseRequested { .. } => {
-                    let _ = state.set_overlay_enabled(false);
-                }
-                _ => {}
             }
         })
-        .build(tauri::generate_context!())
-        .expect("error while building tauri application")
-        .run(|app, event| {
-            if let tauri::RunEvent::ExitRequested { .. } = event {
-                let state = app.state::<ManagedState>();
-                let _ = state.stop_api_gateway();
-            }
-            // Clicking the Dock icon while the window is hidden (closed to tray) reopens it.
-            if let tauri::RunEvent::Reopen { .. } = event {
-                if let Some(window) = app.get_webview_window("main") {
-                    let _ = window.show();
-                    let _ = window.set_focus();
-                }
-            }
-        });
-}
-
-fn display_error(error: anyhow::Error) -> String {
-    let text = error.to_string();
-    if text.contains("Failed to switch account") {
-        "Failed to switch account — kept the previous account".to_string()
-    } else if text.contains("Login not completed") {
-        "Login not completed, account not added".to_string()
-    } else if text.contains("No login") {
-        "No login found for this tool".to_string()
-    } else {
-        text
-    }
+        .invoke_handler(tauri::generate_handler![
+            load_snapshot,
+            get_snapshot,
+            refresh_all_quotas,
+            refresh_single_account,
+            import_default_codex_account,
+            start_codex_login,
+            cancel_codex_login,
+            reorder_codex_queue,
+            set_codex_pool_enabled,
+            set_codex_weekly_lock,
+            prime_codex_now,
+            rename_account,
+            delete_account,
+            start_codex_proxy,
+            stop_codex_proxy,
+            set_proxy_failover_threshold,
+            reveal_proxy_api_key,
+            rotate_proxy_api_key,
+            swap_antigravity_account,
+            start_antigravity_login,
+            cancel_antigravity_login,
+            detect_cli_setups,
+            update_app_settings,
+            scan_orphan_profile_dirs,
+            delete_orphan_profile_dir,
+            window_control,
+            update_cli_tool,
+        ])
+        .run(tauri::generate_context!())
+        .expect("error while running tauri application");
 }
