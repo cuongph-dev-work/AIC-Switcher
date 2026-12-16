@@ -444,30 +444,25 @@ fn trim_horiz_bridge_ws_end(mut slice: &[u8]) -> &[u8] {
     slice
 }
 
-fn trim_all_bridge_ws_end(mut slice: &[u8]) -> &[u8] {
-    while !slice.is_empty() {
-        if matches!(slice[slice.len() - 1], b' ' | b'\t') {
-            slice = &slice[..slice.len() - 1];
-        } else if let Some(rest) = strip_one_trailing_escaped_ws(slice) {
-            slice = rest;
-        } else {
-            break;
-        }
-    }
-    slice
-}
-
-fn is_only_ws_or_escaped_ws(mut s: &[u8]) -> bool {
+fn trim_trailing_with_escaped_ws(mut s: &[u8], byte_pred: fn(u8) -> bool) -> &[u8] {
     while !s.is_empty() {
-        if is_structural_ws_byte(s[s.len() - 1]) {
+        if byte_pred(s[s.len() - 1]) {
             s = &s[..s.len() - 1];
         } else if let Some(rest) = strip_one_trailing_escaped_ws(s) {
             s = rest;
         } else {
-            return false;
+            break;
         }
     }
-    true
+    s
+}
+
+fn trim_all_bridge_ws_end(slice: &[u8]) -> &[u8] {
+    trim_trailing_with_escaped_ws(slice, |b| matches!(b, b' ' | b'\t'))
+}
+
+fn is_only_ws_or_escaped_ws(s: &[u8]) -> bool {
+    trim_trailing_with_escaped_ws(s, is_structural_ws_byte).is_empty()
 }
 
 fn skip_escaped_ws_prefix(slice: &[u8], mut seg_start: usize) -> usize {
@@ -564,19 +559,48 @@ fn strip_trailing_container_openers(slice: &[u8]) -> Option<&[u8]> {
     cut_at.map(|pos| &slice[..pos])
 }
 
-fn trim_trailing_delim_before_bridge(slice: &[u8], bridge_rel: usize) -> usize {
-    let mut s = &slice[..bridge_rel];
-    while !s.is_empty() {
-        let last = s[s.len() - 1];
-        if matches!(last, b' ' | b'\t' | b',' | b';') {
-            s = &s[..s.len() - 1];
-        } else if let Some(rest) = strip_one_trailing_escaped_ws(s) {
-            s = rest;
-        } else {
-            break;
-        }
+fn starts_same_depth_json_key_at(bytes: &[u8], pos: usize, bs_depth: usize, q: u8) -> bool {
+    const MAX_JSON_KEY_SCAN_LEN: usize = 64;
+    let Some((od, oq, olen)) = detect_quote_opener_at(bytes, pos) else {
+        return false;
+    };
+    if od != bs_depth || oq != q {
+        return false;
     }
-    s.len()
+    let key_start = pos + olen;
+    let mut k = key_start;
+    let limit = bytes.len().min(key_start + MAX_JSON_KEY_SCAN_LEN);
+    while k < limit && is_key_namespace_byte(bytes[k]) {
+        k += 1;
+    }
+    if k == key_start {
+        return false;
+    }
+    let Some((cd, cq, clen)) = detect_quote_opener_at(bytes, k) else {
+        return false;
+    };
+    cd == bs_depth && cq == q && bytes.get(skip_horiz_ws(bytes, k + clen)) == Some(&b':')
+}
+
+fn is_closed_json_value_tail(bytes: &[u8], next_i: usize, bs_depth: usize, q: u8) -> bool {
+    const MAX_JSON_TAIL_CLOSURES: usize = 16;
+    let mut p = skip_horiz_ws(bytes, next_i);
+    let mut closures = 0usize;
+    while p < bytes.len() && closures < MAX_JSON_TAIL_CLOSURES && matches!(bytes[p], b'}' | b']') {
+        p = skip_horiz_ws(bytes, p + 1);
+        closures += 1;
+    }
+    if p >= bytes.len() || matches!(bytes[p], b'\r' | b'\n') {
+        return true;
+    }
+    if bs_depth > 0
+        && detect_quote_opener_at(bytes, p)
+            .is_some_and(|(od, oq, _)| od < bs_depth && (oq == q || oq == b'"'))
+    {
+        return true;
+    }
+    bytes[p] == b','
+        && starts_same_depth_json_key_at(bytes, skip_horiz_ws(bytes, p + 1), bs_depth, q)
 }
 
 fn dangling_secret_bridge_start(slice: &[u8]) -> Option<usize> {
@@ -623,6 +647,15 @@ fn parse_quoted_value_span(
     bytes: &[u8],
     pos: usize,
     enclosing: &[(u8, usize)],
+) -> Option<(usize, usize, usize)> {
+    parse_quoted_value_span_inner(bytes, pos, enclosing, true)
+}
+
+fn parse_quoted_value_span_inner(
+    bytes: &[u8],
+    pos: usize,
+    enclosing: &[(u8, usize)],
+    allow_bridge_split: bool,
 ) -> Option<(usize, usize, usize)> {
     let len = bytes.len();
     let (bs_depth, q, open_len) = detect_quote_opener_at(bytes, pos)?;
@@ -703,17 +736,19 @@ fn parse_quoted_value_span(
     {
         return None;
     }
-    let after_quote = bytes.get(skip_horiz_ws(bytes, next_i)).copied();
-    if next_i > end
-        && next_i < len
-        && !after_quote.is_none_or(|b| matches!(b, b',' | b'}' | b']' | b'\r' | b'\n'))
-    {
+    if next_i > end && next_i < len && !is_closed_json_value_tail(bytes, next_i, bs_depth, q) {
         if let Some(bridge_rel) = dangling_secret_bridge_start(slice) {
-            if is_only_ws_or_escaped_ws(&slice[..bridge_rel]) {
+            let bridge_prefix = &slice[..bridge_rel];
+            if is_only_ws_or_escaped_ws(bridge_prefix) {
                 return None;
             }
-            let cut = trim_trailing_delim_before_bridge(slice, bridge_rel);
-            return (cut > 0).then_some((start, start + cut, start + cut));
+            if allow_bridge_split {
+                let delim_trimmed = trim_trailing_with_escaped_ws(bridge_prefix, |b| {
+                    matches!(b, b' ' | b'\t' | b',' | b';')
+                });
+                let cut = start + delim_trimmed.len();
+                return Some((start, cut, cut));
+            }
         }
         let ends_bridge_delim = end > start
             && (matches!(bytes[end - 1], b' ' | b'\t' | b',' | b'{' | b'[' | b';')
@@ -932,6 +967,33 @@ fn step_unquoted_backslash(
     Ok(bs_end)
 }
 
+fn starts_kv_or_scheme_at(input: &str, bytes: &[u8], pos: usize) -> bool {
+    if pos >= bytes.len() {
+        return false;
+    }
+    if starts_aisw_token_or_marker(bytes, pos) || starts_scheme_auth_ci(bytes, pos) {
+        return true;
+    }
+    if is_key_boundary(bytes[pos]) {
+        return false;
+    }
+    let mut seg_end = pos;
+    while seg_end < bytes.len() && !is_key_boundary(bytes[seg_end]) {
+        seg_end += 1;
+    }
+    let seg = &input[pos..seg_end];
+    classify_sensitive_key(seg) != SensitiveKeyKind::None
+        && resolve_kv_value_pos(
+            input,
+            bytes,
+            seg_end,
+            None,
+            true,
+            ends_with_ignore_ascii_case(seg, AUTHORIZATION_KEY_SUFFIX),
+        )
+        .is_some()
+}
+
 fn scan_unquoted_token_end(
     input: &str,
     bytes: &[u8],
@@ -944,6 +1006,9 @@ fn scan_unquoted_token_end(
     while end < len {
         if let Some(m_len) = preserved_marker_len_at(bytes, end) {
             end += m_len;
+            if end > start && starts_kv_or_scheme_at(input, bytes, end) {
+                break;
+            }
             continue;
         }
         if matches!(bytes[end], b'{' | b'[') {
@@ -1000,7 +1065,9 @@ fn scan_json_container_end(bytes: &[u8], start: usize, enclosing: &[(u8, usize)]
 
     while p < len && !matches!(bytes[p], b'\r' | b'\n') {
         if let Some((bs_depth, q, qlen)) = detect_quote_opener_at(bytes, p) {
-            if let Some((_, _, next_i)) = parse_quoted_value_span(bytes, p, enclosing) {
+            if let Some((_, _, next_i)) =
+                parse_quoted_value_span_inner(bytes, p, enclosing, false)
+            {
                 p = next_i.max(p + 1);
                 continue;
             }
@@ -2809,6 +2876,86 @@ mod tests {
                 r#"{"api_key": "[REDACTED]"}"#,
                 &["Bearer"][..],
             ),
+            (
+                r#"api_key="my_real_secret; token=",sk-2""#,
+                r#"api_key="[REDACTED]; token="[REDACTED]""#,
+                &["my_real_secret", "sk-2"][..],
+            ),
+            (
+                r#"api_key="my_real_secret; token="}s3cret""#,
+                r#"api_key="[REDACTED]; token="[REDACTED]""#,
+                &["my_real_secret", "s3cret"][..],
+            ),
+            (
+                r#"api_key="x Bearer ",sk-live-secret""#,
+                r#"api_key="[REDACTED] Bearer "[REDACTED]""#,
+                &["sk-live-secret"][..],
+            ),
+            (
+                r#"{"error": "bad \" near api_key=\"my_real_secret; token=\", sk-live-secret\""}"#,
+                r#"{"error": "bad \" near api_key=\"[REDACTED]; token=\"[REDACTED]\""}"#,
+                &["my_real_secret", "sk-live-secret"][..],
+            ),
+            (
+                r#"api_key="my_real_secret; token="]secret""#,
+                r#"api_key="[REDACTED]; token="[REDACTED]""#,
+                &["my_real_secret", "secret"][..],
+            ),
+            (
+                r#"api_key="my_real_secret, token="sk-2"""#,
+                r#"api_key="[REDACTED], token="[REDACTED]"""#,
+                &["my_real_secret", "sk-2"][..],
+            ),
+            (
+                r#"api_key="my_real_secret\t token="sk-2"""#,
+                r#"api_key="[REDACTED]\t token="[REDACTED]"""#,
+                &["my_real_secret", "sk-2"][..],
+            ),
+            (
+                "api_key=\"my_real_secret\t token=\"sk-2\"\"",
+                "api_key=\"[REDACTED]\t token=\"[REDACTED]\"\"",
+                &["my_real_secret", "sk-2"][..],
+            ),
+            (
+                r#"api_key="my_real_secret\ntoken="sk-2"""#,
+                r#"api_key="[REDACTED]\ntoken="[REDACTED]"""#,
+                &["my_real_secret", "sk-2"][..],
+            ),
+            (
+                r#"api_key=foo\\\\\"bar}token=\"sk-2\""#,
+                r#"api_key=[REDACTED]token=\"[REDACTED]\""#,
+                &["foo", "bar", "sk-2"][..],
+            ),
+            (
+                r#"{"error": "api_key=\"x token=\""}"#,
+                r#"{"error": "api_key=\"[REDACTED]\""}"#,
+                &["token="][..],
+            ),
+            (
+                r#"{"error": "{\"msg\":\"api_key=\\\"x token=\\\"\"}"}"#,
+                r#"{"error": "{\"msg\":\"api_key=\\\"[REDACTED]\\\"\"}"}"#,
+                &["token="][..],
+            ),
+            (
+                "{\"api_key\": \"x token=\"}\r\n",
+                "{\"api_key\": \"[REDACTED]\"}\r\n",
+                &["token="][..],
+            ),
+            (
+                r#"{"error": "api_key=\"x token=\"]"}"#,
+                r#"{"error": "api_key=\"[REDACTED]\"]"}"#,
+                &["token="][..],
+            ),
+            (
+                r#"{"api_key": "x token=", "access_token": "sk-2"}"#,
+                r#"{"api_key": "[REDACTED]", "access_token": "[REDACTED]"}"#,
+                &["token=", "sk-2"][..],
+            ),
+            (
+                r#"api_key=["x Bearer ", "val]secret", "sk-2"]"#,
+                r#"api_key=[REDACTED]"#,
+                &["val]secret", "sk-2"][..],
+            ),
         ];
         for (input, expected, forbidden) in secret_cases {
             let out = redact_sensitive_text(input);
@@ -2826,6 +2973,16 @@ mod tests {
         assert_eq!(
             redact_sensitive_text(container_idempotent),
             container_idempotent
+        );
+
+        let glued_bridge = r#"api_key=foo\\\\\"bar!token=\"sk-2\""#;
+        let glued_out = redact_sensitive_text(glued_bridge);
+        assert_eq!(glued_out, r#"api_key=[REDACTED]token=\"[REDACTED]\""#);
+        assert_eq!(redact_sensitive_text(&glued_out), glued_out);
+        assert!(
+            !glued_out.contains("foo")
+                && !glued_out.contains("bar")
+                && !glued_out.contains("sk-2")
         );
 
         let safe_cases = [
