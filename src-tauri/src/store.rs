@@ -342,11 +342,16 @@ impl Store {
                 let _ = atomic_move_file(&log_path, &self.auto_prime_log_backup_path());
             }
         }
-        let normalized: String = line
-            .chars()
-            .map(|c| if c.is_control() { ' ' } else { c })
-            .collect();
-        let sanitized = crate::redact::redact_sensitive_text(&normalized);
+        let normalized: std::borrow::Cow<'_, str> = if line.chars().any(char::is_control) {
+            std::borrow::Cow::Owned(
+                line.chars()
+                    .map(|c| if c.is_control() { ' ' } else { c })
+                    .collect(),
+            )
+        } else {
+            std::borrow::Cow::Borrowed(line)
+        };
+        let sanitized = crate::redact::redact_sensitive_text(normalized.as_ref());
         let mut file = OpenOptions::new()
             .create(true)
             .append(true)
