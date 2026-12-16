@@ -513,10 +513,14 @@ impl AppController {
             owned,
             secret,
         };
-        let report = self
-            .diagnostics
-            .run_locked(context, Arc::clone(&self.diagnostic_backend))
-            .await?;
+        let backend: Arc<dyn DiagnosticBackend> = match &self.diagnostic_backend {
+            Some(backend) => Arc::clone(backend),
+            None => Arc::new(RealDiagnosticBackend::new(
+                Arc::clone(&self.proxy_handle),
+                Arc::clone(&self.runtime),
+            )),
+        };
+        let report = self.diagnostics.run_locked(context, backend).await?;
         drop(guard);
         self.ops.changed(
             OpsArea::Diagnostics,
@@ -732,7 +736,7 @@ mod tests {
         let store = crate::store::Store::for_test(root.clone()).unwrap();
         std::fs::write(store.ops_db_path(), b"invalid sqlite").unwrap();
         let mut controller = AppController::new(store, Arc::new(crate::models::NoopEventSink));
-        controller.diagnostic_backend = Arc::new(FakeBackend);
+        controller.diagnostic_backend = Some(Arc::new(FakeBackend));
         let report = controller
             .run_diagnostics(DiagnosticQuery { account_id: None })
             .await

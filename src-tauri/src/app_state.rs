@@ -231,7 +231,7 @@ pub struct AppController {
     pub ops: Arc<crate::ops::OpsRuntime>,
     pub ops_account_lock: tokio::sync::Mutex<()>,
     pub diagnostics: crate::diagnostics::Diagnostics,
-    pub diagnostic_backend: Arc<dyn crate::diagnostics::DiagnosticBackend>,
+    pub diagnostic_backend: Option<Arc<dyn crate::diagnostics::DiagnosticBackend>>,
     pub runtime: Arc<ProxyRuntimeState>,
     pub locks: Arc<AppLocks>,
     pub sink: Arc<dyn AppEventSink>,
@@ -258,16 +258,12 @@ impl AppController {
         ));
         let runtime = Arc::new(ProxyRuntimeState::from_stored(&state, String::new()));
         let proxy_handle = Arc::new(tokio::sync::Mutex::new(None));
-        let diagnostic_backend = Arc::new(crate::diagnostics::RealDiagnosticBackend::new(
-            Arc::clone(&proxy_handle),
-            Arc::clone(&runtime),
-        ));
         Self {
             store,
             ops,
             ops_account_lock: tokio::sync::Mutex::new(()),
             diagnostics: crate::diagnostics::Diagnostics::default(),
-            diagnostic_backend,
+            diagnostic_backend: None,
             runtime,
             locks: Arc::new(AppLocks::default()),
             sink,
