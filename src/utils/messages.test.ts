@@ -304,7 +304,9 @@ describe("message catalog, error mapping, and edge helpers", () => {
     const spaceStress = `password ${" ".repeat(50_000)} ${"Bearer\n".repeat(5_000)}`;
     expect(redactSensitiveUiText(spaceStress)).toBe(spaceStress);
     const bearerStress = "Bearer ".repeat(5_000);
-    expect(redactSensitiveUiText(bearerStress)).not.toContain("Bearer Bearer");
+    expect(redactSensitiveUiText(bearerStress)).toBe(
+      "Bearer [REDACTED] ".repeat(2_500),
+    );
     expect(performance.now() - redosStart).toBeLessThan(250);
 
     expect(
@@ -315,18 +317,41 @@ describe("message catalog, error mapping, and edge helpers", () => {
       '{"accessToken":"[REDACTED]","refreshToken":"[REDACTED]","idToken":"[REDACTED]","clientSecret":"[REDACTED]","privateKey":"[REDACTED]","secret_key":"[REDACTED]","auth_key":"[REDACTED]"}',
     );
     expect(
-      redactSensitiveUiText("maxToken=100 publicKey=ssh-ed25519 promptCacheKey=pck"),
-    ).toBe("maxToken=100 publicKey=ssh-ed25519 promptCacheKey=pck");
+      redactSensitiveUiText(
+        '{"JWTToken":"jwt-v","DBPassword":"db-p","APISecret":"api-s","userIDToken":"uid-t","HTTPAuthorization":"Bearer tok","customApiKey":"custom-k"}',
+      ),
+    ).toBe(
+      '{"JWTToken":"[REDACTED]","DBPassword":"[REDACTED]","APISecret":"[REDACTED]","userIDToken":"[REDACTED]","HTTPAuthorization":"[REDACTED]","customApiKey":"[REDACTED]"}',
+    );
+    expect(
+      redactSensitiveUiText(
+        "MaxToken=100 maxToken=100 publicKey=ssh-ed25519 promptCacheKey=pck NonSecret=false",
+      ),
+    ).toBe(
+      "MaxToken=100 maxToken=100 publicKey=ssh-ed25519 promptCacheKey=pck NonSecret=false",
+    );
     expect(redactSensitiveUiText('"key":"secret-val" key=plain_label')).toBe(
       '"key":"[REDACTED]" key=plain_label',
     );
     expect(
       redactSensitiveUiText(
-        "x-api-key: Api-Key sk-1 access_token=OAuth2 ya29-2 Authorization: OAuth2.0 ya29-3 Authorization: Custom+Scheme sec-4",
+        "x-api-key: Api-Key sk-1 access_token=OAuth2 ya29-2 token=Custom+Scheme tail Authorization: OAuth2.0 ya29-3 Authorization: Custom+Scheme sec-4",
       ),
     ).toBe(
-      "x-api-key: [REDACTED] access_token=[REDACTED] Authorization: [REDACTED] Authorization: [REDACTED]",
+      "x-api-key: [REDACTED] access_token=[REDACTED] token=[REDACTED] tail Authorization: [REDACTED] Authorization: [REDACTED]",
     );
+    expect(
+      redactSensitiveUiText(
+        "Bearer [REDACTED]my_secret token=[REDACTED]my_secret api_key=[REDACTED_KEY]my_secret Authorization: Bearer [REDACTED]my_secret",
+      ),
+    ).toBe(
+      "Bearer [REDACTED] token=[REDACTED] api_key=[REDACTED] Authorization: [REDACTED]",
+    );
+    expect(
+      redactSensitiveUiText(
+        "password=-----BEGIN PRIVATE KEY-----\nSEC\n-----END PRIVATE KEY-----my_secret_suffix password=foo-----BEGIN PRIVATE KEY-----\nSEC\n-----END PRIVATE KEY-----bar",
+      ),
+    ).toBe("password=[REDACTED] password=[REDACTED]");
     expect(
       redactSensitiveUiText('{"error":"{\\"msg\\":\\"rejected Bearer tok\\"}"}'),
     ).toBe('{"error":"{\\"msg\\":\\"rejected Bearer [REDACTED]\\"}"}');
@@ -342,6 +367,9 @@ describe("message catalog, error mapping, and edge helpers", () => {
 
     const once = redactSensitiveUiText(
       'private_key=-----BEGIN PRIVATE KEY-----\nS\n-----END PRIVATE KEY----- Authorization: Bearer sec tok=val aisw_1234',
+    );
+    expect(once).toBe(
+      "private_key=[REDACTED_PEM] Authorization: [REDACTED] tok=val [REDACTED_KEY]",
     );
     expect(redactSensitiveUiText(redactSensitiveUiText(once))).toBe(once);
     expect(once).not.toContain("]]");

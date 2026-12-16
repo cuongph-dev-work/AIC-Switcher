@@ -9,17 +9,24 @@ const PEM_DASH_CHAR = "-";
 const NEWLINE_CHAR = "\n";
 const BACKSLASH_CHAR = "\\";
 
+const PEM_BEGIN_REGEX = new RegExp(PEM_BEGIN_MARKER, "gi");
+const PEM_END_REGEX = new RegExp(PEM_END_MARKER, "gi");
+
 const PROXY_KEY_PREFIX = "aisw_";
+const AUTHORIZATION_SUFFIX = "authorization";
 
 const REDACT_MARKER = "[REDACTED]";
 const REDACT_PEM_MARKER = "[REDACTED_PEM]";
 const REDACT_KEY_MARKER = "[REDACTED_KEY]";
-const PRESERVED_MARKERS = [
+const DSN_REPLACEMENT = `$1$2:${REDACT_MARKER}@`;
+const PRESERVED_MARKER_SET: ReadonlySet<string> = new Set([
   REDACT_PEM_MARKER,
   REDACT_KEY_MARKER,
   REDACT_MARKER,
-] as const;
+]);
 
+const STANDALONE_AUTH_SCHEMES = ["bearer", "basic"] as const;
+const KEY_VALUE_SEPARATORS = new Set(["=", ":"]);
 const HORIZONTAL_WS = new Set([" ", "\t"]);
 const LINE_BREAK_CHARS = new Set(["\n", "\r"]);
 const ALL_WS_CHARS = new Set([" ", "\t", "\n", "\r", "\v", "\f"]);
@@ -31,7 +38,7 @@ const IDENT_CHAR_REGEX = /^[a-zA-Z0-9_]$/;
 const ASCII_ALPHA_REGEX = /^[a-zA-Z]$/;
 const AUTH_SCHEME_TCHAR_REGEX = /^[a-zA-Z0-9._+-]+$/;
 const CAMEL_SECRET_SUFFIX_REGEX =
-  /[a-z0-9](?:Token|Secret|Password|Passwd|ApiKey|AuthKey|SecretKey|PrivateKey|Authorization)$/;
+  /[a-zA-Z0-9](?:Token|Secret|Password|Passwd|ApiKey|AuthKey|SecretKey|PrivateKey|Authorization)$/;
 
 const MAX_CUSTOM_AUTH_SCHEME_LEN = 24;
 
@@ -174,13 +181,11 @@ function isAuthSchemeWord(tok: string, isAuthHeader: boolean): boolean {
   ) {
     return false;
   }
-  return (
-    ASCII_ALPHA_REGEX.test(tok[0]) && AUTH_SCHEME_TCHAR_REGEX.test(tok)
-  );
+  return ASCII_ALPHA_REGEX.test(tok[0]) && AUTH_SCHEME_TCHAR_REGEX.test(tok);
 }
 
 function matchPreservedMarker(input: string, start: number): string | null {
-  for (const marker of PRESERVED_MARKERS) {
+  for (const marker of PRESERVED_MARKER_SET) {
     if (input.startsWith(marker, start)) {
       return marker;
     }
@@ -190,11 +195,7 @@ function matchPreservedMarker(input: string, start: number): string | null {
 
 function replacementForText(rawValue: string): string {
   const trimmed = rawValue.trim();
-  return PRESERVED_MARKERS.includes(
-    trimmed as (typeof PRESERVED_MARKERS)[number],
-  )
-    ? trimmed
-    : REDACT_MARKER;
+  return PRESERVED_MARKER_SET.has(trimmed) ? trimmed : REDACT_MARKER;
 }
 
 function parseEscapedQuotedValue(input: string, pos: number): ValueSpan | null {
@@ -255,6 +256,7 @@ function parsePlainQuotedValue(input: string, pos: number): ValueSpan | null {
   }
 
   const q = input[pos];
+  const allowsEscapes = ESCAPABLE_QUOTE_CHARS.has(q);
   const valStart = pos + 1;
   let valEnd = valStart;
   let escaped = false;
@@ -262,7 +264,7 @@ function parsePlainQuotedValue(input: string, pos: number): ValueSpan | null {
   while (valEnd < len && !LINE_BREAK_CHARS.has(input[valEnd])) {
     if (escaped) {
       escaped = false;
-    } else if (input[valEnd] === BACKSLASH_CHAR && q !== "`") {
+    } else if (allowsEscapes && input[valEnd] === BACKSLASH_CHAR) {
       escaped = true;
     } else if (input[valEnd] === q) {
       return { valStart, valEnd, nextI: valEnd + 1 };
@@ -277,24 +279,28 @@ function parseQuotedValueSpan(input: string, pos: number): ValueSpan | null {
   return parseEscapedQuotedValue(input, pos) ?? parsePlainQuotedValue(input, pos);
 }
 
-function scanUnquotedTokenEnd(input: string, start: number): number {
-  const preserved = matchPreservedMarker(input, start);
-  if (preserved) {
-    return start + preserved.length;
+function isUnquotedTokenDelimiter(input: string, idx: number): boolean {
+  if (idx >= input.length) return true;
+  const ch = input[idx];
+  if (ALL_WS_CHARS.has(ch) || TOKEN_STOP_CHARS.has(ch)) {
+    return true;
   }
+  return (
+    ch === BACKSLASH_CHAR &&
+    idx + 1 < input.length &&
+    ESCAPABLE_QUOTE_CHARS.has(input[idx + 1])
+  );
+}
 
-  const len = input.length;
+function scanUnquotedTokenEnd(input: string, start: number): number {
   let end = start;
-  while (end < len) {
-    const ch = input[end];
-    if (ALL_WS_CHARS.has(ch) || TOKEN_STOP_CHARS.has(ch)) {
-      break;
+  while (end < input.length) {
+    const preserved = matchPreservedMarker(input, end);
+    if (preserved) {
+      end += preserved.length;
+      continue;
     }
-    if (
-      ch === BACKSLASH_CHAR &&
-      end + 1 < len &&
-      ESCAPABLE_QUOTE_CHARS.has(input[end + 1])
-    ) {
+    if (isUnquotedTokenDelimiter(input, end)) {
       break;
     }
     end += 1;
@@ -302,16 +308,35 @@ function scanUnquotedTokenEnd(input: string, start: number): number {
   return end;
 }
 
+function findPemTrailerEnd(input: string, afterEnd: number): number {
+  let q = afterEnd;
+  while (q < input.length) {
+    if (input[q] === NEWLINE_CHAR) {
+      return q + 1;
+    }
+    if (input.startsWith(PEM_DASHES, q)) {
+      let dashEnd = q + PEM_DASHES.length;
+      while (dashEnd < input.length && input[dashEnd] === PEM_DASH_CHAR) {
+        dashEnd += 1;
+      }
+      const nextWord = input
+        .slice(dashEnd, dashEnd + PEM_BEGIN_WORD.length)
+        .toLowerCase();
+      return nextWord === PEM_BEGIN_WORD ? dashEnd - PEM_DASHES.length : dashEnd;
+    }
+    q += 1;
+  }
+  return input.length;
+}
+
 // Linear O(n) two-marker scan on raw UTF-16 input (avoids full-string toLowerCase() index shifts).
 function redactPemBlocks(input: string): string {
-  const beginRe = /-----begin /gi;
-  const endRe = /-----end /gi;
   let cursor = 0;
   let output = "";
 
   while (cursor < input.length) {
-    beginRe.lastIndex = cursor;
-    const beginMatch = beginRe.exec(input);
+    PEM_BEGIN_REGEX.lastIndex = cursor;
+    const beginMatch = PEM_BEGIN_REGEX.exec(input);
     if (!beginMatch) {
       output += input.slice(cursor);
       break;
@@ -320,35 +345,33 @@ function redactPemBlocks(input: string): string {
     output += input.slice(cursor, beginMatch.index);
     output += REDACT_PEM_MARKER;
 
-    endRe.lastIndex = beginMatch.index + PEM_BEGIN_MARKER.length;
-    const endMatch = endRe.exec(input);
+    PEM_END_REGEX.lastIndex = beginMatch.index + PEM_BEGIN_MARKER.length;
+    const endMatch = PEM_END_REGEX.exec(input);
     if (!endMatch) {
       break;
     }
 
-    let q = endMatch.index + PEM_END_MARKER.length;
-    while (q < input.length) {
-      if (input[q] === NEWLINE_CHAR) {
-        q += 1;
-        break;
-      }
-      if (input.startsWith(PEM_DASHES, q)) {
-        let dashEnd = q + PEM_DASHES.length;
-        while (dashEnd < input.length && input[dashEnd] === PEM_DASH_CHAR) {
-          dashEnd += 1;
-        }
-        const nextWord = input
-          .slice(dashEnd, dashEnd + PEM_BEGIN_WORD.length)
-          .toLowerCase();
-        q = nextWord === PEM_BEGIN_WORD ? dashEnd - PEM_DASHES.length : dashEnd;
-        break;
-      }
-      q += 1;
-    }
-    cursor = q;
+    cursor = findPemTrailerEnd(input, endMatch.index + PEM_END_MARKER.length);
   }
 
   return output;
+}
+
+function tryRedactQuotedValue(
+  input: string,
+  quotePos: number,
+  emitStart: number,
+): ScanStepResult | null {
+  const quoted = parseQuotedValueSpan(input, quotePos);
+  if (!quoted) {
+    return null;
+  }
+
+  const inner = replacementForText(input.slice(quoted.valStart, quoted.valEnd));
+  return {
+    emitted: `${input.slice(emitStart, quoted.valStart)}${inner}${input.slice(quoted.valEnd, quoted.nextI)}`,
+    nextIndex: quoted.nextI,
+  };
 }
 
 function tryRedactProxyKey(input: string, i: number): ScanStepResult | null {
@@ -373,6 +396,19 @@ function tryRedactProxyKey(input: string, i: number): ScanStepResult | null {
   return { emitted: REDACT_KEY_MARKER, nextIndex: end };
 }
 
+function matchStandaloneAuthSchemeLen(input: string, i: number): number {
+  for (const scheme of STANDALONE_AUTH_SCHEMES) {
+    if (
+      i + scheme.length < input.length &&
+      input.slice(i, i + scheme.length).toLowerCase() === scheme &&
+      HORIZONTAL_WS.has(input[i + scheme.length])
+    ) {
+      return scheme.length;
+    }
+  }
+  return 0;
+}
+
 function tryRedactStandaloneAuth(
   input: string,
   i: number,
@@ -381,33 +417,19 @@ function tryRedactStandaloneAuth(
     return null;
   }
 
-  const head = input.slice(i, i + 7).toLowerCase();
-  const matchedLen =
-    head.startsWith("bearer") && HORIZONTAL_WS.has(head[6] ?? "")
-      ? "bearer".length
-      : head.startsWith("basic") && HORIZONTAL_WS.has(head[5] ?? "")
-        ? "basic".length
-        : 0;
+  const matchedLen = matchStandaloneAuthSchemeLen(input, i);
   if (matchedLen === 0) {
     return null;
   }
 
-  const sepStart = i + matchedLen;
-  const tokStart = skipHorizontalWs(input, sepStart);
-  if (tokStart === sepStart || tokStart >= input.length) {
+  const tokStart = skipHorizontalWs(input, i + matchedLen);
+  if (tokStart >= input.length) {
     return null;
   }
 
-  const schemePrefix = input.slice(i, tokStart);
-  const quoted = parseQuotedValueSpan(input, tokStart);
-  if (quoted) {
-    const inner = replacementForText(
-      input.slice(quoted.valStart, quoted.valEnd),
-    );
-    return {
-      emitted: `${schemePrefix}${input.slice(tokStart, quoted.valStart)}${inner}${input.slice(quoted.valEnd, quoted.nextI)}`,
-      nextIndex: quoted.nextI,
-    };
+  const quotedStep = tryRedactQuotedValue(input, tokStart, i);
+  if (quotedStep) {
+    return quotedStep;
   }
 
   const tokEnd = scanUnquotedTokenEnd(input, tokStart);
@@ -416,7 +438,7 @@ function tryRedactStandaloneAuth(
   }
 
   return {
-    emitted: `${schemePrefix}${replacementForText(input.slice(tokStart, tokEnd))}`,
+    emitted: `${input.slice(i, tokStart)}${replacementForText(input.slice(tokStart, tokEnd))}`,
     nextIndex: tokEnd,
   };
 }
@@ -441,6 +463,21 @@ function consumeOptionalClosingKeyQuote(
   return pos;
 }
 
+function extendAuthSchemeValueEnd(input: string, valEnd: number): number {
+  const ws = skipHorizontalWs(input, valEnd);
+  if (ws <= valEnd || ws >= input.length) {
+    return valEnd;
+  }
+
+  const tok2Quoted = parseQuotedValueSpan(input, ws);
+  if (tok2Quoted) {
+    return tok2Quoted.nextI;
+  }
+
+  const tok2End = scanUnquotedTokenEnd(input, ws);
+  return tok2End > ws ? tok2End : valEnd;
+}
+
 function tryRedactKeyValue(
   input: string,
   i: number,
@@ -462,20 +499,14 @@ function tryRedactKeyValue(
 
   let pos = consumeOptionalClosingKeyQuote(input, keyEnd, openQuote);
   pos = skipHorizontalWs(input, pos);
-  if (pos >= input.length || (input[pos] !== "=" && input[pos] !== ":")) {
+  if (pos >= input.length || !KEY_VALUE_SEPARATORS.has(input[pos])) {
     return null;
   }
 
   pos = skipHorizontalWs(input, pos + 1);
-  const quoted = parseQuotedValueSpan(input, pos);
-  if (quoted) {
-    const inner = replacementForText(
-      input.slice(quoted.valStart, quoted.valEnd),
-    );
-    return {
-      emitted: `${input.slice(i, quoted.valStart)}${inner}${input.slice(quoted.valEnd, quoted.nextI)}`,
-      nextIndex: quoted.nextI,
-    };
+  const quotedStep = tryRedactQuotedValue(input, pos, i);
+  if (quotedStep) {
+    return quotedStep;
   }
 
   if (keyKind !== "secret" || pos >= input.length) {
@@ -488,28 +519,16 @@ function tryRedactKeyValue(
   }
 
   const firstTok = input.slice(pos, valEnd);
-  const preservedFirst = matchPreservedMarker(firstTok, 0);
-  if (preservedFirst && preservedFirst.length === firstTok.length) {
+  if (PRESERVED_MARKER_SET.has(firstTok)) {
     return {
-      emitted: `${input.slice(i, pos)}${preservedFirst}`,
+      emitted: `${input.slice(i, pos)}${firstTok}`,
       nextIndex: valEnd,
     };
   }
 
-  const isAuthHeader = fullKey.toLowerCase().endsWith("authorization");
+  const isAuthHeader = fullKey.toLowerCase().endsWith(AUTHORIZATION_SUFFIX);
   if (isAuthSchemeWord(firstTok, isAuthHeader)) {
-    const ws = skipHorizontalWs(input, valEnd);
-    if (ws > valEnd && ws < input.length) {
-      const tok2Quoted = parseQuotedValueSpan(input, ws);
-      if (tok2Quoted) {
-        valEnd = tok2Quoted.nextI;
-      } else {
-        const tok2End = scanUnquotedTokenEnd(input, ws);
-        if (tok2End > ws) {
-          valEnd = tok2End;
-        }
-      }
-    }
+    valEnd = extendAuthSchemeValueEnd(input, valEnd);
   }
 
   return {
@@ -544,7 +563,7 @@ function scanAndRedactSecrets(input: string): string {
       trailingBackslashes += 1;
       openQuote = null;
     } else if (PLAIN_QUOTE_CHARS.has(ch)) {
-      const escaped = ch !== "`" && trailingBackslashes % 2 === 1;
+      const escaped = ESCAPABLE_QUOTE_CHARS.has(ch) && trailingBackslashes % 2 === 1;
       trailingBackslashes = 0;
       openQuote = { q: ch, escaped };
     } else {
@@ -563,6 +582,6 @@ function scanAndRedactSecrets(input: string): string {
 export function redactSensitiveUiText(text: string): string {
   if (!text) return text;
   const pemCleaned = redactPemBlocks(text);
-  const dsnCleaned = pemCleaned.replace(DSN_CREDENTIALS_REGEX, "$1$2:[REDACTED]@");
+  const dsnCleaned = pemCleaned.replace(DSN_CREDENTIALS_REGEX, DSN_REPLACEMENT);
   return scanAndRedactSecrets(dsnCleaned);
 }

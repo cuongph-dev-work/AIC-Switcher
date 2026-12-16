@@ -1,5 +1,4 @@
 import type { ErrorPayload, FailoverEvent, ProxyStatus } from "../types";
-
 import { redactSensitiveUiText } from "./redact";
 
 export { redactSensitiveUiText };
@@ -87,6 +86,7 @@ export interface MessageParams {
 
 const PRIME_ERROR_PREFIX = "Không thể Prime now:";
 const DEFAULT_ERROR_DETAIL = "Lỗi kết nối";
+const DEFAULT_PROXY_PORT = 8783;
 
 export function formatMsg(id: MessageId, params?: MessageParams): string {
   let text: string = MESSAGES[id];
@@ -125,16 +125,19 @@ export function formatPrimeNowError(rawMessage: string): string {
   return formatMsg("MSG09", { detail });
 }
 
-function buildDetail(err: ErrorPayload, params?: MessageParams): string {
+function buildDetail(
+  err: ErrorPayload,
+  params: MessageParams | undefined,
+  safeMessage: string,
+): string {
   if (params?.detail) {
     const explicit = redactSensitiveUiText(params.detail).trim();
     if (explicit && explicit !== "{detail}") {
       return explicit;
     }
   }
-  const msg = redactSensitiveUiText(err.message).trim();
-  if (msg && msg !== "{detail}") {
-    return msg;
+  if (safeMessage && safeMessage !== "{detail}") {
+    return safeMessage;
   }
   if (err.retryAfterSeconds !== undefined) {
     return `HTTP 429 (${err.retryAfterSeconds}s)`;
@@ -152,8 +155,8 @@ export function mapErrorToMessage(
   err: ErrorPayload,
   params?: MessageParams,
 ): string {
-  const detail = buildDetail(err, params);
   const safeMessage = redactSensitiveUiText(err.message).trim();
+  const detail = buildDetail(err, params, safeMessage);
 
   switch (context) {
     case "refresh_all":
@@ -235,7 +238,7 @@ export function mapErrorToMessage(
 
     case "proxy_toggle":
       if (err.code === "ERR_CONFLICT") {
-        return formatMsg("MSG07", { port: params?.port ?? 8783 });
+        return formatMsg("MSG07", { port: params?.port ?? DEFAULT_PROXY_PORT });
       }
       if (err.code === "ERR_CREDENTIAL_STORE") return MESSAGES.MSG17;
       break;
@@ -279,7 +282,7 @@ export function mapErrorToMessage(
     case "settings_proxy_port":
       if (err.code === "ERR_VALIDATION") return MESSAGES.MSG14;
       if (err.code === "ERR_CONFLICT") {
-        return formatMsg("MSG07", { port: params?.port ?? 8783 });
+        return formatMsg("MSG07", { port: params?.port ?? DEFAULT_PROXY_PORT });
       }
       break;
 
@@ -289,7 +292,7 @@ export function mapErrorToMessage(
 
     case "settings_general":
       if (err.code === "ERR_CONFLICT") {
-        return formatMsg("MSG07", { port: params?.port ?? 8783 });
+        return formatMsg("MSG07", { port: params?.port ?? DEFAULT_PROXY_PORT });
       }
       if (err.code === "ERR_CLI_MISSING") return MESSAGES.MSG15;
       break;
