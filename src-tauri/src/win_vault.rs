@@ -527,8 +527,6 @@ pub fn load_agy_cred_dpapi(
     parsed
 }
 
-pub use crate::redact::redact_sensitive_text;
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -745,7 +743,6 @@ mod tests {
             credential_blob: b"opaque-secret-blob".to_vec(),
         };
         assert_eq!(cred.into_secret(), b"opaque-secret-blob".to_vec());
-        assert_eq!(redact_sensitive_text("aisw_SmokeTest1234"), "aisw_[REDACTED]");
     }
 
     #[test]
