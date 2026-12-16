@@ -2035,12 +2035,12 @@ mod tests {
                     if mode.load(Ordering::Acquire) == 0 {
                         (
                             axum::http::StatusCode::OK,
-                            format!(r#"{{"pad":"{}"}}"#, "a".repeat((2 * 1024 * 1024) + 128)),
+                            format!(r#"{{"pad":"{}"}}"#, "a".repeat(MAX_QUOTA_RESPONSE_BYTES + 128)),
                         )
                     } else {
                         (
                             axum::http::StatusCode::INTERNAL_SERVER_ERROR,
-                            "e".repeat((64 * 1024) + 128),
+                            "e".repeat(MAX_QUOTA_ERROR_BODY_BYTES + 128),
                         )
                     }
                 }
@@ -2064,8 +2064,10 @@ mod tests {
             quota: None,
             last_used_at: None,
         };
-        let mut state = StoredState::default();
-        state.codex_accounts = vec![account.clone()];
+        let state = StoredState {
+            codex_accounts: vec![account.clone()],
+            ..StoredState::default()
+        };
         store.save_state(&state).unwrap();
 
         let acc_dir = store.account_dir(&ToolId::Codex, "cdx_bound").unwrap();
@@ -2099,7 +2101,11 @@ mod tests {
         // Case 1: 200 OK body > 2 MiB must fail bounded with "exceeded"
         match fetch_single_codex_quota(&ctx, &account, &acc_dir, false, QuotaTrigger::Manual).await
         {
-            CodexFetchOutcome::TransientError { message, .. } => {
+            CodexFetchOutcome::TransientError {
+                message,
+                set_cooldown,
+            } => {
+                assert!(!set_cooldown);
                 assert!(
                     message.contains("exceeded"),
                     "expected size limit error, got `{message}`"
@@ -2112,7 +2118,11 @@ mod tests {
         mode.store(1, Ordering::Release);
         match fetch_single_codex_quota(&ctx, &account, &acc_dir, false, QuotaTrigger::Manual).await
         {
-            CodexFetchOutcome::TransientError { message, .. } => {
+            CodexFetchOutcome::TransientError {
+                message,
+                set_cooldown,
+            } => {
+                assert!(!set_cooldown);
                 assert!(
                     message.len() <= 512,
                     "expected concise bounded error message, got len {}",

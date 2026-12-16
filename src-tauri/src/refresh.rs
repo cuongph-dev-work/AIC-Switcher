@@ -479,6 +479,14 @@ pub async fn run_isolated_refresh(
     };
 
     let status = response.status();
+    if status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN {
+        persist_codex_needs_login(store, runtime, sink, &job.account_id).await;
+        return IsolatedRefreshResult {
+            status: IsolatedRefreshStatus::NeedsLogin,
+            expires_at: None,
+        };
+    }
+
     let body_bytes = match read_response_bytes_bounded(response, MAX_OAUTH_RESPONSE_BYTES).await {
         Ok(b) => b,
         Err(_) => {
@@ -583,10 +591,7 @@ pub async fn run_isolated_refresh(
         false
     };
 
-    if status == reqwest::StatusCode::UNAUTHORIZED
-        || status == reqwest::StatusCode::FORBIDDEN
-        || is_invalid_grant
-    {
+    if is_invalid_grant {
         persist_codex_needs_login(store, runtime, sink, &job.account_id).await;
         return IsolatedRefreshResult {
             status: IsolatedRefreshStatus::NeedsLogin,
@@ -996,7 +1001,7 @@ mod tests {
                     axum::http::StatusCode::OK,
                     format!(
                         r#"{{"access_token":"tok_new","pad":"{}"}}"#,
-                        "a".repeat((1024 * 1024) + 128)
+                        "a".repeat(MAX_OAUTH_RESPONSE_BYTES + 128)
                     ),
                 )
             }),
@@ -1045,6 +1050,7 @@ mod tests {
         .await;
         assert_eq!(res.status, IsolatedRefreshStatus::TransientError);
         let after_info = read_codex_auth_info(&acc_dir).unwrap();
+        assert_eq!(after_info.access_token.as_deref(), Some(orig_tok.as_str()));
         assert_eq!(after_info.refresh_token.as_deref(), Some("rt_keep"));
 
         srv.abort();

@@ -627,10 +627,20 @@ fn classify_sensitive_key(full_key: &str) -> SensitiveKeyKind {
         "-apikey",
         "_secret_key",
         "-secret-key",
+        "_secretkey",
+        "-secretkey",
         "_auth_key",
         "-auth-key",
+        "_authkey",
+        "-authkey",
         "_private_key",
         "-private-key",
+        "_privatekey",
+        "-privatekey",
+        "_access_key",
+        "-access-key",
+        "_accesskey",
+        "-accesskey",
         "_authorization",
         "-authorization",
     ];
@@ -642,14 +652,30 @@ fn classify_sensitive_key(full_key: &str) -> SensitiveKeyKind {
     }
     const CAMEL_SECRET_SUFFIXES: &[&str] = &[
         "Token",
+        "TOKEN",
         "Secret",
+        "SECRET",
         "Password",
+        "PASSWORD",
         "Passwd",
+        "PASSWD",
         "ApiKey",
+        "APIKey",
+        "APIKEY",
         "AuthKey",
+        "AUTHKey",
+        "AUTHKEY",
         "SecretKey",
+        "SECRETKey",
+        "SECRETKEY",
         "PrivateKey",
+        "PRIVATEKey",
+        "PRIVATEKEY",
+        "AccessKey",
+        "ACCESSKey",
+        "ACCESSKEY",
         "Authorization",
+        "AUTHORIZATION",
     ];
     if CAMEL_SECRET_SUFFIXES.iter().any(|&suffix| {
         full_key.len() > suffix.len()
@@ -667,9 +693,12 @@ fn is_auth_scheme_word(tok: &str, is_auth_header: bool) -> bool {
         "basic",
         "token",
         "apikey",
+        "api-key",
         "dpop",
         "digest",
         "oauth",
+        "oauth2",
+        "oauth2.0",
         "negotiate",
         "ntlm",
     ];
@@ -681,7 +710,7 @@ fn is_auth_scheme_word(tok: &str, is_auth_header: bool) -> bool {
         && tok.as_bytes()[0].is_ascii_alphabetic()
         && tok
             .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'+'))
 }
 
 /// Parses a quoted value starting at `pos`, supporting both plain quotes (`"` / `'`)
@@ -752,17 +781,47 @@ fn parse_quoted_value_span(bytes: &[u8], pos: usize) -> Option<(usize, usize, us
     None
 }
 
-fn scan_unquoted_token_end(bytes: &[u8], start: usize, inside_escaped_quote: bool) -> usize {
+fn has_escaped_ws_before(bytes: &[u8], i: usize) -> bool {
+    if i < 2 || !matches!(bytes[i - 1], b'n' | b'r' | b't') {
+        return false;
+    }
+    let mut backslashes = 0usize;
+    let mut k = i - 1;
+    while k > 0 && bytes[k - 1] == b'\\' {
+        backslashes += 1;
+        k -= 1;
+    }
+    backslashes % 2 == 1
+}
+
+fn is_boundary_at(bytes: &[u8], i: usize) -> bool {
+    i == 0 || is_key_boundary(bytes[i - 1]) || has_escaped_ws_before(bytes, i)
+}
+
+fn is_aisw_boundary_at(bytes: &[u8], i: usize) -> bool {
+    i == 0 || !is_ident_byte(bytes[i - 1]) || has_escaped_ws_before(bytes, i)
+}
+
+fn scan_unquoted_token_end(bytes: &[u8], start: usize) -> usize {
+    const PRESERVED_MARKERS: &[&[u8]] = &[b"[REDACTED_PEM]", b"[REDACTED_KEY]", b"[REDACTED]"];
     let len = bytes.len();
     let mut end = start;
-    while end < len
-        && !bytes[end].is_ascii_whitespace()
-        && !matches!(bytes[end], b'&' | b',' | b';' | b'"' | b'\'' | b'`' | b')')
-    {
-        if inside_escaped_quote
-            && bytes[end] == b'\\'
-            && end + 1 < len
-            && matches!(bytes[end + 1], b'"' | b'\'')
+    while end < len {
+        if let Some(m) = PRESERVED_MARKERS
+            .iter()
+            .find(|&&m| bytes[end..].starts_with(m))
+        {
+            end += m.len();
+            continue;
+        }
+        if bytes[end].is_ascii_whitespace()
+            || matches!(
+                bytes[end],
+                b'&' | b',' | b';' | b'"' | b'\'' | b'`' | b')' | b'}' | b']'
+            )
+            || (bytes[end] == b'\\'
+                && end + 1 < len
+                && matches!(bytes[end + 1], b'"' | b'\'' | b'n' | b'r' | b't'))
         {
             break;
         }
@@ -844,7 +903,7 @@ pub fn redact_sensitive_text(input: &str) -> String {
     while i < len {
 
         // 2. Proxy secret keys: aisw_<alnum/_/-+>
-        if input[i..].starts_with("aisw_") && (i == 0 || !is_ident_byte(bytes[i - 1])) {
+        if input[i..].starts_with("aisw_") && is_aisw_boundary_at(bytes, i) {
             let mut end = i + 5;
             while end < len && (bytes[end].is_ascii_alphanumeric() || matches!(bytes[end], b'_' | b'-')) {
                 end += 1;
@@ -859,7 +918,7 @@ pub fn redact_sensitive_text(input: &str) -> String {
         }
 
         // 3. Standalone Bearer / Basic auth tokens (case-insensitive)
-        let standalone_scheme = if i == 0 || is_key_boundary(bytes[i - 1]) {
+        let standalone_scheme = if is_boundary_at(bytes, i) {
             if i + 7 <= len
                 && bytes[i..i + 6].eq_ignore_ascii_case(b"bearer")
                 && matches!(bytes[i + 6], b' ' | b'\t')
@@ -897,8 +956,7 @@ pub fn redact_sensitive_text(input: &str) -> String {
                 trailing_backslashes = 0;
                 continue;
             }
-            let inside_escaped_quote = matches!(open_quote, Some((_, true)));
-            let tok_end = scan_unquoted_token_end(bytes, tok_start, inside_escaped_quote);
+            let tok_end = scan_unquoted_token_end(bytes, tok_start);
             if tok_end > tok_start {
                 out.push_str(scheme_prefix);
                 out.push_str("[REDACTED]");
@@ -943,7 +1001,7 @@ pub fn redact_sensitive_text(input: &str) -> String {
         }
 
         // 5. Full-key token scanner for quoted key="..." / key='...' and sensitive key-value pairs
-        if i == 0 || is_key_boundary(bytes[i - 1]) {
+        if is_boundary_at(bytes, i) {
             let mut key_end = i;
             while key_end < len && !is_key_boundary(bytes[key_end]) {
                 key_end += 1;
@@ -956,7 +1014,6 @@ pub fn redact_sensitive_text(input: &str) -> String {
             };
             if key_kind != SensitiveKeyKind::None {
                 let mut pos = key_end;
-                let inside_escaped_quote = matches!(open_quote, Some((_, true)));
                 // Allow optional closing quote on plain or JSON-escaped keys like `"api_key": "..."`
                 match open_quote {
                     Some((q, false)) if pos < len && bytes[pos] == q => {
@@ -990,8 +1047,7 @@ pub fn redact_sensitive_text(input: &str) -> String {
                         trailing_backslashes = 0;
                         continue;
                     } else if key_kind == SensitiveKeyKind::Secret && pos < len {
-                        let mut val_end =
-                            scan_unquoted_token_end(bytes, pos, inside_escaped_quote);
+                        let mut val_end = scan_unquoted_token_end(bytes, pos);
                         if val_end > pos {
                             let first_tok = &input[pos..val_end];
                             let replacement = if first_tok == "[REDACTED_PEM]" {
@@ -1010,11 +1066,7 @@ pub fn redact_sensitive_text(input: &str) -> String {
                                         {
                                             val_end = next_i;
                                         } else {
-                                            let tok2_end = scan_unquoted_token_end(
-                                                bytes,
-                                                ws,
-                                                inside_escaped_quote,
-                                            );
+                                            let tok2_end = scan_unquoted_token_end(bytes, ws);
                                             if tok2_end > ws {
                                                 val_end = tok2_end;
                                             }
@@ -1531,6 +1583,27 @@ mod tests {
                 "-----Begin RSA Private Key-----\nMIIEsecret\n-----End RSA Private Key-----",
                 "[REDACTED_PEM]",
                 &["MIIEsecret"][..],
+            ),
+            // Round 2 hardening parity & bypass edge cases
+            (
+                "x-api-key: Api-Key sk-1 access_token=OAuth2 ya29-2 Authorization: OAuth2.0 ya29-3 Authorization: Custom+Scheme sec-4 customAuthorization: Custom+Scheme sec-5",
+                "x-api-key: [REDACTED] access_token=[REDACTED] Authorization: [REDACTED] Authorization: [REDACTED] customAuthorization: [REDACTED]",
+                &["sk-1", "ya29-2", "ya29-3", "sec-4", "sec-5"][..],
+            ),
+            (
+                "customAPIKey=sk-1 openaiAPIKey=sk-2 my_SecretKey=sk-3 my-AuthKey=sk-4 secretAccessKey=sk-5 aws_secret_access_key=sk-6",
+                "customAPIKey=[REDACTED] openaiAPIKey=[REDACTED] my_SecretKey=[REDACTED] my-AuthKey=[REDACTED] secretAccessKey=[REDACTED] aws_secret_access_key=[REDACTED]",
+                &["sk-1", "sk-2", "sk-3", "sk-4", "sk-5", "sk-6"][..],
+            ),
+            (
+                r#"{"error":"line1\nBearer sk-secret\naisw_Secret123\ntoken=tok-123\nauthorization: Custom+Scheme tok-2"}"#,
+                r#"{"error":"line1\nBearer [REDACTED]\naisw_[REDACTED]\ntoken=[REDACTED]\nauthorization: [REDACTED]"}"#,
+                &["sk-secret", "aisw_Secret123", "tok-123", "tok-2"][..],
+            ),
+            (
+                r#"{"error":"{\"msg\":\"rejected Basic dXNlcjpwYXNz\"}"}"#,
+                r#"{"error":"{\"msg\":\"rejected Basic [REDACTED]\"}"}"#,
+                &["dXNlcjpwYXNz"][..],
             ),
         ];
         for (input, expected, forbidden) in secret_cases {
