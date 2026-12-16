@@ -1,6 +1,7 @@
 const MAX_CUSTOM_AUTH_SCHEME_LEN: usize = 24;
 const AUTHORIZATION_KEY_SUFFIX: &str = "authorization";
 const MAX_QUOTE_STACK_DEPTH: usize = 4;
+const MAX_CONTAINER_STACK_DEPTH: usize = 16;
 const MAX_ESCAPED_QUOTE_BS: usize = 7;
 const MAX_KEY_NAMESPACE_SCAN_LEN: usize = 64;
 const MAX_EMBEDDED_JSON_CONTAINER_BYTES: usize = 512;
@@ -653,7 +654,9 @@ fn starts_same_depth_json_key_at(bytes: &[u8], pos: usize, bs_depth: usize, q: u
     else {
         return false;
     };
-    let limit = bytes.len().min(pos + olen + MAX_JSON_KEY_SCAN_LEN);
+    let limit = bytes
+        .len()
+        .min(pos.saturating_add(olen).saturating_add(MAX_JSON_KEY_SCAN_LEN));
     let Some(end) = skip_json_string_at(bytes, pos, bs_depth, q, limit) else {
         return false;
     };
@@ -776,7 +779,7 @@ fn find_json_array_close_after_comma(
 ) -> Option<usize> {
     const MAX_JSON_ARRAY_TAIL_BYTES: usize = 512;
     const MAX_JSON_ARRAY_TAIL_ELEMS: usize = 32;
-    let limit = bytes.len().min(pos + MAX_JSON_ARRAY_TAIL_BYTES);
+    let limit = bytes.len().min(pos.saturating_add(MAX_JSON_ARRAY_TAIL_BYTES));
     let bounded = &bytes[..limit];
     let mut p = pos;
     for _ in 0..MAX_JSON_ARRAY_TAIL_ELEMS {
@@ -841,25 +844,53 @@ fn is_closed_json_value_tail(
     false
 }
 
+fn is_in_open_array(
+    enclosing: &[(u8, usize)],
+    container_stack: &[(u8, usize)],
+    q: u8,
+    bs_depth: usize,
+) -> bool {
+    enclosing
+        .iter()
+        .rposition(|&x| x == (q, bs_depth))
+        .is_some_and(|parent_depth| container_stack.last() == Some(&(b'[', parent_depth)))
+}
+
+fn prune_container_stack(container_stack: &mut Vec<(u8, usize)>, quote_depth: usize) {
+    while container_stack.last().is_some_and(|&(_, d)| d > quote_depth) {
+        container_stack.pop();
+    }
+}
+
 fn is_ws_before_closed_container(
     bytes: &[u8],
     val_start: usize,
     val_end: usize,
     opener: QuoteOpener,
+    in_open_array: bool,
 ) -> bool {
     let slice = &bytes[val_start..val_end];
     let trimmed = trim_horiz_bridge_ws_end(slice);
     if trimmed.len() <= 1 || !matches!(trimmed.last(), Some(b'{' | b'[')) {
         return false;
     }
-    if !is_only_ws_or_escaped_ws(&slice[..trimmed.len() - 1]) {
+    let before = &slice[..trimmed.len() - 1];
+    if !is_only_ws_or_escaped_ws(before) || (before.contains(&b',') && !in_open_array) {
         return false;
     }
     let brace_pos = val_start + trimmed.len() - 1;
-    let limit = bytes.len().min(brace_pos + MAX_EMBEDDED_JSON_CONTAINER_BYTES);
+    let limit = bytes
+        .len()
+        .min(brace_pos.saturating_add(MAX_EMBEDDED_JSON_CONTAINER_BYTES));
     skip_json_container_at(bytes, brace_pos, opener.depth, opener.quote, limit).is_some_and(
         |container_end| {
-            is_closed_json_value_tail(bytes, container_end, opener.depth, opener.quote, false)
+            is_closed_json_value_tail(
+                bytes,
+                container_end,
+                opener.depth,
+                opener.quote,
+                in_open_array,
+            )
         },
     )
 }
@@ -869,26 +900,20 @@ fn try_extend_array_comma_quoted_span(
     span: QuotedSpan,
     opener: QuoteOpener,
     allow_bridge_split: bool,
+    in_open_array: bool,
 ) -> Option<usize> {
-    const MAX_ARRAY_ELEM_SCAN_BYTES: usize = 512;
     let QuotedSpan { start, end, next_i } = span;
-    if !allow_bridge_split || next_i <= end || end <= start {
+    if !allow_bridge_split || in_open_array || next_i <= end || end <= start {
         return None;
     }
-    if trim_horiz_bridge_ws_end(&bytes[start..end]) != b"," {
+    if !trim_horiz_bridge_ws_end(&bytes[start..end]).ends_with(b",") {
         return None;
     }
     if is_closed_json_value_tail(bytes, next_i, opener.depth, opener.quote, false) {
         return None;
     }
-    let olen = opener.depth + 1;
-    let limit = bytes.len().min(end + MAX_ARRAY_ELEM_SCAN_BYTES);
-    let str_end = skip_json_string_at(bytes, end, opener.depth, opener.quote, limit)?;
-    let after = skip_json_inline_ws(bytes, str_end);
-    if bytes.get(after) != Some(&b']') {
-        return None;
-    }
-    (str_end > end + olen).then_some(str_end - olen)
+    let close_bracket = find_json_array_close_after_comma(bytes, end, opener.depth, opener.quote)?;
+    Some(close_bracket + 1)
 }
 
 fn resolve_container_span_bridge(
@@ -939,6 +964,7 @@ fn resolve_quoted_span_bridge(
     opener: QuoteOpener,
     same_in_enclosing: bool,
     in_container: bool,
+    in_open_array: bool,
 ) -> Option<(usize, usize, usize)> {
     if in_container {
         return resolve_container_span_bridge(bytes, span, opener, same_in_enclosing);
@@ -948,7 +974,7 @@ fn resolve_quoted_span_bridge(
     if same_in_enclosing && is_structural_ws_only(slice) {
         return None;
     }
-    if same_in_enclosing && is_ws_before_closed_container(bytes, start, end, opener) {
+    if same_in_enclosing && is_ws_before_closed_container(bytes, start, end, opener, in_open_array) {
         return None;
     }
     let trimmed_slice = trim_horiz_bridge_ws_end(slice);
@@ -990,6 +1016,7 @@ fn parse_escaped_then_outer_quoted_span(
     bytes: &[u8],
     val_pos: usize,
     enclosing: &[(u8, usize)],
+    container_stack: &[(u8, usize)],
 ) -> Option<(usize, usize, usize)> {
     let (bs_depth, q, open_len) = detect_quote_opener_at(bytes, val_pos)?;
     if bs_depth == 0 {
@@ -1006,23 +1033,22 @@ fn parse_escaped_then_outer_quoted_span(
     let mut inner_enclosing = [(0u8, 0usize); MAX_QUOTE_STACK_DEPTH];
     let mut count = 0usize;
     for &(eq, ed) in enclosing {
-        if (ed < outer_depth || (eq != outer_q && ed <= outer_depth))
-            && count < MAX_QUOTE_STACK_DEPTH
-        {
+        if ed <= outer_depth && count < MAX_QUOTE_STACK_DEPTH {
             inner_enclosing[count] = (eq, ed);
             count += 1;
         }
     }
-    parse_quoted_value_span(bytes, next_pos, &inner_enclosing[..count])
+    parse_quoted_value_span(bytes, next_pos, &inner_enclosing[..count], container_stack)
 }
 
 fn parse_quoted_or_escaped_outer_span(
     bytes: &[u8],
     pos: usize,
     enclosing: &[(u8, usize)],
+    container_stack: &[(u8, usize)],
 ) -> Option<(usize, usize, usize)> {
-    parse_quoted_value_span(bytes, pos, enclosing)
-        .or_else(|| parse_escaped_then_outer_quoted_span(bytes, pos, enclosing))
+    parse_quoted_value_span(bytes, pos, enclosing, container_stack)
+        .or_else(|| parse_escaped_then_outer_quoted_span(bytes, pos, enclosing, container_stack))
 }
 
 fn dangling_secret_bridge_start(slice: &[u8]) -> Option<usize> {
@@ -1036,7 +1062,7 @@ fn starts_with_sensitive_quoted_key(
     bs_depth: usize,
     q: u8,
 ) -> bool {
-    let limit = bytes.len().min(next_i + MAX_KEY_NAMESPACE_SCAN_LEN);
+    let limit = bytes.len().min(next_i.saturating_add(MAX_KEY_NAMESPACE_SCAN_LEN));
     let mut k = next_i;
     while k < limit && is_key_namespace_byte(bytes[k]) {
         k += 1;
@@ -1062,15 +1088,29 @@ fn starts_with_sensitive_quoted_key(
     })
 }
 
+enum SpanCloseAction {
+    Accept((usize, usize, usize)),
+    ResumeAt(usize),
+}
+
 fn try_skip_embedded_json_container(
     bytes: &[u8],
-    val_start: usize,
-    val_end: usize,
+    span: QuotedSpan,
     opener: QuoteOpener,
     same_in_enclosing: bool,
     allow_bridge_split: bool,
+    in_open_array: bool,
 ) -> Option<usize> {
-    if !allow_bridge_split || opener.depth != 0 || opener.quote != b'"' || val_end <= val_start {
+    let QuotedSpan {
+        start: val_start,
+        end: val_end,
+        next_i,
+    } = span;
+    if !allow_bridge_split
+        || !matches!(opener.quote, b'"' | b'\'')
+        || next_i <= val_end
+        || val_end <= val_start
+    {
         return None;
     }
     let slice = &bytes[val_start..val_end];
@@ -1078,19 +1118,64 @@ fn try_skip_embedded_json_container(
         return None;
     }
     let trimmed = trim_horiz_bridge_ws_end(slice);
-    let &last = trimmed.last()?;
-    if !matches!(last, b'{' | b'[') {
+    if !matches!(trimmed.last(), Some(b'{' | b'[')) {
         return None;
     }
-    if same_in_enclosing && is_ws_before_closed_container(bytes, val_start, val_end, opener) {
-        return None;
-    }
-    if is_closed_json_value_tail(bytes, val_end + 1, 0, opener.quote, false) {
+    if is_closed_json_value_tail(bytes, next_i, opener.depth, opener.quote, false) {
         return None;
     }
     let brace_pos = val_start + trimmed.len() - 1;
-    let limit = bytes.len().min(brace_pos + MAX_EMBEDDED_JSON_CONTAINER_BYTES);
-    skip_json_container_at(bytes, brace_pos, 0, opener.quote, limit)
+    let limit = bytes
+        .len()
+        .min(brace_pos.saturating_add(MAX_EMBEDDED_JSON_CONTAINER_BYTES));
+    let container_end =
+        skip_json_container_at(bytes, brace_pos, opener.depth, opener.quote, limit)?;
+    let before = &slice[..trimmed.len() - 1];
+    if same_in_enclosing
+        && trimmed.len() > 1
+        && is_only_ws_or_escaped_ws(before)
+        && (!before.contains(&b',') || in_open_array)
+        && is_closed_json_value_tail(
+            bytes,
+            container_end,
+            opener.depth,
+            opener.quote,
+            in_open_array,
+        )
+    {
+        return None;
+    }
+    Some(container_end)
+}
+
+fn resolve_span_close_candidate(
+    bytes: &[u8],
+    span: QuotedSpan,
+    opener: QuoteOpener,
+    same_in_enclosing: bool,
+    allow_bridge_split: bool,
+    in_open_array: bool,
+) -> SpanCloseAction {
+    if let Some(container_end) = try_skip_embedded_json_container(
+        bytes,
+        span,
+        opener,
+        same_in_enclosing,
+        allow_bridge_split,
+        in_open_array,
+    ) {
+        return SpanCloseAction::ResumeAt(container_end);
+    }
+    if let Some(array_end) = try_extend_array_comma_quoted_span(
+        bytes,
+        span,
+        opener,
+        allow_bridge_split,
+        in_open_array,
+    ) {
+        return SpanCloseAction::Accept((span.start, array_end, array_end));
+    }
+    SpanCloseAction::Accept((span.start, span.end, span.next_i))
 }
 
 /// Parses a quoted value starting at `pos`, supporting plain (`"` / `'` / `` ` ``)
@@ -1101,20 +1186,23 @@ fn parse_quoted_value_span(
     bytes: &[u8],
     pos: usize,
     enclosing: &[(u8, usize)],
+    container_stack: &[(u8, usize)],
 ) -> Option<(usize, usize, usize)> {
-    parse_quoted_value_span_inner(bytes, pos, enclosing, true)
+    parse_quoted_value_span_inner(bytes, pos, enclosing, container_stack, true)
 }
 
 fn parse_quoted_value_span_inner(
     bytes: &[u8],
     pos: usize,
     enclosing: &[(u8, usize)],
+    container_stack: &[(u8, usize)],
     allow_bridge_split: bool,
 ) -> Option<(usize, usize, usize)> {
     let len = bytes.len();
     let (bs_depth, q, open_len) = detect_quote_opener_at(bytes, pos)?;
 
     let same_in_enclosing = enclosing.contains(&(q, bs_depth));
+    let in_open_array = is_in_open_array(enclosing, container_stack, q, bs_depth);
 
     let val_start = pos + open_len;
     let mut val_end = val_start;
@@ -1127,61 +1215,49 @@ fn parse_quoted_value_span_inner(
     };
 
     while val_end < len && !matches!(bytes[val_end], b'\r' | b'\n') {
-        if bytes[val_end] == b'\\' {
+        let candidate = if bytes[val_end] == b'\\' {
             match step_escaped_quote_in_span(bytes, val_start, val_end, q, bs_depth, enclosing) {
-                QuoteScanStep::Found((s, e, ni)) => {
-                    if let Some(ext) = try_extend_array_comma_quoted_span(
-                        bytes,
-                        QuotedSpan {
-                            start: s,
-                            end: e,
-                            next_i: ni,
-                        },
-                        opener,
-                        allow_bridge_split,
-                    ) {
-                        val_end = ext;
-                        continue;
-                    }
-                    found = Some((s, e, ni));
-                    break;
-                }
+                QuoteScanStep::Found((s, e, ni)) => Some(QuotedSpan {
+                    start: s,
+                    end: e,
+                    next_i: ni,
+                }),
                 QuoteScanStep::Abort => return None,
                 QuoteScanStep::Continue(next_pos) => {
                     val_end = next_pos;
                     continue;
                 }
             }
-        }
+        } else if bytes[val_end] == q && bs_depth == 0 {
+            Some(QuotedSpan {
+                start: val_start,
+                end: val_end,
+                next_i: val_end + 1,
+            })
+        } else {
+            None
+        };
 
-        if bytes[val_end] == q && bs_depth == 0 {
-            if let Some(container_end) = try_skip_embedded_json_container(
+        if let Some(span) = candidate {
+            match resolve_span_close_candidate(
                 bytes,
-                val_start,
-                val_end,
+                span,
                 opener,
                 same_in_enclosing,
                 allow_bridge_split,
+                in_open_array,
             ) {
-                val_end = container_end;
-                continue;
+                SpanCloseAction::ResumeAt(next_pos) => {
+                    val_end = next_pos;
+                    continue;
+                }
+                SpanCloseAction::Accept(accepted) => {
+                    found = Some(accepted);
+                    break;
+                }
             }
-            if let Some(ext) = try_extend_array_comma_quoted_span(
-                bytes,
-                QuotedSpan {
-                    start: val_start,
-                    end: val_end,
-                    next_i: val_end + 1,
-                },
-                opener,
-                allow_bridge_split,
-            ) {
-                val_end = ext;
-                continue;
-            }
-            found = Some((val_start, val_end, val_end + 1));
-            break;
         }
+
         if bytes[val_end] == q {
             if val_end == val_start {
                 return None;
@@ -1220,12 +1296,10 @@ fn parse_quoted_value_span_inner(
     resolve_quoted_span_bridge(
         bytes,
         QuotedSpan { start, end, next_i },
-        QuoteOpener {
-            quote: q,
-            depth: bs_depth,
-        },
+        opener,
         same_in_enclosing,
         !allow_bridge_split,
+        in_open_array,
     )
 }
 
@@ -1383,7 +1457,7 @@ fn split_or_consume_unquoted_quote(
     if k == quote_bs && !has_double_escaped_ws_before(bytes, quote_start) {
         return Err(quote_start);
     }
-    if let Some((s, e, next_i)) = parse_quoted_value_span(bytes, quote_start, enclosing) {
+    if let Some((s, e, next_i)) = parse_quoted_value_span(bytes, quote_start, enclosing, &[]) {
         if !is_structural_ws_only(&bytes[s..e])
             && !matches!(bytes.get(skip_horiz_ws(bytes, next_i)), Some(b':' | b'='))
         {
@@ -1453,7 +1527,7 @@ fn starts_kv_or_scheme_at(input: &str, bytes: &[u8], pos: usize) -> bool {
     if is_key_boundary(bytes[pos]) {
         return false;
     }
-    let limit = bytes.len().min(pos + MAX_KEY_NAMESPACE_SCAN_LEN);
+    let limit = bytes.len().min(pos.saturating_add(MAX_KEY_NAMESPACE_SCAN_LEN));
     let mut p = pos;
     while p < limit && is_key_namespace_byte(bytes[p]) {
         if is_key_boundary(bytes[p]) {
@@ -1543,7 +1617,7 @@ fn scan_json_container_end(bytes: &[u8], start: usize, enclosing: &[(u8, usize)]
     while p < len && !matches!(bytes[p], b'\r' | b'\n') {
         if let Some((bs_depth, q, qlen)) = detect_quote_opener_at(bytes, p) {
             if let Some((_, _, next_i)) =
-                parse_quoted_value_span_inner(bytes, p, enclosing, false)
+                parse_quoted_value_span_inner(bytes, p, enclosing, &[], false)
             {
                 p = next_i.max(p + 1);
                 continue;
@@ -1676,6 +1750,7 @@ fn try_redact_standalone_auth(
     bytes: &[u8],
     i: usize,
     enclosing: &[(u8, usize)],
+    container_stack: &[(u8, usize)],
     out: &mut String,
 ) -> Option<usize> {
     if !is_boundary_at(bytes, i) && !has_double_escaped_ws_before(bytes, i) {
@@ -1684,7 +1759,7 @@ fn try_redact_standalone_auth(
     let (scheme_prefix, tok_start) = match_standalone_auth_scheme(bytes, i)?;
 
     if let Some((val_start, val_end, next_i)) =
-        parse_quoted_or_escaped_outer_span(bytes, tok_start, enclosing)
+        parse_quoted_or_escaped_outer_span(bytes, tok_start, enclosing, container_stack)
     {
         out.push_str(scheme_prefix);
         out.push_str(&input[tok_start..val_start]);
@@ -1847,6 +1922,7 @@ fn extend_kv_auth_scheme_span(
     pos: usize,
     val_end: usize,
     enclosing: &[(u8, usize)],
+    container_stack: &[(u8, usize)],
 ) -> usize {
     let first_tok = &input[pos..val_end];
     if !is_auth_scheme_word(first_tok, is_auth_header) {
@@ -1856,7 +1932,9 @@ fn extend_kv_auth_scheme_span(
     if ws <= val_end || ws >= bytes.len() {
         return val_end;
     }
-    if let Some((_, _, next_i)) = parse_quoted_or_escaped_outer_span(bytes, ws, enclosing) {
+    if let Some((_, _, next_i)) =
+        parse_quoted_or_escaped_outer_span(bytes, ws, enclosing, container_stack)
+    {
         return next_i;
     }
     let tok2_end = scan_unquoted_token_end(input, bytes, ws, enclosing, false);
@@ -1873,6 +1951,7 @@ fn try_redact_key_value(
     i: usize,
     open_quote: Option<(u8, usize)>,
     quote_stack: &[(u8, usize)],
+    container_stack: &[(u8, usize)],
     out: &mut String,
 ) -> Option<(usize, usize)> {
     let double_esc_boundary = has_double_escaped_ws_before(bytes, i);
@@ -1920,7 +1999,7 @@ fn try_redact_key_value(
     };
 
     if let Some((val_start, val_end, next_i)) =
-        parse_quoted_or_escaped_outer_span(bytes, val_pos, val_enclosing)
+        parse_quoted_or_escaped_outer_span(bytes, val_pos, val_enclosing, container_stack)
     {
         out.push_str(&input[i..val_start]);
         out.push_str(preserved_marker_or_redacted(&input[val_start..val_end]));
@@ -1945,6 +2024,7 @@ fn try_redact_key_value(
             val_pos,
             raw_end,
             val_enclosing,
+            container_stack,
         )
     };
     out.push_str(&input[i..val_pos]);
@@ -2005,6 +2085,7 @@ pub fn redact_sensitive_text(input: &str) -> String {
     let mut i = 0usize;
     let mut open_quote: Option<(u8, usize)> = None;
     let mut quote_stack: Vec<(u8, usize)> = Vec::with_capacity(MAX_QUOTE_STACK_DEPTH);
+    let mut container_stack: Vec<(u8, usize)> = Vec::with_capacity(MAX_CONTAINER_STACK_DEPTH);
     let mut trailing_backslashes = 0usize;
 
     while i < len {
@@ -2025,15 +2106,33 @@ pub fn redact_sensitive_text(input: &str) -> String {
         if let Some((next_i, pop_count)) = try_redact_aisw_token(input, bytes, i, &mut out)
             .map(|n| (n, 0usize))
             .or_else(|| {
-                try_redact_standalone_auth(input, bytes, i, &quote_stack, &mut out)
-                    .map(|n| (n, 0usize))
+                try_redact_standalone_auth(
+                    input,
+                    bytes,
+                    i,
+                    &quote_stack,
+                    &container_stack,
+                    &mut out,
+                )
+                .map(|n| (n, 0usize))
             })
             .or_else(|| try_redact_uri_credentials(input, bytes, i, &mut out).map(|n| (n, 0usize)))
-            .or_else(|| try_redact_key_value(input, bytes, i, open_quote, &quote_stack, &mut out))
+            .or_else(|| {
+                try_redact_key_value(
+                    input,
+                    bytes,
+                    i,
+                    open_quote,
+                    &quote_stack,
+                    &container_stack,
+                    &mut out,
+                )
+            })
         {
             for _ in 0..pop_count {
                 quote_stack.pop();
             }
+            prune_container_stack(&mut container_stack, quote_stack.len());
             i = next_i;
             open_quote = if bytes.get(i).is_some_and(|&b| !is_key_boundary(b)) {
                 i.checked_sub(1)
@@ -2048,6 +2147,7 @@ pub fn redact_sensitive_text(input: &str) -> String {
         let ch = input[i..].chars().next().unwrap();
         if ch == '\r' || ch == '\n' {
             quote_stack.clear();
+            container_stack.clear();
             open_quote = None;
             trailing_backslashes = 0;
         } else if ch == '\\' {
@@ -2065,11 +2165,23 @@ pub fn redact_sensitive_text(input: &str) -> String {
                     &mut quote_stack,
                     &mut open_quote,
                 );
+                prune_container_stack(&mut container_stack, quote_stack.len());
             } else {
                 open_quote = None;
             }
         } else {
             trailing_backslashes = 0;
+            if matches!(ch, '[' | '{') && container_stack.len() < MAX_CONTAINER_STACK_DEPTH {
+                container_stack.push((ch as u8, quote_stack.len()));
+            } else if matches!(ch, ']' | '}') {
+                let open_ch = if ch == ']' { b'[' } else { b'{' };
+                if let Some(idx) = container_stack
+                    .iter()
+                    .rposition(|&(c, d)| c == open_ch && d == quote_stack.len())
+                {
+                    container_stack.truncate(idx);
+                }
+            }
             if !(ch.is_ascii() && is_key_namespace_byte(ch as u8)) {
                 open_quote = None;
             }
@@ -3629,12 +3741,52 @@ mod tests {
             ),
             (
                 r#"api_key="my_real_secret; token=", "sk-secret"]"#,
-                r#"api_key="[REDACTED]; token="[REDACTED]"]"#,
+                r#"api_key="[REDACTED]; token="[REDACTED]"#,
                 &["my_real_secret", "sk-secret"][..],
             ),
             (
                 r#"{"error": "bad \" near api_key=\"my_real_secret; token=\", \"sk-secret\"]"}"#,
-                r#"{"error": "bad \" near api_key=\"[REDACTED]; token=\"[REDACTED]\"]"}"#,
+                r#"{"error": "bad \" near api_key=\"[REDACTED]; token=\"[REDACTED]"}"#,
+                &["my_real_secret", "sk-secret"][..],
+            ),
+            (
+                r#"{"error": "bad \" near api_key=\"my_real_secret; token=\", \"a\", \"sk-secret\"]"}"#,
+                r#"{"error": "bad \" near api_key=\"[REDACTED]; token=\"[REDACTED]"}"#,
+                &["my_real_secret", "sk-secret"][..],
+            ),
+            (
+                r#"{"error": "bad \" near api_key=\"my_real_secret; token=\", {\"k\":\"sk-secret\"}]"}"#,
+                r#"{"error": "bad \" near api_key=\"[REDACTED]; token=\"[REDACTED]"}"#,
+                &["my_real_secret", "sk-secret"][..],
+            ),
+            (
+                r#"{"error": "bad \" near api_key=\"my_real_secret; token=\", {\"k\":\"sk-secret\"}, \"sk-2\"]", "safe": "ok"}"#,
+                r#"{"error": "bad \" near api_key=\"[REDACTED]; token=\"[REDACTED]", "safe": "ok"}"#,
+                &["my_real_secret", "sk-secret", "sk-2"][..],
+            ),
+            (
+                r#"{"arr": ["missing api_key=", "hello"]}"#,
+                r#"{"arr": ["missing api_key=", "hello"]}"#,
+                &[][..],
+            ),
+            (
+                r#"{"arr": ["missing api_key=", "a", "hello"]}"#,
+                r#"{"arr": ["missing api_key=", "a", "hello"]}"#,
+                &[][..],
+            ),
+            (
+                r#"{"arr": ["missing api_key=", {"k": "v"}]}"#,
+                r#"{"arr": ["missing api_key=", {"k": "v"}]}"#,
+                &[][..],
+            ),
+            (
+                r#"{"error": "{\"arr\": [\"missing api_key=\", \"hello\"]}"}"#,
+                r#"{"error": "{\"arr\": [\"missing api_key=\", \"hello\"]}"}"#,
+                &[][..],
+            ),
+            (
+                r#"{"arr": ["bad \" near api_key=\"my_real_secret; token=\", \"sk-secret\"]", "safe"]}"#,
+                r#"{"arr": ["bad \" near api_key=\"[REDACTED]; token=\"[REDACTED]", "safe"]}"#,
                 &["my_real_secret", "sk-secret"][..],
             ),
             (
@@ -3691,6 +3843,31 @@ mod tests {
                 r#"{"outer": "api_key=\\\'\'truncated", "safe": "ok"}"#,
                 r#"{"outer": "api_key=\\\'\'[REDACTED]", "safe": "ok"}"#,
                 &["truncated"][..],
+            ),
+            (
+                r#"{"error": "api_key=\"prefix {\"k\":\"sk-secret\"}\"", "safe": "ok"}"#,
+                r#"{"error": "api_key=\"[REDACTED]\"", "safe": "ok"}"#,
+                &["sk-secret"][..],
+            ),
+            (
+                r#"{"error": "api_key=\"prefix {\"k\":\"sk-secret\"}"}"#,
+                r#"{"error": "api_key=\"[REDACTED]"}"#,
+                &["sk-secret"][..],
+            ),
+            (
+                r#"api_key='prefix {'k':'sk-secret'}'"#,
+                r#"api_key='[REDACTED]'"#,
+                &["sk-secret"][..],
+            ),
+            (
+                r#"{"outer": "bad \" near api_key=\\\"\" {\"k\":\"v\"}", "safe": "ok"}"#,
+                r#"{"outer": "bad \" near api_key=\\\"\" {\"k\":\"v\"}", "safe": "ok"}"#,
+                &[][..],
+            ),
+            (
+                r#"'unclosed; api_key=\'' 'safe': 'ok'"#,
+                r#"'unclosed; api_key=\'' 'safe': 'ok'"#,
+                &[][..],
             ),
         ];
         for (input, expected, forbidden) in secret_cases {
