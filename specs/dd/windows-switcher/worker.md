@@ -1,6 +1,6 @@
 # Đặc tả Tác vụ Nền & Đồng bộ Dữ liệu (Workers) — AI Switcher (Windows)
 
-Tài liệu đặc tả 4 worker nền (`WRK-01..WRK-04`) chịu trách nhiệm đồng bộ quota theo % còn lại (`remainingPct`), auto-refresh OAuth Codex cô lập, Prime Now cửa sổ 5 giờ, luồng đăng nhập OAuth cho cả Antigravity và Codex, và bộ quét dọn thư mục rác trên Windows.
+Tài liệu đặc tả 7 worker nền (`WRK-01..WRK-07`) chịu trách nhiệm đồng bộ quota, auto-refresh OAuth Codex cô lập, Prime Now, đăng nhập OAuth, quét thư mục rác, lịch wakeup, phục hồi và telemetry trên Windows.
 
 ---
 
@@ -218,6 +218,8 @@ sequenceDiagram
 | Runtime | Luồng nền chạy từ `CMD-11` dưới khóa `AtomicBool` toàn cục (`max 1`) |
 | Nguồn kích hoạt | Người dùng bấm `Prime now` tại `UI-WIN-01` (`CMD-11`) |
 | Hợp đồng Payload | `PrimeNowJob { accountId: string, accountName: string, configDir: string, isDefault: boolean }` → `PrimeNowDoneEvent` + ghi `{appData}/auto-prime.log` |
+
+WRK-05 dùng cùng `PrimeLockGuard` nhưng áp dụng điều kiện D2, biên claim bền vững, không retry D3 và xác nhận D4 chặt hơn theo Mục 5.1. Hành vi Prime tay dưới đây giữ nguyên.
 
 ### 3.1. Pipeline 4 Chặng (`D1..D4`, mọi HTTP client tắt redirect `Policy::none()`)
 1. **D1 (Token):** Kiểm tra `access_token` và `last_refresh` (`knownLastRefresh`) từ `{configDir}/auth.json`; gọi `WRK-02` (`reason: "pre_expiry"`) nếu `!isDefault && autoRefreshCodexOauth && exp <= now + 300s`.
@@ -437,4 +439,68 @@ sequenceDiagram
         end
     end
     Note over W4: WRK-04 giải phóng CodexLoginLock qua RAII Guard
+```
+
+---
+
+## 5. Vận hành Codex: WRK-05..07
+
+Bổ sung ngày 17/12/2026 theo yêu cầu triển khai plan Switcher Ops. Các giới hạn và chính sách dưới đây là mặc định triển khai; phần này bổ sung hợp đồng cũ, giữ nguyên Fill-first, API HTTP và cơ chế cô lập profile.
+
+Runtime Rust/Tokio chạy dưới tài khoản Windows hiện tại và tiếp tục khi thu xuống khay. Không tạo Windows Task, đánh thức máy, chạy dịch vụ sau khi thoát app, gửi telemetry lên máy chủ hoặc dùng DLQ bên ngoài. Hợp đồng chung nằm ở [API Mục 4](api.md#4-vận-hành-codex-cmd-2836-và-telemetry); thao tác người dùng nằm ở [UI Mục 7](ui.md#7-vận-hành-codex-ui-win-0507).
+
+### 5.1. WRK-05 · Lịch đánh thức cửa sổ 5 giờ
+
+- Rule mặc định tắt. Kiểm tra mỗi 15 giây. Tính Occurrence theo đồng hồ địa phương. Chỉ nhận lịch đã bật trước phút đến hạn khi app chạy liên tục trong phút đó, kể cả khi proxy dừng thủ công vì Prime gọi trực tiếp. Không chạy bù sau sleep, khởi động, đổi giờ hay offline. Với rule hiện hành khi khởi động hoặc resume, giờ đã qua hôm nay chưa có Run được hiển thị là skipped/missed, không suy diễn hôm qua. Giờ DST bị bỏ ghi missed tại phút hợp lệ kế tiếp, giờ lặp chỉ nhận lần đầu. Đổi múi giờ tính lại tương lai, giữ khóa ngày địa phương. Rule mới hoặc sửa chỉ có hiệu lực từ phút kế tiếp, không tạo lượt quá khứ cho ngày tạo/sửa. Lưu effectiveFrom UTC cùng rule, giữ nguyên khi nội dung không đổi.
+- Trong transaction kiểm tra revision và chèn Run queued theo UNIQUE của API, trùng bỏ qua. FIFO theo dueAt rồi accountId, một lượt đồng thời. Lượt đã nhận đúng hạn được bắt đầu trong 5 phút, quá hạn skipped/expired. Sửa, tắt, xóa rule hoặc tài khoản làm vô hiệu lượt chưa gửi của phiên bản cũ. CAS từng chuyển trạng thái, không giữ transaction lúc I/O. Kho ghi lỗi thì không gửi. Kiểm tra lại rule kể cả effectiveFrom, tài khoản và trạng thái ngay trước khi cam kết gửi. Sau cam kết, chỉnh lịch chỉ ảnh hưởng lượt sau.
+- queued → checking dưới PrimeLockGuard dùng chung CMD-11. Bận thì skipped/busy. Bỏ qua nếu recovery đang checking hoặc degraded, slot đang phục vụ, pool tắt, cần login, lỗi, bị khóa tuần, cooldown hoặc bị xóa. Kiểm tra lại qua D1/D2 của WRK-03. Cần quota mới thành công, phần tuần dương và vượt ngưỡng khóa nếu bật, 5h trên ngưỡng failover, cả hai phần trăm xác định. Chỉ nhận Primeable có 100% hoặc resetAt hợp lệ đã qua. Còn lại skipped với reason recovery, serving, paused, login, locked, cooldown, removed, changed, exhausted, active hoặc unknown. Không gửi khi dữ liệu mơ hồ. Không đổi thứ tự pool hay tự mở khóa.
+- Lỗi tạm thời trước gửi → failed/preflight. CMD-36 chỉ cho failed/preflight trong 5 phút tính từ dueAt, chưa claim, rule và slot còn hợp lệ, retryCount=0. CAS tăng lên 1 rồi queued và kiểm tra lại toàn bộ. Hết hạn hoặc đã retry thì retryable=false. Không tự thử lại.
+- checking → sending bằng ghi bền claimAt trước D3. Chỉ gửi một request tối thiểu đến đúng slot, sentAt đánh dấu bắt đầu thử gửi, không khẳng định provider nhận được. Tắt retry D3 kể cả 401 cho lịch. Không đổi Prime thủ công. HTTP từ chối → failed/http, không gửi lại. 2xx → verifying → confirmed chỉ nếu D4 quan sát cửa sổ mới có resetAt tương lai khác trước và quota giảm. Nếu quan sát không đủ, đứt mạng sau claim hoặc crash khi sending/verifying → unconfirmed, chỉ cho đọc lại quota. Không tự phát lại. Timeout toàn lượt 180 giây, D3 tối đa 60 giây, D4 theo giới hạn WRK-03 trong ngân sách còn lại. Timeout trước claim là failed/preflight. Mở lại app đánh dấu queued/checking cũ skipped/interrupted, sau claim unconfirmed. Ghi finishedAt và reason cho trạng thái cuối, nhả khóa mọi nhánh, phát ops-changed(today). Quota cập nhật theo WRK-01, không hồi sinh slot đã xóa.
+
+Với phút DST không tồn tại, dueAt là UTC của phút hợp lệ kế tiếp, localDate và minute giữ giờ lịch gốc để chống trùng. Lượt này luôn skipped/missed. Khi offline hoặc sleep làm gián đoạn lượt queued/checking chưa claim, CAS sang skipped/interrupted, retryable=false. Khi claim đã thắng CAS thì áp dụng quy tắc sau claim. Lượt chưa nhận bị lỡ theo chính sách missed.
+
+### 5.2. WRK-06 · Phục hồi và chẩn đoán
+
+Resume, mạng chuyển offline → online hoặc timer trễ trên 60 giây kích hoạt một đợt. Gộp tín hiệu trong 10 giây, single-flight, bỏ tín hiệu trùng khi chạy. Khi offline hủy lượt lịch chưa claim, đặt degraded. Giữ trạng thái mong muốn chạy proxy theo thao tác Start/Stop mới nhất, khởi tạo từ autoStartProxy. checking tạm dừng wakeup, không hủy stream hay gửi lại request người dùng.
+
+1. Kiểm tra listener do app sở hữu và GET /health loopback (3 giây). Nếu cần chạy và thiếu listener thì thử bind lại qua logic CMD-14 tối đa một lần mỗi đợt sau khi kiểm tra ý định mới nhất. Port do app khác giữ → degraded, không kill hay gửi khóa. Proxy bị dừng chủ động thì bỏ bước bind.
+2. Khi có mạng, dùng WRK-01 đọc quota pool, không ép vượt Retry-After, giữ cache có đánh dấu cũ. Chờ lượt đang chạy nếu đã bắt đầu sau resume. Kết quả cũ hơn lần đọc đã commit bị bỏ qua. restored khi proxy đúng ý định và có ít nhất một slot hợp lệ vừa đọc thành công. Pool rỗng hoặc không có slot sẵn sàng → degraded. Tick WRK-01 sau đó có thể chuyển restored nếu đủ điều kiện sức khỏe. Trạng thái idle trước lần phục hồi đầu tiên.
+3. Tối đa 3 lần kiểm tra mỗi đợt (lần đầu, đợi 5 rồi 20 giây sau lỗi mạng hoặc 5xx), mỗi lần chờ tối đa 30 giây. Không khởi chạy lượt quota chồng nhau nếu quá hạn. Lỗi cấu hình, auth, port, 429 dừng retry cho thành phần đó. Hết ngân sách → degraded và Alert. Không tự sinh đợt mới từ lỗi. Khi phục hồi chỉ tiếp tục lịch tương lai.
+
+CMD-30 chạy theo yêu cầu, không bind, không gửi prompt. Mỗi bước tối đa 5 giây, một báo cáo đồng thời. Step.key lần lượt cli (phát hiện và version Codex), profile (parse cục bộ slot chỉ định hoặc serving), proxy (listener và health), models (GET /v1/models với khóa nội bộ chỉ khi listener thuộc app), client (đối chiếu endpoint và kiểu xác thực do người dùng tự kiểm tra qua hướng dẫn Synara). status pass, fail, skipped hoặc manual. client luôn manual, không khẳng định kết nối end-to-end. Thiếu tiền đề thì skipped, vẫn chạy bước độc lập. code thuộc missing, invalid, stopped, occupied, unauthorized, timeout, unreachable hoặc null. Không lấy body lỗi. Phát ops-changed(diagnostics) khi cập nhật kết quả, không tự chạy lại do event.
+
+Alert theo [UI Mục 7.2.III](ui.md#7-vận-hành-codex-ui-win-0507), khóa theo kind và accountId hoặc runId, chỉ phát khi chuyển sang sự cố. Đóng khi hết lỗi, lượt không còn retryable thì đổi hành động thành xem chi tiết. Tối đa một thông báo hệ điều hành mỗi nhóm trong 15 phút, gộp vào Today khi bị hạn chế.
+
+### 5.3. WRK-07 · Telemetry
+
+- Proxy gán requestId, epoch khi nhận và ordinal từ 1 mỗi lần gửi. Đọc usage JSON hoặc frame SSE hoàn chỉnh tại usage hoặc response.usage. Chọn snapshot cuối hợp lệ từng attempt, không cộng dồn frame lặp. Chỉ tính usage cuối đã xác nhận. Stream đứt thiếu số cuối thì complete=false, số đếm không xác nhận là null. Ánh xạ input_tokens/prompt_tokens, output_tokens/completion_tokens, input_tokens_details.cached_tokens/cached_input_tokens/prompt_tokens_details.cached_tokens theo thứ tự ưu tiên. Sai kiểu, âm, vượt u64 hoặc C>I loại trường sai. Không chuyển thiếu thành 0. Không thay đổi dữ liệu chuyển tiếp và bộ đếm legacy.
+- Sinh sessionTag bằng HMAC-SHA256 với khóa ngẫu nhiên chỉ trong RAM mỗi lần chạy. Chỉ dùng ID phiên rõ ràng từ các header session hoặc metadata theo proxy, trim 1..256 byte, mâu thuẫn thì bỏ. Không lưu khóa, ID thật hoặc hash nội dung. Khi có request cùng tag/model chồng lấn, đánh dấu cả nhóm không được ghép và cắt chuỗi. Mất mẫu hoặc đổi epoch cũng cắt chuỗi.
+- Kết thúc kể cả cancel tạo bản ghi đóng duy nhất RequestFinal gồm requests và attempts theo API. Hàng đợi RAM 1024 bản ghi, không đợi đĩa trên đường proxy. Cùng luồng nhận FailoverEvent cho serving và quota_samples 200 OK. Gom tối đa 100 bản ghi hoặc 1 giây, transaction chống trùng PK, ghi session switch cùng request sau, chỉ khi insert mới. Tính Stats theo API. Bỏ item cũ khi epoch đổi. Khi đầy, lỗi ghi hoặc crash có thể mất phần chưa flush. Đánh dấu partial, cắt ghép phiên, ghi partialSince khi kho hoạt động lại. Đánh dấu phiên app đang chạy khi mở, xóa dấu sau flush lúc quit (tối đa 2 giây), lần mở sau thấy dấu thì báo partial. Retry ghi busy một lần sau 100 ms. Kho hỏng không reset tự động. Ưu tiên ghi lịch, proxy vẫn phục vụ. Không ghi dữ liệu thô ra log.
+
+Mọi item mang epoch từ lúc phát sinh, kể cả bản chiếu FailoverEvent chỉ gồm ID slot, reason và timestamp, và quota_samples. Công việc bất đồng bộ kế thừa epoch khi bắt đầu. Writer kiểm tra lại epoch trong transaction ngay trước insert, loại cả bản ghi dẫn xuất nếu khác. CMD-34 và writer tuần tự hóa qua cùng writer, đồng bộ epoch RAM trước khi nhận việc mới.
+
+Hạn retry là khoảng nửa mở từ dueAt đến trước dueAt + 5 phút, không cắt tại nửa đêm. Mỗi switch serving được gán Switch.id một lần trước enqueue, giữ nguyên khi thử ghi lại.
+
+### 5.4. Trình tự một lượt
+
+```mermaid
+sequenceDiagram
+  participant S as WRK-05
+  participant D as Kho
+  participant P as Prime
+  S->>D: Nhận Occurrence duy nhất
+  alt Trùng hoặc kho lỗi
+    D-->>S: Không gửi
+  else Có Run
+    S->>P: Kiểm tra điều kiện và D1 D2
+    alt Không đủ điều kiện hoặc lỗi trước gửi
+      S->>D: skipped hoặc failed
+    else Đủ điều kiện
+      S->>D: CAS claimAt
+      opt Claim thành công
+        S->>P: D3 một lần và D4 nếu 2xx
+        S->>D: confirmed hoặc failed hoặc unconfirmed
+      end
+    end
+  end
 ```
