@@ -1,7 +1,7 @@
 import { useState, type FormEvent } from "react";
 import { AlertCircle, Loader2 } from "lucide-react";
 import type { CodexAccount } from "../types";
-import { MESSAGES } from "../utils/messages";
+import { getDefaultUpstreamError, redactSensitiveUiText } from "../utils/messages";
 import { validateAccountName, validateWeeklyThreshold } from "../utils/validation";
 import { Modal } from "./Modal";
 
@@ -13,6 +13,7 @@ interface AddCodexModalProps {
   hasDefaultAccount: boolean;
   submitting: boolean;
   serverError: string | null;
+  returnFocusElement?: HTMLElement | null;
   onSubmit: (mode: CodexAddMode, name: string) => Promise<void>;
   onClose: () => void;
 }
@@ -23,6 +24,7 @@ export function AddCodexModal({
   hasDefaultAccount,
   submitting,
   serverError,
+  returnFocusElement,
   onSubmit,
   onClose,
 }: AddCodexModalProps) {
@@ -62,7 +64,10 @@ export function AddCodexModal({
       title="Add Codex account"
       subtitle="Import your default ~/.codex session or sign in to an isolated profile."
       testId="codex-add-modal"
+      closeDisabled={submitting}
+      closeOnBackdrop={!submitting}
       initialFocusSelector='[data-testid="codex-add-name-input"]'
+      returnFocusElement={returnFocusElement}
       onClose={onClose}
       footer={
         <>
@@ -151,11 +156,13 @@ export interface CodexLoginWatchState {
   name?: string;
   accountId?: string;
   errorMessage?: string;
+  returnFocusElement?: HTMLElement | null;
 }
 
 interface CodexLoginWatchModalProps {
   watchState: CodexLoginWatchState;
   busy: boolean;
+  returnFocusElement?: HTMLElement | null;
   onCancelPending: () => Promise<void>;
   onRetry: () => Promise<void>;
   onCloseError: () => void;
@@ -164,6 +171,7 @@ interface CodexLoginWatchModalProps {
 export function CodexLoginWatchModal({
   watchState,
   busy,
+  returnFocusElement,
   onCancelPending,
   onRetry,
   onCloseError,
@@ -171,6 +179,7 @@ export function CodexLoginWatchModal({
   const isPending = watchState.status === "pending";
 
   const handleEscapeOrClose = () => {
+    if (busy) return;
     if (isPending) {
       void onCancelPending();
     } else {
@@ -183,8 +192,9 @@ export function CodexLoginWatchModal({
       title={watchState.mode === "relogin" ? "Re-authenticate Codex" : "Sign in to Codex"}
       subtitle="Complete the browser sign-in flow spawned by codex login."
       testId="codex-login-watch-modal"
-      closeDisabled={isPending}
-      closeOnBackdrop={!isPending}
+      closeDisabled={busy}
+      closeOnBackdrop={!busy}
+      returnFocusElement={returnFocusElement ?? watchState.returnFocusElement}
       onClose={handleEscapeOrClose}
       footer={
         isPending ? (
@@ -229,7 +239,12 @@ export function CodexLoginWatchModal({
       ) : (
         <div className="inline-alert" role="alert">
           <AlertCircle size={15} />
-          <span>{watchState.errorMessage || MESSAGES.MSG19}</span>
+          <span>
+            {watchState.errorMessage
+              ? redactSensitiveUiText(watchState.errorMessage).trim() ||
+                getDefaultUpstreamError()
+              : getDefaultUpstreamError()}
+          </span>
         </div>
       )}
     </Modal>
@@ -277,6 +292,8 @@ export function WeeklyLockModal({
       title="Weekly quota lock"
       subtitle={`Reserve weekly capacity on ${account.name}.`}
       testId="codex-weekly-lock-modal"
+      closeDisabled={submitting}
+      closeOnBackdrop={!submitting}
       initialFocusSelector='[data-testid="codex-weekly-lock-threshold-input"]'
       returnFocusElement={returnFocusElement}
       onClose={onClose}
@@ -391,6 +408,8 @@ export function CodexRenameModal({
     <Modal
       title="Rename Codex account"
       testId="codex-rename-modal"
+      closeDisabled={submitting}
+      closeOnBackdrop={!submitting}
       initialFocusSelector='[data-testid="codex-rename-input"]'
       returnFocusElement={returnFocusElement}
       onClose={onClose}
@@ -468,6 +487,8 @@ export function CodexDeleteModal({
       title="Delete Codex account"
       subtitle={account.name}
       testId="codex-delete-modal"
+      closeDisabled={submitting}
+      closeOnBackdrop={!submitting}
       returnFocusElement={returnFocusElement}
       onClose={onClose}
       footer={
@@ -525,6 +546,7 @@ export function CodexDeleteModal({
 interface RotateKeyModalProps {
   submitting: boolean;
   serverError: string | null;
+  returnFocusElement?: HTMLElement | null;
   onConfirm: () => Promise<void>;
   onClose: () => void;
 }
@@ -532,6 +554,7 @@ interface RotateKeyModalProps {
 export function RotateKeyModal({
   submitting,
   serverError,
+  returnFocusElement,
   onConfirm,
   onClose,
 }: RotateKeyModalProps) {
@@ -539,6 +562,9 @@ export function RotateKeyModal({
     <Modal
       title="Rotate Proxy API key"
       testId="codex-rotate-key-modal"
+      closeDisabled={submitting}
+      closeOnBackdrop={!submitting}
+      returnFocusElement={returnFocusElement}
       onClose={onClose}
       footer={
         <>

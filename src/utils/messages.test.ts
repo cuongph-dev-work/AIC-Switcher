@@ -6,9 +6,13 @@ import {
   formatFailoverToast,
   formatMsg,
   formatPrimeNowError,
+  getDefaultUpstreamError,
+  getProxyStatusMeta,
   mapErrorToMessage,
+  redactSensitiveUiText,
   shouldShowProxyStartButton,
 } from "./messages";
+import { getAgyRowStatus } from "./quota";
 
 describe("message catalog, error mapping, and edge helpers", () => {
   it("contains all MSG01..MSG29 messages and interpolates placeholders", () => {
@@ -82,6 +86,42 @@ describe("message catalog, error mapping, and edge helpers", () => {
     expect(
       mapErrorToMessage("agy_login_done", { code: "ERR_CONFLICT", message: "mismatch" }),
     ).toBe(MESSAGES.MSG28);
+    expect(
+      mapErrorToMessage("agy_login_done", { code: "ERR_CLI_MISSING", message: "missing" }),
+    ).toBe(MESSAGES.MSG11);
+    expect(
+      mapErrorToMessage("agy_login_done", { code: "ERR_CREDENTIAL_STORE", message: "dpapi" }),
+    ).toBe(MESSAGES.MSG17);
+    expect(
+      mapErrorToMessage("agy_login_done", { code: "ERR_UPSTREAM", message: "" }),
+    ).not.toContain("{detail}");
+
+    expect(
+      mapErrorToMessage("codex_login_done", { code: "ERR_CLI_MISSING", message: "missing" }),
+    ).toBe(MESSAGES.MSG11);
+    expect(
+      mapErrorToMessage("codex_login_done", { code: "ERR_CREDENTIAL_STORE", message: "dpapi" }),
+    ).toBe(MESSAGES.MSG17);
+    expect(
+      mapErrorToMessage("codex_login_done", { code: "ERR_CONFLICT", message: "busy" }),
+    ).toBe(MESSAGES.MSG21);
+    expect(
+      mapErrorToMessage("codex_login_done", { code: "ERR_UPSTREAM", message: "" }),
+    ).toBe(getDefaultUpstreamError());
+    expect(getDefaultUpstreamError()).not.toContain("{detail}");
+
+    expect(
+      mapErrorToMessage("refresh_all", { code: "ERR_CREDENTIAL_STORE", message: "dpapi err" }),
+    ).toBe(MESSAGES.MSG17);
+    expect(
+      mapErrorToMessage("refresh_single", { code: "ERR_CREDENTIAL_STORE", message: "dpapi err" }),
+    ).toBe(MESSAGES.MSG17);
+    expect(
+      mapErrorToMessage("codex_reorder", { code: "ERR_CREDENTIAL_STORE", message: "dpapi err" }),
+    ).toBe(MESSAGES.MSG17);
+    expect(
+      mapErrorToMessage("codex_reorder", { code: "ERR_CLI_MISSING", message: "no codex" }),
+    ).toBe(MESSAGES.MSG11);
 
     expect(
       mapErrorToMessage("settings_cli", { code: "ERR_VALIDATION", message: "UNC" }),
@@ -157,10 +197,63 @@ describe("message catalog, error mapping, and edge helpers", () => {
       retryAfterSeconds: undefined,
     });
 
+    expect(
+      normalizeErrorPayload({
+        payload: { code: "ERR_CONFLICT", message: "Nested payload conflict" },
+      }),
+    ).toEqual({
+      code: "ERR_CONFLICT",
+      message: "Nested payload conflict",
+      retryAfterSeconds: undefined,
+    });
+
     expect(normalizeErrorPayload("Plain failure")).toEqual({
       code: "ERR_UPSTREAM",
       message: "Plain failure",
     });
+  });
+
+  it("preserves literal $& and $' tokens in formatMsg and redacts sensitive secrets", () => {
+    expect(formatMsg("MSG19", { detail: "literal $& $' $1 value" })).toBe(
+      "Không thể làm mới quota hoặc kết nối upstream (literal $& $' $1 value). Dữ liệu còn hạn được giữ tạm nếu có.",
+    );
+
+    const raw =
+      "Key aisw_abcd1234EFGH failed with Authorization: Bearer secret.jwt.tok " +
+      'api_key="my-secret" token: \'tok_val\' dsn=redis://:redispass@127.0.0.1:6379 ' +
+      "-----BEGIN RSA PRIVATE KEY-----\nMIIEOWIBAAKCAQEA\n-----END RSA PRIVATE KEY-----";
+    const redacted = redactSensitiveUiText(raw);
+    expect(redacted).not.toContain("aisw_abcd1234EFGH");
+    expect(redacted).not.toContain("secret.jwt.tok");
+    expect(redacted).not.toContain("my-secret");
+    expect(redacted).not.toContain("tok_val");
+    expect(redacted).not.toContain("redispass");
+    expect(redacted).not.toContain("MIIEOWIBAAKCAQEA");
+    expect(redacted).toContain("[REDACTED_PEM]");
+    expect(redacted).toContain("redis://:[REDACTED]@127.0.0.1:6379");
+
+    const adjacentPem =
+      "-----BEGIN RSA PRIVATE KEY-----\nAAA\n-----END RSA PRIVATE KEY-----" +
+      "-----BEGIN CERTIFICATE-----\nBBB\n-----END CERTIFICATE-----";
+    expect(redactSensitiveUiText(adjacentPem)).toBe("[REDACTED_PEM][REDACTED_PEM]");
+    expect(
+      redactSensitiveUiText("Bearer `backtick-token` and Basic dXNlcjpwYXNz"),
+    ).toBe("Bearer [REDACTED] and Basic [REDACTED]");
+
+    expect(
+      getProxyStatusMeta(
+        {
+          state: "errored",
+          servingAccountName: null,
+          error: "Invalid Bearer topsecret.token",
+        },
+        8783,
+      ).shellSubline,
+    ).toBe("Invalid Bearer [REDACTED]");
+
+    expect(
+      getAgyRowStatus({ id: "agy_1", state: "needs-login" }, "agy_1"),
+    ).toBe("needs-login");
   });
 
   it("distinguishes conflict reasons for refresh, delete, orphan, and login contexts", () => {

@@ -1,6 +1,7 @@
 import type { ReactNode } from "react";
 import { Cpu, Layers, Minus, Settings, Square, X, AlertCircle, CheckCircle2, Info, AlertTriangle } from "lucide-react";
 import type { AppSnapshot, AppTab, WindowControlAction } from "../types";
+import { getProxyStatusMeta } from "../utils/messages";
 
 export type AlertBannerKind = "success" | "error" | "warning" | "info";
 
@@ -65,22 +66,9 @@ export function AppShell({
   children,
 }: AppShellProps) {
   const { proxyConfig, proxyStatus } = snapshot;
-
-  const proxyStateLabel =
-    proxyStatus.state === "running"
-      ? "Proxy running"
-      : proxyStatus.state === "errored"
-        ? "Proxy errored"
-        : "Proxy stopped";
-
-  const proxySubline =
-    proxyStatus.state === "errored"
-      ? proxyStatus.error || "Check port or key"
-      : proxyStatus.state === "running"
-        ? proxyStatus.servingAccountName
-          ? `Serving ${proxyStatus.servingAccountName}`
-          : "No eligible slot"
-        : "No eligible slot";
+  const proxyMeta = getProxyStatusMeta(proxyStatus, proxyConfig.port);
+  const proxyStateLabel = proxyMeta.label;
+  const proxySubline = proxyMeta.shellSubline;
 
   const primaryWarning = !activeAlert && visibleWarnings.length > 0 ? visibleWarnings[0] : null;
   const secondaryWarnings = activeAlert

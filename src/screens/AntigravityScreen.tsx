@@ -1,4 +1,11 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import {
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type Dispatch,
+  type SetStateAction,
+} from "react";
 import {
   AlertCircle,
   ArrowLeftRight,
@@ -13,23 +20,25 @@ import {
   AgyRenameModal,
   type AgyLoginWatchState,
 } from "../components/AgyModals";
-import { QuotaBar } from "../components/QuotaBar";
 import type { AlertBannerKind } from "../components/AppShell";
+import { QuotaBar } from "../components/QuotaBar";
 import { api, extractErrorPayload } from "../tauri";
 import type {
   AntigravityAccount,
   AntigravityBucketGroup,
   AppSnapshot,
 } from "../types";
-import { mapErrorToMessage } from "../utils/messages";
+import { mapErrorToMessage, redactSensitiveUiText } from "../utils/messages";
 import {
   agyFiveHourTone,
   agyWeeklyTone,
   formatRelativeTime,
   formatRemainingPct,
   getAgyBucket,
+  getAgyRowStatus,
   sortAntigravityAccounts,
 } from "../utils/quota";
+import { useRowActionMenu } from "../utils/useRowActionMenu";
 
 interface AntigravityScreenProps {
   snapshot: AppSnapshot;
@@ -37,14 +46,14 @@ interface AntigravityScreenProps {
   focusedAccountId: string | null;
   onClearFocusAccount: () => void;
   loginWatch: AgyLoginWatchState | null;
-  setLoginWatch: (state: AgyLoginWatchState | null) => void;
+  setLoginWatch: Dispatch<SetStateAction<AgyLoginWatchState | null>>;
   onCommitSnapshot: (snapshot: AppSnapshot) => void;
   onShowAlert: (message: string, kind: AlertBannerKind, persistent?: boolean) => void;
 }
 
 type ActiveModal =
-  | { kind: "rename"; account: AntigravityAccount }
-  | { kind: "delete"; account: AntigravityAccount }
+  | { kind: "rename"; account: AntigravityAccount; triggerEl: HTMLElement | null }
+  | { kind: "delete"; account: AntigravityAccount; triggerEl: HTMLElement | null }
   | null;
 
 interface BucketBoxProps {
@@ -105,6 +114,7 @@ export function AntigravityScreen({
 }: AntigravityScreenProps) {
   const [refreshingAll, setRefreshingAll] = useState(false);
   const [swappingId, setSwappingId] = useState<string | null>(null);
+  const [startingLogin, setStartingLogin] = useState(false);
   const [handoffBanner, setHandoffBanner] = useState<string | null>(null);
 
   const [activeModal, setActiveModal] = useState<ActiveModal>(null);
@@ -112,10 +122,32 @@ export function AntigravityScreen({
   const [modalError, setModalError] = useState<string | null>(null);
   const [loginWatchBusy, setLoginWatchBusy] = useState(false);
 
-  const [openMenuId, setOpenMenuId] = useState<string | null>(null);
-  const menuBtnRefs = useRef<Record<string, HTMLButtonElement | null>>({});
-  const menuContainerRef = useRef<HTMLDivElement | null>(null);
+  const mountedRef = useRef(true);
+  const refreshAllInFlightRef = useRef(false);
+  const refreshSingleInFlightRef = useRef(false);
+  const swappingInFlightRef = useRef(false);
+  const startingLoginInFlightRef = useRef(false);
+  const modalBusyRef = useRef(false);
+  const modalSeqRef = useRef(0);
+  const loginWatchBusyRef = useRef(false);
+
+  const {
+    openMenuId,
+    menuContainerRef,
+    closeMenu,
+    toggleMenu,
+    registerMenuButton,
+    getMenuButton,
+  } = useRowActionMenu();
+
   const rowRefs = useRef<Record<string, HTMLDivElement | null>>({});
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   const sortedAccounts = useMemo(
     () => sortAntigravityAccounts(snapshot.antigravityAccounts),
@@ -143,108 +175,136 @@ export function AntigravityScreen({
     return () => window.clearTimeout(timer);
   }, [focusedAccountId, onClearFocusAccount]);
 
-  useEffect(() => {
-    if (!openMenuId) return;
-    const handlePointerDown = (e: MouseEvent) => {
-      if (
-        menuContainerRef.current &&
-        !menuContainerRef.current.contains(e.target as Node)
-      ) {
-        setOpenMenuId(null);
-      }
-    };
-    const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        e.preventDefault();
-        e.stopPropagation();
-        const btn = menuBtnRefs.current[openMenuId];
-        setOpenMenuId(null);
-        btn?.focus();
-      }
-    };
-    document.addEventListener("mousedown", handlePointerDown);
-    document.addEventListener("keydown", handleKeyDown);
-    return () => {
-      document.removeEventListener("mousedown", handlePointerDown);
-      document.removeEventListener("keydown", handleKeyDown);
-    };
-  }, [openMenuId]);
-
   const handleRefreshAll = async () => {
+    if (refreshAllInFlightRef.current) return;
+    refreshAllInFlightRef.current = true;
     setRefreshingAll(true);
     try {
       const next = await api.refreshAllQuotas({
         toolId: "antigravity",
         force: true,
       });
-      onCommitSnapshot(next);
+      if (mountedRef.current) {
+        onCommitSnapshot(next);
+      }
     } catch (err: unknown) {
-      onShowAlert(
-        mapErrorToMessage("refresh_all", extractErrorPayload(err)),
-        "error",
-        true,
-      );
+      if (mountedRef.current) {
+        onShowAlert(
+          mapErrorToMessage("refresh_all", extractErrorPayload(err)),
+          "error",
+          true,
+        );
+      }
     } finally {
-      setRefreshingAll(false);
+      refreshAllInFlightRef.current = false;
+      if (mountedRef.current) {
+        setRefreshingAll(false);
+      }
     }
   };
 
   const handleRefreshSingle = async (account: AntigravityAccount) => {
-    setOpenMenuId(null);
+    closeMenu();
+    if (refreshSingleInFlightRef.current) return;
+    refreshSingleInFlightRef.current = true;
     try {
       const next = await api.refreshSingleAccount({
         toolId: "antigravity",
         accountId: account.id,
       });
-      onCommitSnapshot(next);
+      if (mountedRef.current) {
+        onCommitSnapshot(next);
+      }
     } catch (err: unknown) {
-      onShowAlert(
-        mapErrorToMessage("refresh_single", extractErrorPayload(err)),
-        "error",
-        true,
-      );
+      if (mountedRef.current) {
+        onShowAlert(
+          mapErrorToMessage("refresh_single", extractErrorPayload(err)),
+          "error",
+          true,
+        );
+      }
+    } finally {
+      refreshSingleInFlightRef.current = false;
     }
   };
 
   const handleSwap = async (accountId: string) => {
+    if (swappingInFlightRef.current) return;
+    swappingInFlightRef.current = true;
     setSwappingId(accountId);
     try {
       const res = await api.swapAntigravityAccount({ accountId });
-      onCommitSnapshot(res.snapshot);
-      setHandoffBanner(res.handoffReminder);
-      onShowAlert(res.handoffReminder, "success");
+      if (mountedRef.current) {
+        const safeReminder = redactSensitiveUiText(res.handoffReminder);
+        onCommitSnapshot(res.snapshot);
+        setHandoffBanner(safeReminder);
+        onShowAlert(safeReminder, "success");
+      }
     } catch (err: unknown) {
-      onShowAlert(
-        mapErrorToMessage("agy_swap", extractErrorPayload(err)),
-        "error",
-        true,
-      );
+      if (mountedRef.current) {
+        onShowAlert(
+          mapErrorToMessage("agy_swap", extractErrorPayload(err)),
+          "error",
+          true,
+        );
+      }
     } finally {
-      setSwappingId(null);
+      swappingInFlightRef.current = false;
+      if (mountedRef.current) {
+        setSwappingId(null);
+      }
     }
   };
 
   const handleStartLogin = async (
     mode: "add_new" | "reauth",
     accountId?: string,
+    triggerEl?: HTMLElement | null,
   ) => {
-    setOpenMenuId(null);
+    const returnFocusElement = triggerEl ?? null;
+    closeMenu();
+    if (startingLoginInFlightRef.current || loginWatch !== null) return;
+    startingLoginInFlightRef.current = true;
+    setStartingLogin(true);
     try {
       const started = await api.startAntigravityLogin({ mode, accountId });
-      setLoginWatch({
-        status: "pending",
-        pendingId: started.pendingId,
-        previousAccountId: started.previousAccountId,
-      });
+      if (mountedRef.current) {
+        setLoginWatch({
+          status: "pending",
+          pendingId: started.pendingId,
+          previousAccountId: started.previousAccountId,
+          returnFocusElement,
+        });
+      }
     } catch (err: unknown) {
-      onShowAlert(
-        mapErrorToMessage("agy_login", extractErrorPayload(err)),
-        "error",
-        true,
-      );
+      if (mountedRef.current) {
+        onShowAlert(
+          mapErrorToMessage("agy_login", extractErrorPayload(err)),
+          "error",
+          true,
+        );
+      }
+    } finally {
+      startingLoginInFlightRef.current = false;
+      if (mountedRef.current) {
+        setStartingLogin(false);
+      }
     }
   };
 
+  const openAccountModal = (
+    kind: "rename" | "delete",
+    account: AntigravityAccount,
+  ) => {
+    const triggerEl = getMenuButton(account.id);
+    closeMenu();
+    setModalError(null);
+    modalBusyRef.current = false;
+    setModalBusy(false);
+    setActiveModal({ kind, account, triggerEl });
+  };
+
+  const loginLaunchDisabled = startingLogin || loginWatch !== null;
   const geminiBucket = activeAccount
     ? getAgyBucket(activeAccount, "gemini")
     : null;
@@ -276,7 +336,8 @@ export function AntigravityScreen({
             type="button"
             className="btn btn--primary"
             data-testid="agy-add-account-btn"
-            onClick={() => void handleStartLogin("add_new")}
+            disabled={loginLaunchDisabled}
+            onClick={(e) => void handleStartLogin("add_new", undefined, e.currentTarget)}
           >
             <Plus size={14} />
             <span>Add account</span>
@@ -309,7 +370,10 @@ export function AntigravityScreen({
               type="button"
               className="btn"
               data-testid="agy-signout-add-btn"
-              onClick={() => void handleStartLogin("add_new")}
+              disabled={loginLaunchDisabled}
+              onClick={(e) =>
+                void handleStartLogin("add_new", undefined, e.currentTarget)
+              }
             >
               <LogOut size={13} />
               <span>Sign out &amp; add</span>
@@ -347,7 +411,10 @@ export function AntigravityScreen({
               type="button"
               className="btn btn--primary"
               data-testid="agy-empty-login-btn"
-              onClick={() => void handleStartLogin("add_new")}
+              disabled={loginLaunchDisabled}
+              onClick={(e) =>
+                void handleStartLogin("add_new", undefined, e.currentTarget)
+              }
             >
               Sign in to agy CLI
             </button>
@@ -368,8 +435,13 @@ export function AntigravityScreen({
       ) : (
         <section className="card saved-list-card" aria-label="Saved Antigravity accounts">
           {sortedAccounts.map((acc, idx) => {
-            const isActive = acc.id === snapshot.activeAntigravityAccountId;
-            const isNeedsReauth = acc.state === "needs-login";
+            const rowStatus = getAgyRowStatus(
+              acc,
+              snapshot.activeAntigravityAccountId,
+            );
+            const isActive = rowStatus === "active";
+            const isNeedsReauth = rowStatus === "needs-login";
+            const isActiveSlot = acc.id === snapshot.activeAntigravityAccountId;
             const isFocused = acc.id === focusedAccountId;
             const isLast = idx === sortedAccounts.length - 1;
             const isMenuOpen = openMenuId === acc.id;
@@ -432,10 +504,10 @@ export function AntigravityScreen({
                     {formatRelativeTime(acc.lastUsedAt)}
                   </span>
 
-                  {isActive ? (
-                    <span className="active-pill">✓ Active</span>
-                  ) : isNeedsReauth ? (
+                  {isNeedsReauth ? (
                     <span className="reauth-pill">Needs re-auth</span>
+                  ) : isActive ? (
+                    <span className="active-pill">✓ Active</span>
                   ) : (
                     <button
                       type="button"
@@ -455,17 +527,13 @@ export function AntigravityScreen({
                   >
                     <button
                       type="button"
-                      ref={(el) => {
-                        menuBtnRefs.current[acc.id] = el;
-                      }}
+                      ref={registerMenuButton(acc.id)}
                       className="icon-btn icon-btn--ghost"
                       data-testid={`agy-row-${acc.id}-menu-btn`}
                       aria-label={`More actions for ${acc.email}`}
                       aria-haspopup="menu"
                       aria-expanded={isMenuOpen}
-                      onClick={() =>
-                        setOpenMenuId((prev) => (prev === acc.id ? null : acc.id))
-                      }
+                      onClick={() => toggleMenu(acc.id)}
                     >
                       <MoreHorizontal size={15} />
                     </button>
@@ -477,11 +545,7 @@ export function AntigravityScreen({
                           role="menuitem"
                           className="dropdown-item"
                           data-testid="agy-row-menu-rename"
-                          onClick={() => {
-                            setOpenMenuId(null);
-                            setModalError(null);
-                            setActiveModal({ kind: "rename", account: acc });
-                          }}
+                          onClick={() => openAccountModal("rename", acc)}
                         >
                           Rename
                         </button>
@@ -490,9 +554,9 @@ export function AntigravityScreen({
                           role="menuitem"
                           className="dropdown-item"
                           data-testid="agy-row-menu-refresh"
-                          disabled={!isActive}
+                          disabled={!isActiveSlot}
                           title={
-                            isActive
+                            isActiveSlot
                               ? "Refresh active session quota"
                               : "Only the active agy CLI session can be refreshed directly"
                           }
@@ -505,7 +569,14 @@ export function AntigravityScreen({
                           role="menuitem"
                           className="dropdown-item"
                           data-testid="agy-row-menu-reauth"
-                          onClick={() => void handleStartLogin("reauth", acc.id)}
+                          disabled={loginLaunchDisabled}
+                          onClick={() =>
+                            void handleStartLogin(
+                              "reauth",
+                              acc.id,
+                              getMenuButton(acc.id),
+                            )
+                          }
                         >
                           Re-authenticate
                         </button>
@@ -514,11 +585,7 @@ export function AntigravityScreen({
                           role="menuitem"
                           className="dropdown-item dropdown-item--danger"
                           data-testid="agy-row-menu-delete"
-                          onClick={() => {
-                            setOpenMenuId(null);
-                            setModalError(null);
-                            setActiveModal({ kind: "delete", account: acc });
-                          }}
+                          onClick={() => openAccountModal("delete", acc)}
                         >
                           Remove from Switcher
                         </button>
@@ -537,52 +604,84 @@ export function AntigravityScreen({
           watchState={loginWatch}
           activeAntigravityAccountId={snapshot.activeAntigravityAccountId}
           busy={loginWatchBusy}
+          returnFocusElement={loginWatch.returnFocusElement}
           onCancelPending={async () => {
+            if (loginWatchBusyRef.current) return;
+            loginWatchBusyRef.current = true;
             setLoginWatchBusy(true);
+            const pendingId = loginWatch.pendingId;
             try {
-              const next = await api.cancelAntigravityLogin({
-                pendingId: loginWatch.pendingId,
-              });
-              onCommitSnapshot(next);
-              setLoginWatch(null);
-            } catch (err: unknown) {
-              const payload = extractErrorPayload(err);
-              if (payload.code === "ERR_NOT_FOUND") {
-                setLoginWatch(null);
-              } else {
-                onShowAlert(
-                  mapErrorToMessage("agy_login", payload),
-                  "error",
-                  true,
+              const next = await api.cancelAntigravityLogin({ pendingId });
+              if (mountedRef.current) {
+                onCommitSnapshot(next);
+                setLoginWatch((prev) =>
+                  prev?.pendingId === pendingId ? null : prev,
                 );
               }
+            } catch (err: unknown) {
+              if (mountedRef.current) {
+                const payload = extractErrorPayload(err);
+                if (payload.code === "ERR_NOT_FOUND") {
+                  setLoginWatch((prev) =>
+                    prev?.pendingId === pendingId ? null : prev,
+                  );
+                } else {
+                  onShowAlert(
+                    mapErrorToMessage("agy_login", payload),
+                    "error",
+                    true,
+                  );
+                }
+              }
             } finally {
-              setLoginWatchBusy(false);
+              loginWatchBusyRef.current = false;
+              if (mountedRef.current) {
+                setLoginWatchBusy(false);
+              }
             }
           }}
           onRestorePrevious={async (previousAccountId) => {
+            if (loginWatchBusyRef.current) return;
+            loginWatchBusyRef.current = true;
             setLoginWatchBusy(true);
+            const currentPendingId = loginWatch.pendingId;
             try {
               const res = await api.swapAntigravityAccount({
                 accountId: previousAccountId,
               });
-              onCommitSnapshot(res.snapshot);
-              setHandoffBanner(res.handoffReminder);
-              setLoginWatch(null);
-              onShowAlert(res.handoffReminder, "success");
+              if (mountedRef.current) {
+                const safeReminder = redactSensitiveUiText(res.handoffReminder);
+                onCommitSnapshot(res.snapshot);
+                setHandoffBanner(safeReminder);
+                setLoginWatch((prev) =>
+                  prev?.pendingId === currentPendingId ? null : prev,
+                );
+                onShowAlert(safeReminder, "success");
+              }
             } catch (err: unknown) {
-              setLoginWatch({
-                ...loginWatch,
-                errorMessage: mapErrorToMessage(
+              if (mountedRef.current) {
+                const errMsg = mapErrorToMessage(
                   "agy_swap",
                   extractErrorPayload(err),
-                ),
-              });
+                );
+                setLoginWatch((prev) =>
+                  prev && prev.pendingId === currentPendingId
+                    ? { ...prev, errorMessage: errMsg }
+                    : prev,
+                );
+              }
             } finally {
-              setLoginWatchBusy(false);
+              loginWatchBusyRef.current = false;
+              if (mountedRef.current) {
+                setLoginWatchBusy(false);
+              }
             }
           }}
-          onCloseError={() => setLoginWatch(null)}
+          onCloseError={() => {
+            if (!loginWatchBusyRef.current) {
+              setLoginWatch(null);
+            }
+          }}
         />
       ) : null}
 
@@ -591,27 +690,42 @@ export function AntigravityScreen({
           account={activeModal.account}
           submitting={modalBusy}
           serverError={modalError}
-          returnFocusElement={menuBtnRefs.current[activeModal.account.id]}
+          returnFocusElement={activeModal.triggerEl}
           onSave={async (name) => {
+            if (modalBusyRef.current) return;
+            modalBusyRef.current = true;
+            const seq = ++modalSeqRef.current;
+            const targetId = activeModal.account.id;
             setModalBusy(true);
             setModalError(null);
             try {
               const next = await api.renameAccount({
                 toolId: "antigravity",
-                accountId: activeModal.account.id,
+                accountId: targetId,
                 name,
               });
-              onCommitSnapshot(next);
-              setActiveModal(null);
+              if (mountedRef.current && modalSeqRef.current === seq) {
+                onCommitSnapshot(next);
+                setActiveModal(null);
+              }
             } catch (err: unknown) {
-              setModalError(
-                mapErrorToMessage("rename_account", extractErrorPayload(err)),
-              );
+              if (mountedRef.current && modalSeqRef.current === seq) {
+                setModalError(
+                  mapErrorToMessage("rename_account", extractErrorPayload(err)),
+                );
+              }
             } finally {
-              setModalBusy(false);
+              if (modalSeqRef.current === seq) {
+                modalBusyRef.current = false;
+                if (mountedRef.current) {
+                  setModalBusy(false);
+                }
+              }
             }
           }}
-          onClose={() => setActiveModal(null)}
+          onClose={() => {
+            if (!modalBusyRef.current) setActiveModal(null);
+          }}
         />
       ) : null}
 
@@ -620,27 +734,42 @@ export function AntigravityScreen({
           account={activeModal.account}
           submitting={modalBusy}
           serverError={modalError}
-          returnFocusElement={menuBtnRefs.current[activeModal.account.id]}
+          returnFocusElement={activeModal.triggerEl}
           onConfirm={async () => {
+            if (modalBusyRef.current) return;
+            modalBusyRef.current = true;
+            const seq = ++modalSeqRef.current;
+            const targetId = activeModal.account.id;
             setModalBusy(true);
             setModalError(null);
             try {
               const next = await api.deleteAccount({
                 toolId: "antigravity",
-                accountId: activeModal.account.id,
+                accountId: targetId,
                 deleteProfileData: true,
               });
-              onCommitSnapshot(next);
-              setActiveModal(null);
+              if (mountedRef.current && modalSeqRef.current === seq) {
+                onCommitSnapshot(next);
+                setActiveModal(null);
+              }
             } catch (err: unknown) {
-              setModalError(
-                mapErrorToMessage("delete_account", extractErrorPayload(err)),
-              );
+              if (mountedRef.current && modalSeqRef.current === seq) {
+                setModalError(
+                  mapErrorToMessage("delete_account", extractErrorPayload(err)),
+                );
+              }
             } finally {
-              setModalBusy(false);
+              if (modalSeqRef.current === seq) {
+                modalBusyRef.current = false;
+                if (mountedRef.current) {
+                  setModalBusy(false);
+                }
+              }
             }
           }}
-          onClose={() => setActiveModal(null)}
+          onClose={() => {
+            if (!modalBusyRef.current) setActiveModal(null);
+          }}
         />
       ) : null}
     </div>

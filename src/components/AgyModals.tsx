@@ -1,7 +1,11 @@
 import { useState, type FormEvent } from "react";
 import { AlertCircle, Loader2 } from "lucide-react";
 import type { AntigravityAccount } from "../types";
-import { MESSAGES } from "../utils/messages";
+import {
+  MESSAGES,
+  getDefaultUpstreamError,
+  redactSensitiveUiText,
+} from "../utils/messages";
 import { validateAccountName } from "../utils/validation";
 import { Modal } from "./Modal";
 
@@ -10,12 +14,14 @@ export interface AgyLoginWatchState {
   pendingId: string;
   previousAccountId: string | null;
   errorMessage?: string;
+  returnFocusElement?: HTMLElement | null;
 }
 
 interface AgyLoginWatchModalProps {
   watchState: AgyLoginWatchState;
   activeAntigravityAccountId: string | null;
   busy: boolean;
+  returnFocusElement?: HTMLElement | null;
   onCancelPending: () => Promise<void>;
   onRestorePrevious: (previousAccountId: string) => Promise<void>;
   onCloseError: () => void;
@@ -25,6 +31,7 @@ export function AgyLoginWatchModal({
   watchState,
   activeAntigravityAccountId,
   busy,
+  returnFocusElement,
   onCancelPending,
   onRestorePrevious,
   onCloseError,
@@ -37,6 +44,7 @@ export function AgyLoginWatchModal({
     restoreTargetId !== activeAntigravityAccountId;
 
   const handleEscapeOrClose = () => {
+    if (busy) return;
     if (isPending) {
       void onCancelPending();
     } else {
@@ -49,8 +57,9 @@ export function AgyLoginWatchModal({
       title="Sign in to Antigravity"
       subtitle="Complete Google OAuth in the browser launched by agy login."
       testId="agy-login-watch-modal"
-      closeDisabled={isPending}
-      closeOnBackdrop={!isPending}
+      closeDisabled={busy}
+      closeOnBackdrop={!busy}
+      returnFocusElement={returnFocusElement ?? watchState.returnFocusElement}
       onClose={handleEscapeOrClose}
       footer={
         isPending ? (
@@ -97,7 +106,12 @@ export function AgyLoginWatchModal({
       ) : (
         <div className="inline-alert" role="alert">
           <AlertCircle size={15} />
-          <span>{watchState.errorMessage || MESSAGES.MSG19}</span>
+          <span>
+            {watchState.errorMessage
+              ? redactSensitiveUiText(watchState.errorMessage).trim() ||
+                getDefaultUpstreamError()
+              : getDefaultUpstreamError()}
+          </span>
         </div>
       )}
     </Modal>
@@ -142,6 +156,8 @@ export function AgyRenameModal({
       title="Rename Antigravity account"
       subtitle={account.email}
       testId="agy-rename-modal"
+      closeDisabled={submitting}
+      closeOnBackdrop={!submitting}
       initialFocusSelector='[data-testid="agy-rename-input"]'
       returnFocusElement={returnFocusElement}
       onClose={onClose}
@@ -217,6 +233,8 @@ export function AgyDeleteModal({
       title="Remove from Switcher"
       subtitle={account.email}
       testId="agy-delete-modal"
+      closeDisabled={submitting}
+      closeOnBackdrop={!submitting}
       returnFocusElement={returnFocusElement}
       onClose={onClose}
       footer={

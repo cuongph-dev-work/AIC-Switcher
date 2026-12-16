@@ -8,12 +8,12 @@ import { SettingsScreen } from "./screens/SettingsScreen";
 import { api, extractErrorPayload, listenEvent } from "./tauri";
 import type { AppSnapshot, AppTab, WindowControlAction } from "./types";
 import {
-  MESSAGES,
   filterVisibleWarnings,
   formatFailoverToast,
   formatMsg,
   formatPrimeNowError,
   mapErrorToMessage,
+  redactSensitiveUiText,
 } from "./utils/messages";
 
 const EMPTY_SNAPSHOT: AppSnapshot = {
@@ -89,6 +89,7 @@ export function App() {
   const [activeAlert, setActiveAlert] = useState<AlertBannerState | null>(null);
   const alertTimerRef = useRef<number | null>(null);
   const alertSeqRef = useRef(0);
+  const snapshotSeqRef = useRef(0);
   const initialFocusDoneRef = useRef(false);
 
   const clearAlertTimer = useCallback(() => {
@@ -100,11 +101,12 @@ export function App() {
 
   const showAlert = useCallback(
     (message: string, kind: AlertBannerKind, persistent = false) => {
-      if (!message.trim()) return;
+      const safeMessage = redactSensitiveUiText(message);
+      if (!safeMessage.trim()) return;
       clearAlertTimer();
       alertSeqRef.current += 1;
       const id = `alert-${alertSeqRef.current}`;
-      setActiveAlert({ id, kind, message, persistent });
+      setActiveAlert({ id, kind, message: safeMessage, persistent });
       if (!persistent) {
         alertTimerRef.current = window.setTimeout(() => {
           setActiveAlert((curr) => (curr?.id === id ? null : curr));
@@ -129,40 +131,29 @@ export function App() {
   }, []);
 
   const commitSnapshot = useCallback((next: AppSnapshot) => {
+    snapshotSeqRef.current += 1;
     setSnapshot(next);
   }, []);
+
+  const patchSnapshot = useCallback(
+    (updater: (prev: AppSnapshot) => AppSnapshot) => {
+      snapshotSeqRef.current += 1;
+      setSnapshot((prev) => updater(prev));
+    },
+    [],
+  );
 
   useEffect(() => {
     let mounted = true;
     const unlisteners: Array<() => void> = [];
+    const seqBeforeStart = snapshotSeqRef.current;
 
-    void (async () => {
-      try {
-        const initial = await api.loadSnapshot();
-        if (mounted) {
-          setSnapshot(initial);
-        }
-      } catch (err: unknown) {
-        if (mounted) {
-          showAlert(
-            mapErrorToMessage("generic", extractErrorPayload(err)),
-            "error",
-            true,
-          );
-        }
-      } finally {
-        if (mounted) {
-          setIsLoading(false);
-        }
-      }
-    })();
-
-    const registerListeners = async () => {
-      const subs = await Promise.all([
+    const initialize = async () => {
+      const results = await Promise.allSettled([
         listenEvent("snapshot-changed", (nextSnap) => {
-          if (mounted) {
-            setSnapshot(nextSnap);
-          }
+          if (!mounted) return;
+          snapshotSeqRef.current += 1;
+          setSnapshot(nextSnap);
         }),
         listenEvent("auto-switched", (event) => {
           if (mounted) {
@@ -179,50 +170,50 @@ export function App() {
               false,
             );
           } else if (event.kind === "info") {
-            showAlert(event.message, "info", false);
+            showAlert(redactSensitiveUiText(event.message), "info", false);
           } else {
             showAlert(formatPrimeNowError(event.message), "error", true);
           }
         }),
         listenEvent("codex-login-done", (event) => {
           if (!mounted) return;
-          if (event.status === "success" || event.status === "cancelled") {
-            setCodexLoginWatch(null);
-            return;
-          }
-          setCodexLoginWatch((prev) =>
-            prev
-              ? {
-                  ...prev,
-                  status: "error",
-                  errorMessage: event.message || MESSAGES.MSG19,
-                }
-              : null,
-          );
+          setCodexLoginWatch((prev) => {
+            if (!prev || prev.pendingId !== event.pendingId) {
+              return prev;
+            }
+            if (event.status === "success" || event.status === "cancelled") {
+              return null;
+            }
+            return {
+              ...prev,
+              status: "error",
+              errorMessage: mapErrorToMessage("codex_login_done", {
+                code: event.errorCode ?? "ERR_UPSTREAM",
+                message: event.message,
+              }),
+            };
+          });
         }),
         listenEvent("agy-login-done", (event) => {
           if (!mounted) return;
-          if (event.status === "success" || event.status === "cancelled") {
-            setAgyLoginWatch(null);
-            return;
-          }
-          const resolvedMessage =
-            event.errorCode === "ERR_CONFLICT"
-              ? MESSAGES.MSG28
-              : event.errorCode === "ERR_CREDENTIAL_STORE"
-                ? MESSAGES.MSG17
-                : event.message || MESSAGES.MSG19;
-          setAgyLoginWatch((prev) =>
-            prev
-              ? {
-                  ...prev,
-                  status: "error",
-                  previousAccountId:
-                    event.previousAccountId ?? prev.previousAccountId,
-                  errorMessage: resolvedMessage,
-                }
-              : null,
-          );
+          setAgyLoginWatch((prev) => {
+            if (!prev || prev.pendingId !== event.pendingId) {
+              return prev;
+            }
+            if (event.status === "success" || event.status === "cancelled") {
+              return null;
+            }
+            return {
+              ...prev,
+              status: "error",
+              previousAccountId:
+                event.previousAccountId ?? prev.previousAccountId,
+              errorMessage: mapErrorToMessage("agy_login_done", {
+                code: event.errorCode ?? "ERR_UPSTREAM",
+                message: event.message,
+              }),
+            };
+          });
         }),
         listenEvent("navigate-tab", (event) => {
           if (!mounted) return;
@@ -233,14 +224,53 @@ export function App() {
         }),
       ]);
 
+      for (const result of results) {
+        if (result.status === "fulfilled") {
+          if (!mounted) {
+            result.value();
+          } else {
+            unlisteners.push(result.value);
+          }
+        }
+      }
+
       if (!mounted) {
-        subs.forEach((fn) => fn());
-      } else {
-        unlisteners.push(...subs);
+        return;
+      }
+
+      const failedListener = results.find(
+        (result): result is PromiseRejectedResult => result.status === "rejected",
+      );
+      if (failedListener) {
+        showAlert(
+          mapErrorToMessage("generic", extractErrorPayload(failedListener.reason)),
+          "error",
+          true,
+        );
+      }
+
+      try {
+        const initial = await api.loadSnapshot();
+        if (mounted && snapshotSeqRef.current === seqBeforeStart) {
+          snapshotSeqRef.current += 1;
+          setSnapshot(initial);
+        }
+      } catch (err: unknown) {
+        if (mounted) {
+          showAlert(
+            mapErrorToMessage("generic", extractErrorPayload(err)),
+            "error",
+            true,
+          );
+        }
+      } finally {
+        if (mounted) {
+          setIsLoading(false);
+        }
       }
     };
 
-    void registerListeners();
+    void initialize();
 
     return () => {
       mounted = false;
@@ -299,6 +329,7 @@ export function App() {
           loginWatch={codexLoginWatch}
           setLoginWatch={setCodexLoginWatch}
           onCommitSnapshot={commitSnapshot}
+          onPatchSnapshot={patchSnapshot}
           onShowAlert={showAlert}
         />
       ) : activeTab === "antigravity" ? (
@@ -316,6 +347,7 @@ export function App() {
         <SettingsScreen
           snapshot={snapshot}
           onCommitSnapshot={commitSnapshot}
+          onPatchSnapshot={patchSnapshot}
           onShowAlert={showAlert}
         />
       )}

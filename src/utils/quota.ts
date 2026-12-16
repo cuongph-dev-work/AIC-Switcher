@@ -8,6 +8,7 @@ import type {
   QuotaWindow,
   WeeklyLock,
 } from "../types";
+import { redactSensitiveUiText } from "./messages";
 
 export type QuotaTone = "empty" | "locked" | "safe" | "slate" | "amber" | "critical";
 
@@ -399,9 +400,27 @@ export function formatQuotaTooltip(
     }
   }
   if (quotaError) {
-    parts.push(`Cached (${quotaError})`);
+    const safeError = redactSensitiveUiText(quotaError).trim();
+    if (safeError) {
+      parts.push(`Cached (${safeError})`);
+    }
   }
   return parts.join(" · ");
+}
+
+export type AgyRowStatus = "needs-login" | "active" | "idle";
+
+export function getAgyRowStatus(
+  account: Pick<AntigravityAccount, "id" | "state">,
+  activeAntigravityAccountId: string | null,
+): AgyRowStatus {
+  if (account.state === "needs-login") {
+    return "needs-login";
+  }
+  if (account.id === activeAntigravityAccountId) {
+    return "active";
+  }
+  return "idle";
 }
 
 export function formatResetCountdown(

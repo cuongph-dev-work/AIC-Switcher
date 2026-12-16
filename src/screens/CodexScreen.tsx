@@ -1,25 +1,16 @@
 import {
+  useCallback,
   useEffect,
   useMemo,
   useRef,
   useState,
+  type Dispatch,
   type DragEvent,
   type KeyboardEvent,
+  type SetStateAction,
 } from "react";
-import {
-  AlertCircle,
-  ArrowDown,
-  ArrowUp,
-  Copy,
-  Eye,
-  EyeOff,
-  GripVertical,
-  MoreHorizontal,
-  Plus,
-  RefreshCw,
-  RotateCw,
-  Zap,
-} from "lucide-react";
+import { Plus, RefreshCw } from "lucide-react";
+import type { AlertBannerKind } from "../components/AppShell";
 import {
   AddCodexModal,
   CodexDeleteModal,
@@ -30,7 +21,8 @@ import {
   type CodexAddMode,
   type CodexLoginWatchState,
 } from "../components/CodexModals";
-import { QuotaBar } from "../components/QuotaBar";
+import { CodexQueueRow } from "../components/CodexQueueRow";
+import { ProxyControlDeck } from "../components/ProxyControlDeck";
 import { api, extractErrorPayload } from "../tauri";
 import type {
   AppSnapshot,
@@ -42,16 +34,10 @@ import { copyTextToClipboard } from "../utils/mainWindowPlugins";
 import {
   MESSAGES,
   mapErrorToMessage,
-  shouldShowProxyStartButton,
+  redactSensitiveUiText,
 } from "../utils/messages";
-import {
-  canPrimeNow,
-  codexFiveHourTone,
-  codexWeeklyTone,
-  getCodexRowStatus,
-} from "../utils/quota";
+import { useRowActionMenu } from "../utils/useRowActionMenu";
 import { validateFailoverPct, validatePoolEnable } from "../utils/validation";
-import type { AlertBannerKind } from "../components/AppShell";
 
 interface CodexScreenProps {
   snapshot: AppSnapshot;
@@ -59,20 +45,36 @@ interface CodexScreenProps {
   primingAccountId: string | null;
   setPrimingAccountId: (id: string | null) => void;
   loginWatch: CodexLoginWatchState | null;
-  setLoginWatch: (state: CodexLoginWatchState | null) => void;
+  setLoginWatch: Dispatch<SetStateAction<CodexLoginWatchState | null>>;
   onCommitSnapshot: (snapshot: AppSnapshot) => void;
+  onPatchSnapshot: (updater: (prev: AppSnapshot) => AppSnapshot) => void;
   onShowAlert: (message: string, kind: AlertBannerKind, persistent?: boolean) => void;
 }
 
 type ActiveModal =
-  | { kind: "add"; mode: CodexAddMode; defaultName: string }
-  | { kind: "weekly_lock"; account: CodexAccount }
-  | { kind: "rename"; account: CodexAccount }
-  | { kind: "delete"; account: CodexAccount }
-  | { kind: "rotate_key" }
+  | {
+      kind: "add";
+      mode: CodexAddMode;
+      defaultName: string;
+      triggerEl: HTMLElement | null;
+    }
+  | {
+      kind: "weekly_lock";
+      account: CodexAccount;
+      triggerEl: HTMLElement | null;
+    }
+  | {
+      kind: "rename";
+      account: CodexAccount;
+      triggerEl: HTMLElement | null;
+    }
+  | {
+      kind: "delete";
+      account: CodexAccount;
+      triggerEl: HTMLElement | null;
+    }
+  | { kind: "rotate_key"; triggerEl: HTMLElement | null }
   | null;
-
-const FAILOVER_OPTIONS: readonly FailoverThreshold[] = [10, 5, 0];
 
 export function CodexScreen({
   snapshot,
@@ -82,21 +84,54 @@ export function CodexScreen({
   loginWatch,
   setLoginWatch,
   onCommitSnapshot,
+  onPatchSnapshot,
   onShowAlert,
 }: CodexScreenProps) {
   const [refreshingAll, setRefreshingAll] = useState(false);
   const [togglingProxy, setTogglingProxy] = useState(false);
+  const [startingLogin, setStartingLogin] = useState(false);
+  const [reordering, setReordering] = useState(false);
+  const [togglingPoolIds, setTogglingPoolIds] = useState<Set<string>>(
+    () => new Set(),
+  );
   const [revealedSecret, setRevealedSecret] = useState<string | null>(null);
+
+  const mountedRef = useRef(true);
   const revealTimerRef = useRef<number | null>(null);
+  const revealEpochRef = useRef(0);
+  const revealInFlightRef = useRef(false);
+  const copyKeyInFlightRef = useRef(false);
+  const prevKeyLast4Ref = useRef(snapshot.proxyConfig.keyLast4);
+
+  const refreshAllInFlightRef = useRef(false);
+  const refreshSingleInFlightRef = useRef(false);
+  const toggleProxyInFlightRef = useRef(false);
+  const startingLoginRef = useRef(false);
+  const primeInFlightRef = useRef(false);
+  const failoverInFlightRef = useRef(false);
+  const failoverSeqRef = useRef(0);
+  const reorderInFlightRef = useRef(false);
+  const reorderSeqRef = useRef(0);
+  const togglingPoolIdsRef = useRef(new Set<string>());
+  const poolToggleSeqRef = useRef<Record<string, number>>({});
 
   const [activeModal, setActiveModal] = useState<ActiveModal>(null);
   const [modalBusy, setModalBusy] = useState(false);
   const [modalError, setModalError] = useState<string | null>(null);
-  const [loginWatchBusy, setLoginWatchBusy] = useState(false);
+  const modalBusyRef = useRef(false);
+  const modalSeqRef = useRef(0);
 
-  const [openMenuId, setOpenMenuId] = useState<string | null>(null);
-  const menuBtnRefs = useRef<Record<string, HTMLButtonElement | null>>({});
-  const menuContainerRef = useRef<HTMLDivElement | null>(null);
+  const [loginWatchBusy, setLoginWatchBusy] = useState(false);
+  const loginWatchBusyRef = useRef(false);
+
+  const {
+    openMenuId,
+    menuContainerRef,
+    closeMenu,
+    toggleMenu,
+    registerMenuButton,
+    getMenuButton,
+  } = useRowActionMenu();
 
   const [draggedId, setDraggedId] = useState<string | null>(null);
   const [dragOverId, setDragOverId] = useState<string | null>(null);
@@ -112,6 +147,47 @@ export function CodexScreen({
     [sortedAccounts],
   );
 
+  const clearRevealedKey = useCallback(() => {
+    if (revealTimerRef.current !== null) {
+      window.clearTimeout(revealTimerRef.current);
+      revealTimerRef.current = null;
+    }
+    setRevealedSecret(null);
+  }, []);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      revealEpochRef.current += 1;
+      if (revealTimerRef.current !== null) {
+        window.clearTimeout(revealTimerRef.current);
+        revealTimerRef.current = null;
+      }
+    };
+  }, []);
+
+  useEffect(() => {
+    if (prevKeyLast4Ref.current !== snapshot.proxyConfig.keyLast4) {
+      prevKeyLast4Ref.current = snapshot.proxyConfig.keyLast4;
+      revealEpochRef.current += 1;
+      clearRevealedKey();
+    }
+  }, [snapshot.proxyConfig.keyLast4, clearRevealedKey]);
+
+  useEffect(() => {
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === "hidden") {
+        revealEpochRef.current += 1;
+        clearRevealedKey();
+      }
+    };
+    document.addEventListener("visibilitychange", handleVisibilityChange);
+    return () => {
+      document.removeEventListener("visibilitychange", handleVisibilityChange);
+    };
+  }, [clearRevealedKey]);
+
   useEffect(() => {
     if (!hasCoolingAccount) return;
     setNowMs(Date.now());
@@ -119,86 +195,61 @@ export function CodexScreen({
     return () => window.clearInterval(id);
   }, [hasCoolingAccount]);
 
-  useEffect(() => {
-    return () => {
-      if (revealTimerRef.current !== null) {
-        window.clearTimeout(revealTimerRef.current);
-      }
-    };
-  }, []);
-
-  useEffect(() => {
-    if (!openMenuId) return;
-    const handlePointerDown = (e: MouseEvent) => {
-      if (
-        menuContainerRef.current &&
-        !menuContainerRef.current.contains(e.target as Node)
-      ) {
-        setOpenMenuId(null);
-      }
-    };
-    const handleKeyDown = (e: globalThis.KeyboardEvent) => {
-      if (e.key === "Escape") {
-        e.preventDefault();
-        e.stopPropagation();
-        const btn = menuBtnRefs.current[openMenuId];
-        setOpenMenuId(null);
-        btn?.focus();
-      }
-    };
-    document.addEventListener("mousedown", handlePointerDown);
-    document.addEventListener("keydown", handleKeyDown);
-    return () => {
-      document.removeEventListener("mousedown", handlePointerDown);
-      document.removeEventListener("keydown", handleKeyDown);
-    };
-  }, [openMenuId]);
-
-  const clearRevealedKey = () => {
-    if (revealTimerRef.current !== null) {
-      window.clearTimeout(revealTimerRef.current);
-      revealTimerRef.current = null;
-    }
-    setRevealedSecret(null);
-  };
-
   const handleRefreshAll = async () => {
+    if (refreshAllInFlightRef.current) return;
+    refreshAllInFlightRef.current = true;
     setRefreshingAll(true);
     try {
       const next = await api.refreshAllQuotas({ toolId: "codex", force: true });
-      onCommitSnapshot(next);
+      if (mountedRef.current) {
+        onCommitSnapshot(next);
+      }
     } catch (err: unknown) {
-      const payload = extractErrorPayload(err);
-      onShowAlert(mapErrorToMessage("refresh_all", payload), "error", true);
+      if (mountedRef.current) {
+        const payload = extractErrorPayload(err);
+        onShowAlert(mapErrorToMessage("refresh_all", payload), "error", true);
+      }
     } finally {
-      setRefreshingAll(false);
+      refreshAllInFlightRef.current = false;
+      if (mountedRef.current) {
+        setRefreshingAll(false);
+      }
     }
   };
 
   const handleToggleProxy = async () => {
+    if (toggleProxyInFlightRef.current) return;
+    toggleProxyInFlightRef.current = true;
     setTogglingProxy(true);
-    const shouldStart = shouldShowProxyStartButton(snapshot.proxyStatus);
+    const shouldStart = snapshot.proxyStatus.state !== "running";
     try {
       const next = shouldStart
         ? await api.startCodexProxy()
         : await api.stopCodexProxy();
-      onCommitSnapshot(next);
+      if (mountedRef.current) {
+        onCommitSnapshot(next);
+      }
     } catch (err: unknown) {
-      const payload = extractErrorPayload(err);
-      onShowAlert(
-        mapErrorToMessage("proxy_toggle", payload, {
-          port: snapshot.proxyConfig.port,
-        }),
-        "error",
-        true,
-      );
-      try {
-        onCommitSnapshot(await api.getSnapshot());
-      } catch {
-        // Ignore follow-up snapshot error
+      if (mountedRef.current) {
+        const payload = extractErrorPayload(err);
+        onShowAlert(
+          mapErrorToMessage("proxy_toggle", payload, {
+            port: snapshot.proxyConfig.port,
+          }),
+          "error",
+          true,
+        );
+        try {
+          onCommitSnapshot(await api.getSnapshot());
+        } catch {
+          // Ignore follow-up snapshot error
+        }
       }
     } finally {
-      setTogglingProxy(false);
+      toggleProxyInFlightRef.current = false;
+      if (mountedRef.current) {
+        setTogglingProxy(false);
+      }
     }
   };
 
@@ -208,23 +259,44 @@ export function CodexScreen({
       onShowAlert(chk.message, "error", true);
       return;
     }
-    const previous = snapshot;
-    onCommitSnapshot({
-      ...snapshot,
-      proxyConfig: { ...snapshot.proxyConfig, failoverRemainingPct: chk.value },
-    });
+    const previousPct = snapshot.proxyConfig.failoverRemainingPct;
+    if (failoverInFlightRef.current || chk.value === previousPct) {
+      return;
+    }
+    failoverInFlightRef.current = true;
+    const reqSeq = ++failoverSeqRef.current;
+
+    onPatchSnapshot((prev) => ({
+      ...prev,
+      proxyConfig: { ...prev.proxyConfig, failoverRemainingPct: chk.value },
+    }));
+
     try {
       const next = await api.setProxyFailoverThreshold({
         failoverRemainingPct: chk.value,
       });
-      onCommitSnapshot(next);
+      if (mountedRef.current && failoverSeqRef.current === reqSeq) {
+        onCommitSnapshot(next);
+      }
     } catch (err: unknown) {
-      onCommitSnapshot(previous);
-      onShowAlert(
-        mapErrorToMessage("proxy_failover", extractErrorPayload(err)),
-        "error",
-        true,
-      );
+      if (mountedRef.current && failoverSeqRef.current === reqSeq) {
+        onPatchSnapshot((prev) => ({
+          ...prev,
+          proxyConfig: {
+            ...prev.proxyConfig,
+            failoverRemainingPct: previousPct,
+          },
+        }));
+      }
+      if (mountedRef.current) {
+        onShowAlert(
+          mapErrorToMessage("proxy_failover", extractErrorPayload(err)),
+          "error",
+          true,
+        );
+      }
+    } finally {
+      failoverInFlightRef.current = false;
     }
   };
 
@@ -240,110 +312,201 @@ export function CodexScreen({
 
   const handleRevealKey = async () => {
     if (revealedSecret !== null) {
+      revealEpochRef.current += 1;
       clearRevealedKey();
       return;
     }
+    if (revealInFlightRef.current) {
+      return;
+    }
+    revealInFlightRef.current = true;
+    const epoch = revealEpochRef.current;
+
     try {
       const res = await api.revealProxyApiKey();
+      if (!mountedRef.current || revealEpochRef.current !== epoch) {
+        return;
+      }
       clearRevealedKey();
       setRevealedSecret(res.secret);
       revealTimerRef.current = window.setTimeout(() => {
+        if (!mountedRef.current || revealEpochRef.current !== epoch) {
+          return;
+        }
         setRevealedSecret(null);
         revealTimerRef.current = null;
       }, 15_000);
     } catch (err: unknown) {
+      if (!mountedRef.current || revealEpochRef.current !== epoch) {
+        return;
+      }
       onShowAlert(
         mapErrorToMessage("proxy_key", extractErrorPayload(err)),
         "error",
         true,
       );
+    } finally {
+      revealInFlightRef.current = false;
     }
   };
 
   const handleCopyKey = async () => {
+    if (copyKeyInFlightRef.current) return;
+    copyKeyInFlightRef.current = true;
     try {
-      const res = await api.revealProxyApiKey();
-      await copyTextToClipboard(res.secret);
-      onShowAlert(MESSAGES.MSG06, "success");
-    } catch (err: unknown) {
-      onShowAlert(
-        mapErrorToMessage("proxy_key", extractErrorPayload(err)),
-        "error",
-        true,
-      );
+      let secret: string;
+      try {
+        const res = await api.revealProxyApiKey();
+        secret = res.secret;
+      } catch (err: unknown) {
+        if (mountedRef.current) {
+          onShowAlert(
+            mapErrorToMessage("proxy_key", extractErrorPayload(err)),
+            "error",
+            true,
+          );
+        }
+        return;
+      }
+
+      try {
+        await copyTextToClipboard(secret);
+        if (mountedRef.current) {
+          onShowAlert(MESSAGES.MSG06, "success");
+        }
+      } catch {
+        if (mountedRef.current) {
+          onShowAlert("Failed to copy API Key to clipboard.", "error", true);
+        }
+      }
+    } finally {
+      copyKeyInFlightRef.current = false;
     }
   };
 
-  const startLoginFlow = async (req: StartCodexLoginRequest): Promise<boolean> => {
+  const startLoginFlow = async (
+    req: StartCodexLoginRequest,
+    returnFocusElement: HTMLElement | null,
+    fromAddModal = false,
+  ): Promise<boolean> => {
+    if (startingLoginRef.current) return false;
+    startingLoginRef.current = true;
+    setStartingLogin(true);
     try {
       const started = await api.startCodexLogin(req);
-      setActiveModal(null);
-      setModalError(null);
-      setLoginWatch({
-        status: "pending",
-        pendingId: started.pendingId,
-        mode: req.mode,
-        name: req.name,
-        accountId: req.accountId,
-      });
+      if (mountedRef.current) {
+        setActiveModal(null);
+        setModalError(null);
+        setLoginWatch({
+          status: "pending",
+          pendingId: started.pendingId,
+          mode: req.mode,
+          name: req.name,
+          accountId: req.accountId,
+          returnFocusElement,
+        });
+      }
       return true;
     } catch (err: unknown) {
-      const msg = mapErrorToMessage("codex_login", extractErrorPayload(err));
-      if (activeModal?.kind === "add") {
-        setModalError(msg);
-      } else {
-        onShowAlert(msg, "error", true);
+      if (mountedRef.current) {
+        const msg = mapErrorToMessage("codex_login", extractErrorPayload(err));
+        if (fromAddModal) {
+          setModalError(msg);
+        } else {
+          onShowAlert(msg, "error", true);
+        }
       }
       return false;
+    } finally {
+      startingLoginRef.current = false;
+      if (mountedRef.current) {
+        setStartingLogin(false);
+      }
     }
   };
 
   const handleAddSubmit = async (mode: CodexAddMode, name: string) => {
+    if (modalBusyRef.current) return;
+    modalBusyRef.current = true;
+    const seq = ++modalSeqRef.current;
+    const triggerEl = activeModal?.kind === "add" ? activeModal.triggerEl : null;
     setModalBusy(true);
     setModalError(null);
     try {
       if (mode === "import_default") {
         const next = await api.importDefaultCodexAccount({ name });
-        onCommitSnapshot(next);
-        setActiveModal(null);
+        if (mountedRef.current && modalSeqRef.current === seq) {
+          onCommitSnapshot(next);
+          setActiveModal(null);
+        }
       } else {
-        await startLoginFlow({ mode: "new_profile", name });
+        await startLoginFlow({ mode: "new_profile", name }, triggerEl, true);
       }
     } catch (err: unknown) {
-      setModalError(mapErrorToMessage("import_default", extractErrorPayload(err)));
+      if (mountedRef.current && modalSeqRef.current === seq) {
+        setModalError(mapErrorToMessage("import_default", extractErrorPayload(err)));
+      }
     } finally {
-      setModalBusy(false);
+      if (modalSeqRef.current === seq) {
+        modalBusyRef.current = false;
+        if (mountedRef.current) {
+          setModalBusy(false);
+        }
+      }
     }
   };
 
   const handleReorderIds = async (orderedAccountIds: string[]) => {
-    const previous = snapshot;
-    const optimisticAccounts = orderedAccountIds
-      .map((id, idx) => {
-        const acc = snapshot.codexAccounts.find((a) => a.id === id);
-        return acc ? { ...acc, order: idx + 1 } : null;
-      })
-      .filter((acc): acc is CodexAccount => acc !== null);
+    if (reorderInFlightRef.current) return;
+    reorderInFlightRef.current = true;
+    setReordering(true);
+    const reqSeq = ++reorderSeqRef.current;
 
-    onCommitSnapshot({
-      ...snapshot,
-      codexAccounts: optimisticAccounts,
-    });
+    const previousOrderById = new Map(
+      snapshot.codexAccounts.map((acc) => [acc.id, acc.order]),
+    );
+    const nextOrderById = new Map(
+      orderedAccountIds.map((id, idx) => [id, idx + 1]),
+    );
+
+    onPatchSnapshot((prev) => ({
+      ...prev,
+      codexAccounts: prev.codexAccounts.map((acc) => {
+        const nextOrder = nextOrderById.get(acc.id);
+        return nextOrder !== undefined ? { ...acc, order: nextOrder } : acc;
+      }),
+    }));
 
     try {
       const next = await api.reorderCodexQueue({ orderedAccountIds });
-      onCommitSnapshot(next);
+      if (mountedRef.current && reorderSeqRef.current === reqSeq) {
+        onCommitSnapshot(next);
+      }
     } catch (err: unknown) {
-      onCommitSnapshot(previous);
-      onShowAlert(
-        mapErrorToMessage("codex_reorder", extractErrorPayload(err)),
-        "error",
-        true,
-      );
+      if (mountedRef.current && reorderSeqRef.current === reqSeq) {
+        onPatchSnapshot((prev) => ({
+          ...prev,
+          codexAccounts: prev.codexAccounts.map((acc) => {
+            const prevOrder = previousOrderById.get(acc.id);
+            return prevOrder !== undefined ? { ...acc, order: prevOrder } : acc;
+          }),
+        }));
+        onShowAlert(
+          mapErrorToMessage("codex_reorder", extractErrorPayload(err)),
+          "error",
+          true,
+        );
+      }
+    } finally {
+      reorderInFlightRef.current = false;
+      if (mountedRef.current) {
+        setReordering(false);
+      }
     }
   };
 
   const moveRowByDelta = (accountId: string, delta: -1 | 1) => {
+    if (reorderInFlightRef.current) return;
     const ids = sortedAccounts.map((a) => a.id);
     const idx = ids.indexOf(accountId);
     const targetIdx = idx + delta;
@@ -373,7 +536,7 @@ export function CodexScreen({
     const sourceId = draggedId || e.dataTransfer.getData("text/plain");
     setDraggedId(null);
     setDragOverId(null);
-    if (!sourceId || sourceId === targetId) return;
+    if (!sourceId || sourceId === targetId || reorderInFlightRef.current) return;
     const ids = sortedAccounts.map((a) => a.id);
     const fromIdx = ids.indexOf(sourceId);
     const toIdx = ids.indexOf(targetId);
@@ -385,7 +548,8 @@ export function CodexScreen({
   };
 
   const handlePoolToggle = async (account: CodexAccount) => {
-    const nextEnabled = !account.poolEnabled;
+    const previousEnabled = account.poolEnabled;
+    const nextEnabled = !previousEnabled;
     if (nextEnabled) {
       const check = validatePoolEnable(account);
       if (!check.ok) {
@@ -393,71 +557,114 @@ export function CodexScreen({
         return;
       }
     }
-    const previous = snapshot;
-    onCommitSnapshot({
-      ...snapshot,
-      codexAccounts: snapshot.codexAccounts.map((a) =>
+    if (togglingPoolIdsRef.current.has(account.id)) return;
+    togglingPoolIdsRef.current.add(account.id);
+    setTogglingPoolIds((prev) => new Set(prev).add(account.id));
+    const reqSeq = (poolToggleSeqRef.current[account.id] ?? 0) + 1;
+    poolToggleSeqRef.current[account.id] = reqSeq;
+
+    onPatchSnapshot((prev) => ({
+      ...prev,
+      codexAccounts: prev.codexAccounts.map((a) =>
         a.id === account.id ? { ...a, poolEnabled: nextEnabled } : a,
       ),
-    });
+    }));
+
     try {
       const next = await api.setCodexPoolEnabled({
         accountId: account.id,
         enabled: nextEnabled,
       });
-      onCommitSnapshot(next);
+      if (mountedRef.current && poolToggleSeqRef.current[account.id] === reqSeq) {
+        onCommitSnapshot(next);
+      }
     } catch (err: unknown) {
-      onCommitSnapshot(previous);
-      onShowAlert(
-        mapErrorToMessage("codex_pool", extractErrorPayload(err)),
-        "error",
-        true,
-      );
+      if (mountedRef.current && poolToggleSeqRef.current[account.id] === reqSeq) {
+        onPatchSnapshot((prev) => ({
+          ...prev,
+          codexAccounts: prev.codexAccounts.map((a) =>
+            a.id === account.id ? { ...a, poolEnabled: previousEnabled } : a,
+          ),
+        }));
+        onShowAlert(
+          mapErrorToMessage("codex_pool", extractErrorPayload(err)),
+          "error",
+          true,
+        );
+      }
+    } finally {
+      togglingPoolIdsRef.current.delete(account.id);
+      if (mountedRef.current) {
+        setTogglingPoolIds((prev) => {
+          const next = new Set(prev);
+          next.delete(account.id);
+          return next;
+        });
+      }
     }
   };
 
   const handlePrimeNow = async (account: CodexAccount) => {
+    if (primeInFlightRef.current || primingAccountId !== null) return;
+    primeInFlightRef.current = true;
     setPrimingAccountId(account.id);
     try {
       const res = await api.primeCodexNow({ accountId: account.id });
-      onShowAlert(res.message, "info");
+      if (mountedRef.current) {
+        onShowAlert(redactSensitiveUiText(res.message), "info");
+      }
     } catch (err: unknown) {
-      setPrimingAccountId(null);
-      onShowAlert(
-        mapErrorToMessage("codex_prime", extractErrorPayload(err)),
-        "error",
-        true,
-      );
+      if (mountedRef.current) {
+        setPrimingAccountId(null);
+        onShowAlert(
+          mapErrorToMessage("codex_prime", extractErrorPayload(err)),
+          "error",
+          true,
+        );
+      }
+    } finally {
+      primeInFlightRef.current = false;
     }
   };
 
   const handleRefreshSingle = async (account: CodexAccount) => {
-    setOpenMenuId(null);
+    closeMenu();
+    if (refreshSingleInFlightRef.current) return;
+    refreshSingleInFlightRef.current = true;
     try {
       const next = await api.refreshSingleAccount({
         toolId: "codex",
         accountId: account.id,
       });
-      onCommitSnapshot(next);
+      if (mountedRef.current) {
+        onCommitSnapshot(next);
+      }
     } catch (err: unknown) {
-      onShowAlert(
-        mapErrorToMessage("refresh_single", extractErrorPayload(err)),
-        "error",
-        true,
-      );
+      if (mountedRef.current) {
+        onShowAlert(
+          mapErrorToMessage("refresh_single", extractErrorPayload(err)),
+          "error",
+          true,
+        );
+      }
+    } finally {
+      refreshSingleInFlightRef.current = false;
     }
   };
 
-  const hasDefaultAccount = sortedAccounts.some((a) => a.isDefault);
-  const proxyStartMode = shouldShowProxyStartButton(snapshot.proxyStatus);
-  const proxyStateTitle =
-    snapshot.proxyStatus.state === "running"
-      ? "Proxy running"
-      : snapshot.proxyStatus.state === "errored"
-        ? "Proxy errored"
-        : "Proxy stopped";
+  const openAccountModal = (
+    kind: "weekly_lock" | "rename" | "delete",
+    account: CodexAccount,
+  ) => {
+    const triggerEl = getMenuButton(account.id);
+    closeMenu();
+    setModalError(null);
+    modalBusyRef.current = false;
+    setModalBusy(false);
+    setActiveModal({ kind, account, triggerEl });
+  };
 
-  const maskedKey = `${snapshot.proxyConfig.keyPrefix}••••${snapshot.proxyConfig.keyLast4}`;
+  const hasDefaultAccount = sortedAccounts.some((a) => a.isDefault);
 
   return (
     <div className="screen-root" data-testid="codex-screen-root">
@@ -485,14 +692,17 @@ export function CodexScreen({
             type="button"
             className="btn btn--primary"
             data-testid="codex-add-account-btn"
-            onClick={() => {
+            onClick={(e) => {
               setModalError(null);
+              modalBusyRef.current = false;
+              setModalBusy(false);
               setActiveModal({
                 kind: "add",
                 mode: hasDefaultAccount ? "new_profile" : "import_default",
                 defaultName: hasDefaultAccount
                   ? `Codex Account ${sortedAccounts.length + 1}`
                   : "Machine Default",
+                triggerEl: e.currentTarget,
               });
             }}
           >
@@ -502,122 +712,23 @@ export function CodexScreen({
         </div>
       </div>
 
-      <section className="card proxy-deck" aria-label="Codex Local Proxy control">
-        <div className="proxy-deck-top">
-          <div className="proxy-deck-status">
-            <span className={`status-dot status-dot--${snapshot.proxyStatus.state}`} />
-            <div>
-              <div className="proxy-deck-title">{proxyStateTitle}</div>
-              <div className="proxy-deck-serving">
-                {snapshot.proxyStatus.state === "running"
-                  ? snapshot.proxyStatus.servingAccountName
-                    ? `Serving ${snapshot.proxyStatus.servingAccountName}`
-                    : "No eligible slot"
-                  : snapshot.proxyStatus.state === "errored"
-                    ? "Start failed or credential unavailable"
-                    : "Start proxy to serve Synara Codex"}
-              </div>
-            </div>
-          </div>
-
-          <div className="proxy-deck-controls">
-            <div className="segmented-group">
-              <span className="segmented-label">Failover at</span>
-              <div className="segmented" role="group" aria-label="Failover threshold">
-                {FAILOVER_OPTIONS.map((pct) => (
-                  <button
-                    key={pct}
-                    type="button"
-                    className={`segmented-btn ${
-                      snapshot.proxyConfig.failoverRemainingPct === pct
-                        ? "segmented-btn--active"
-                        : ""
-                    }`}
-                    data-testid={`codex-failover-${pct}-btn`}
-                    aria-pressed={snapshot.proxyConfig.failoverRemainingPct === pct}
-                    onClick={() => void handleSetFailover(pct)}
-                  >
-                    {pct}%
-                  </button>
-                ))}
-              </div>
-            </div>
-
-            <button
-              type="button"
-              className={`btn ${proxyStartMode ? "btn--primary" : ""}`}
-              data-testid="codex-proxy-toggle-btn"
-              disabled={togglingProxy}
-              onClick={() => void handleToggleProxy()}
-            >
-              {proxyStartMode ? "Start" : "Stop"}
-            </button>
-          </div>
-        </div>
-
-        {snapshot.proxyStatus.state === "errored" && snapshot.proxyStatus.error ? (
-          <div className="inline-alert" role="alert">
-            <AlertCircle size={14} />
-            <span>{snapshot.proxyStatus.error}</span>
-          </div>
-        ) : null}
-
-        <div className="patchbay-strip">
-          <div className="patchbay-group">
-            <span className="patchbay-label">Endpoint</span>
-            <span className="patchbay-value mono tabular">
-              http://127.0.0.1:{snapshot.proxyConfig.port}/v1
-            </span>
-            <button
-              type="button"
-              className="icon-btn"
-              data-testid="codex-copy-endpoint-btn"
-              aria-label="Copy proxy endpoint"
-              onClick={() => void handleCopyEndpoint()}
-            >
-              <Copy size={13} />
-            </button>
-          </div>
-
-          <div className="patchbay-group">
-            <span className="patchbay-label">API key</span>
-            <span className="patchbay-value mono tabular">
-              {revealedSecret ?? maskedKey}
-            </span>
-            <button
-              type="button"
-              className="icon-btn"
-              data-testid="codex-reveal-key-btn"
-              aria-label={revealedSecret ? "Hide API key" : "Reveal API key"}
-              onClick={() => void handleRevealKey()}
-            >
-              {revealedSecret ? <EyeOff size={13} /> : <Eye size={13} />}
-            </button>
-            <button
-              type="button"
-              className="icon-btn"
-              data-testid="codex-copy-key-btn"
-              aria-label="Copy API key"
-              onClick={() => void handleCopyKey()}
-            >
-              <Copy size={13} />
-            </button>
-            <button
-              type="button"
-              className="icon-btn"
-              data-testid="codex-rotate-key-btn"
-              aria-label="Rotate API key"
-              onClick={() => {
-                setModalError(null);
-                setActiveModal({ kind: "rotate_key" });
-              }}
-            >
-              <RotateCw size={13} />
-            </button>
-            <span className="patchbay-tag">For Synara Codex</span>
-          </div>
-        </div>
-      </section>
+      <ProxyControlDeck
+        proxyConfig={snapshot.proxyConfig}
+        proxyStatus={snapshot.proxyStatus}
+        togglingProxy={togglingProxy}
+        revealedSecret={revealedSecret}
+        onSetFailover={handleSetFailover}
+        onToggleProxy={handleToggleProxy}
+        onCopyEndpoint={handleCopyEndpoint}
+        onRevealKey={handleRevealKey}
+        onCopyKey={handleCopyKey}
+        onOpenRotateKey={(triggerEl) => {
+          setModalError(null);
+          modalBusyRef.current = false;
+          setModalBusy(false);
+          setActiveModal({ kind: "rotate_key", triggerEl });
+        }}
+      />
 
       {isLoading && sortedAccounts.length === 0 ? (
         <div className="card skeleton-card" aria-busy="true">
@@ -636,12 +747,15 @@ export function CodexScreen({
               type="button"
               className="btn"
               data-testid="codex-empty-import-btn"
-              onClick={() => {
+              onClick={(e) => {
                 setModalError(null);
+                modalBusyRef.current = false;
+                setModalBusy(false);
                 setActiveModal({
                   kind: "add",
                   mode: "import_default",
                   defaultName: "Machine Default",
+                  triggerEl: e.currentTarget,
                 });
               }}
             >
@@ -651,12 +765,15 @@ export function CodexScreen({
               type="button"
               className="btn btn--primary"
               data-testid="codex-empty-login-btn"
-              onClick={() => {
+              onClick={(e) => {
                 setModalError(null);
+                modalBusyRef.current = false;
+                setModalBusy(false);
                 setActiveModal({
                   kind: "add",
                   mode: "new_profile",
                   defaultName: "Codex Account 1",
+                  triggerEl: e.currentTarget,
                 });
               }}
             >
@@ -675,247 +792,56 @@ export function CodexScreen({
             <span className="sr-only">Actions</span>
           </div>
 
-          {sortedAccounts.map((acc, index) => {
-            const rowStatus = getCodexRowStatus(
-              acc,
-              snapshot.proxyConfig,
-              snapshot.proxyStatus,
-              nowMs,
-            );
-            const hasError = Boolean(acc.quota?.error);
-            const weeklyLocked = Boolean(acc.weeklyLock?.enabled && acc.weeklyLock.locked);
-            const fiveHourPres = codexFiveHourTone(
-              acc.quota?.fiveHour.remainingPct,
-              snapshot.proxyConfig.failoverRemainingPct,
-              weeklyLocked,
-              hasError,
-            );
-            const weeklyPres = codexWeeklyTone(
-              acc.quota?.weekly.remainingPct,
-              acc.weeklyLock,
-              hasError,
-            );
-            const showPrime = canPrimeNow(acc, snapshot.proxyStatus);
-            const isPriming = primingAccountId === acc.id;
-            const isLast = index === sortedAccounts.length - 1;
-            const isServing = rowStatus.kind === "serving";
-            const isMenuOpen = openMenuId === acc.id;
-
-            return (
-              <div
-                key={acc.id}
-                className={[
-                  "queue-row",
-                  isServing ? "queue-row--serving" : "",
-                  isLast ? "queue-row--last" : "",
-                  dragOverId === acc.id ? "queue-row--drag-over" : "",
-                ]
-                  .filter(Boolean)
-                  .join(" ")}
-                onDragOver={(e) => {
-                  e.preventDefault();
-                  if (draggedId && draggedId !== acc.id) {
-                    setDragOverId(acc.id);
-                  }
-                }}
-                onDragLeave={() => {
-                  if (dragOverId === acc.id) setDragOverId(null);
-                }}
-                onDrop={(e) => handleDropOnRow(e, acc.id)}
-              >
-                <div className="order-cell">
-                  <div
-                    role="button"
-                    tabIndex={0}
-                    draggable
-                    data-testid={`codex-row-${acc.id}-reorder`}
-                    className="reorder-handle mono tabular"
-                    aria-label={`Reorder ${acc.name} (position ${acc.order}). Press Alt+Up or Alt+Down.`}
-                    onKeyDown={(e) => handleReorderKeyDown(e, acc.id)}
-                    onDragStart={(e) => {
-                      setDraggedId(acc.id);
-                      e.dataTransfer.setData("text/plain", acc.id);
-                      e.dataTransfer.effectAllowed = "move";
-                    }}
-                    onDragEnd={() => {
-                      setDraggedId(null);
-                      setDragOverId(null);
-                    }}
-                  >
-                    <GripVertical size={11} />
-                    <span>{acc.order}</span>
-                  </div>
-                  <div className="reorder-arrows">
-                    <button
-                      type="button"
-                      className="micro-arrow-btn"
-                      aria-label={`Move ${acc.name} up`}
-                      disabled={index === 0}
-                      onClick={() => moveRowByDelta(acc.id, -1)}
-                    >
-                      <ArrowUp size={10} />
-                    </button>
-                    <button
-                      type="button"
-                      className="micro-arrow-btn"
-                      aria-label={`Move ${acc.name} down`}
-                      disabled={index === sortedAccounts.length - 1}
-                      onClick={() => moveRowByDelta(acc.id, 1)}
-                    >
-                      <ArrowDown size={10} />
-                    </button>
-                  </div>
-                </div>
-
-                <div className="account-cell">
-                  <div className="account-name-row">
-                    <span className="account-name" title={acc.name}>
-                      {acc.name}
-                    </span>
-                    {acc.plan ? <span className="plan-pill">{acc.plan}</span> : null}
-                    {acc.isDefault ? <span className="plan-pill">Default</span> : null}
-                  </div>
-                  <div className="row-status-line">
-                    <span className={`status-text--${rowStatus.tone}`}>
-                      {rowStatus.label}
-                    </span>
-                    {rowStatus.resetCreditsCount ? (
-                      <span className="credits-badge">
-                        {rowStatus.resetCreditsCount} resets left
-                      </span>
-                    ) : null}
-                    {rowStatus.kind === "needs-login" ? (
-                      <button
-                        type="button"
-                        className="btn btn--sm"
-                        data-testid={`codex-row-${acc.id}-relogin-btn`}
-                        onClick={() =>
-                          void startLoginFlow({ mode: "relogin", accountId: acc.id })
-                        }
-                      >
-                        Re-login
-                      </button>
-                    ) : null}
-                    {showPrime ? (
-                      <button
-                        type="button"
-                        className="btn btn--sm"
-                        data-testid={`codex-row-${acc.id}-prime-btn`}
-                        disabled={primingAccountId !== null}
-                        onClick={() => void handlePrimeNow(acc)}
-                      >
-                        <Zap size={11} />
-                        <span>{isPriming ? "Priming..." : "Prime now"}</span>
-                      </button>
-                    ) : null}
-                  </div>
-                </div>
-
-                <QuotaBar
-                  presentation={fiveHourPres}
-                  window={acc.quota?.fiveHour}
-                  quotaError={acc.quota?.error}
-                  markerPct={snapshot.proxyConfig.failoverRemainingPct}
-                />
-
-                <QuotaBar
-                  presentation={weeklyPres}
-                  window={acc.quota?.weekly}
-                  quotaError={acc.quota?.error}
-                />
-
-                <div>
-                  <button
-                    type="button"
-                    role="switch"
-                    aria-checked={acc.poolEnabled}
-                    aria-label={`Include ${acc.name} in pool`}
-                    data-testid={`codex-row-${acc.id}-pool-toggle`}
-                    className={`switch ${acc.poolEnabled ? "switch--on" : ""}`}
-                    disabled={rowStatus.poolDisabled}
-                    onClick={() => void handlePoolToggle(acc)}
-                  >
-                    <span className="switch-thumb" />
-                  </button>
-                </div>
-
-                <div
-                  className="row-menu-wrap"
-                  ref={isMenuOpen ? menuContainerRef : undefined}
-                >
-                  <button
-                    type="button"
-                    ref={(el) => {
-                      menuBtnRefs.current[acc.id] = el;
-                    }}
-                    className="icon-btn icon-btn--ghost"
-                    data-testid={`codex-row-${acc.id}-menu-btn`}
-                    aria-label={`More actions for ${acc.name}`}
-                    aria-haspopup="menu"
-                    aria-expanded={isMenuOpen}
-                    onClick={() =>
-                      setOpenMenuId((prev) => (prev === acc.id ? null : acc.id))
-                    }
-                  >
-                    <MoreHorizontal size={15} />
-                  </button>
-
-                  {isMenuOpen ? (
-                    <div className="dropdown-menu" role="menu">
-                      <button
-                        type="button"
-                        role="menuitem"
-                        className="dropdown-item"
-                        data-testid="codex-row-menu-lock"
-                        onClick={() => {
-                          setOpenMenuId(null);
-                          setModalError(null);
-                          setActiveModal({ kind: "weekly_lock", account: acc });
-                        }}
-                      >
-                        Weekly lock
-                      </button>
-                      <button
-                        type="button"
-                        role="menuitem"
-                        className="dropdown-item"
-                        data-testid="codex-row-menu-rename"
-                        onClick={() => {
-                          setOpenMenuId(null);
-                          setModalError(null);
-                          setActiveModal({ kind: "rename", account: acc });
-                        }}
-                      >
-                        Rename
-                      </button>
-                      <button
-                        type="button"
-                        role="menuitem"
-                        className="dropdown-item"
-                        data-testid="codex-row-menu-refresh"
-                        onClick={() => void handleRefreshSingle(acc)}
-                      >
-                        Refresh quota
-                      </button>
-                      <button
-                        type="button"
-                        role="menuitem"
-                        className="dropdown-item dropdown-item--danger"
-                        data-testid="codex-row-menu-delete"
-                        onClick={() => {
-                          setOpenMenuId(null);
-                          setModalError(null);
-                          setActiveModal({ kind: "delete", account: acc });
-                        }}
-                      >
-                        Delete
-                      </button>
-                    </div>
-                  ) : null}
-                </div>
-              </div>
-            );
-          })}
+          {sortedAccounts.map((acc, index) => (
+            <CodexQueueRow
+              key={acc.id}
+              account={acc}
+              index={index}
+              totalCount={sortedAccounts.length}
+              proxyConfig={snapshot.proxyConfig}
+              proxyStatus={snapshot.proxyStatus}
+              nowMs={nowMs}
+              primingAccountId={primingAccountId}
+              startingLogin={startingLogin}
+              reordering={reordering}
+              togglingPool={togglingPoolIds.has(acc.id)}
+              isMenuOpen={openMenuId === acc.id}
+              isDragOver={dragOverId === acc.id}
+              menuContainerRef={menuContainerRef}
+              registerMenuButton={registerMenuButton}
+              onMoveByDelta={moveRowByDelta}
+              onReorderKeyDown={handleReorderKeyDown}
+              onDragStart={(e, accountId) => {
+                setDraggedId(accountId);
+                e.dataTransfer.setData("text/plain", accountId);
+                e.dataTransfer.effectAllowed = "move";
+              }}
+              onDragEnd={() => {
+                setDraggedId(null);
+                setDragOverId(null);
+              }}
+              onDragOver={(e, accountId) => {
+                e.preventDefault();
+                if (draggedId && draggedId !== accountId) {
+                  setDragOverId(accountId);
+                }
+              }}
+              onDragLeave={(accountId) => {
+                if (dragOverId === accountId) setDragOverId(null);
+              }}
+              onDrop={handleDropOnRow}
+              onRelogin={(accountId, triggerEl) =>
+                void startLoginFlow({ mode: "relogin", accountId }, triggerEl)
+              }
+              onPrimeNow={(account) => void handlePrimeNow(account)}
+              onPoolToggle={(account) => void handlePoolToggle(account)}
+              onToggleMenu={toggleMenu}
+              onOpenWeeklyLock={(account) => openAccountModal("weekly_lock", account)}
+              onOpenRename={(account) => openAccountModal("rename", account)}
+              onRefreshSingle={(account) => void handleRefreshSingle(account)}
+              onOpenDelete={(account) => openAccountModal("delete", account)}
+            />
+          ))}
         </section>
       )}
 
@@ -926,8 +852,11 @@ export function CodexScreen({
           hasDefaultAccount={hasDefaultAccount}
           submitting={modalBusy}
           serverError={modalError}
+          returnFocusElement={activeModal.triggerEl}
           onSubmit={handleAddSubmit}
-          onClose={() => setActiveModal(null)}
+          onClose={() => {
+            if (!modalBusyRef.current) setActiveModal(null);
+          }}
         />
       ) : null}
 
@@ -935,57 +864,93 @@ export function CodexScreen({
         <CodexLoginWatchModal
           watchState={loginWatch}
           busy={loginWatchBusy}
+          returnFocusElement={loginWatch.returnFocusElement}
           onCancelPending={async () => {
+            if (loginWatchBusyRef.current) return;
+            loginWatchBusyRef.current = true;
             setLoginWatchBusy(true);
+            const pendingId = loginWatch.pendingId;
             try {
-              const next = await api.cancelCodexLogin({
-                pendingId: loginWatch.pendingId,
-              });
-              onCommitSnapshot(next);
-              setLoginWatch(null);
-            } catch (err: unknown) {
-              const payload = extractErrorPayload(err);
-              if (payload.code === "ERR_NOT_FOUND") {
-                setLoginWatch(null);
-              } else {
-                onShowAlert(
-                  mapErrorToMessage("codex_login", payload),
-                  "error",
-                  true,
+              const next = await api.cancelCodexLogin({ pendingId });
+              if (mountedRef.current) {
+                onCommitSnapshot(next);
+                setLoginWatch((prev) =>
+                  prev?.pendingId === pendingId ? null : prev,
                 );
               }
+            } catch (err: unknown) {
+              if (mountedRef.current) {
+                const payload = extractErrorPayload(err);
+                if (payload.code === "ERR_NOT_FOUND") {
+                  setLoginWatch((prev) =>
+                    prev?.pendingId === pendingId ? null : prev,
+                  );
+                } else {
+                  onShowAlert(
+                    mapErrorToMessage("codex_login", payload),
+                    "error",
+                    true,
+                  );
+                }
+              }
             } finally {
-              setLoginWatchBusy(false);
+              loginWatchBusyRef.current = false;
+              if (mountedRef.current) {
+                setLoginWatchBusy(false);
+              }
             }
           }}
           onRetry={async () => {
+            if (loginWatchBusyRef.current) return;
+            loginWatchBusyRef.current = true;
             setLoginWatchBusy(true);
+            const currentPendingId = loginWatch.pendingId;
             try {
               const req: StartCodexLoginRequest =
                 loginWatch.mode === "relogin"
                   ? { mode: "relogin", accountId: loginWatch.accountId }
                   : { mode: "new_profile", name: loginWatch.name };
               const started = await api.startCodexLogin(req);
-              setLoginWatch({
-                ...loginWatch,
-                status: "pending",
-                pendingId: started.pendingId,
-                errorMessage: undefined,
-              });
+              if (mountedRef.current) {
+                setLoginWatch((prev) =>
+                  prev && prev.pendingId === currentPendingId
+                    ? {
+                        ...prev,
+                        status: "pending",
+                        pendingId: started.pendingId,
+                        errorMessage: undefined,
+                      }
+                    : prev,
+                );
+              }
             } catch (err: unknown) {
-              setLoginWatch({
-                ...loginWatch,
-                status: "error",
-                errorMessage: mapErrorToMessage(
+              if (mountedRef.current) {
+                const errMsg = mapErrorToMessage(
                   "codex_login",
                   extractErrorPayload(err),
-                ),
-              });
+                );
+                setLoginWatch((prev) =>
+                  prev && prev.pendingId === currentPendingId
+                    ? {
+                        ...prev,
+                        status: "error",
+                        errorMessage: errMsg,
+                      }
+                    : prev,
+                );
+              }
             } finally {
-              setLoginWatchBusy(false);
+              loginWatchBusyRef.current = false;
+              if (mountedRef.current) {
+                setLoginWatchBusy(false);
+              }
             }
           }}
-          onCloseError={() => setLoginWatch(null)}
+          onCloseError={() => {
+            if (!loginWatchBusyRef.current) {
+              setLoginWatch(null);
+            }
+          }}
         />
       ) : null}
 
@@ -994,27 +959,42 @@ export function CodexScreen({
           account={activeModal.account}
           submitting={modalBusy}
           serverError={modalError}
-          returnFocusElement={menuBtnRefs.current[activeModal.account.id]}
+          returnFocusElement={activeModal.triggerEl}
           onSave={async (enabled, remainingThreshold) => {
+            if (modalBusyRef.current) return;
+            modalBusyRef.current = true;
+            const seq = ++modalSeqRef.current;
+            const targetId = activeModal.account.id;
             setModalBusy(true);
             setModalError(null);
             try {
               const next = await api.setCodexWeeklyLock({
-                accountId: activeModal.account.id,
+                accountId: targetId,
                 enabled,
                 remainingThreshold,
               });
-              onCommitSnapshot(next);
-              setActiveModal(null);
+              if (mountedRef.current && modalSeqRef.current === seq) {
+                onCommitSnapshot(next);
+                setActiveModal(null);
+              }
             } catch (err: unknown) {
-              setModalError(
-                mapErrorToMessage("codex_weekly_lock", extractErrorPayload(err)),
-              );
+              if (mountedRef.current && modalSeqRef.current === seq) {
+                setModalError(
+                  mapErrorToMessage("codex_weekly_lock", extractErrorPayload(err)),
+                );
+              }
             } finally {
-              setModalBusy(false);
+              if (modalSeqRef.current === seq) {
+                modalBusyRef.current = false;
+                if (mountedRef.current) {
+                  setModalBusy(false);
+                }
+              }
             }
           }}
-          onClose={() => setActiveModal(null)}
+          onClose={() => {
+            if (!modalBusyRef.current) setActiveModal(null);
+          }}
         />
       ) : null}
 
@@ -1023,27 +1003,42 @@ export function CodexScreen({
           account={activeModal.account}
           submitting={modalBusy}
           serverError={modalError}
-          returnFocusElement={menuBtnRefs.current[activeModal.account.id]}
+          returnFocusElement={activeModal.triggerEl}
           onSave={async (name) => {
+            if (modalBusyRef.current) return;
+            modalBusyRef.current = true;
+            const seq = ++modalSeqRef.current;
+            const targetId = activeModal.account.id;
             setModalBusy(true);
             setModalError(null);
             try {
               const next = await api.renameAccount({
                 toolId: "codex",
-                accountId: activeModal.account.id,
+                accountId: targetId,
                 name,
               });
-              onCommitSnapshot(next);
-              setActiveModal(null);
+              if (mountedRef.current && modalSeqRef.current === seq) {
+                onCommitSnapshot(next);
+                setActiveModal(null);
+              }
             } catch (err: unknown) {
-              setModalError(
-                mapErrorToMessage("rename_account", extractErrorPayload(err)),
-              );
+              if (mountedRef.current && modalSeqRef.current === seq) {
+                setModalError(
+                  mapErrorToMessage("rename_account", extractErrorPayload(err)),
+                );
+              }
             } finally {
-              setModalBusy(false);
+              if (modalSeqRef.current === seq) {
+                modalBusyRef.current = false;
+                if (mountedRef.current) {
+                  setModalBusy(false);
+                }
+              }
             }
           }}
-          onClose={() => setActiveModal(null)}
+          onClose={() => {
+            if (!modalBusyRef.current) setActiveModal(null);
+          }}
         />
       ) : null}
 
@@ -1052,27 +1047,42 @@ export function CodexScreen({
           account={activeModal.account}
           submitting={modalBusy}
           serverError={modalError}
-          returnFocusElement={menuBtnRefs.current[activeModal.account.id]}
+          returnFocusElement={activeModal.triggerEl}
           onConfirm={async (deleteProfileData) => {
+            if (modalBusyRef.current) return;
+            modalBusyRef.current = true;
+            const seq = ++modalSeqRef.current;
+            const targetId = activeModal.account.id;
             setModalBusy(true);
             setModalError(null);
             try {
               const next = await api.deleteAccount({
                 toolId: "codex",
-                accountId: activeModal.account.id,
+                accountId: targetId,
                 deleteProfileData,
               });
-              onCommitSnapshot(next);
-              setActiveModal(null);
+              if (mountedRef.current && modalSeqRef.current === seq) {
+                onCommitSnapshot(next);
+                setActiveModal(null);
+              }
             } catch (err: unknown) {
-              setModalError(
-                mapErrorToMessage("delete_account", extractErrorPayload(err)),
-              );
+              if (mountedRef.current && modalSeqRef.current === seq) {
+                setModalError(
+                  mapErrorToMessage("delete_account", extractErrorPayload(err)),
+                );
+              }
             } finally {
-              setModalBusy(false);
+              if (modalSeqRef.current === seq) {
+                modalBusyRef.current = false;
+                if (mountedRef.current) {
+                  setModalBusy(false);
+                }
+              }
             }
           }}
-          onClose={() => setActiveModal(null)}
+          onClose={() => {
+            if (!modalBusyRef.current) setActiveModal(null);
+          }}
         />
       ) : null}
 
@@ -1080,24 +1090,40 @@ export function CodexScreen({
         <RotateKeyModal
           submitting={modalBusy}
           serverError={modalError}
+          returnFocusElement={activeModal.triggerEl}
           onConfirm={async () => {
+            if (modalBusyRef.current) return;
+            modalBusyRef.current = true;
+            const seq = ++modalSeqRef.current;
             setModalBusy(true);
             setModalError(null);
             try {
               const res = await api.rotateProxyApiKey();
+              revealEpochRef.current += 1;
               clearRevealedKey();
-              onCommitSnapshot(res.snapshot);
-              setActiveModal(null);
-              onShowAlert(MESSAGES.MSG23, "success");
+              if (mountedRef.current && modalSeqRef.current === seq) {
+                onCommitSnapshot(res.snapshot);
+                setActiveModal(null);
+                onShowAlert(MESSAGES.MSG23, "success");
+              }
             } catch (err: unknown) {
-              setModalError(
-                mapErrorToMessage("proxy_key", extractErrorPayload(err)),
-              );
+              if (mountedRef.current && modalSeqRef.current === seq) {
+                setModalError(
+                  mapErrorToMessage("proxy_key", extractErrorPayload(err)),
+                );
+              }
             } finally {
-              setModalBusy(false);
+              if (modalSeqRef.current === seq) {
+                modalBusyRef.current = false;
+                if (mountedRef.current) {
+                  setModalBusy(false);
+                }
+              }
             }
           }}
-          onClose={() => setActiveModal(null)}
+          onClose={() => {
+            if (!modalBusyRef.current) setActiveModal(null);
+          }}
         />
       ) : null}
     </div>

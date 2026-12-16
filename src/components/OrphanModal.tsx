@@ -6,8 +6,9 @@ import { Modal } from "./Modal";
 interface OrphanModalProps {
   items: OrphanAccountDir[];
   summary: OrphanSummary;
-  deletingKey: string | null;
+  deletingKeys: ReadonlySet<string>;
   serverError: string | null;
+  returnFocusElement?: HTMLElement | null;
   onDeleteOrphan: (toolId: ToolId, id: string) => Promise<void>;
   onClose: () => void;
 }
@@ -15,22 +16,29 @@ interface OrphanModalProps {
 export function OrphanModal({
   items,
   summary,
-  deletingKey,
+  deletingKeys,
   serverError,
+  returnFocusElement,
   onDeleteOrphan,
   onClose,
 }: OrphanModalProps) {
+  const hasDeleting = deletingKeys.size > 0;
+
   return (
     <Modal
       title="Orphan profile cleanup"
       subtitle={`${summary.count} unreferenced directory(s) · ${summary.totalSizeLabel}`}
       testId="settings-orphan-modal"
+      closeDisabled={hasDeleting}
+      closeOnBackdrop={!hasDeleting}
+      returnFocusElement={returnFocusElement}
       onClose={onClose}
       footer={
         <button
           type="button"
           className="btn btn--primary"
           data-testid="settings-orphan-close-btn"
+          disabled={hasDeleting}
           onClick={onClose}
         >
           Close
@@ -52,7 +60,7 @@ export function OrphanModal({
         <div className="orphan-list">
           {items.map((item) => {
             const key = `${item.toolId}-${item.id}`;
-            const isDeleting = deletingKey === key;
+            const isDeleting = deletingKeys.has(key);
             return (
               <div key={key} className="orphan-item">
                 <div className="orphan-item-top">

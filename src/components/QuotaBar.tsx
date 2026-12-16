@@ -24,7 +24,10 @@ export function QuotaBar({
   return (
     <div className="quota-cell" title={tooltip}>
       <div className="quota-top">
-        <span className={`quota-pct mono tabular quota-pct--${presentation.tone}`}>
+        <span
+          className={`quota-pct mono tabular quota-pct--${presentation.tone}`}
+          style={{ color: presentation.textColor }}
+        >
           {presentation.label}
         </span>
         {resetText ? <span className="quota-reset">{resetText}</span> : null}
@@ -32,7 +35,10 @@ export function QuotaBar({
       <div className="quota-track" aria-label={tooltip}>
         <div
           className={`quota-fill quota-fill--${presentation.tone}`}
-          style={{ width: `${presentation.barPct}%` }}
+          style={{
+            width: `${presentation.barPct}%`,
+            backgroundColor: presentation.fillColor,
+          }}
         />
         {markerPct !== undefined && markerPct > 0 ? (
           <div

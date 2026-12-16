@@ -11,15 +11,18 @@ import {
   X,
 } from "lucide-react";
 import { api, extractErrorPayload, listenEvent } from "../tauri";
-import type { AppSnapshot } from "../types";
+import type { AppSnapshot, WindowControlRequest } from "../types";
 import {
   MESSAGES,
+  getProxyStatusMeta,
   mapErrorToMessage,
+  redactSensitiveUiText,
   shouldShowProxyStartButton,
 } from "../utils/messages";
 import { sendWindowsNotification } from "../utils/notifications";
 import {
   formatRemainingPct,
+  getAgyRowStatus,
   getCodexRowStatus,
   sortAntigravityAccounts,
   type TrayGlyph,
@@ -66,7 +69,21 @@ export function TrayPopover() {
   const [swappingId, setSwappingId] = useState<string | null>(null);
   const [togglingProxy, setTogglingProxy] = useState(false);
   const [refreshingAll, setRefreshingAll] = useState(false);
+
   const rootRef = useRef<HTMLDivElement>(null);
+  const mountedRef = useRef(true);
+  const snapshotSeqRef = useRef(0);
+  const focusRafRef = useRef<number | null>(null);
+  const refreshInFlightRef = useRef<Promise<void> | null>(null);
+  const swappingInFlightRef = useRef(false);
+  const togglingProxyInFlightRef = useRef(false);
+  const refreshingAllInFlightRef = useRef(false);
+
+  const runWindowControl = useCallback((req: WindowControlRequest) => {
+    void api.windowControl(req).catch(() => {
+      // Ignore non-fatal window control errors in browser preview
+    });
+  }, []);
 
   const focusDefaultItem = useCallback(() => {
     const root = rootRef.current;
@@ -78,72 +95,84 @@ export function TrayPopover() {
     (firstAgy ?? fallback)?.focus();
   }, []);
 
-  const refreshFromBackend = useCallback(async () => {
-    try {
-      const snap = await api.getSnapshot();
-      setSnapshot(snap);
-    } catch (err: unknown) {
-      setAlertText(mapErrorToMessage("generic", extractErrorPayload(err)));
+  const scheduleFocusDefaultItem = useCallback(() => {
+    if (focusRafRef.current !== null) {
+      window.cancelAnimationFrame(focusRafRef.current);
     }
-  }, []);
+    focusRafRef.current = window.requestAnimationFrame(() => {
+      focusRafRef.current = null;
+      if (mountedRef.current) {
+        focusDefaultItem();
+      }
+    });
+  }, [focusDefaultItem]);
 
-  useEffect(() => {
-    let active = true;
-    void (async () => {
+  const refreshFromBackend = useCallback((): Promise<void> => {
+    if (refreshInFlightRef.current) {
+      return refreshInFlightRef.current;
+    }
+    const startSeq = snapshotSeqRef.current;
+    const req = (async () => {
       try {
         const snap = await api.getSnapshot();
-        if (active) {
+        if (mountedRef.current && snapshotSeqRef.current === startSeq) {
+          snapshotSeqRef.current += 1;
           setSnapshot(snap);
         }
       } catch (err: unknown) {
-        if (active) {
+        if (mountedRef.current) {
           setAlertText(mapErrorToMessage("generic", extractErrorPayload(err)));
         }
+      } finally {
+        refreshInFlightRef.current = null;
       }
     })();
+    refreshInFlightRef.current = req;
+    return req;
+  }, []);
 
+  useEffect(() => {
+    mountedRef.current = true;
     let unlisten: (() => void) | null = null;
+
     void listenEvent("snapshot-changed", (nextSnap) => {
-      if (active) {
-        setSnapshot(nextSnap);
-      }
+      if (!mountedRef.current) return;
+      snapshotSeqRef.current += 1;
+      setSnapshot(nextSnap);
     }).then((fn) => {
-      if (active) {
+      if (mountedRef.current) {
         unlisten = fn;
       } else {
         fn();
       }
     });
 
+    void refreshFromBackend();
+
     const handleWindowFocus = () => {
       void refreshFromBackend();
-      window.requestAnimationFrame(focusDefaultItem);
-    };
-
-    const handleVisibilityChange = () => {
-      if (document.visibilityState === "visible") {
-        void refreshFromBackend();
-        window.requestAnimationFrame(focusDefaultItem);
-      }
+      scheduleFocusDefaultItem();
     };
 
     window.addEventListener("focus", handleWindowFocus);
-    document.addEventListener("visibilitychange", handleVisibilityChange);
 
     return () => {
-      active = false;
+      mountedRef.current = false;
+      if (focusRafRef.current !== null) {
+        window.cancelAnimationFrame(focusRafRef.current);
+        focusRafRef.current = null;
+      }
       unlisten?.();
       window.removeEventListener("focus", handleWindowFocus);
-      document.removeEventListener("visibilitychange", handleVisibilityChange);
     };
-  }, [focusDefaultItem, refreshFromBackend]);
+  }, [refreshFromBackend, scheduleFocusDefaultItem]);
 
   const hasSnapshot = snapshot !== null;
   useEffect(() => {
     if (hasSnapshot) {
-      focusDefaultItem();
+      scheduleFocusDefaultItem();
     }
-  }, [hasSnapshot, focusDefaultItem]);
+  }, [hasSnapshot, scheduleFocusDefaultItem]);
 
   const topCodex = useMemo(() => {
     if (!snapshot) return [];
@@ -160,7 +189,7 @@ export function TrayPopover() {
   const handleKeyDown = (e: KeyboardEvent<HTMLDivElement>) => {
     if (e.key === "Escape") {
       e.preventDefault();
-      void api.windowControl({ action: "hide_tray" });
+      runWindowControl({ action: "hide_tray" });
       return;
     }
     if (e.key !== "ArrowDown" && e.key !== "ArrowUp") return;
@@ -181,54 +210,70 @@ export function TrayPopover() {
   };
 
   const handleToggleProxy = async () => {
-    if (!snapshot) return;
+    if (!snapshot || togglingProxyInFlightRef.current) return;
+    togglingProxyInFlightRef.current = true;
     setTogglingProxy(true);
     setAlertText(null);
     const shouldStart = shouldShowProxyStartButton(snapshot.proxyStatus);
+    const port = snapshot.proxyConfig.port;
     try {
       const next = shouldStart
         ? await api.startCodexProxy()
         : await api.stopCodexProxy();
-      setSnapshot(next);
+      if (mountedRef.current) {
+        snapshotSeqRef.current += 1;
+        setSnapshot(next);
+      }
     } catch (err: unknown) {
-      setAlertText(
-        mapErrorToMessage("proxy_toggle", extractErrorPayload(err), {
-          port: snapshot.proxyConfig.port,
-        }),
-      );
-      void refreshFromBackend();
+      if (mountedRef.current) {
+        setAlertText(
+          mapErrorToMessage("proxy_toggle", extractErrorPayload(err), {
+            port,
+          }),
+        );
+        void refreshFromBackend();
+      }
     } finally {
-      setTogglingProxy(false);
+      togglingProxyInFlightRef.current = false;
+      if (mountedRef.current) {
+        setTogglingProxy(false);
+      }
     }
   };
 
   const handleRefreshAll = async () => {
+    if (refreshingAllInFlightRef.current) return;
+    refreshingAllInFlightRef.current = true;
     setRefreshingAll(true);
     setAlertText(null);
     try {
       const next = await api.refreshAllQuotas({ toolId: null, force: true });
-      setSnapshot(next);
+      if (mountedRef.current) {
+        snapshotSeqRef.current += 1;
+        setSnapshot(next);
+      }
     } catch (err: unknown) {
-      setAlertText(
-        mapErrorToMessage("refresh_all", extractErrorPayload(err)),
-      );
+      if (mountedRef.current) {
+        setAlertText(
+          mapErrorToMessage("refresh_all", extractErrorPayload(err)),
+        );
+      }
     } finally {
-      setRefreshingAll(false);
+      refreshingAllInFlightRef.current = false;
+      if (mountedRef.current) {
+        setRefreshingAll(false);
+      }
     }
   };
 
   const handleAgyRowClick = async (accountId: string) => {
-    if (!snapshot) return;
+    if (!snapshot || swappingInFlightRef.current) return;
     const acc = snapshot.antigravityAccounts.find((a) => a.id === accountId);
     if (!acc) return;
 
-    if (acc.id === snapshot.activeAntigravityAccountId) {
-      setAlertText(MESSAGES.MSG10);
-      return;
-    }
-
-    if (acc.state === "needs-login") {
-      await api.windowControl({
+    const rowStatus = getAgyRowStatus(acc, snapshot.activeAntigravityAccountId);
+    if (rowStatus === "needs-login") {
+      runWindowControl({
         action: "open_main",
         initialTab: "antigravity",
         focusAccountId: acc.id,
@@ -236,29 +281,42 @@ export function TrayPopover() {
       return;
     }
 
+    if (rowStatus === "active") {
+      setAlertText(MESSAGES.MSG10);
+      return;
+    }
+
+    swappingInFlightRef.current = true;
     setSwappingId(acc.id);
     setAlertText(null);
     try {
       const res = await api.swapAntigravityAccount({ accountId: acc.id });
-      setSnapshot(res.snapshot);
-      await sendWindowsNotification("AI Switcher", res.handoffReminder);
+      if (mountedRef.current) {
+        snapshotSeqRef.current += 1;
+        setSnapshot(res.snapshot);
+        await sendWindowsNotification(
+          "AI Switcher",
+          redactSensitiveUiText(res.handoffReminder),
+        );
+      }
     } catch (err: unknown) {
-      setAlertText(mapErrorToMessage("agy_swap", extractErrorPayload(err)));
+      if (mountedRef.current) {
+        setAlertText(mapErrorToMessage("agy_swap", extractErrorPayload(err)));
+      }
     } finally {
-      setSwappingId(null);
+      swappingInFlightRef.current = false;
+      if (mountedRef.current) {
+        setSwappingId(null);
+      }
     }
   };
 
   const proxyStartMode = snapshot
     ? shouldShowProxyStartButton(snapshot.proxyStatus)
     : true;
-  const proxyPillText = !snapshot
-    ? "Loading"
-    : snapshot.proxyStatus.state === "running"
-      ? `• Running :${snapshot.proxyConfig.port}`
-      : snapshot.proxyStatus.state === "errored"
-        ? "Error"
-        : "Stopped";
+  const proxyPillText = snapshot
+    ? getProxyStatusMeta(snapshot.proxyStatus, snapshot.proxyConfig.port).trayPillText
+    : "Loading";
 
   const bothEmpty =
     snapshot != null &&
@@ -291,7 +349,9 @@ export function TrayPopover() {
 
       {alertText ? (
         <div className="tray-alert" role="alert">
-          <span className="alert-banner-text">{alertText}</span>
+          <span className="alert-banner-text">
+            {redactSensitiveUiText(alertText)}
+          </span>
           <button
             type="button"
             className="icon-btn icon-btn--ghost"
@@ -365,8 +425,12 @@ export function TrayPopover() {
             ) : (
               <div className="tray-list">
                 {topAgy.map((acc) => {
-                  const isActive = acc.id === snapshot.activeAntigravityAccountId;
-                  const isNeedsLogin = acc.state === "needs-login";
+                  const rowStatus = getAgyRowStatus(
+                    acc,
+                    snapshot.activeAntigravityAccountId,
+                  );
+                  const isActive = rowStatus === "active";
+                  const isNeedsLogin = rowStatus === "needs-login";
                   const pctText = formatRemainingPct(
                     acc.quota?.fiveHour.remainingPct,
                     Boolean(acc.quota?.error),
@@ -383,16 +447,16 @@ export function TrayPopover() {
                       onClick={() => void handleAgyRowClick(acc.id)}
                     >
                       <div className="tray-row-left">
-                        {isActive ? (
-                          <span className="tray-glyph tray-glyph--pine" aria-hidden="true">
-                            <Check size={12} />
-                          </span>
-                        ) : isNeedsLogin ? (
+                        {isNeedsLogin ? (
                           <span
                             className="tray-glyph tray-glyph--critical"
                             aria-hidden="true"
                           >
                             <AlertCircle size={12} />
+                          </span>
+                        ) : isActive ? (
+                          <span className="tray-glyph tray-glyph--pine" aria-hidden="true">
+                            <Check size={12} />
                           </span>
                         ) : (
                           <span className="tray-dot tray-dot--muted" aria-hidden="true" />
@@ -436,7 +500,7 @@ export function TrayPopover() {
           type="button"
           className="tray-footer-btn"
           data-testid="tray-open-main-btn"
-          onClick={() => void api.windowControl({ action: "open_main" })}
+          onClick={() => runWindowControl({ action: "open_main" })}
         >
           <ExternalLink size={11} />
           <span>Open</span>
@@ -445,7 +509,7 @@ export function TrayPopover() {
           type="button"
           className="tray-footer-btn"
           data-testid="tray-quit-btn"
-          onClick={() => void api.windowControl({ action: "quit_app" })}
+          onClick={() => runWindowControl({ action: "quit_app" })}
         >
           <span>Quit</span>
         </button>

@@ -23,6 +23,23 @@ const FOCUSABLE_SELECTOR = [
   "[tabindex]:not([tabindex='-1'])",
 ].join(", ");
 
+function isFocusableElement(
+  el: HTMLElement | null | undefined,
+): el is HTMLElement {
+  if (
+    !el ||
+    !el.isConnected ||
+    el === document.body ||
+    el === document.documentElement
+  ) {
+    return false;
+  }
+  if ("disabled" in el && Boolean((el as HTMLButtonElement).disabled)) {
+    return false;
+  }
+  return true;
+}
+
 export function Modal({
   title,
   subtitle,
@@ -39,12 +56,14 @@ export function Modal({
   const dialogRef = useRef<HTMLDivElement>(null);
   const onCloseRef = useRef(onClose);
   onCloseRef.current = onClose;
+  const closeDisabledRef = useRef(closeDisabled);
+  closeDisabledRef.current = closeDisabled;
   const returnFocusRef = useRef<HTMLElement | null>(returnFocusElement ?? null);
   returnFocusRef.current = returnFocusElement ?? returnFocusRef.current;
 
   useEffect(() => {
     const previouslyFocused = document.activeElement as HTMLElement | null;
-    if (!returnFocusRef.current && previouslyFocused) {
+    if (!returnFocusRef.current && isFocusableElement(previouslyFocused)) {
       returnFocusRef.current = previouslyFocused;
     }
     const dialog = dialogRef.current;
@@ -62,6 +81,9 @@ export function Modal({
       if (event.key === "Escape") {
         event.preventDefault();
         event.stopPropagation();
+        if (closeDisabledRef.current) {
+          return;
+        }
         onCloseRef.current();
         return;
       }
@@ -97,9 +119,9 @@ export function Modal({
     return () => {
       document.removeEventListener("keydown", handleKeyDown, true);
       const restoreTarget = returnFocusRef.current;
-      if (restoreTarget && restoreTarget.isConnected) {
+      if (isFocusableElement(restoreTarget)) {
         restoreTarget.focus();
-      } else if (previouslyFocused && previouslyFocused.isConnected) {
+      } else if (isFocusableElement(previouslyFocused)) {
         previouslyFocused.focus();
       }
     };
@@ -109,7 +131,7 @@ export function Modal({
     <div
       className="modal-backdrop"
       onMouseDown={(e) => {
-        if (closeOnBackdrop && e.target === e.currentTarget) {
+        if (closeOnBackdrop && !closeDisabled && e.target === e.currentTarget) {
           onClose();
         }
       }}

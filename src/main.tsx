@@ -9,6 +9,8 @@ import "@fontsource/geist-mono/500.css";
 import "@fontsource/geist-mono/600.css";
 import "./styles.css";
 
+import { isTauriRuntime } from "./tauri";
+
 const App = lazy(() =>
   import("./App").then((m) => ({ default: m.App })),
 );
@@ -17,18 +19,11 @@ const TrayPopover = lazy(() =>
 );
 
 function isTrayWindow(): boolean {
-  if (window.location.hash === "#tray") {
-    return true;
+  if (!isTauriRuntime()) {
+    return window.location.hash === "#tray";
   }
   try {
-    const internals = (
-      window as unknown as {
-        __TAURI_INTERNALS__?: {
-          metadata?: { currentWindow?: { label?: string } };
-        };
-      }
-    ).__TAURI_INTERNALS__;
-    return internals?.metadata?.currentWindow?.label === "tray";
+    return window.__TAURI_INTERNALS__?.metadata?.currentWindow?.label === "tray";
   } catch {
     return false;
   }

@@ -54,6 +54,7 @@ export type OperationContext =
   | "refresh_single"
   | "import_default"
   | "codex_login"
+  | "codex_login_done"
   | "codex_reorder"
   | "codex_pool"
   | "codex_weekly_lock"
@@ -81,27 +82,97 @@ export interface MessageParams {
 }
 
 const PRIME_ERROR_PREFIX = "Không thể Prime now:";
+const DEFAULT_ERROR_DETAIL = "Lỗi kết nối";
+
+const DSN_CREDENTIALS_REGEX =
+  /([a-zA-Z][a-zA-Z0-9+.-]*:\/\/)([^/\s:@]*):([^/\s@]+)@/g;
+const KV_SECRET_REGEX =
+  /\b(authorization|api[_-]?key|access[_-]?token|refresh[_-]?token|id[_-]?token|client[_-]?secret|token|secret|password)\b([ \t]*[:=][ \t]*)(?:(?:Bearer|Basic)[ \t]+)?(?:"[^"\r\n]*"|'[^'\r\n]*'|`[^`\r\n]*`|[^\s,;'"`\]})]+)/gi;
+const AUTH_SCHEME_REGEX =
+  /\b(Bearer|Basic)\s+(?:"[^"\r\n]*"|'[^'\r\n]*'|`[^`\r\n]*`|[A-Za-z0-9._~+/=-]+)/gi;
+const PROXY_KEY_REGEX = /\baisw_[A-Za-z0-9_-]+/g;
+
+// Linear O(n) two-marker scan so multi-line or truncated PEM blocks cannot cause ReDoS.
+function redactPemBlocks(input: string): string {
+  const BEGIN_MARKER = "-----begin ";
+  const END_MARKER = "-----end ";
+  const LINE_END = "-----";
+
+  const lower = input.toLowerCase();
+  let cursor = 0;
+  let output = "";
+
+  while (cursor < input.length) {
+    const beginIdx = lower.indexOf(BEGIN_MARKER, cursor);
+    if (beginIdx === -1) {
+      output += input.slice(cursor);
+      break;
+    }
+    const beginLineEnd = lower.indexOf(LINE_END, beginIdx + BEGIN_MARKER.length);
+    if (beginLineEnd === -1) {
+      output += input.slice(cursor);
+      break;
+    }
+
+    output += input.slice(cursor, beginIdx);
+    output += "[REDACTED_PEM]";
+
+    const searchFrom = beginLineEnd + LINE_END.length;
+    const endIdx = lower.indexOf(END_MARKER, searchFrom);
+    if (endIdx === -1) {
+      cursor = input.length;
+      break;
+    }
+    const endLineClose = lower.indexOf(LINE_END, endIdx + END_MARKER.length);
+    if (endLineClose === -1) {
+      cursor = input.length;
+      break;
+    }
+    cursor = endLineClose + LINE_END.length;
+  }
+
+  return output;
+}
+
+export function redactSensitiveUiText(text: string): string {
+  if (!text) return text;
+  let sanitized = redactPemBlocks(text);
+  sanitized = sanitized.replace(DSN_CREDENTIALS_REGEX, "$1$2:[REDACTED]@");
+  sanitized = sanitized.replace(KV_SECRET_REGEX, "$1$2[REDACTED]");
+  sanitized = sanitized.replace(AUTH_SCHEME_REGEX, "$1 [REDACTED]");
+  sanitized = sanitized.replace(PROXY_KEY_REGEX, "[REDACTED_KEY]");
+  return sanitized;
+}
 
 export function formatMsg(id: MessageId, params?: MessageParams): string {
   let text: string = MESSAGES[id];
   if (!params) return text;
   if (params.port !== undefined) {
-    text = text.replace("{port}", String(params.port));
+    const portText = String(params.port);
+    text = text.replace("{port}", () => portText);
   }
   if (params.accountName !== undefined) {
-    text = text.replace("{accountName}", params.accountName);
+    const nameText = redactSensitiveUiText(params.accountName);
+    text = text.replace("{accountName}", () => nameText);
   }
   if (params.email !== undefined) {
-    text = text.replace("{email}", params.email);
+    const emailText = redactSensitiveUiText(params.email);
+    text = text.replace("{email}", () => emailText);
   }
   if (params.detail !== undefined) {
-    text = text.replace("{detail}", params.detail);
+    const detailText =
+      redactSensitiveUiText(params.detail).trim() || DEFAULT_ERROR_DETAIL;
+    text = text.replace("{detail}", () => detailText);
   }
   return text;
 }
 
+export function getDefaultUpstreamError(): string {
+  return formatMsg("MSG19", { detail: DEFAULT_ERROR_DETAIL });
+}
+
 export function formatPrimeNowError(rawMessage: string): string {
-  const trimmed = rawMessage.trim();
+  const trimmed = redactSensitiveUiText(rawMessage).trim();
   const stripped = trimmed.toLowerCase().startsWith(PRIME_ERROR_PREFIX.toLowerCase())
     ? trimmed.slice(PRIME_ERROR_PREFIX.length).trim()
     : trimmed;
@@ -111,17 +182,20 @@ export function formatPrimeNowError(rawMessage: string): string {
 }
 
 function buildDetail(err: ErrorPayload, params?: MessageParams): string {
-  if (params?.detail && params.detail.trim()) {
-    return params.detail.trim();
+  if (params?.detail) {
+    const explicit = redactSensitiveUiText(params.detail).trim();
+    if (explicit && explicit !== "{detail}") {
+      return explicit;
+    }
   }
-  const msg = err.message.trim();
-  if (msg) {
+  const msg = redactSensitiveUiText(err.message).trim();
+  if (msg && msg !== "{detail}") {
     return msg;
   }
   if (err.retryAfterSeconds !== undefined) {
     return `HTTP 429 (${err.retryAfterSeconds}s)`;
   }
-  return "Lỗi kết nối";
+  return DEFAULT_ERROR_DETAIL;
 }
 
 function isAgyBusyMessage(message: string): boolean {
@@ -135,6 +209,7 @@ export function mapErrorToMessage(
   params?: MessageParams,
 ): string {
   const detail = buildDetail(err, params);
+  const safeMessage = redactSensitiveUiText(err.message).trim();
 
   switch (context) {
     case "refresh_all":
@@ -147,7 +222,7 @@ export function mapErrorToMessage(
       if (err.code === "ERR_UPSTREAM" || err.code === "ERR_RATE_LIMITED") {
         return formatMsg("MSG19", { detail });
       }
-      return err.message || formatMsg("MSG19", { detail });
+      break;
 
     case "import_default":
       if (err.code === "ERR_VALIDATION") return MESSAGES.MSG01;
@@ -161,13 +236,21 @@ export function mapErrorToMessage(
       if (err.code === "ERR_CLI_MISSING") return MESSAGES.MSG11;
       if (err.code === "ERR_CONFLICT") return MESSAGES.MSG21;
       if (err.code === "ERR_UPSTREAM") {
-        return err.message.trim() || formatMsg("MSG19", { detail });
+        return safeMessage || formatMsg("MSG19", { detail });
       }
       break;
 
+    case "codex_login_done":
+      if (err.code === "ERR_CLI_MISSING") return MESSAGES.MSG11;
+      if (err.code === "ERR_CREDENTIAL_STORE") return MESSAGES.MSG17;
+      if (err.code === "ERR_NOT_FOUND") return MESSAGES.MSG20;
+      if (err.code === "ERR_CONFLICT") return MESSAGES.MSG21;
+      if (err.code === "ERR_VALIDATION") return MESSAGES.MSG01;
+      return safeMessage || formatMsg("MSG19", { detail });
+
     case "codex_reorder":
       if (err.code === "ERR_NOT_FOUND") return MESSAGES.MSG20;
-      return err.message || MESSAGES.MSG20;
+      break;
 
     case "codex_pool":
       if (err.code === "ERR_INVALID_STATE") return MESSAGES.MSG04;
@@ -291,26 +374,74 @@ export function mapErrorToMessage(
     case "ERR_RATE_LIMITED":
       return formatMsg("MSG19", { detail });
     case "ERR_VALIDATION":
-      return err.message.trim() || MESSAGES.MSG01;
+      return safeMessage || MESSAGES.MSG01;
     default:
-      return err.message.trim() || formatMsg("MSG19", { detail });
+      return safeMessage || formatMsg("MSG19", { detail });
   }
 }
 
 export function formatFailoverToast(event: FailoverEvent): string {
-  const target = event.toAccountName ?? "No eligible slot";
-  return `${event.fromAccountName} → ${target} (${event.reason})`;
+  const fromName = redactSensitiveUiText(event.fromAccountName);
+  const target = event.toAccountName
+    ? redactSensitiveUiText(event.toAccountName)
+    : "No eligible slot";
+  return `${fromName} → ${target} (${event.reason})`;
 }
 
 export function filterVisibleWarnings(
   warnings: readonly string[],
   dismissedWarnings: ReadonlySet<string>,
 ): string[] {
-  return warnings.filter((w) => w.trim().length > 0 && !dismissedWarnings.has(w));
+  return warnings
+    .map((w) => redactSensitiveUiText(w))
+    .filter((w) => w.trim().length > 0 && !dismissedWarnings.has(w));
 }
 
 export function shouldShowProxyStartButton(
   proxyStatus: Pick<ProxyStatus, "state">,
 ): boolean {
   return proxyStatus.state !== "running";
+}
+
+export interface ProxyStatusMeta {
+  label: string;
+  shellSubline: string;
+  deckSubline: string;
+  trayPillText: string;
+}
+
+export function getProxyStatusMeta(
+  proxyStatus: Pick<ProxyStatus, "state" | "servingAccountName" | "error">,
+  port?: number,
+): ProxyStatusMeta {
+  const servingText = proxyStatus.servingAccountName
+    ? `Serving ${proxyStatus.servingAccountName}`
+    : "No eligible slot";
+  const safeError = proxyStatus.error
+    ? redactSensitiveUiText(proxyStatus.error).trim()
+    : "";
+
+  switch (proxyStatus.state) {
+    case "running":
+      return {
+        label: "Proxy running",
+        shellSubline: servingText,
+        deckSubline: servingText,
+        trayPillText: port !== undefined ? `• Running :${port}` : "• Running",
+      };
+    case "errored":
+      return {
+        label: "Proxy errored",
+        shellSubline: safeError || "Check port or key",
+        deckSubline: "Start failed or credential unavailable",
+        trayPillText: "Error",
+      };
+    case "stopped":
+      return {
+        label: "Proxy stopped",
+        shellSubline: "No eligible slot",
+        deckSubline: "Start proxy to serve Synara Codex",
+        trayPillText: "Stopped",
+      };
+  }
 }

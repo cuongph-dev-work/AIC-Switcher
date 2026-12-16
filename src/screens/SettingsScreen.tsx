@@ -1,4 +1,4 @@
-import { useEffect, useState, type KeyboardEvent } from "react";
+import { useEffect, useRef, useState, type KeyboardEvent } from "react";
 import { AlertCircle, FolderOpen, RefreshCw, RotateCcw, Trash2 } from "lucide-react";
 import type { AlertBannerKind } from "../components/AppShell";
 import { OrphanModal } from "../components/OrphanModal";
@@ -7,7 +7,6 @@ import type {
   AppSnapshot,
   CliSetupInfo,
   OrphanAccountDir,
-  OrphanSummary,
   ToolId,
   UpdateSettingsRequest,
 } from "../types";
@@ -18,18 +17,26 @@ import { validateProxyMaxBodyMb, validateProxyPort } from "../utils/validation";
 interface SettingsScreenProps {
   snapshot: AppSnapshot;
   onCommitSnapshot: (snapshot: AppSnapshot) => void;
+  onPatchSnapshot: (updater: (prev: AppSnapshot) => AppSnapshot) => void;
   onShowAlert: (message: string, kind: AlertBannerKind, persistent?: boolean) => void;
 }
+
+type BooleanSettingKey =
+  | "autoStartProxy"
+  | "autoRefreshCodexOauth"
+  | "launchOnStartup"
+  | "minimizeToTrayOnClose";
 
 export function SettingsScreen({
   snapshot,
   onCommitSnapshot,
+  onPatchSnapshot,
   onShowAlert,
 }: SettingsScreenProps) {
   const savedMaxBodyMb = Math.round(snapshot.proxyConfig.maxBodyBytes / 1_048_576);
 
   const [redetecting, setRedetecting] = useState(false);
-  const [savingCli, setSavingCli] = useState<ToolId | null>(null);
+  const [busyCliTools, setBusyCliTools] = useState<Set<ToolId>>(() => new Set());
   const [cliError, setCliError] = useState<string | null>(null);
 
   const [portInput, setPortInput] = useState(String(snapshot.proxyConfig.port));
@@ -40,16 +47,35 @@ export function SettingsScreen({
   const [maxBodyServerError, setMaxBodyServerError] = useState<string | null>(null);
   const [applyingMaxBody, setApplyingMaxBody] = useState(false);
 
-  const [togglingKey, setTogglingKey] = useState<string | null>(null);
+  const [togglingKeys, setTogglingKeys] = useState<Set<string>>(() => new Set());
 
   const [scanningOrphans, setScanningOrphans] = useState(false);
   const [orphanModalOpen, setOrphanModalOpen] = useState(false);
   const [orphanItems, setOrphanItems] = useState<OrphanAccountDir[]>([]);
-  const [orphanSummary, setOrphanSummary] = useState<OrphanSummary>(
-    snapshot.orphanSummary,
+  const [deletingOrphanKeys, setDeletingOrphanKeys] = useState<Set<string>>(
+    () => new Set(),
   );
-  const [deletingOrphanKey, setDeletingOrphanKey] = useState<string | null>(null);
   const [orphanError, setOrphanError] = useState<string | null>(null);
+  const [orphanReturnFocus, setOrphanReturnFocus] = useState<HTMLElement | null>(
+    null,
+  );
+
+  const mountedRef = useRef(true);
+  const redetectingRef = useRef(false);
+  const busyCliToolsRef = useRef(new Set<ToolId>());
+  const applyingPortRef = useRef(false);
+  const applyingMaxBodyRef = useRef(false);
+  const togglingKeysRef = useRef(new Set<string>());
+  const scanningOrphansRef = useRef(false);
+  const deletingOrphanKeysRef = useRef(new Set<string>());
+  const orphanScanBtnRef = useRef<HTMLButtonElement | null>(null);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   useEffect(() => {
     setPortInput(String(snapshot.proxyConfig.port));
@@ -60,10 +86,6 @@ export function SettingsScreen({
     setMaxBodyInput(String(savedMaxBodyMb));
     setMaxBodyServerError(null);
   }, [savedMaxBodyMb]);
-
-  useEffect(() => {
-    setOrphanSummary(snapshot.orphanSummary);
-  }, [snapshot.orphanSummary]);
 
   const portValidation = validateProxyPort(portInput);
   const portValidationError = !portValidation.ok ? portValidation.message : null;
@@ -81,172 +103,274 @@ export function SettingsScreen({
     maxBodyValidation.value !== savedMaxBodyMb &&
     !applyingMaxBody;
 
+  const setCliToolBusy = (toolId: ToolId, busy: boolean) => {
+    if (busy) {
+      busyCliToolsRef.current.add(toolId);
+    } else {
+      busyCliToolsRef.current.delete(toolId);
+    }
+    if (mountedRef.current) {
+      setBusyCliTools((prev) => {
+        const next = new Set(prev);
+        if (busy) {
+          next.add(toolId);
+        } else {
+          next.delete(toolId);
+        }
+        return next;
+      });
+    }
+  };
+
   const handleRedetectCli = async () => {
+    if (redetectingRef.current) return;
+    redetectingRef.current = true;
     setRedetecting(true);
     setCliError(null);
     try {
       const next = await api.detectCliSetups();
-      onCommitSnapshot(next);
+      if (mountedRef.current) {
+        onCommitSnapshot(next);
+      }
     } catch (err: unknown) {
-      setCliError(
-        mapErrorToMessage("settings_cli", extractErrorPayload(err)),
-      );
+      if (mountedRef.current) {
+        setCliError(
+          mapErrorToMessage("settings_cli", extractErrorPayload(err)),
+        );
+      }
     } finally {
-      setRedetecting(false);
+      redetectingRef.current = false;
+      if (mountedRef.current) {
+        setRedetecting(false);
+      }
     }
   };
 
   const handleBrowseCli = async (toolId: ToolId, setup: CliSetupInfo) => {
+    if (busyCliToolsRef.current.has(toolId) || redetectingRef.current) return;
+    setCliToolBusy(toolId, true);
     setCliError(null);
+
     const title =
       toolId === "codex"
         ? "Select Codex CLI executable"
         : "Select Antigravity (agy) CLI executable";
-    let picked: string | null = null;
-    try {
-      picked = await browseCliExecutable(title, setup.binaryPath);
-    } catch {
-      onShowAlert("Failed to open file picker dialog.", "error", true);
-      return;
-    }
-    if (!picked) return;
 
-    setSavingCli(toolId);
     try {
+      let picked: string | null = null;
+      try {
+        picked = await browseCliExecutable(title, setup.binaryPath);
+      } catch {
+        if (mountedRef.current) {
+          onShowAlert("Failed to open file picker dialog.", "error", true);
+        }
+        return;
+      }
+      if (!picked) return;
+
       const req: UpdateSettingsRequest =
         toolId === "codex"
           ? { codexBinaryPatch: { action: "manual", path: picked } }
           : { agyBinaryPatch: { action: "manual", path: picked } };
       const next = await api.updateAppSettings(req);
-      onCommitSnapshot(next);
+      if (mountedRef.current) {
+        onCommitSnapshot(next);
+      }
     } catch (err: unknown) {
-      const msg = mapErrorToMessage("settings_cli", extractErrorPayload(err));
-      setCliError(msg);
-      onShowAlert(msg, "error", true);
+      if (mountedRef.current) {
+        const msg = mapErrorToMessage("settings_cli", extractErrorPayload(err));
+        setCliError(msg);
+        onShowAlert(msg, "error", true);
+      }
     } finally {
-      setSavingCli(null);
+      setCliToolBusy(toolId, false);
     }
   };
 
   const handleResetCliAuto = async (toolId: ToolId) => {
+    if (busyCliToolsRef.current.has(toolId) || redetectingRef.current) return;
+    setCliToolBusy(toolId, true);
     setCliError(null);
-    setSavingCli(toolId);
     try {
       const req: UpdateSettingsRequest =
         toolId === "codex"
           ? { codexBinaryPatch: { action: "auto" } }
           : { agyBinaryPatch: { action: "auto" } };
       const next = await api.updateAppSettings(req);
-      onCommitSnapshot(next);
+      if (mountedRef.current) {
+        onCommitSnapshot(next);
+      }
     } catch (err: unknown) {
-      const msg = mapErrorToMessage("settings_cli", extractErrorPayload(err));
-      setCliError(msg);
-      onShowAlert(msg, "error", true);
+      if (mountedRef.current) {
+        const msg = mapErrorToMessage("settings_cli", extractErrorPayload(err));
+        setCliError(msg);
+        onShowAlert(msg, "error", true);
+      }
     } finally {
-      setSavingCli(null);
+      setCliToolBusy(toolId, false);
     }
   };
 
   const handleApplyPort = async () => {
-    if (!portValidation.ok || portValidation.value === snapshot.proxyConfig.port) {
+    if (
+      applyingPortRef.current ||
+      !portValidation.ok ||
+      portValidation.value === snapshot.proxyConfig.port
+    ) {
       return;
     }
     const targetPort = portValidation.value;
+    applyingPortRef.current = true;
     setApplyingPort(true);
     setPortServerError(null);
     try {
       const next = await api.updateAppSettings({ proxyPort: targetPort });
-      onCommitSnapshot(next);
+      if (mountedRef.current) {
+        onCommitSnapshot(next);
+      }
     } catch (err: unknown) {
-      const payload = extractErrorPayload(err);
-      const msg = mapErrorToMessage("settings_proxy_port", payload, {
-        port: targetPort,
-      });
-      setPortServerError(msg);
+      if (mountedRef.current) {
+        const payload = extractErrorPayload(err);
+        const msg = mapErrorToMessage("settings_proxy_port", payload, {
+          port: targetPort,
+        });
+        setPortServerError(msg);
+      }
     } finally {
-      setApplyingPort(false);
+      applyingPortRef.current = false;
+      if (mountedRef.current) {
+        setApplyingPort(false);
+      }
     }
   };
 
   const handleApplyMaxBody = async () => {
-    if (!maxBodyValidation.ok || maxBodyValidation.value === savedMaxBodyMb) {
+    if (
+      applyingMaxBodyRef.current ||
+      !maxBodyValidation.ok ||
+      maxBodyValidation.value === savedMaxBodyMb
+    ) {
       return;
     }
+    applyingMaxBodyRef.current = true;
     setApplyingMaxBody(true);
     setMaxBodyServerError(null);
     try {
       const next = await api.updateAppSettings({
         proxyMaxBodyMb: maxBodyValidation.value,
       });
-      onCommitSnapshot(next);
+      if (mountedRef.current) {
+        onCommitSnapshot(next);
+      }
     } catch (err: unknown) {
-      setMaxBodyServerError(
-        mapErrorToMessage("settings_proxy_max_body", extractErrorPayload(err)),
-      );
+      if (mountedRef.current) {
+        setMaxBodyServerError(
+          mapErrorToMessage("settings_proxy_max_body", extractErrorPayload(err)),
+        );
+      }
     } finally {
-      setApplyingMaxBody(false);
+      applyingMaxBodyRef.current = false;
+      if (mountedRef.current) {
+        setApplyingMaxBody(false);
+      }
     }
   };
 
   const handleToggleSetting = async (
-    key:
-      | "autoStartProxy"
-      | "autoRefreshCodexOauth"
-      | "launchOnStartup"
-      | "minimizeToTrayOnClose",
+    key: BooleanSettingKey,
     nextValue: boolean,
   ) => {
-    setTogglingKey(key);
+    if (togglingKeysRef.current.has(key)) return;
+    togglingKeysRef.current.add(key);
+    setTogglingKeys((prev) => new Set(prev).add(key));
     try {
       const req: UpdateSettingsRequest = { [key]: nextValue };
       const next = await api.updateAppSettings(req);
-      onCommitSnapshot(next);
+      if (mountedRef.current) {
+        onCommitSnapshot(next);
+      }
     } catch (err: unknown) {
-      onShowAlert(
-        mapErrorToMessage("settings_general", extractErrorPayload(err)),
-        "error",
-        true,
-      );
+      if (mountedRef.current) {
+        onShowAlert(
+          mapErrorToMessage("settings_general", extractErrorPayload(err)),
+          "error",
+          true,
+        );
+      }
     } finally {
-      setTogglingKey(null);
+      togglingKeysRef.current.delete(key);
+      if (mountedRef.current) {
+        setTogglingKeys((prev) => {
+          const next = new Set(prev);
+          next.delete(key);
+          return next;
+        });
+      }
     }
   };
 
-  const handleScanOrphans = async () => {
+  const handleScanOrphans = async (triggerEl: HTMLElement | null) => {
+    if (scanningOrphansRef.current) return;
+    scanningOrphansRef.current = true;
+    setOrphanReturnFocus(triggerEl ?? orphanScanBtnRef.current);
     setScanningOrphans(true);
     setOrphanError(null);
     try {
       const res = await api.scanOrphanProfileDirs();
-      setOrphanItems(res.items);
-      setOrphanSummary(res.summary);
-      setOrphanModalOpen(true);
-      onCommitSnapshot({ ...snapshot, orphanSummary: res.summary });
+      if (mountedRef.current) {
+        setOrphanItems(res.items);
+        setOrphanModalOpen(true);
+        onPatchSnapshot((prev) => ({
+          ...prev,
+          orphanSummary: res.summary,
+        }));
+      }
     } catch (err: unknown) {
-      onShowAlert(
-        mapErrorToMessage("generic", extractErrorPayload(err)),
-        "error",
-        true,
-      );
+      if (mountedRef.current) {
+        onShowAlert(
+          mapErrorToMessage("generic", extractErrorPayload(err)),
+          "error",
+          true,
+        );
+      }
     } finally {
-      setScanningOrphans(false);
+      scanningOrphansRef.current = false;
+      if (mountedRef.current) {
+        setScanningOrphans(false);
+      }
     }
   };
 
   const handleDeleteOrphan = async (toolId: ToolId, id: string) => {
     const key = `${toolId}-${id}`;
-    setDeletingOrphanKey(key);
+    if (deletingOrphanKeysRef.current.has(key)) return;
+    deletingOrphanKeysRef.current.add(key);
+    setDeletingOrphanKeys((prev) => new Set(prev).add(key));
     setOrphanError(null);
     try {
       const res = await api.deleteOrphanProfileDir({ toolId, id });
-      setOrphanItems(res.items);
-      setOrphanSummary(res.summary);
-      onCommitSnapshot({ ...snapshot, orphanSummary: res.summary });
+      if (mountedRef.current) {
+        setOrphanItems(res.items);
+        onPatchSnapshot((prev) => ({
+          ...prev,
+          orphanSummary: res.summary,
+        }));
+      }
     } catch (err: unknown) {
-      setOrphanError(
-        mapErrorToMessage("orphan_delete", extractErrorPayload(err)),
-      );
+      if (mountedRef.current) {
+        setOrphanError(
+          mapErrorToMessage("orphan_delete", extractErrorPayload(err)),
+        );
+      }
     } finally {
-      setDeletingOrphanKey(null);
+      deletingOrphanKeysRef.current.delete(key);
+      if (mountedRef.current) {
+        setDeletingOrphanKeys((prev) => {
+          const next = new Set(prev);
+          next.delete(key);
+          return next;
+        });
+      }
     }
   };
 
@@ -266,6 +390,7 @@ export function SettingsScreen({
 
   const activePortError = portValidationError ?? portServerError;
   const activeMaxBodyError = maxBodyValidationError ?? maxBodyServerError;
+  const { orphanSummary } = snapshot;
 
   const renderCliRow = (
     label: string,
@@ -273,46 +398,49 @@ export function SettingsScreen({
     setup: CliSetupInfo,
     browseTestId: string,
     resetTestId: string,
-  ) => (
-    <div className="settings-row">
-      <div className="settings-row-info">
-        <div className="agy-title-row">
-          <span className="settings-row-label">{label}</span>
-          <span className="plan-pill">
-            {setup.detected ? `${setup.source} · ${setup.version ?? "ok"}` : "Not found"}
-          </span>
+  ) => {
+    const rowBusy = busyCliTools.has(toolId) || redetecting;
+    return (
+      <div className="settings-row">
+        <div className="settings-row-info">
+          <div className="agy-title-row">
+            <span className="settings-row-label">{label}</span>
+            <span className="plan-pill">
+              {setup.detected ? `${setup.source} · ${setup.version ?? "ok"}` : "Not found"}
+            </span>
+          </div>
+          <div
+            className="settings-path-line mono"
+            title={setup.binaryPath ?? "No executable detected"}
+          >
+            {setup.binaryPath ?? "No executable detected"}
+          </div>
         </div>
-        <div
-          className="settings-path-line mono"
-          title={setup.binaryPath ?? "No executable detected"}
-        >
-          {setup.binaryPath ?? "No executable detected"}
+        <div className="settings-row-controls">
+          <button
+            type="button"
+            className="btn btn--sm"
+            data-testid={browseTestId}
+            disabled={rowBusy}
+            onClick={() => void handleBrowseCli(toolId, setup)}
+          >
+            <FolderOpen size={12} />
+            <span>Browse</span>
+          </button>
+          <button
+            type="button"
+            className="btn btn--sm"
+            data-testid={resetTestId}
+            disabled={rowBusy}
+            onClick={() => void handleResetCliAuto(toolId)}
+          >
+            <RotateCcw size={12} />
+            <span>Auto</span>
+          </button>
         </div>
       </div>
-      <div className="settings-row-controls">
-        <button
-          type="button"
-          className="btn btn--sm"
-          data-testid={browseTestId}
-          disabled={savingCli === toolId}
-          onClick={() => void handleBrowseCli(toolId, setup)}
-        >
-          <FolderOpen size={12} />
-          <span>Browse</span>
-        </button>
-        <button
-          type="button"
-          className="btn btn--sm"
-          data-testid={resetTestId}
-          disabled={savingCli === toolId}
-          onClick={() => void handleResetCliAuto(toolId)}
-        >
-          <RotateCcw size={12} />
-          <span>Auto</span>
-        </button>
-      </div>
-    </div>
-  );
+    );
+  };
 
   return (
     <div className="screen-root" data-testid="settings-screen-root">
@@ -333,7 +461,7 @@ export function SettingsScreen({
             type="button"
             className="btn btn--sm"
             data-testid="settings-redetect-cli-btn"
-            disabled={redetecting}
+            disabled={redetecting || busyCliTools.size > 0}
             onClick={() => void handleRedetectCli()}
           >
             <RefreshCw size={12} className={redetecting ? "spin" : undefined} />
@@ -475,7 +603,7 @@ export function SettingsScreen({
             aria-label="Auto-start proxy"
             data-testid="settings-autostart-proxy-toggle"
             className={`switch ${snapshot.settings.autoStartProxy ? "switch--on" : ""}`}
-            disabled={togglingKey === "autoStartProxy"}
+            disabled={togglingKeys.has("autoStartProxy")}
             onClick={() =>
               void handleToggleSetting(
                 "autoStartProxy",
@@ -503,7 +631,7 @@ export function SettingsScreen({
             className={`switch ${
               snapshot.settings.autoRefreshCodexOauth ? "switch--on" : ""
             }`}
-            disabled={togglingKey === "autoRefreshCodexOauth"}
+            disabled={togglingKeys.has("autoRefreshCodexOauth")}
             onClick={() =>
               void handleToggleSetting(
                 "autoRefreshCodexOauth",
@@ -538,7 +666,7 @@ export function SettingsScreen({
             className={`switch ${
               snapshot.settings.launchOnStartup ? "switch--on" : ""
             }`}
-            disabled={togglingKey === "launchOnStartup"}
+            disabled={togglingKeys.has("launchOnStartup")}
             onClick={() =>
               void handleToggleSetting(
                 "launchOnStartup",
@@ -566,7 +694,7 @@ export function SettingsScreen({
             className={`switch ${
               snapshot.settings.minimizeToTrayOnClose ? "switch--on" : ""
             }`}
-            disabled={togglingKey === "minimizeToTrayOnClose"}
+            disabled={togglingKeys.has("minimizeToTrayOnClose")}
             onClick={() =>
               void handleToggleSetting(
                 "minimizeToTrayOnClose",
@@ -590,11 +718,12 @@ export function SettingsScreen({
           </div>
           <div className="settings-row-controls">
             <button
+              ref={orphanScanBtnRef}
               type="button"
               className="btn btn--sm"
               data-testid="settings-orphan-scan-btn"
               disabled={scanningOrphans}
-              onClick={() => void handleScanOrphans()}
+              onClick={(e) => void handleScanOrphans(e.currentTarget)}
             >
               <Trash2 size={12} />
               <span>{scanningOrphans ? "Scanning..." : "Scan"}</span>
@@ -607,10 +736,15 @@ export function SettingsScreen({
         <OrphanModal
           items={orphanItems}
           summary={orphanSummary}
-          deletingKey={deletingOrphanKey}
+          deletingKeys={deletingOrphanKeys}
           serverError={orphanError}
+          returnFocusElement={orphanReturnFocus ?? orphanScanBtnRef.current}
           onDeleteOrphan={handleDeleteOrphan}
-          onClose={() => setOrphanModalOpen(false)}
+          onClose={() => {
+            if (deletingOrphanKeysRef.current.size === 0) {
+              setOrphanModalOpen(false);
+            }
+          }}
         />
       ) : null}
     </div>

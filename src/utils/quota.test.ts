@@ -11,6 +11,7 @@ import {
   formatRemainingPct,
   formatResetCountdown,
   getAgyBucket,
+  getAgyRowStatus,
   getCodexRowStatus,
   sortAntigravityAccounts,
 } from "./quota";
@@ -258,8 +259,31 @@ describe("getCodexRowStatus 8-level priority order", () => {
       trayGlyph: "dot-red",
     });
 
-    const lvl5Zero = makeCodexAccount({
+    // Level 5b: state === "exhausted" with weekly === 0 while fiveHour > failoverRemainingPct
+    const lvl5WeeklyExhausted = makeCodexAccount({
       state: "exhausted",
+      quota: {
+        fiveHour: { label: "5-hour left", remainingPct: 80, resetAt: null },
+        weekly: { label: "Weekly left", remainingPct: 0, resetAt: null },
+        antigravityBuckets: null,
+        plan: null,
+        resetCreditsAvailable: null,
+        primeAvailable: false,
+        rateLimitedUntil: null,
+        updatedAt: null,
+        error: null,
+      },
+    });
+    expect(getCodexRowStatus(lvl5WeeklyExhausted, cfg, runningStatus, nowMs)).toMatchObject({
+      level: 5,
+      kind: "exhausted",
+      label: "Exhausted",
+      trayGlyph: "dot-red",
+    });
+
+    // Level 5c: state === "idle" with fiveHour === 0
+    const lvl5FiveHourZero = makeCodexAccount({
+      state: "idle",
       quota: {
         fiveHour: { label: "5-hour left", remainingPct: 0, resetAt: null },
         weekly: { label: "Weekly left", remainingPct: 70, resetAt: null },
@@ -272,20 +296,48 @@ describe("getCodexRowStatus 8-level priority order", () => {
         error: null,
       },
     });
-    expect(getCodexRowStatus(lvl5Zero, cfg, runningStatus, nowMs)).toMatchObject({
+    expect(getCodexRowStatus(lvl5FiveHourZero, cfg, runningStatus, nowMs)).toMatchObject({
       level: 5,
       kind: "exhausted",
       label: "Exhausted",
       trayGlyph: "dot-red",
     });
 
-    // Level 6: serving live traffic
+    // Level 6: serving live traffic only when proxyStatus.state === "running"
     const lvl6 = makeCodexAccount();
     expect(getCodexRowStatus(lvl6, cfg, runningStatus, nowMs)).toMatchObject({
       level: 6,
       kind: "serving",
       label: "✓ Serving live traffic",
       trayGlyph: "check-green",
+    });
+
+    expect(
+      getCodexRowStatus(
+        lvl6,
+        cfg,
+        { state: "stopped", servingAccountId: "cdx_1" },
+        nowMs,
+      ),
+    ).toMatchObject({
+      level: 8,
+      kind: "ready",
+      label: "Ready",
+      trayGlyph: "dot-gray",
+    });
+
+    expect(
+      getCodexRowStatus(
+        lvl6,
+        cfg,
+        { state: "errored", servingAccountId: "cdx_1" },
+        nowMs,
+      ),
+    ).toMatchObject({
+      level: 8,
+      kind: "ready",
+      label: "Ready",
+      trayGlyph: "dot-gray",
     });
 
     // Level 7: paused from pool
@@ -302,21 +354,46 @@ describe("getCodexRowStatus 8-level priority order", () => {
       trayGlyph: "dot-gray",
     });
 
-    // Level 8: Standby (100% or resetCredits > 0) vs Ready
-    const lvl8Standby = makeCodexAccount({
+    // Level 8: Standby separated into independent conditions: (a) fiveHour === 100 alone, (b) resetCreditsAvailable > 0 alone
+    const lvl8StandbyFullWindowOnly = makeCodexAccount({
       quota: {
         fiveHour: { label: "5-hour left", remainingPct: 100, resetAt: null },
         weekly: { label: "Weekly left", remainingPct: 90, resetAt: null },
         antigravityBuckets: null,
         plan: null,
-        resetCreditsAvailable: 2,
+        resetCreditsAvailable: null,
         primeAvailable: true,
         rateLimitedUntil: null,
         updatedAt: null,
         error: null,
       },
     });
-    expect(getCodexRowStatus(lvl8Standby, cfg, stoppedStatus, nowMs)).toMatchObject({
+    expect(
+      getCodexRowStatus(lvl8StandbyFullWindowOnly, cfg, stoppedStatus, nowMs),
+    ).toMatchObject({
+      level: 8,
+      kind: "standby",
+      label: "Standby",
+      resetCreditsCount: undefined,
+      trayGlyph: "dot-gray",
+    });
+
+    const lvl8StandbyCreditsOnly = makeCodexAccount({
+      quota: {
+        fiveHour: { label: "5-hour left", remainingPct: 60, resetAt: null },
+        weekly: { label: "Weekly left", remainingPct: 90, resetAt: null },
+        antigravityBuckets: null,
+        plan: null,
+        resetCreditsAvailable: 2,
+        primeAvailable: false,
+        rateLimitedUntil: null,
+        updatedAt: null,
+        error: null,
+      },
+    });
+    expect(
+      getCodexRowStatus(lvl8StandbyCreditsOnly, cfg, stoppedStatus, nowMs),
+    ).toMatchObject({
       level: 8,
       kind: "standby",
       label: "Standby",
@@ -378,20 +455,40 @@ describe("getCodexRowStatus 8-level priority order", () => {
     expect(sorted.map((x) => x.id)).toEqual(["agy_4", "agy_2", "agy_3", "agy_1"]);
   });
 
-  it("formats tooltips, countdowns, relative times, and extracts Antigravity bucket groups", () => {
+  it("prioritizes needs-login over active Antigravity account id", () => {
+    expect(
+      getAgyRowStatus(makeAgyAccount({ id: "agy_1", state: "needs-login" }), "agy_1"),
+    ).toBe("needs-login");
+    expect(
+      getAgyRowStatus(makeAgyAccount({ id: "agy_1", state: "active" }), "agy_1"),
+    ).toBe("active");
+    expect(
+      getAgyRowStatus(makeAgyAccount({ id: "agy_2", state: "idle" }), "agy_1"),
+    ).toBe("idle");
+  });
+
+  it("formats tooltips (with redaction), countdowns, relative times, and extracts Antigravity bucket groups", () => {
     const now = Date.parse("2026-12-16T05:00:00Z");
     expect(
       formatQuotaTooltip(
         { label: "5-hour left", remainingPct: 36.42, resetAt: null },
-        "HTTP 502",
+        "HTTP 502 Bearer secret.token",
       ),
-    ).toBe("36.4% remaining · Cached (HTTP 502)");
+    ).toBe("36.4% remaining · Cached (HTTP 502 Bearer [REDACTED])");
 
+    expect(formatResetCountdown("2026-12-18T08:30:00Z", now)).toBe("Resets in 2d 3h");
     expect(formatResetCountdown("2026-12-16T07:15:00Z", now)).toBe("Resets in 2h 15m");
+    expect(formatResetCountdown("2026-12-16T05:25:00Z", now)).toBe("Resets in 25m");
+    expect(formatResetCountdown("2026-12-16T05:00:20Z", now)).toBe("Resets in 1m");
     expect(formatResetCountdown("2026-12-16T04:59:00Z", now)).toBe("Resetting soon");
+    expect(formatResetCountdown("invalid-date", now)).toBe("—");
     expect(formatResetCountdown(null, now)).toBe("—");
 
+    expect(formatRelativeTime("2026-12-16T04:59:30Z", now)).toBe("Just now");
     expect(formatRelativeTime("2026-12-16T04:55:00Z", now)).toBe("5m ago");
+    expect(formatRelativeTime("2026-12-16T02:00:00Z", now)).toBe("3h ago");
+    expect(formatRelativeTime("2026-12-13T05:00:00Z", now)).toBe("3d ago");
+    expect(formatRelativeTime("invalid-date", now)).toBe("Never");
     expect(formatRelativeTime(null, now)).toBe("Never");
 
     const acc = makeAgyAccount({
