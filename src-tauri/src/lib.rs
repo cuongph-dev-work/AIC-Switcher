@@ -1,24 +1,514 @@
+pub mod app_state;
+pub mod login_watch;
 pub mod models;
+pub mod prime;
+pub mod proxy;
+pub mod quota;
+pub mod refresh;
+pub mod runtime;
 pub mod store;
+pub mod tray;
 pub mod win_cli;
 pub mod win_junction;
 pub mod win_registry;
 pub mod win_vault;
 
-use tauri::Manager;
+use app_state::AppController;
+use models::{
+    AppEventSink, AppSnapshot, CancelLoginRequest, DeleteAccountRequest, DeleteOrphanRequest,
+    EmptyResponse, ErrorCode, ErrorPayload, FailoverEvent, ImportDefaultCodexRequest,
+    LoginDoneEvent, LoginStartedResponse, NavigateTabEvent, OrphanScanResponse,
+    PrimeNowAcceptedResponse, PrimeNowDoneEvent, RefreshAccountRequest, RefreshAllRequest,
+    RenameAccountRequest, ReorderCodexRequest, RevealProxyKeyResponse, RotateProxyKeyResponse,
+    SetFailoverRequest, SetPoolEnabledRequest, SetWeeklyLockRequest, StartAgyLoginRequest,
+    StartCodexLoginRequest, SwapAntigravityRequest, SwapAntigravityResponse, UpdateSettingsRequest,
+    WindowControlAction, WindowControlRequest,
+};
+use quota::{run_quota_tick, QuotaTrigger, RealAgyCliBackend, WorkerQuotaTickPayload};
+use serde::de::DeserializeOwned;
+use serde_json::Value;
+use std::sync::Arc;
+use std::time::Duration;
+use store::Store;
+use tauri::ipc::InvokeBody;
+use tauri::{AppHandle, Emitter, Manager, State, WindowEvent};
+
+struct TauriEventSink {
+    app: AppHandle,
+}
+
+impl AppEventSink for TauriEventSink {
+    fn emit_snapshot_changed(&self, snapshot: &AppSnapshot) {
+        let _ = self.app.emit("snapshot-changed", snapshot);
+    }
+
+    fn emit_auto_switched(&self, event: &FailoverEvent) {
+        let _ = self.app.emit("auto-switched", event);
+    }
+
+    fn emit_prime_now_done(&self, event: &PrimeNowDoneEvent) {
+        let _ = self.app.emit("prime-now-done", event);
+    }
+
+    fn emit_codex_login_done(&self, event: &LoginDoneEvent) {
+        let _ = self.app.emit("codex-login-done", event);
+    }
+
+    fn emit_agy_login_done(&self, event: &LoginDoneEvent) {
+        let _ = self.app.emit("agy-login-done", event);
+    }
+
+    fn emit_navigate_tab(&self, event: &NavigateTabEvent) {
+        let _ = self.app.emit("navigate-tab", event);
+    }
+
+    fn rebuild_tray(&self) {
+        tray::rebuild(&self.app);
+    }
+}
+
+fn parse_ipc_arg<T: DeserializeOwned>(req: tauri::ipc::Request<'_>) -> Result<T, ErrorPayload> {
+    let raw_val = match req.body() {
+        InvokeBody::Json(val) => val.clone(),
+        InvokeBody::Raw(bytes) => {
+            if bytes.is_empty() {
+                Value::Object(serde_json::Map::new())
+            } else {
+                serde_json::from_slice::<Value>(bytes).map_err(|e| {
+                    ErrorPayload::new(
+                        ErrorCode::ErrValidation,
+                        format!("Invalid IPC JSON payload: {e}"),
+                    )
+                })?
+            }
+        }
+    };
+
+    let candidate = if let Some(obj) = raw_val.as_object() {
+        if obj.len() == 1 {
+            if let Some(inner) = obj
+                .get("input")
+                .or_else(|| obj.get("request"))
+                .or_else(|| obj.get("req"))
+            {
+                inner.clone()
+            } else {
+                raw_val
+            }
+        } else {
+            raw_val
+        }
+    } else if raw_val.is_null() {
+        Value::Object(serde_json::Map::new())
+    } else {
+        raw_val
+    };
+
+    serde_json::from_value::<T>(candidate).map_err(|e| {
+        ErrorPayload::new(
+            ErrorCode::ErrValidation,
+            format!("Invalid command parameters: {e}"),
+        )
+    })
+}
+
+#[tauri::command]
+async fn load_snapshot(
+    ctrl: State<'_, Arc<AppController>>,
+) -> Result<AppSnapshot, ErrorPayload> {
+    ctrl.load_snapshot().await
+}
+
+#[tauri::command]
+async fn get_snapshot(ctrl: State<'_, Arc<AppController>>) -> Result<AppSnapshot, ErrorPayload> {
+    ctrl.get_snapshot().await
+}
+
+#[tauri::command]
+async fn refresh_all_quotas(
+    ctrl: State<'_, Arc<AppController>>,
+    req: tauri::ipc::Request<'_>,
+) -> Result<AppSnapshot, ErrorPayload> {
+    let payload: RefreshAllRequest = parse_ipc_arg(req)?;
+    ctrl.refresh_all_quotas(payload).await
+}
+
+#[tauri::command]
+async fn refresh_single_account(
+    ctrl: State<'_, Arc<AppController>>,
+    req: tauri::ipc::Request<'_>,
+) -> Result<AppSnapshot, ErrorPayload> {
+    let payload: RefreshAccountRequest = parse_ipc_arg(req)?;
+    ctrl.refresh_single_account(payload).await
+}
+
+#[tauri::command]
+async fn import_default_codex_account(
+    ctrl: State<'_, Arc<AppController>>,
+    req: tauri::ipc::Request<'_>,
+) -> Result<AppSnapshot, ErrorPayload> {
+    let payload: ImportDefaultCodexRequest = parse_ipc_arg(req)?;
+    ctrl.import_default_codex_account(payload).await
+}
+
+#[tauri::command]
+async fn start_codex_login(
+    ctrl: State<'_, Arc<AppController>>,
+    req: tauri::ipc::Request<'_>,
+) -> Result<LoginStartedResponse, ErrorPayload> {
+    let payload: StartCodexLoginRequest = parse_ipc_arg(req)?;
+    ctrl.start_codex_login(payload).await
+}
+
+#[tauri::command]
+async fn cancel_codex_login(
+    ctrl: State<'_, Arc<AppController>>,
+    req: tauri::ipc::Request<'_>,
+) -> Result<AppSnapshot, ErrorPayload> {
+    let payload: CancelLoginRequest = parse_ipc_arg(req)?;
+    ctrl.cancel_codex_login(&payload.pending_id).await
+}
+
+#[tauri::command]
+async fn reorder_codex_queue(
+    ctrl: State<'_, Arc<AppController>>,
+    req: tauri::ipc::Request<'_>,
+) -> Result<AppSnapshot, ErrorPayload> {
+    let payload: ReorderCodexRequest = parse_ipc_arg(req)?;
+    ctrl.reorder_codex_queue(payload.ordered_account_ids).await
+}
+
+#[tauri::command]
+async fn set_codex_pool_enabled(
+    ctrl: State<'_, Arc<AppController>>,
+    req: tauri::ipc::Request<'_>,
+) -> Result<AppSnapshot, ErrorPayload> {
+    let payload: SetPoolEnabledRequest = parse_ipc_arg(req)?;
+    ctrl.set_codex_pool_enabled(payload).await
+}
+
+#[tauri::command]
+async fn set_codex_weekly_lock(
+    ctrl: State<'_, Arc<AppController>>,
+    req: tauri::ipc::Request<'_>,
+) -> Result<AppSnapshot, ErrorPayload> {
+    let payload: SetWeeklyLockRequest = parse_ipc_arg(req)?;
+    ctrl.set_codex_weekly_lock(payload).await
+}
+
+#[tauri::command]
+async fn prime_codex_now(
+    ctrl: State<'_, Arc<AppController>>,
+    req: tauri::ipc::Request<'_>,
+) -> Result<PrimeNowAcceptedResponse, ErrorPayload> {
+    let payload: models::PrimeNowRequest = parse_ipc_arg(req)?;
+    ctrl.prime_codex_now(&payload.account_id).await
+}
+
+#[tauri::command]
+async fn rename_account(
+    ctrl: State<'_, Arc<AppController>>,
+    req: tauri::ipc::Request<'_>,
+) -> Result<AppSnapshot, ErrorPayload> {
+    let payload: RenameAccountRequest = parse_ipc_arg(req)?;
+    ctrl.rename_account(payload).await
+}
+
+#[tauri::command]
+async fn delete_account(
+    ctrl: State<'_, Arc<AppController>>,
+    req: tauri::ipc::Request<'_>,
+) -> Result<AppSnapshot, ErrorPayload> {
+    let payload: DeleteAccountRequest = parse_ipc_arg(req)?;
+    ctrl.delete_account(payload).await
+}
+
+#[tauri::command]
+async fn start_codex_proxy(
+    ctrl: State<'_, Arc<AppController>>,
+) -> Result<AppSnapshot, ErrorPayload> {
+    ctrl.start_codex_proxy().await
+}
+
+#[tauri::command]
+async fn stop_codex_proxy(
+    ctrl: State<'_, Arc<AppController>>,
+) -> Result<AppSnapshot, ErrorPayload> {
+    ctrl.stop_codex_proxy().await
+}
+
+#[tauri::command]
+async fn set_proxy_failover_threshold(
+    ctrl: State<'_, Arc<AppController>>,
+    req: tauri::ipc::Request<'_>,
+) -> Result<AppSnapshot, ErrorPayload> {
+    let payload: SetFailoverRequest = parse_ipc_arg(req)?;
+    ctrl.set_proxy_failover_threshold(payload).await
+}
+
+#[tauri::command]
+async fn reveal_proxy_api_key(
+    ctrl: State<'_, Arc<AppController>>,
+) -> Result<RevealProxyKeyResponse, ErrorPayload> {
+    ctrl.reveal_proxy_api_key().await
+}
+
+#[tauri::command]
+async fn rotate_proxy_api_key(
+    ctrl: State<'_, Arc<AppController>>,
+) -> Result<RotateProxyKeyResponse, ErrorPayload> {
+    ctrl.rotate_proxy_api_key().await
+}
+
+#[tauri::command]
+async fn swap_antigravity_account(
+    ctrl: State<'_, Arc<AppController>>,
+    req: tauri::ipc::Request<'_>,
+) -> Result<SwapAntigravityResponse, ErrorPayload> {
+    let payload: SwapAntigravityRequest = parse_ipc_arg(req)?;
+    ctrl.swap_antigravity_account(payload).await
+}
+
+#[tauri::command]
+async fn start_antigravity_login(
+    ctrl: State<'_, Arc<AppController>>,
+    req: tauri::ipc::Request<'_>,
+) -> Result<LoginStartedResponse, ErrorPayload> {
+    let payload: StartAgyLoginRequest = parse_ipc_arg(req)?;
+    ctrl.start_antigravity_login(payload).await
+}
+
+#[tauri::command]
+async fn cancel_antigravity_login(
+    ctrl: State<'_, Arc<AppController>>,
+    req: tauri::ipc::Request<'_>,
+) -> Result<AppSnapshot, ErrorPayload> {
+    let payload: CancelLoginRequest = parse_ipc_arg(req)?;
+    ctrl.cancel_antigravity_login(&payload.pending_id).await
+}
+
+#[tauri::command]
+async fn detect_cli_setups(
+    ctrl: State<'_, Arc<AppController>>,
+) -> Result<AppSnapshot, ErrorPayload> {
+    ctrl.detect_cli_setups().await
+}
+
+#[tauri::command]
+async fn update_app_settings(
+    ctrl: State<'_, Arc<AppController>>,
+    req: tauri::ipc::Request<'_>,
+) -> Result<AppSnapshot, ErrorPayload> {
+    let payload: UpdateSettingsRequest = parse_ipc_arg(req)?;
+    ctrl.update_app_settings(payload).await
+}
+
+#[tauri::command]
+async fn scan_orphan_profile_dirs(
+    ctrl: State<'_, Arc<AppController>>,
+) -> Result<OrphanScanResponse, ErrorPayload> {
+    ctrl.scan_orphan_profile_dirs().await
+}
+
+#[tauri::command]
+async fn delete_orphan_profile_dir(
+    ctrl: State<'_, Arc<AppController>>,
+    req: tauri::ipc::Request<'_>,
+) -> Result<OrphanScanResponse, ErrorPayload> {
+    let payload: DeleteOrphanRequest = parse_ipc_arg(req)?;
+    ctrl.delete_orphan_profile_dir(payload).await
+}
+
+#[tauri::command]
+async fn window_control(
+    app: AppHandle,
+    ctrl: State<'_, Arc<AppController>>,
+    req: tauri::ipc::Request<'_>,
+) -> Result<EmptyResponse, ErrorPayload> {
+    let payload: WindowControlRequest = parse_ipc_arg(req)?;
+    match payload.action {
+        WindowControlAction::Minimize => {
+            if let Some(w) = app.get_webview_window("main") {
+                let _ = w.minimize();
+            }
+        }
+        WindowControlAction::MaximizeToggle => {
+            if let Some(w) = app.get_webview_window("main") {
+                if w.is_maximized().unwrap_or(false) {
+                    let _ = w.unmaximize();
+                } else {
+                    let _ = w.maximize();
+                }
+            }
+        }
+        WindowControlAction::Close => {
+            if ctrl.should_minimize_to_tray_on_close() {
+                if let Some(w) = app.get_webview_window("main") {
+                    let _ = w.hide();
+                }
+            } else {
+                ctrl.shutdown_gracefully().await;
+                app.exit(0);
+            }
+        }
+        WindowControlAction::OpenMain => {
+            tray::show_main_window(&app);
+            if let Some(ev) =
+                AppController::build_navigate_event(payload.initial_tab, payload.focus_account_id)
+            {
+                ctrl.sink.emit_navigate_tab(&ev);
+            }
+        }
+        WindowControlAction::HideTray => {
+            if let Some(w) = app.get_webview_window("tray") {
+                let _ = w.hide();
+            }
+        }
+        WindowControlAction::QuitApp => {
+            ctrl.shutdown_gracefully().await;
+            app.exit(0);
+        }
+    }
+    Ok(EmptyResponse {})
+}
 
 pub fn run() {
     tauri::Builder::default()
-        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
-            if let Some(window) = app.get_webview_window("main") {
-                let _ = window.show();
-                let _ = window.set_focus();
+        .plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
+            if !args.iter().any(|a| a == "--minimized") {
+                tray::show_main_window(app);
             }
         }))
         .plugin(tauri_plugin_clipboard_manager::init())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_notification::init())
-        .plugin(tauri_plugin_opener::init())
+        .setup(|app| {
+            let store = Store::new()?;
+            let sink = Arc::new(TauriEventSink {
+                app: app.handle().clone(),
+            });
+            let controller = Arc::new(AppController::new(store.clone(), sink.clone()));
+            app.manage(Arc::clone(&controller));
+            app.manage(tray::TrayVisibilityState::default());
+
+            tray::create(app.handle())?;
+
+            if std::env::args().any(|a| a == "--minimized") {
+                if let Some(window) = app.get_webview_window("main") {
+                    let _ = window.hide();
+                }
+            }
+
+            // Background WRK-01 poller (500ms warm-up, then 300s periodic)
+            let ctrl_poller = Arc::clone(&controller);
+            let sink_poller = Arc::clone(&sink);
+            tauri::async_runtime::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                let agy_backend = RealAgyCliBackend;
+                let _ = run_quota_tick(
+                    &ctrl_poller.store,
+                    &ctrl_poller.runtime,
+                    &ctrl_poller.locks,
+                    sink_poller.as_ref(),
+                    &agy_backend,
+                    WorkerQuotaTickPayload {
+                        tool_id: None,
+                        account_id: None,
+                        trigger: QuotaTrigger::Startup,
+                        force: false,
+                        discover_models: true,
+                    },
+                )
+                .await;
+
+                loop {
+                    tokio::time::sleep(Duration::from_secs(300)).await;
+                    let _ = run_quota_tick(
+                        &ctrl_poller.store,
+                        &ctrl_poller.runtime,
+                        &ctrl_poller.locks,
+                        sink_poller.as_ref(),
+                        &agy_backend,
+                        WorkerQuotaTickPayload {
+                            tool_id: None,
+                            account_id: None,
+                            trigger: QuotaTrigger::Timer,
+                            force: false,
+                            discover_models: false,
+                        },
+                    )
+                    .await;
+                }
+            });
+
+            // Background 60s lastUsedAt flush task
+            let runtime_flush = Arc::clone(&controller.runtime);
+            tauri::async_runtime::spawn(async move {
+                loop {
+                    tokio::time::sleep(Duration::from_secs(60)).await;
+                    let rt = Arc::clone(&runtime_flush);
+                    let st = store.clone();
+                    let _ = tokio::task::spawn_blocking(move || {
+                        let _ = rt.flush_last_used_to_store(&st);
+                    })
+                    .await;
+                }
+            });
+
+            Ok(())
+        })
+        .on_window_event(|window, event| {
+            let label = window.label();
+            if label == "tray" {
+                if let WindowEvent::Focused(false) = event {
+                    if let Some(vis) = window.app_handle().try_state::<tray::TrayVisibilityState>() {
+                        vis.mark_blurred();
+                    }
+                    let _ = window.hide();
+                }
+            } else if label == "main" {
+                if let WindowEvent::CloseRequested { api, .. } = event {
+                    api.prevent_close();
+                    let app = window.app_handle();
+                    let minimize = app
+                        .try_state::<Arc<AppController>>()
+                        .is_none_or(|c| c.should_minimize_to_tray_on_close());
+                    if minimize {
+                        let _ = window.hide();
+                    } else {
+                        tray::trigger_quit(app);
+                    }
+                }
+            }
+        })
+        .invoke_handler(tauri::generate_handler![
+            load_snapshot,
+            get_snapshot,
+            refresh_all_quotas,
+            refresh_single_account,
+            import_default_codex_account,
+            start_codex_login,
+            cancel_codex_login,
+            reorder_codex_queue,
+            set_codex_pool_enabled,
+            set_codex_weekly_lock,
+            prime_codex_now,
+            rename_account,
+            delete_account,
+            start_codex_proxy,
+            stop_codex_proxy,
+            set_proxy_failover_threshold,
+            reveal_proxy_api_key,
+            rotate_proxy_api_key,
+            swap_antigravity_account,
+            start_antigravity_login,
+            cancel_antigravity_login,
+            detect_cli_setups,
+            update_app_settings,
+            scan_orphan_profile_dirs,
+            delete_orphan_profile_dir,
+            window_control,
+        ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
 }

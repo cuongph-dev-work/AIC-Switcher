@@ -1,0 +1,229 @@
+use crate::app_state::AppController;
+use crate::models::ProxyServerState;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use tauri::menu::{Menu, MenuEvent, MenuItem};
+use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+use tauri::{AppHandle, Manager, PhysicalPosition, Position, Rect, Wry};
+
+const TRAY_ID: &str = "main-tray";
+const MENU_OPEN_ID: &str = "tray:open";
+const MENU_QUIT_ID: &str = "tray:quit";
+const POPOVER_LOGICAL_WIDTH: f64 = 316.0;
+const POPOVER_LOGICAL_HEIGHT: f64 = 412.0;
+
+#[derive(Default)]
+pub struct TrayVisibilityState {
+    last_hidden_by_blur: Mutex<Option<Instant>>,
+}
+
+impl TrayVisibilityState {
+    pub fn mark_blurred(&self) {
+        *self
+            .last_hidden_by_blur
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
+    }
+
+    pub fn was_just_blurred(&self) -> bool {
+        self.last_hidden_by_blur
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some_and(|t| t.elapsed() < Duration::from_millis(250))
+    }
+}
+
+pub fn create(app: &AppHandle) -> tauri::Result<()> {
+    let icon = tauri::image::Image::from_bytes(include_bytes!("../icons/tray-icon.png"))?;
+    let menu = build_context_menu(app)?;
+
+    TrayIconBuilder::with_id(TRAY_ID)
+        .icon(icon)
+        .tooltip("AI Switcher")
+        .menu(&menu)
+        .show_menu_on_left_click(false)
+        .on_menu_event(handle_menu_event)
+        .on_tray_icon_event(handle_tray_icon_event)
+        .build(app)?;
+    Ok(())
+}
+
+pub fn rebuild(app: &AppHandle) {
+    let Some(tray) = app.tray_by_id(TRAY_ID) else {
+        return;
+    };
+    let tooltip = if let Some(ctrl) = app.try_state::<Arc<AppController>>() {
+        let port = ctrl
+            .runtime
+            .port
+            .load(std::sync::atomic::Ordering::Acquire);
+        let st = *ctrl
+            .runtime
+            .status_state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        match st {
+            ProxyServerState::Running => format!("AI Switcher · Proxy running :{port}"),
+            ProxyServerState::Stopped => "AI Switcher · Proxy stopped".to_string(),
+            ProxyServerState::Errored => "AI Switcher · Proxy errored".to_string(),
+        }
+    } else {
+        "AI Switcher".to_string()
+    };
+    let _ = tray.set_tooltip(Some(&tooltip));
+}
+
+fn build_context_menu(app: &AppHandle) -> tauri::Result<Menu<Wry>> {
+    let menu = Menu::new(app)?;
+    menu.append(&MenuItem::with_id(
+        app,
+        MENU_OPEN_ID,
+        "Open AI Switcher",
+        true,
+        None::<&str>,
+    )?)?;
+    menu.append(&MenuItem::with_id(
+        app,
+        MENU_QUIT_ID,
+        "Quit",
+        true,
+        None::<&str>,
+    )?)?;
+    Ok(menu)
+}
+
+fn handle_menu_event(app: &AppHandle, event: MenuEvent) {
+    match event.id().as_ref() {
+        MENU_OPEN_ID => show_main_window(app),
+        MENU_QUIT_ID => trigger_quit(app),
+        _ => {}
+    }
+}
+
+pub fn show_main_window(app: &AppHandle) {
+    if let Some(tray_win) = app.get_webview_window("tray") {
+        let _ = tray_win.hide();
+    }
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.show();
+        let _ = window.unminimize();
+        let _ = window.set_focus();
+    }
+}
+
+pub fn trigger_quit(app: &AppHandle) {
+    let app_handle = app.clone();
+    tauri::async_runtime::spawn(async move {
+        if let Some(ctrl) = app_handle.try_state::<Arc<AppController>>() {
+            ctrl.shutdown_gracefully().await;
+        }
+        app_handle.exit(0);
+    });
+}
+
+fn handle_tray_icon_event(tray_icon: &tauri::tray::TrayIcon, event: TrayIconEvent) {
+    let TrayIconEvent::Click {
+        button: MouseButton::Left,
+        button_state: MouseButtonState::Up,
+        rect,
+        ..
+    } = event
+    else {
+        return;
+    };
+
+    let app = tray_icon.app_handle();
+    let Some(tray_win) = app.get_webview_window("tray") else {
+        return;
+    };
+
+    if tray_win.is_visible().unwrap_or(false) {
+        let _ = tray_win.hide();
+        return;
+    }
+
+    if let Some(vis) = app.try_state::<TrayVisibilityState>() {
+        if vis.was_just_blurred() {
+            return;
+        }
+    }
+
+    if let Some(pos) = compute_popover_position(&tray_win, &rect) {
+        let _ = tray_win.set_position(Position::Physical(pos));
+    }
+    let _ = tray_win.show();
+    let _ = tray_win.set_focus();
+}
+
+fn compute_popover_position(
+    tray_win: &tauri::WebviewWindow,
+    tray_rect: &Rect,
+) -> Option<PhysicalPosition<i32>> {
+    let default_scale = tray_win.scale_factor().unwrap_or(1.0);
+    let (tray_x, tray_y) = match tray_rect.position {
+        Position::Physical(p) => (p.x, p.y),
+        Position::Logical(l) => (
+            (l.x * default_scale).round() as i32,
+            (l.y * default_scale).round() as i32,
+        ),
+    };
+    let (tray_w, tray_h) = match tray_rect.size {
+        tauri::Size::Physical(s) => (s.width as i32, s.height as i32),
+        tauri::Size::Logical(l) => (
+            (l.width * default_scale).round() as i32,
+            (l.height * default_scale).round() as i32,
+        ),
+    };
+    let tray_cx = tray_x + tray_w / 2;
+    let tray_cy = tray_y + tray_h / 2;
+
+    let monitor = tray_win
+        .available_monitors()
+        .ok()
+        .and_then(|list| {
+            list.into_iter().find(|m| {
+                let p = m.position();
+                let s = m.size();
+                tray_cx >= p.x
+                    && tray_cx < p.x + s.width as i32
+                    && tray_cy >= p.y
+                    && tray_cy < p.y + s.height as i32
+            })
+        })
+        .or_else(|| tray_win.current_monitor().ok().flatten())
+        .or_else(|| tray_win.primary_monitor().ok().flatten())?;
+
+    let scale = monitor.scale_factor();
+    let work = monitor.work_area();
+    let work_x = work.position.x;
+    let work_y = work.position.y;
+    let work_w = work.size.width as i32;
+    let work_h = work.size.height as i32;
+
+    let pop_size = tray_win.outer_size().ok();
+    let pop_w = pop_size
+        .map(|s| s.width as i32)
+        .filter(|&w| w > 0)
+        .unwrap_or_else(|| (POPOVER_LOGICAL_WIDTH * scale).round() as i32);
+    let pop_h = pop_size
+        .map(|s| s.height as i32)
+        .filter(|&h| h > 0)
+        .unwrap_or_else(|| (POPOVER_LOGICAL_HEIGHT * scale).round() as i32);
+
+    let margin = (8.0 * scale).round() as i32;
+    let min_x = work_x + margin;
+    let max_x = (work_x + work_w - pop_w - margin).max(min_x);
+    let x = (tray_cx - pop_w / 2).clamp(min_x, max_x);
+
+    let min_y = work_y + margin;
+    let max_y = (work_y + work_h - pop_h - margin).max(min_y);
+    let monitor_mid_y = work_y + work_h / 2;
+    let raw_y = if tray_cy >= monitor_mid_y {
+        tray_y - pop_h - margin
+    } else {
+        tray_y + tray_h + margin
+    };
+    let y = raw_y.clamp(min_y, max_y);
+
+    Some(PhysicalPosition::new(x, y))
+}

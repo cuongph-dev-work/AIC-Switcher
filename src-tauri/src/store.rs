@@ -356,7 +356,7 @@ impl Store {
     }
 }
 
-fn read_file_bytes_retry(path: &Path) -> Result<Option<Vec<u8>>> {
+pub(crate) fn read_file_bytes_retry(path: &Path) -> Result<Option<Vec<u8>>> {
     for attempt in 0..=3 {
         match fs::read(path) {
             Ok(bytes) => return Ok(Some(bytes)),

@@ -1,7 +1,7 @@
 use crate::models::{
     ErrorCode, ErrorPayload, DEFAULT_KEY_PREFIX, MSG17_CREDENTIAL_STORE, MSG20_NOT_FOUND,
 };
-use crate::store::{atomic_write_bytes, Store};
+use crate::store::{atomic_write_bytes, read_file_bytes_retry, Store};
 use rand::distributions::{Alphanumeric, DistString};
 use rand::rngs::OsRng;
 use serde::{Deserialize, Serialize};
@@ -10,6 +10,7 @@ use std::fs;
 use std::io::ErrorKind;
 use std::ptr;
 use std::sync::atomic::{compiler_fence, Ordering};
+use std::sync::Mutex;
 use windows_sys::Win32::Foundation::{GetLastError, LocalFree, ERROR_NOT_FOUND, FILETIME, HLOCAL};
 use windows_sys::Win32::Security::Credentials::{
     CredDeleteW, CredFree, CredReadW, CredWriteW, CREDENTIALW, CRED_PERSIST_LOCAL_MACHINE,
@@ -21,11 +22,25 @@ use windows_sys::Win32::Security::Cryptography::{
 
 pub const ANTIGRAVITY_CRED_TARGET: &str = "gemini:antigravity-unified";
 
+static PROXY_KEY_LOCK: Mutex<()> = Mutex::new(());
+
 #[derive(Clone, PartialEq, Eq)]
 pub struct ProxyKeyLoaded {
     pub secret: String,
     pub key_prefix: String,
     pub key_last4: String,
+}
+
+impl ProxyKeyLoaded {
+    pub fn into_secret(mut self) -> String {
+        std::mem::take(&mut self.secret)
+    }
+}
+
+impl Drop for ProxyKeyLoaded {
+    fn drop(&mut self) {
+        zeroize_string(&mut self.secret);
+    }
 }
 
 impl fmt::Debug for ProxyKeyLoaded {
@@ -44,6 +59,21 @@ pub struct RotatedProxyKey {
     pub key_prefix: String,
     pub key_last4: String,
     pub previous_cipher_bytes: Option<Vec<u8>>,
+}
+
+impl RotatedProxyKey {
+    pub fn into_secret(mut self) -> String {
+        std::mem::take(&mut self.secret)
+    }
+}
+
+impl Drop for RotatedProxyKey {
+    fn drop(&mut self) {
+        zeroize_string(&mut self.secret);
+        if let Some(ref mut prev) = self.previous_cipher_bytes {
+            zeroize_vec(prev);
+        }
+    }
 }
 
 impl fmt::Debug for RotatedProxyKey {
@@ -74,6 +104,18 @@ pub struct WinCredentialRecord {
     pub credential_blob: Vec<u8>,
 }
 
+impl WinCredentialRecord {
+    pub fn into_secret(mut self) -> Vec<u8> {
+        std::mem::take(&mut self.credential_blob)
+    }
+}
+
+impl Drop for WinCredentialRecord {
+    fn drop(&mut self) {
+        zeroize_vec(&mut self.credential_blob);
+    }
+}
+
 impl fmt::Debug for WinCredentialRecord {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("WinCredentialRecord")
@@ -100,7 +142,7 @@ fn zeroize_vec(buf: &mut Vec<u8>) {
     buf.clear();
 }
 
-fn zeroize_string(s: &mut String) {
+pub(crate) fn zeroize_string(s: &mut String) {
     // SAFETY: Writing NUL (0x00) bytes across the full byte slice leaves valid UTF-8.
     unsafe {
         zeroize_bytes(s.as_bytes_mut());
@@ -244,8 +286,10 @@ pub fn dpapi_decrypt(cipher: &[u8]) -> Result<Vec<u8>, ErrorPayload> {
 }
 
 fn generate_proxy_secret() -> String {
-    let random_suffix = Alphanumeric.sample_string(&mut OsRng, 32);
-    format!("{DEFAULT_KEY_PREFIX}{random_suffix}")
+    let mut random_suffix = Alphanumeric.sample_string(&mut OsRng, 32);
+    let secret = format!("{DEFAULT_KEY_PREFIX}{random_suffix}");
+    zeroize_string(&mut random_suffix);
+    secret
 }
 
 fn extract_key_last4(secret: &str) -> String {
@@ -277,10 +321,11 @@ fn decrypt_proxy_secret_bytes(cipher: &[u8]) -> Result<String, ErrorPayload> {
 }
 
 pub fn load_or_init_proxy_key(store: &Store) -> Result<ProxyKeyLoaded, ErrorPayload> {
+    let _guard = PROXY_KEY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let path = store.proxy_key_path();
-    let secret = match fs::read(&path) {
-        Ok(cipher) => decrypt_proxy_secret_bytes(&cipher)?,
-        Err(e) if e.kind() == ErrorKind::NotFound => {
+    let secret = match read_file_bytes_retry(&path).map_err(|_| cred_err())? {
+        Some(cipher) => decrypt_proxy_secret_bytes(&cipher)?,
+        None => {
             let mut secret = generate_proxy_secret();
             let cipher = match dpapi_encrypt(secret.as_bytes()) {
                 Ok(c) => c,
@@ -295,7 +340,6 @@ pub fn load_or_init_proxy_key(store: &Store) -> Result<ProxyKeyLoaded, ErrorPayl
             }
             secret
         }
-        Err(_) => return Err(cred_err()),
     };
     Ok(ProxyKeyLoaded {
         key_last4: extract_key_last4(&secret),
@@ -305,23 +349,18 @@ pub fn load_or_init_proxy_key(store: &Store) -> Result<ProxyKeyLoaded, ErrorPayl
 }
 
 pub fn read_proxy_key(store: &Store) -> Result<String, ErrorPayload> {
+    let _guard = PROXY_KEY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let path = store.proxy_key_path();
-    match fs::read(&path) {
-        Ok(cipher) => decrypt_proxy_secret_bytes(&cipher),
-        Err(e) if e.kind() == ErrorKind::NotFound => {
-            Err(ErrorPayload::new(ErrorCode::ErrNotFound, MSG20_NOT_FOUND))
-        }
-        Err(_) => Err(cred_err()),
+    match read_file_bytes_retry(&path).map_err(|_| cred_err())? {
+        Some(cipher) => decrypt_proxy_secret_bytes(&cipher),
+        None => Err(ErrorPayload::new(ErrorCode::ErrNotFound, MSG20_NOT_FOUND)),
     }
 }
 
 pub fn rotate_proxy_key(store: &Store) -> Result<RotatedProxyKey, ErrorPayload> {
+    let _guard = PROXY_KEY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let path = store.proxy_key_path();
-    let previous_cipher_bytes = match fs::read(&path) {
-        Ok(bytes) => Some(bytes),
-        Err(e) if e.kind() == ErrorKind::NotFound => None,
-        Err(_) => return Err(cred_err()),
-    };
+    let previous_cipher_bytes = read_file_bytes_retry(&path).map_err(|_| cred_err())?;
 
     let mut secret = generate_proxy_secret();
     let cipher = match dpapi_encrypt(secret.as_bytes()) {
@@ -348,16 +387,15 @@ pub fn restore_proxy_key_bytes(
     store: &Store,
     previous_cipher_bytes: Option<&[u8]>,
 ) -> Result<(), ErrorPayload> {
+    let _guard = PROXY_KEY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let path = store.proxy_key_path();
     match previous_cipher_bytes {
         Some(bytes) => atomic_write_bytes(&path, bytes).map_err(|_| cred_err()),
-        None => {
-            match fs::remove_file(&path) {
-                Ok(()) => Ok(()),
-                Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
-                Err(_) => Err(cred_err()),
-            }
-        }
+        None => match fs::remove_file(&path) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
+            Err(_) => Err(cred_err()),
+        },
     }
 }
 
@@ -480,11 +518,202 @@ pub fn load_agy_cred_dpapi(
     account_id: &str,
 ) -> Result<WinCredentialRecord, ErrorPayload> {
     let path = store.antigravity_cred_path(account_id)?;
-    let cipher = fs::read(&path).map_err(|_| cred_err())?;
+    let cipher = read_file_bytes_retry(&path)
+        .map_err(|_| cred_err())?
+        .ok_or_else(cred_err)?;
     let mut plain = dpapi_decrypt(&cipher)?;
     let parsed = serde_json::from_slice(&plain).map_err(|_| cred_err());
     zeroize_vec(&mut plain);
     parsed
+}
+
+fn is_ident_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+fn is_scheme_char(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.')
+}
+
+/// Linear-time `O(n)` secret redaction covering `aisw_...`, `Bearer ...`,
+/// quoted `key="..."` / `key='...'` (and common token/secret keys), `scheme://:secret@host`,
+/// and multiline PEM blocks.
+pub fn redact_sensitive_text(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let len = bytes.len();
+    let mut out = String::with_capacity(len);
+    let mut i = 0usize;
+
+    while i < len {
+        // 1. PEM blocks: -----BEGIN ...----- ... -----END ...-----
+        if input[i..].starts_with("-----BEGIN ") {
+            if let Some(end_rel) = input[i + 11..].find("-----END ") {
+                let after_end = i + 11 + end_rel + 9;
+                let line_end = input[after_end..]
+                    .find('\n')
+                    .map(|n| after_end + n + 1)
+                    .unwrap_or(len);
+                out.push_str("[REDACTED_PEM]");
+                i = line_end;
+                continue;
+            } else {
+                out.push_str("[REDACTED_PEM]");
+                break;
+            }
+        }
+
+        // 2. Proxy secret keys: aisw_<alnum/_/-+>
+        if input[i..].starts_with("aisw_") && (i == 0 || !is_ident_byte(bytes[i - 1])) {
+            let mut end = i + 5;
+            while end < len && (bytes[end].is_ascii_alphanumeric() || matches!(bytes[end], b'_' | b'-')) {
+                end += 1;
+            }
+            if end > i + 5 {
+                out.push_str("aisw_[REDACTED]");
+                i = end;
+                continue;
+            }
+        }
+
+        // 3. Bearer tokens: case-insensitive "Bearer <token>"
+        if i + 7 <= len
+            && bytes[i..i + 6].eq_ignore_ascii_case(b"bearer")
+            && matches!(bytes[i + 6], b' ' | b'\t')
+            && (i == 0 || (!is_ident_byte(bytes[i - 1]) && bytes[i - 1] != b'-'))
+        {
+            let mut tok_start = i + 7;
+            while tok_start < len && matches!(bytes[tok_start], b' ' | b'\t') {
+                tok_start += 1;
+            }
+            let mut tok_end = tok_start;
+            while tok_end < len
+                && !bytes[tok_end].is_ascii_whitespace()
+                && !matches!(bytes[tok_end], b'"' | b'\'' | b',' | b';')
+            {
+                tok_end += 1;
+            }
+            if tok_end > tok_start {
+                out.push_str("Bearer [REDACTED]");
+                i = tok_end;
+                continue;
+            }
+        }
+
+        // 4. URI credentials: scheme://[user]:secret@host
+        if input[i..].starts_with("://") {
+            let mut scheme_start = i;
+            while scheme_start > 0 && is_scheme_char(bytes[scheme_start - 1]) {
+                scheme_start -= 1;
+            }
+            if scheme_start < i && bytes[scheme_start].is_ascii_alphabetic() {
+                let auth_start = i + 3;
+                let mut auth_end = auth_start;
+                while auth_end < len
+                    && !matches!(
+                        bytes[auth_end],
+                        b'/' | b'?' | b'#' | b'"' | b'\'' | b' ' | b'\t' | b'\r' | b'\n'
+                    )
+                {
+                    auth_end += 1;
+                }
+                if let Some(at_rel) = bytes[auth_start..auth_end].iter().rposition(|&b| b == b'@') {
+                    let userinfo = &input[auth_start..auth_start + at_rel];
+                    if let Some(colon_rel) = userinfo.find(':') {
+                        out.push_str("://");
+                        out.push_str(&userinfo[..=colon_rel]);
+                        out.push_str("[REDACTED]@");
+                        i = auth_start + at_rel + 1;
+                        continue;
+                    }
+                }
+            }
+        }
+
+        // 5. Quoted key="..." / key='...' and sensitive key-value pairs
+        if i == 0 || !is_ident_byte(bytes[i - 1]) {
+            const SENSITIVE_KEYS: &[&str] = &[
+                "access_token",
+                "refresh_token",
+                "id_token",
+                "client_secret",
+                "authorization",
+                "api_key",
+                "apikey",
+                "password",
+                "secret",
+                "token",
+                "key",
+            ];
+            let matched_key = SENSITIVE_KEYS.iter().find(|&&k| {
+                let kl = k.len();
+                i + kl <= len
+                    && bytes[i..i + kl].eq_ignore_ascii_case(k.as_bytes())
+                    && (i + kl == len || !is_ident_byte(bytes[i + kl]))
+            });
+            if let Some(&key_name) = matched_key {
+                let mut pos = i + key_name.len();
+                // Allow optional closing quote on JSON keys like `"api_key": "..."`
+                let had_open_quote = i > 0 && matches!(bytes[i - 1], b'"' | b'\'');
+                if had_open_quote && pos < len && bytes[pos] == bytes[i - 1] {
+                    pos += 1;
+                }
+                while pos < len && matches!(bytes[pos], b' ' | b'\t') {
+                    pos += 1;
+                }
+                if pos < len && matches!(bytes[pos], b'=' | b':') {
+                    pos += 1;
+                    while pos < len && matches!(bytes[pos], b' ' | b'\t') {
+                        pos += 1;
+                    }
+                    if pos < len && matches!(bytes[pos], b'"' | b'\'') {
+                        let q = bytes[pos];
+                        let val_start = pos + 1;
+                        let mut val_end = val_start;
+                        let mut escaped = false;
+                        while val_end < len && !matches!(bytes[val_end], b'\r' | b'\n') {
+                            if escaped {
+                                escaped = false;
+                            } else if bytes[val_end] == b'\\' {
+                                escaped = true;
+                            } else if bytes[val_end] == q {
+                                break;
+                            }
+                            val_end += 1;
+                        }
+                        out.push_str(&input[i..val_start]);
+                        out.push_str("[REDACTED]");
+                        if val_end < len && bytes[val_end] == q {
+                            out.push(q as char);
+                            i = val_end + 1;
+                        } else {
+                            i = val_end;
+                        }
+                        continue;
+                    } else if key_name != "key" && pos < len {
+                        let mut val_end = pos;
+                        while val_end < len
+                            && !bytes[val_end].is_ascii_whitespace()
+                            && !matches!(bytes[val_end], b'&' | b',' | b';' | b'"' | b'\'' | b')')
+                        {
+                            val_end += 1;
+                        }
+                        if val_end > pos {
+                            out.push_str(&input[i..pos]);
+                            out.push_str("[REDACTED]");
+                            i = val_end;
+                            continue;
+                        }
+                    }
+                }
+            }
+        }
+
+        let ch = input[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+
+    out
 }
 
 #[cfg(test)]
@@ -675,6 +904,84 @@ mod tests {
         let rot_err = rotate_proxy_key(&store).unwrap_err();
         assert_eq!(rot_err.code, ErrorCode::ErrCredentialStore);
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn into_secret_and_drop_zeroize_and_redact_sensitive_text_covers_all_patterns() {
+        let loaded = ProxyKeyLoaded {
+            secret: "aisw_SecretValue1234567890".into(),
+            key_prefix: "aisw_".into(),
+            key_last4: "7890".into(),
+        };
+        assert_eq!(loaded.into_secret(), "aisw_SecretValue1234567890");
+
+        let rotated = RotatedProxyKey {
+            secret: "aisw_Rotated1234567890".into(),
+            key_prefix: "aisw_".into(),
+            key_last4: "7890".into(),
+            previous_cipher_bytes: Some(vec![1, 2, 3, 4]),
+        };
+        assert_eq!(rotated.into_secret(), "aisw_Rotated1234567890");
+
+        let cred = WinCredentialRecord {
+            cred_type: CRED_TYPE_GENERIC,
+            target_name: ANTIGRAVITY_CRED_TARGET.into(),
+            user_name: Some("dev@example.com".into()),
+            persist: CRED_PERSIST_LOCAL_MACHINE,
+            credential_blob: b"opaque-secret-blob".to_vec(),
+        };
+        assert_eq!(cred.into_secret(), b"opaque-secret-blob".to_vec());
+
+        // Redaction checks
+        let text = concat!(
+            "Failed with aisw_AbCdEf123456 and bearer eyJhbGciOi.payload.sig; ",
+            "key=\"quotedSecret1\" key='quotedSecret2' ",
+            "{\"access_token\":\"tok_123\",\"refresh_token\":\"ref_456\"} ",
+            "https://:dsnpass@proxy.local:8080/v1 redis://user:pass99@db.local:6379 ",
+            "-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBgkqhkiG9w0BAQE\n-----END PRIVATE KEY-----\n",
+            "benign key=model Vietnamese: Lỗi kết nối"
+        );
+        let redacted = redact_sensitive_text(text);
+        assert!(!redacted.contains("AbCdEf123456"));
+        assert!(!redacted.contains("eyJhbGciOi"));
+        assert!(!redacted.contains("quotedSecret1"));
+        assert!(!redacted.contains("quotedSecret2"));
+        assert!(!redacted.contains("tok_123"));
+        assert!(!redacted.contains("ref_456"));
+        assert!(!redacted.contains("dsnpass"));
+        assert!(!redacted.contains("pass99"));
+        assert!(!redacted.contains("MIIEvQIBADANBgkqhkiG9w0BAQE"));
+        assert!(redacted.contains("aisw_[REDACTED]"));
+        assert!(redacted.contains("Bearer [REDACTED]"));
+        assert!(redacted.contains("key=\"[REDACTED]\""));
+        assert!(redacted.contains("key='[REDACTED]'"));
+        assert!(redacted.contains("https://:[REDACTED]@proxy.local:8080/v1"));
+        assert!(redacted.contains("redis://user:[REDACTED]@db.local:6379"));
+        assert!(redacted.contains("[REDACTED_PEM]"));
+        assert!(redacted.contains("benign key=model Vietnamese: Lỗi kết nối"));
+    }
+
+    #[test]
+    fn proxy_key_lock_serializes_concurrent_init_and_rotate() {
+        let (dir, store) = temp_store("proxy-lock-concurrent");
+        let handles: Vec<_> = (0..4)
+            .map(|i| {
+                let st = store.clone();
+                std::thread::spawn(move || {
+                    if i % 2 == 0 {
+                        let _ = load_or_init_proxy_key(&st).unwrap();
+                    } else {
+                        let _ = rotate_proxy_key(&st).unwrap();
+                    }
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+        let final_key = read_proxy_key(&store).unwrap();
+        assert!(final_key.starts_with("aisw_"));
         let _ = fs::remove_dir_all(&dir);
     }
 }

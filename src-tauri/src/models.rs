@@ -1285,6 +1285,29 @@ pub fn compute_enabled_pool_count(accounts: &[CodexAccount]) -> usize {
         .count()
 }
 
+pub trait AppEventSink: Send + Sync {
+    fn emit_snapshot_changed(&self, snapshot: &AppSnapshot);
+    fn emit_auto_switched(&self, event: &FailoverEvent);
+    fn emit_prime_now_done(&self, event: &PrimeNowDoneEvent);
+    fn emit_codex_login_done(&self, event: &LoginDoneEvent);
+    fn emit_agy_login_done(&self, event: &LoginDoneEvent);
+    fn emit_navigate_tab(&self, event: &NavigateTabEvent);
+    fn rebuild_tray(&self);
+}
+
+#[derive(Default)]
+pub struct NoopEventSink;
+
+impl AppEventSink for NoopEventSink {
+    fn emit_snapshot_changed(&self, _snapshot: &AppSnapshot) {}
+    fn emit_auto_switched(&self, _event: &FailoverEvent) {}
+    fn emit_prime_now_done(&self, _event: &PrimeNowDoneEvent) {}
+    fn emit_codex_login_done(&self, _event: &LoginDoneEvent) {}
+    fn emit_agy_login_done(&self, _event: &LoginDoneEvent) {}
+    fn emit_navigate_tab(&self, _event: &NavigateTabEvent) {}
+    fn rebuild_tray(&self) {}
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

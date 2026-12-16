@@ -31,11 +31,9 @@ tauri = { version = "2.11.2", features = ["tray-icon", "image-png"] }
 tauri-plugin-clipboard-manager = "2.2.2"
 tauri-plugin-dialog = "2.7.1"
 tauri-plugin-notification = "2.3.3"
-tauri-plugin-opener = "2.5.4"
 tauri-plugin-single-instance = "2.4.2"
 thiserror = "2.0"
 tokio = { version = "1.42", features = ["macros", "net", "rt-multi-thread", "sync", "time"] }
-tokio-stream = "0.1"
 uuid = { version = "1.11", features = ["v4", "serde"] }
 windows-sys = { version = "0.59", features = [
   "Win32_Foundation",

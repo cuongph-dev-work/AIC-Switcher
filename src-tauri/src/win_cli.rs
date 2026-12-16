@@ -531,7 +531,7 @@ pub fn probe_cli_version(tool_id: ToolId, binary_path: &Path) -> Result<String, 
     version.ok_or_else(|| ErrorPayload::new(ErrorCode::ErrCliMissing, MSG15_INVALID_CLI_PATH))
 }
 
-fn default_codex_config_dir() -> Option<String> {
+pub fn default_codex_config_dir() -> Option<String> {
     env::var_os("USERPROFILE")
         .map(PathBuf::from)
         .or_else(|| directories::BaseDirs::new().map(|d| d.home_dir().to_path_buf()))
@@ -645,6 +645,23 @@ fn detect_single_tool(
         detected: false,
         version: None,
         source: CliSetupSource::Default,
+    }
+}
+
+pub fn detect_single_tool_auto(tool_id: ToolId) -> CliSetupInfo {
+    match tool_id {
+        ToolId::Codex => detect_single_tool(
+            ToolId::Codex,
+            None,
+            default_codex_config_dir(),
+            collect_codex_candidates(),
+        ),
+        ToolId::Antigravity => detect_single_tool(
+            ToolId::Antigravity,
+            None,
+            None,
+            collect_agy_candidates(),
+        ),
     }
 }
 
