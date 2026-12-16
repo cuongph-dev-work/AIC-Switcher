@@ -658,8 +658,11 @@ fn is_auth_scheme_word(tok: &str, is_auth_header: bool) -> bool {
         return true;
     }
     is_auth_header
-        && (1..=20).contains(&tok.len())
-        && tok.bytes().all(|b| b.is_ascii_alphabetic())
+        && (1..=24).contains(&tok.len())
+        && tok.as_bytes()[0].is_ascii_alphabetic()
+        && tok
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
 }
 
 /// Parses a quoted value starting at `pos`, supporting both plain quotes (`"` / `'`)
@@ -709,7 +712,7 @@ fn parse_quoted_value_span(bytes: &[u8], pos: usize) -> Option<(usize, usize, us
         return Some((val_start, val_end, val_end));
     }
 
-    if pos < len && matches!(bytes[pos], b'"' | b'\'') {
+    if pos < len && matches!(bytes[pos], b'"' | b'\'' | b'`') {
         let q = bytes[pos];
         let val_start = pos + 1;
         let mut val_end = val_start;
@@ -735,7 +738,7 @@ fn scan_unquoted_token_end(bytes: &[u8], start: usize, inside_escaped_quote: boo
     let mut end = start;
     while end < len
         && !bytes[end].is_ascii_whitespace()
-        && !matches!(bytes[end], b'&' | b',' | b';' | b'"' | b'\'' | b')')
+        && !matches!(bytes[end], b'&' | b',' | b';' | b'"' | b'\'' | b'`' | b')')
     {
         if inside_escaped_quote
             && bytes[end] == b'\\'
@@ -772,6 +775,13 @@ fn redact_pem_blocks(input: &str) -> std::borrow::Cow<'_, str> {
                         break q + 1;
                     }
                     if bytes[q..].starts_with(b"-----") {
+                        let mut k = q + 5;
+                        while k < len && bytes[k] == b'-' {
+                            k += 1;
+                        }
+                        if bytes[k..].starts_with(b"BEGIN ") {
+                            break k - 5;
+                        }
                         break q + 5;
                     }
                     q += 1;
@@ -835,6 +845,22 @@ pub fn redact_sensitive_text(input: &str) -> String {
             let mut tok_start = i + 7;
             while tok_start < len && matches!(bytes[tok_start], b' ' | b'\t') {
                 tok_start += 1;
+            }
+            if let Some((val_start, val_end, next_i)) = parse_quoted_value_span(bytes, tok_start) {
+                if input[val_start..val_end].trim() == "[REDACTED_PEM]" {
+                    out.push_str("Bearer ");
+                    out.push_str(&input[tok_start..val_start]);
+                    out.push_str("[REDACTED_PEM]");
+                } else {
+                    out.push_str("Bearer ");
+                    out.push_str(&input[tok_start..val_start]);
+                    out.push_str("[REDACTED]");
+                }
+                out.push_str(&input[val_end..next_i]);
+                i = next_i;
+                open_quote = None;
+                trailing_backslashes = 0;
+                continue;
             }
             let inside_escaped_quote = matches!(open_quote, Some((_, true)));
             let tok_end = scan_unquoted_token_end(bytes, tok_start, inside_escaped_quote);
@@ -978,7 +1004,7 @@ pub fn redact_sensitive_text(input: &str) -> String {
         if ch == '\\' {
             trailing_backslashes += 1;
             open_quote = None;
-        } else if matches!(ch, '"' | '\'') {
+        } else if matches!(ch, '"' | '\'' | '`') {
             let escaped = trailing_backslashes % 2 == 1;
             trailing_backslashes = 0;
             open_quote = Some((ch as u8, escaped));
@@ -1370,10 +1396,26 @@ mod tests {
             ("{\"private_key\": \"-----BEGIN PRIVATE KEY-----\nMIIEsecret\n-----END PRIVATE KEY-----\", \"ok\": true}", "{\"private_key\": \"[REDACTED_PEM]\", \"ok\": true}", &["MIIEsecret"][..]),
             ("private_key=\"-----BEGIN PRIVATE KEY-----\nMIIEsecret", "private_key=\"[REDACTED_PEM]", &["MIIEsecret"][..]),
             ("private_key=\" -----BEGIN PRIVATE KEY-----\nMIIEsecret\n-----END PRIVATE KEY-----\"", "private_key=\"[REDACTED_PEM]\"", &["MIIEsecret"][..]),
-            ("private_key=`-----BEGIN PRIVATE KEY-----\nMIIEsecret\n-----END PRIVATE KEY-----`", "private_key=[REDACTED]", &["MIIEsecret"][..]),
+            ("private_key=`-----BEGIN PRIVATE KEY-----\nMIIEsecret\n-----END PRIVATE KEY-----`", "private_key=`[REDACTED_PEM]`", &["MIIEsecret"][..]),
+            ("key=`tok-bt`", "key=`[REDACTED]`", &["tok-bt"][..]),
+            ("Authorization: `Bearer eyJ.bt.123`", "Authorization: `[REDACTED]`", &["eyJ.bt.123", "Bearer"][..]),
+            ("Proxy_Authorization=`Basic YmFzaWM=`", "Proxy_Authorization=`[REDACTED]`", &["YmFzaWM", "Basic"][..]),
+            ("`api_key`: \"sk-md-secret\"", "`api_key`: \"[REDACTED]\"", &["sk-md-secret"][..]),
+            ("`Authorization`: \"Basic dXNlcjpwYXNz\"", "`Authorization`: \"[REDACTED]\"", &["dXNlcjpwYXNz", "Basic"][..]),
+            ("Authorization: Api-Key key-dash-1", "Authorization: [REDACTED]", &["key-dash-1", "Api-Key"][..]),
+            ("Authorization: OAuth2 oa2-tok", "Authorization: [REDACTED]", &["oa2-tok", "OAuth2"][..]),
+            ("Authorization: AWS4-HMAC-SHA256 sig-v4", "Authorization: [REDACTED]", &["sig-v4", "AWS4-HMAC-SHA256"][..]),
             (r#"{\"private_key\": \"-----BEGIN PRIVATE KEY-----\nMIIEsecret\n-----END PRIVATE KEY-----\", \"ok\": true}"#, r#"{\"private_key\": \"[REDACTED_PEM]\", \"ok\": true}"#, &["MIIEsecret"][..]),
             ("Authorization: Bearer -----BEGIN PRIVATE KEY-----\nMIIEsecret\n-----END PRIVATE KEY-----", "Authorization: [REDACTED]", &["MIIEsecret", "Bearer"][..]),
+            ("Bearer \"eyJ.quoted.tok\"", "Bearer \"[REDACTED]\"", &["eyJ.quoted.tok"][..]),
+            ("Bearer 'eyJ.single.tok'", "Bearer '[REDACTED]'", &["eyJ.single.tok"][..]),
+            ("Bearer `eyJ.bt.tok`", "Bearer `[REDACTED]`", &["eyJ.bt.tok"][..]),
+            (r#"\"Bearer \"eyJ.esc.tok\"\""#, r#"\"Bearer \"[REDACTED]\"\""#, &["eyJ.esc.tok"][..]),
             ("Bearer -----BEGIN PRIVATE KEY-----\nMIIEsecret\n-----END PRIVATE KEY-----", "Bearer [REDACTED]", &["MIIEsecret"][..]),
+            ("-----BEGIN X-----body-----END -----BEGIN PRIVATE KEY-----\nMIIEsecret\n-----END PRIVATE KEY-----", "[REDACTED_PEM][REDACTED_PEM]", &["MIIEsecret"][..]),
+            ("-----BEGIN X-----body-----END X-----BEGIN PRIVATE KEY-----\nMIIEsecret\n-----END PRIVATE KEY-----", "[REDACTED_PEM][REDACTED_PEM]", &["MIIEsecret"][..]),
+            ("-----BEGIN X-----body-----END X------BEGIN PRIVATE KEY-----\nMIIEsecret\n-----END PRIVATE KEY-----", "[REDACTED_PEM][REDACTED_PEM]", &["MIIEsecret"][..]),
+            ("-----BEGIN X-----body-----END X----------BEGIN PRIVATE KEY-----\nMIIEsecret\n-----END PRIVATE KEY-----", "[REDACTED_PEM][REDACTED_PEM]", &["MIIEsecret"][..]),
             ("Proxy_Authorization: CustomScheme secret-xyz", "Proxy_Authorization: [REDACTED]", &["secret-xyz", "CustomScheme"][..]),
         ];
         for (input, expected, forbidden) in secret_cases {
