@@ -564,6 +564,21 @@ fn strip_trailing_container_openers(slice: &[u8]) -> Option<&[u8]> {
     cut_at.map(|pos| &slice[..pos])
 }
 
+fn trim_trailing_delim_before_bridge(slice: &[u8], bridge_rel: usize) -> usize {
+    let mut s = &slice[..bridge_rel];
+    while !s.is_empty() {
+        let last = s[s.len() - 1];
+        if matches!(last, b' ' | b'\t' | b',' | b';') {
+            s = &s[..s.len() - 1];
+        } else if let Some(rest) = strip_one_trailing_escaped_ws(s) {
+            s = rest;
+        } else {
+            break;
+        }
+    }
+    s.len()
+}
+
 fn dangling_secret_bridge_start(slice: &[u8]) -> Option<usize> {
     dangling_secret_bridge_core_start(slice)
         .or_else(|| strip_trailing_container_openers(slice).and_then(dangling_secret_bridge_core_start))
@@ -688,13 +703,17 @@ fn parse_quoted_value_span(
     {
         return None;
     }
-    if next_i > end && next_i < len {
+    let after_quote = bytes.get(skip_horiz_ws(bytes, next_i)).copied();
+    if next_i > end
+        && next_i < len
+        && !after_quote.is_none_or(|b| matches!(b, b',' | b'}' | b']' | b'\r' | b'\n'))
+    {
         if let Some(bridge_rel) = dangling_secret_bridge_start(slice) {
-            return if is_only_ws_or_escaped_ws(&slice[..bridge_rel]) {
-                None
-            } else {
-                Some((start, start + bridge_rel, start + bridge_rel))
-            };
+            if is_only_ws_or_escaped_ws(&slice[..bridge_rel]) {
+                return None;
+            }
+            let cut = trim_trailing_delim_before_bridge(slice, bridge_rel);
+            return (cut > 0).then_some((start, start + cut, start + cut));
         }
         let ends_bridge_delim = end > start
             && (matches!(bytes[end - 1], b' ' | b'\t' | b',' | b'{' | b'[' | b';')
@@ -877,7 +896,7 @@ fn split_or_consume_unquoted_quote(
         if !is_structural_ws_only(&bytes[s..e])
             && !matches!(bytes.get(skip_horiz_ws(bytes, next_i)), Some(b':' | b'='))
         {
-            return Ok(next_i);
+            return if next_i > e { Ok(next_i) } else { Err(next_i) };
         }
     }
     Err(quote_start)
@@ -2478,7 +2497,7 @@ mod tests {
                 r#"{"error":"{\"msg\":\"{\\\"err\\\":\\\"api_key:\\\\t\\\\\\\"[REDACTED]\\\\\\\"\\\"}\"}"}"#,
                 &["sk-real-secret"][..],
             ),
-            // Stage 2 Round 3 security regression cases
+            // Dangling-quote bridges, auth-scheme tabs, container suffixes, and deep escape parity
             (
                 r#"{"error": "bad ' quote; api_key=' sk-live-secret"}"#,
                 r#"{"error": "bad ' quote; api_key='[REDACTED]"}"#,
@@ -2664,7 +2683,7 @@ mod tests {
                 r#"{"api_key": "[REDACTED]", "ok": 1}"#,
                 &["token=abc"][..],
             ),
-            // Stage 1 Reset2 regression cases (escaped ws in bridges, containers after dangling quotes, `;` in container)
+            // Escaped-whitespace bridges, containers after dangling quotes, and `;` container delimiters
             (
                 r#"{"error": "missing token=\"\ntoken=\"eyJ.secret\""}"#,
                 r#"{"error": "missing token=\"\ntoken=\"[REDACTED]\""}"#,
@@ -2736,11 +2755,6 @@ mod tests {
                 &["my_real_secret"][..],
             ),
             (
-                r#"api_key="my_real_secret; token="sk-2"""#,
-                r#"api_key="[REDACTED]token="[REDACTED]"""#,
-                &["my_real_secret", "sk-2"][..],
-            ),
-            (
                 r#"{"api_key": "Bearer\n", "ok": 1}"#,
                 r#"{"api_key": "[REDACTED]", "ok": 1}"#,
                 &["Bearer"][..],
@@ -2749,6 +2763,51 @@ mod tests {
                 r#"missing token=" .= " access_token="sk-secret""#,
                 r#"missing token="[REDACTED]" access_token="[REDACTED]""#,
                 &["sk-secret"][..],
+            ),
+            (
+                r#"api_key="my_real_secret; token="sk-2"""#,
+                r#"api_key="[REDACTED]; token="[REDACTED]"""#,
+                &["my_real_secret", "sk-2"][..],
+            ),
+            (
+                r#"{"error": "{\"msg\":\"api_key=foo\\t\\\"bar; token=\\\"sk-2\\\"\"}"}"#,
+                r#"{"error": "{\"msg\":\"api_key=[REDACTED]; token=\\\"[REDACTED]\\\"\"}"}"#,
+                &["foo", "bar", "sk-2"][..],
+            ),
+            (
+                r#"{"error": "{\"msg\":\"api_key=foo\\t\\\"bar; Bearer \\\"sk-2\\\"\"}"}"#,
+                r#"{"error": "{\"msg\":\"api_key=[REDACTED]; Bearer \\\"[REDACTED]\\\"\"}"}"#,
+                &["foo", "bar", "sk-2"][..],
+            ),
+            (
+                r#"api_key=foo\\\\\"bar; token=\"sk-2\""#,
+                r#"api_key=[REDACTED]; token=\"[REDACTED]\""#,
+                &["foo", "bar", "sk-2"][..],
+            ),
+            (
+                r#"api_key=foo\\\\\"bar; Bearer \"sk-2\""#,
+                r#"api_key=[REDACTED]; Bearer \"[REDACTED]\""#,
+                &["foo", "bar", "sk-2"][..],
+            ),
+            (
+                r#"{"api_key": "x token=", "ok": 1}"#,
+                r#"{"api_key": "[REDACTED]", "ok": 1}"#,
+                &["token="][..],
+            ),
+            (
+                r#"{"api_key": "x Bearer ", "ok": 1}"#,
+                r#"{"api_key": "[REDACTED]", "ok": 1}"#,
+                &["Bearer"][..],
+            ),
+            (
+                r#"{"api_key": "x token="}"#,
+                r#"{"api_key": "[REDACTED]"}"#,
+                &["token="][..],
+            ),
+            (
+                r#"{"api_key": "x Bearer "}"#,
+                r#"{"api_key": "[REDACTED]"}"#,
+                &["Bearer"][..],
             ),
         ];
         for (input, expected, forbidden) in secret_cases {
