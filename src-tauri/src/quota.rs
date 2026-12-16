@@ -8,8 +8,9 @@ use crate::refresh::{
 };
 use crate::runtime::{
     apply_codex_upstream_headers, build_no_redirect_http_client, emit_snapshot_and_tray,
-    parse_retry_after_secs, resolve_codex_config_dir, sync_serving_account,
-    upsert_antigravity_account, AppLocks, CodexForwardHeaders, ProxyRuntimeState,
+    parse_retry_after_secs, read_response_bytes_bounded, resolve_codex_config_dir,
+    sync_serving_account, upsert_antigravity_account, AppLocks, CodexForwardHeaders,
+    ProxyRuntimeState,
 };
 use crate::store::Store;
 use crate::win_cli::{self, AgyAction, CLI_SLOW_TIMEOUT};
@@ -36,6 +37,8 @@ const ERR_MSG_REFRESH_BUSY: &str =
 
 const CODEX_FIVE_HOUR_SECS: i64 = 18_000;
 const CODEX_ROLLING_TOLERANCE_SECS: i64 = 90;
+const MAX_QUOTA_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
+const MAX_QUOTA_ERROR_BODY_BYTES: usize = 64 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum QuotaTrigger {
@@ -758,18 +761,22 @@ async fn fetch_single_codex_quota(
         }
 
         if !status.is_success() {
-            let body_txt = resp.text().await.unwrap_or_default();
+            let body_txt = match read_response_bytes_bounded(resp, MAX_QUOTA_ERROR_BODY_BYTES).await
+            {
+                Ok(b) => String::from_utf8_lossy(&b).into_owned(),
+                Err(e) => format!("<{}>", e.message),
+            };
             return CodexFetchOutcome::TransientError {
                 message: format!("HTTP {}: {}", status.as_u16(), body_txt),
                 set_cooldown: false,
             };
         }
 
-        let body_bytes = match resp.bytes().await {
+        let body_bytes = match read_response_bytes_bounded(resp, MAX_QUOTA_RESPONSE_BYTES).await {
             Ok(b) => b,
             Err(e) => {
                 return CodexFetchOutcome::TransientError {
-                    message: format!("Failed reading usage body: {e}"),
+                    message: format!("Failed reading usage body: {}", e.message),
                     set_cooldown: false,
                 };
             }
@@ -801,20 +808,24 @@ async fn fetch_single_codex_quota(
         );
         if let Ok(credits_resp) = credits_req.send().await {
             if credits_resp.status().is_success() {
-                if let Ok(c_val) = credits_resp.json::<Value>().await {
-                    if let Some(avail) = c_val
-                        .get("available_count")
-                        .and_then(Value::as_u64)
-                        .map(|n| n.min(u32::MAX as u64) as u32)
-                    {
-                        quota.reset_credits_available = Some(avail);
-                    } else if let Some(arr) = c_val.get("credits").and_then(Value::as_array) {
-                        let count = arr
-                            .iter()
-                            .filter(|c| c.get("status").and_then(Value::as_str) == Some("available"))
-                            .count()
-                            .min(u32::MAX as usize) as u32;
-                        quota.reset_credits_available = Some(count);
+                if let Ok(c_bytes) =
+                    read_response_bytes_bounded(credits_resp, MAX_QUOTA_RESPONSE_BYTES).await
+                {
+                    if let Ok(c_val) = serde_json::from_slice::<Value>(&c_bytes) {
+                        if let Some(avail) = c_val
+                            .get("available_count")
+                            .and_then(Value::as_u64)
+                            .map(|n| n.min(u32::MAX as u64) as u32)
+                        {
+                            quota.reset_credits_available = Some(avail);
+                        } else if let Some(arr) = c_val.get("credits").and_then(Value::as_array) {
+                            let count = arr
+                                .iter()
+                                .filter(|c| c.get("status").and_then(Value::as_str) == Some("available"))
+                                .count()
+                                .min(u32::MAX as usize) as u32;
+                            quota.reset_credits_available = Some(count);
+                        }
                     }
                 }
             }
@@ -2006,6 +2017,112 @@ mod tests {
             .unwrap();
         assert_eq!(captured_missing.state, AccountState::NeedsLogin);
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn fetch_codex_quota_rejects_oversized_usage_and_error_bodies() {
+        let dir = std::env::temp_dir().join(format!("aisw-quota-bound-{}", Uuid::new_v4()));
+        let store = Store::for_test(dir.clone()).unwrap();
+        let mode = Arc::new(std::sync::atomic::AtomicU8::new(0));
+        let mode_srv = Arc::clone(&mode);
+
+        let mock_app = Router::new().route(
+            "/backend-api/wham/usage",
+            get(move || {
+                let mode = Arc::clone(&mode_srv);
+                async move {
+                    if mode.load(Ordering::Acquire) == 0 {
+                        (
+                            axum::http::StatusCode::OK,
+                            format!(r#"{{"pad":"{}"}}"#, "a".repeat((2 * 1024 * 1024) + 128)),
+                        )
+                    } else {
+                        (
+                            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                            "e".repeat((64 * 1024) + 128),
+                        )
+                    }
+                }
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, mock_app).await;
+        });
+
+        let account = StoredCodexAccount {
+            id: "cdx_bound".into(),
+            name: "Bound Test".into(),
+            plan: None,
+            is_default: false,
+            order: 1,
+            state: AccountState::Idle,
+            pool_enabled: true,
+            weekly_lock: None,
+            quota: None,
+            last_used_at: None,
+        };
+        let mut state = StoredState::default();
+        state.codex_accounts = vec![account.clone()];
+        store.save_state(&state).unwrap();
+
+        let acc_dir = store.account_dir(&ToolId::Codex, "cdx_bound").unwrap();
+        std::fs::create_dir_all(&acc_dir).unwrap();
+        std::fs::write(
+            acc_dir.join("auth.json"),
+            serde_json::to_vec(&json!({
+                "tokens": { "access_token": make_jwt(Utc::now().timestamp() + 3600), "refresh_token": "rt" }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let mut runtime = ProxyRuntimeState::from_stored(&state, "aisw_test123456".into());
+        runtime.endpoints.wham_usage_url =
+            format!("http://127.0.0.1:{port}/backend-api/wham/usage");
+        runtime.endpoints.wham_reset_credits_url = format!("http://127.0.0.1:{port}/missing");
+        let locks = AppLocks::default();
+        let sink = TestSink::default();
+        let client =
+            build_no_redirect_http_client(Duration::from_secs(5), Duration::from_secs(10))
+                .unwrap();
+        let ctx = CodexQuotaCtx {
+            client: &client,
+            store: &store,
+            runtime: &runtime,
+            locks: &locks,
+            sink: &sink,
+        };
+
+        // Case 1: 200 OK body > 2 MiB must fail bounded with "exceeded"
+        match fetch_single_codex_quota(&ctx, &account, &acc_dir, false, QuotaTrigger::Manual).await
+        {
+            CodexFetchOutcome::TransientError { message, .. } => {
+                assert!(
+                    message.contains("exceeded"),
+                    "expected size limit error, got `{message}`"
+                );
+            }
+            other => panic!("expected TransientError for >2 MiB usage body, got {other:?}"),
+        }
+
+        // Case 2: 500 error body > 64 KiB must fail with bounded concise error message
+        mode.store(1, Ordering::Release);
+        match fetch_single_codex_quota(&ctx, &account, &acc_dir, false, QuotaTrigger::Manual).await
+        {
+            CodexFetchOutcome::TransientError { message, .. } => {
+                assert!(
+                    message.len() <= 512,
+                    "expected concise bounded error message, got len {}",
+                    message.len()
+                );
+            }
+            other => panic!("expected TransientError for >64 KiB 500 body, got {other:?}"),
+        }
+
+        srv.abort();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

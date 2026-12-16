@@ -1,7 +1,7 @@
 use crate::models::{AppEventSink, ErrorCode, ErrorPayload};
 use crate::runtime::{
     build_no_redirect_http_client, default_codex_config_path, paths_refer_to_same_dir,
-    persist_codex_needs_login, AppLocks, ProxyRuntimeState,
+    persist_codex_needs_login, read_response_bytes_bounded, AppLocks, ProxyRuntimeState,
 };
 use crate::store::{atomic_write_bytes, read_file_bytes_retry, Store};
 use crate::win_vault::zeroize_string;
@@ -19,6 +19,7 @@ use windows_sys::Win32::Foundation::ERROR_SHARING_VIOLATION;
 pub const DEFAULT_CODEX_OAUTH_ISSUER: &str = "https://auth.openai.com";
 pub const DEFAULT_CODEX_OAUTH_CLIENT_ID: &str = "app_EMoamEEZ73f0CkXaXp7hrann";
 pub const TOKEN_PRE_EXPIRY_SKEW_SECS: i64 = 300;
+const MAX_OAUTH_RESPONSE_BYTES: usize = 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RefreshReason {
@@ -478,7 +479,7 @@ pub async fn run_isolated_refresh(
     };
 
     let status = response.status();
-    let body_bytes = match response.bytes().await {
+    let body_bytes = match read_response_bytes_bounded(response, MAX_OAUTH_RESPONSE_BYTES).await {
         Ok(b) => b,
         Err(_) => {
             return IsolatedRefreshResult {
@@ -983,6 +984,70 @@ mod tests {
             "WRK-02 must NOT recreate deleted profile directory"
         );
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn isolated_refresh_rejects_oversized_oauth_response_body() {
+        let app = Router::new().route(
+            "/oauth/token",
+            post(|| async {
+                (
+                    axum::http::StatusCode::OK,
+                    format!(
+                        r#"{{"access_token":"tok_new","pad":"{}"}}"#,
+                        "a".repeat((1024 * 1024) + 128)
+                    ),
+                )
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mock_port = listener.local_addr().unwrap().port();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let (dir, store, state) = setup_store("oversized-oauth", None);
+        let acc_dir = store.account_dir(&crate::models::ToolId::Codex, "cdx_1").unwrap();
+        fs::create_dir_all(&acc_dir).unwrap();
+        let orig_tok = make_jwt(Utc::now().timestamp() + 3600);
+        fs::write(
+            acc_dir.join("auth.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "tokens": {
+                    "access_token": orig_tok,
+                    "refresh_token": "rt_keep"
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let mut runtime = ProxyRuntimeState::from_stored(&state, "aisw_test1234".into());
+        runtime.endpoints.oauth_token_url = format!("http://127.0.0.1:{mock_port}/oauth/token");
+        runtime.endpoints.allow_test_oauth_origin = true;
+        let locks = AppLocks::default();
+        let sink = TestSink::default();
+
+        let res = run_isolated_refresh(
+            &store,
+            &runtime,
+            &locks,
+            &sink,
+            IsolatedRefreshJob {
+                account_id: "cdx_1".into(),
+                config_dir: acc_dir.clone(),
+                is_default: false,
+                reason: RefreshReason::Reactive401,
+                known_last_refresh: None,
+            },
+        )
+        .await;
+        assert_eq!(res.status, IsolatedRefreshStatus::TransientError);
+        let after_info = read_codex_auth_info(&acc_dir).unwrap();
+        assert_eq!(after_info.refresh_token.as_deref(), Some("rt_keep"));
+
+        srv.abort();
         let _ = fs::remove_dir_all(&dir);
     }
 }

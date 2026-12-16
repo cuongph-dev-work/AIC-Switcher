@@ -551,68 +551,65 @@ fn ends_with_ignore_ascii_case(s: &str, suffix: &str) -> bool {
         && s.as_bytes()[s.len() - suffix.len()..].eq_ignore_ascii_case(suffix.as_bytes())
 }
 
+fn find_ascii_ignore_case(haystack: &[u8], start: usize, needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() || haystack.len() < start.saturating_add(needle.len()) {
+        return None;
+    }
+    haystack[start..]
+        .windows(needle.len())
+        .position(|w| w.eq_ignore_ascii_case(needle))
+        .map(|rel| start + rel)
+}
+
 fn classify_sensitive_key(full_key: &str) -> SensitiveKeyKind {
     if full_key.is_empty() {
         return SensitiveKeyKind::None;
     }
-    const NON_SECRET_KEYS: &[&str] = &[
-        "max-token",
-        "max_token",
-        "token-count",
-        "token_count",
-        "non-secret",
-        "non_secret",
-        "public-key",
-        "public_key",
-        "cache-key",
-        "cache_key",
-        "prompt_cache_key",
-        "idempotency-key",
-        "idempotency_key",
-        "key-id",
-        "key_id",
-        "secret-type",
-        "secret_type",
+    let compact: String = full_key
+        .bytes()
+        .filter(|&b| b != b'-' && b != b'_')
+        .map(|b| b.to_ascii_lowercase() as char)
+        .collect();
+    const NON_SECRET_COMPACT: &[&str] = &[
+        "maxtoken",
+        "tokencount",
+        "nonsecret",
+        "publickey",
+        "cachekey",
+        "promptcachekey",
+        "idempotencykey",
+        "keyid",
+        "secrettype",
     ];
-    if NON_SECRET_KEYS
-        .iter()
-        .any(|&k| full_key.eq_ignore_ascii_case(k))
-    {
+    if NON_SECRET_COMPACT.contains(&compact.as_str()) {
         return SensitiveKeyKind::None;
     }
     if full_key.eq_ignore_ascii_case("key") {
         return SensitiveKeyKind::QuotedOnly;
     }
-    const EXACT_SECRET_KEYS: &[&str] = &[
+    const SECRET_EXACT_COMPACT: &[&str] = &[
         "authorization",
-        "proxy-authorization",
-        "proxy_authorization",
+        "proxyauthorization",
+        "password",
+        "passwd",
         "secret",
         "token",
-        "password",
         "apikey",
-        "api_key",
-        "api-key",
-        "secret_key",
-        "secret-key",
-        "secretkey",
-        "auth_key",
-        "auth-key",
         "authkey",
-        "private_key",
-        "private-key",
+        "secretkey",
         "privatekey",
+        "clientsecret",
         "accesstoken",
         "refreshtoken",
         "idtoken",
         "authtoken",
-        "clientsecret",
+        "xapikey",
+        "xauthtoken",
+        "xaccesstoken",
+        "xsecretkey",
         "apisecret",
     ];
-    if EXACT_SECRET_KEYS
-        .iter()
-        .any(|&k| full_key.eq_ignore_ascii_case(k))
-    {
+    if SECRET_EXACT_COMPACT.contains(&compact.as_str()) {
         return SensitiveKeyKind::Secret;
     }
     const SECRET_SUFFIXES: &[&str] = &[
@@ -622,8 +619,12 @@ fn classify_sensitive_key(full_key: &str) -> SensitiveKeyKind {
         "-token",
         "_password",
         "-password",
+        "_passwd",
+        "-passwd",
         "_api_key",
         "-api-key",
+        "_apikey",
+        "-apikey",
         "_secret_key",
         "-secret-key",
         "_auth_key",
@@ -637,6 +638,24 @@ fn classify_sensitive_key(full_key: &str) -> SensitiveKeyKind {
         .iter()
         .any(|&s| ends_with_ignore_ascii_case(full_key, s))
     {
+        return SensitiveKeyKind::Secret;
+    }
+    const CAMEL_SECRET_SUFFIXES: &[&str] = &[
+        "Token",
+        "Secret",
+        "Password",
+        "Passwd",
+        "ApiKey",
+        "AuthKey",
+        "SecretKey",
+        "PrivateKey",
+        "Authorization",
+    ];
+    if CAMEL_SECRET_SUFFIXES.iter().any(|&suffix| {
+        full_key.len() > suffix.len()
+            && full_key.ends_with(suffix)
+            && full_key.as_bytes()[full_key.len() - suffix.len() - 1].is_ascii_alphanumeric()
+    }) {
         return SensitiveKeyKind::Secret;
     }
     SensitiveKeyKind::None
@@ -753,20 +772,23 @@ fn scan_unquoted_token_end(bytes: &[u8], start: usize, inside_escaped_quote: boo
 }
 
 fn redact_pem_blocks(input: &str) -> std::borrow::Cow<'_, str> {
-    let Some(first) = input.find("-----BEGIN ") else {
+    const PEM_BEGIN_BYTES: &[u8] = b"-----BEGIN ";
+    const PEM_END_BYTES: &[u8] = b"-----END ";
+    let bytes = input.as_bytes();
+    let Some(first) = find_ascii_ignore_case(bytes, 0, PEM_BEGIN_BYTES) else {
         return std::borrow::Cow::Borrowed(input);
     };
-    let bytes = input.as_bytes();
     let len = bytes.len();
     let mut out = String::with_capacity(len);
     out.push_str(&input[..first]);
     let mut i = first;
 
     while i < len {
-        if input[i..].starts_with("-----BEGIN ") {
-            if let Some(end_rel) = input[i + 11..].find("-----END ") {
-                let after_end = i + 11 + end_rel + 9;
-                let mut q = after_end;
+        if i + PEM_BEGIN_BYTES.len() <= len
+            && bytes[i..i + PEM_BEGIN_BYTES.len()].eq_ignore_ascii_case(PEM_BEGIN_BYTES)
+        {
+            if let Some(end_pos) = find_ascii_ignore_case(bytes, i + PEM_BEGIN_BYTES.len(), PEM_END_BYTES) {
+                let mut q = end_pos + PEM_END_BYTES.len();
                 let pem_end = loop {
                     if q >= len {
                         break len;
@@ -779,7 +801,7 @@ fn redact_pem_blocks(input: &str) -> std::borrow::Cow<'_, str> {
                         while k < len && bytes[k] == b'-' {
                             k += 1;
                         }
-                        if bytes[k..].starts_with(b"BEGIN ") {
+                        if k + 6 <= len && bytes[k..k + 6].eq_ignore_ascii_case(b"BEGIN ") {
                             break k - 5;
                         }
                         break q + 5;
@@ -794,9 +816,9 @@ fn redact_pem_blocks(input: &str) -> std::borrow::Cow<'_, str> {
             return std::borrow::Cow::Owned(out);
         }
 
-        if let Some(next_rel) = input[i..].find("-----BEGIN ") {
-            out.push_str(&input[i..i + next_rel]);
-            i += next_rel;
+        if let Some(next_pos) = find_ascii_ignore_case(bytes, i, PEM_BEGIN_BYTES) {
+            out.push_str(&input[i..next_pos]);
+            i = next_pos;
         } else {
             out.push_str(&input[i..]);
             break;
@@ -836,23 +858,36 @@ pub fn redact_sensitive_text(input: &str) -> String {
             }
         }
 
-        // 3. Bearer tokens: case-insensitive "Bearer <token>"
-        if i + 7 <= len
-            && bytes[i..i + 6].eq_ignore_ascii_case(b"bearer")
-            && matches!(bytes[i + 6], b' ' | b'\t')
-            && (i == 0 || is_key_boundary(bytes[i - 1]))
-        {
-            let mut tok_start = i + 7;
+        // 3. Standalone Bearer / Basic auth tokens (case-insensitive)
+        let standalone_scheme = if i == 0 || is_key_boundary(bytes[i - 1]) {
+            if i + 7 <= len
+                && bytes[i..i + 6].eq_ignore_ascii_case(b"bearer")
+                && matches!(bytes[i + 6], b' ' | b'\t')
+            {
+                Some(("Bearer ", 6usize))
+            } else if i + 6 <= len
+                && bytes[i..i + 5].eq_ignore_ascii_case(b"basic")
+                && matches!(bytes[i + 5], b' ' | b'\t')
+            {
+                Some(("Basic ", 5usize))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if let Some((scheme_prefix, scheme_len)) = standalone_scheme {
+            let mut tok_start = i + scheme_len + 1;
             while tok_start < len && matches!(bytes[tok_start], b' ' | b'\t') {
                 tok_start += 1;
             }
             if let Some((val_start, val_end, next_i)) = parse_quoted_value_span(bytes, tok_start) {
                 if input[val_start..val_end].trim() == "[REDACTED_PEM]" {
-                    out.push_str("Bearer ");
+                    out.push_str(scheme_prefix);
                     out.push_str(&input[tok_start..val_start]);
                     out.push_str("[REDACTED_PEM]");
                 } else {
-                    out.push_str("Bearer ");
+                    out.push_str(scheme_prefix);
                     out.push_str(&input[tok_start..val_start]);
                     out.push_str("[REDACTED]");
                 }
@@ -865,7 +900,8 @@ pub fn redact_sensitive_text(input: &str) -> String {
             let inside_escaped_quote = matches!(open_quote, Some((_, true)));
             let tok_end = scan_unquoted_token_end(bytes, tok_start, inside_escaped_quote);
             if tok_end > tok_start {
-                out.push_str("Bearer [REDACTED]");
+                out.push_str(scheme_prefix);
+                out.push_str("[REDACTED]");
                 i = tok_end;
                 open_quote = None;
                 trailing_backslashes = 0;
@@ -961,9 +997,8 @@ pub fn redact_sensitive_text(input: &str) -> String {
                             let replacement = if first_tok == "[REDACTED_PEM]" {
                                 "[REDACTED_PEM]"
                             } else {
-                                let is_auth_header = full_key.eq_ignore_ascii_case("authorization")
-                                    || ends_with_ignore_ascii_case(full_key, "-authorization")
-                                    || ends_with_ignore_ascii_case(full_key, "_authorization");
+                                let is_auth_header =
+                                    ends_with_ignore_ascii_case(full_key, "authorization");
                                 if is_auth_scheme_word(first_tok, is_auth_header) {
                                     let mut ws = val_end;
                                     while ws < len && matches!(bytes[ws], b' ' | b'\t') {
@@ -1467,5 +1502,61 @@ mod tests {
         let pem_redacted = redact_sensitive_text(&multi_pem);
         assert!(start.elapsed() < std::time::Duration::from_millis(500));
         assert_eq!(pem_redacted, "[REDACTED_PEM]".repeat(5_000));
+    }
+
+    #[test]
+    fn redact_sensitive_text_covers_camelcase_passwd_basic_and_lowercase_pem() {
+        let secret_cases = [
+            ("customApiKey=sk-1", "customApiKey=[REDACTED]", &["sk-1"][..]),
+            ("JWTToken: tok-2", "JWTToken: [REDACTED]", &["tok-2"][..]),
+            (r#"DBPassword="pw-3""#, r#"DBPassword="[REDACTED]""#, &["pw-3"][..]),
+            ("oauthRefreshToken=rt-4", "oauthRefreshToken=[REDACTED]", &["rt-4"][..]),
+            ("passwd=pw-5", "passwd=[REDACTED]", &["pw-5"][..]),
+            ("db_passwd=pw-6", "db_passwd=[REDACTED]", &["pw-6"][..]),
+            ("dbPasswd=pw-7", "dbPasswd=[REDACTED]", &["pw-7"][..]),
+            (
+                "customAuthorization: Custom tok-8",
+                "customAuthorization: [REDACTED]",
+                &["tok-8", "Custom"][..],
+            ),
+            ("Basic dXNlcjpwYXNz", "Basic [REDACTED]", &["dXNlcjpwYXNz"][..]),
+            (r#"basic "dXNlcjpwYXNz""#, r#"Basic "[REDACTED]""#, &["dXNlcjpwYXNz"][..]),
+            ("Basic 'c2VjcmV0'", "Basic '[REDACTED]'", &["c2VjcmV0"][..]),
+            (
+                "-----begin private key-----\nMIIEsecret\n-----end private key-----",
+                "[REDACTED_PEM]",
+                &["MIIEsecret"][..],
+            ),
+            (
+                "-----Begin RSA Private Key-----\nMIIEsecret\n-----End RSA Private Key-----",
+                "[REDACTED_PEM]",
+                &["MIIEsecret"][..],
+            ),
+        ];
+        for (input, expected, forbidden) in secret_cases {
+            let out = redact_sensitive_text(input);
+            assert_eq!(out, expected, "mismatch for input `{input}`");
+            for secret in forbidden {
+                assert!(!out.contains(secret), "leaked `{secret}` in `{out}`");
+            }
+        }
+
+        let safe_cases = [
+            "maxToken=100",
+            r#"promptCacheKey="pck-1""#,
+            r#"publicKey="ssh-ed25519 AAAA""#,
+            "tokenCount=5",
+            "nonSecret=false",
+            r#"secretType="opaque""#,
+            r#"idempotencyKey="idem-1""#,
+            r#"keyId="k1""#,
+        ];
+        for safe in safe_cases {
+            assert_eq!(
+                redact_sensitive_text(safe),
+                safe,
+                "false positive redaction on `{safe}`"
+            );
+        }
     }
 }
