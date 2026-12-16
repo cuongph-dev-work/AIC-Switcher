@@ -12,7 +12,8 @@ use crate::refresh::{
 use crate::runtime::{
     apply_codex_upstream_headers, build_app_snapshot, build_no_redirect_http_client,
     eligible_codex_accounts, emit_snapshot_and_tray, parse_retry_after_secs,
-    persist_codex_needs_login, resolve_codex_config_dir, AppLocks,
+    persist_codex_needs_login, read_response_bytes_bounded, resolve_codex_config_dir, AppLocks,
+    CodexForwardHeaders,
 };
 use crate::store::{Store, StoredState};
 use axum::body::{Body, Bytes};
@@ -293,6 +294,34 @@ fn parse_content_encoding(headers: &HeaderMap) -> Result<BodyEncoding, ErrorPayl
     }
 }
 
+fn read_bounded_decoder<R: Read>(
+    reader: R,
+    limit: usize,
+    invalid_msg: &str,
+) -> Result<Vec<u8>, ErrorPayload> {
+    let max_take = (limit as u64).saturating_add(1);
+    let mut limited = reader.take(max_take);
+    let mut out = Vec::new();
+    let mut buf = [0u8; 16_384];
+    loop {
+        match limited.read(&mut buf) {
+            Ok(0) => return Ok(out),
+            Ok(n) => {
+                out.extend_from_slice(&buf[..n]);
+                if out.len() > limit {
+                    return Err(ErrorPayload::new(
+                        ErrorCode::ErrPayloadTooLarge,
+                        "Decompressed request body exceeds maxBodyBytes",
+                    ));
+                }
+            }
+            Err(_) => {
+                return Err(ErrorPayload::new(ErrorCode::ErrValidation, invalid_msg));
+            }
+        }
+    }
+}
+
 fn decompress_bounded(
     compressed: &[u8],
     encoding: BodyEncoding,
@@ -308,65 +337,18 @@ fn decompress_bounded(
         ));
     }
 
-    let max_take = (limit as u64).saturating_add(1);
-    let mut out = Vec::new();
-    let mut buf = [0u8; 16_384];
-
     match encoding {
         BodyEncoding::Gzip => {
-            let decoder = GzDecoder::new(compressed);
-            let mut limited = decoder.take(max_take);
-            loop {
-                match limited.read(&mut buf) {
-                    Ok(0) => break,
-                    Ok(n) => {
-                        out.extend_from_slice(&buf[..n]);
-                        if out.len() > limit {
-                            return Err(ErrorPayload::new(
-                                ErrorCode::ErrPayloadTooLarge,
-                                "Decompressed request body exceeds maxBodyBytes",
-                            ));
-                        }
-                    }
-                    Err(_) => {
-                        return Err(ErrorPayload::new(
-                            ErrorCode::ErrValidation,
-                            "Invalid gzip request body",
-                        ));
-                    }
-                }
-            }
+            read_bounded_decoder(GzDecoder::new(compressed), limit, "Invalid gzip request body")
         }
         BodyEncoding::Zstd => {
             let decoder = ZstdDecoder::new(compressed).map_err(|_| {
                 ErrorPayload::new(ErrorCode::ErrValidation, "Invalid zstd request body")
             })?;
-            let mut limited = decoder.take(max_take);
-            loop {
-                match limited.read(&mut buf) {
-                    Ok(0) => break,
-                    Ok(n) => {
-                        out.extend_from_slice(&buf[..n]);
-                        if out.len() > limit {
-                            return Err(ErrorPayload::new(
-                                ErrorCode::ErrPayloadTooLarge,
-                                "Decompressed request body exceeds maxBodyBytes",
-                            ));
-                        }
-                    }
-                    Err(_) => {
-                        return Err(ErrorPayload::new(
-                            ErrorCode::ErrValidation,
-                            "Invalid zstd request body",
-                        ));
-                    }
-                }
-            }
+            read_bounded_decoder(decoder, limit, "Invalid zstd request body")
         }
-        BodyEncoding::Identity => {}
+        BodyEncoding::Identity => Ok(compressed.to_vec()),
     }
-
-    Ok(out)
 }
 
 async fn read_and_decode_json_body(
@@ -1046,8 +1028,7 @@ fn extract_sse_frame_payload(frame: &[u8]) -> Option<String> {
     }
 }
 
-struct StreamSniffer {
-    pending: Vec<u8>,
+struct SnifferTranslator {
     client_protocol: ClientProtocol,
     model: String,
     recorder: UsageRecorder,
@@ -1055,10 +1036,9 @@ struct StreamSniffer {
     next_tool_index: u64,
 }
 
-impl StreamSniffer {
+impl SnifferTranslator {
     fn new(client_protocol: ClientProtocol, model: String, recorder: UsageRecorder) -> Self {
         Self {
-            pending: Vec::new(),
             client_protocol,
             model,
             recorder,
@@ -1156,13 +1136,15 @@ impl StreamSniffer {
                 })]
             }
             "response.completed" => {
-                let has_calls = value
-                    .pointer("/response/output")
-                    .and_then(Value::as_array)
-                    .is_some_and(|arr| {
-                        arr.iter()
-                            .any(|i| i.get("type").and_then(Value::as_str) == Some("function_call"))
-                    });
+                let has_calls = self.next_tool_index > 0
+                    || value
+                        .pointer("/response/output")
+                        .and_then(Value::as_array)
+                        .is_some_and(|arr| {
+                            arr.iter().any(|i| {
+                                i.get("type").and_then(Value::as_str) == Some("function_call")
+                            })
+                        });
                 let mut chunk = json!({
                     "id": id,
                     "object": "chat.completion.chunk",
@@ -1208,6 +1190,22 @@ impl StreamSniffer {
             }
         }
     }
+}
+
+struct StreamSniffer {
+    pending: Vec<u8>,
+    scan_offset: usize,
+    translator: SnifferTranslator,
+}
+
+impl StreamSniffer {
+    fn new(client_protocol: ClientProtocol, model: String, recorder: UsageRecorder) -> Self {
+        Self {
+            pending: Vec::new(),
+            scan_offset: 0,
+            translator: SnifferTranslator::new(client_protocol, model, recorder),
+        }
+    }
 
     fn process_chunk(&mut self, chunk: &[u8]) -> Result<Bytes, ErrorPayload> {
         if self.pending.len().saturating_add(chunk.len()) > MAX_SSE_BUFFER_BYTES {
@@ -1219,11 +1217,26 @@ impl StreamSniffer {
         self.pending.extend_from_slice(chunk);
 
         let mut cursor = 0usize;
+        let mut scan_start = self.scan_offset.saturating_sub(3);
+        if scan_start > 0 && self.pending[scan_start] == b'\n' {
+            scan_start -= 1;
+        }
+        if scan_start > 0
+            && self.pending[scan_start] == b'\r'
+            && scan_start + 1 < self.pending.len()
+            && self.pending[scan_start + 1] == b'\n'
+        {
+            scan_start -= 1;
+        }
+
         let mut chat_out = String::new();
-        while let Some((rel_end, rel_next)) = find_next_sse_frame_end(&self.pending[cursor..]) {
-            let frame = self.pending[cursor..cursor + rel_end].to_vec();
-            cursor += rel_next;
-            self.handle_frame(&frame, &mut chat_out);
+        while let Some((rel_end, rel_next)) = find_next_sse_frame_end(&self.pending[scan_start..]) {
+            let frame_end = scan_start + rel_end;
+            let next_cursor = scan_start + rel_next;
+            self.translator
+                .handle_frame(&self.pending[cursor..frame_end], &mut chat_out);
+            cursor = next_cursor;
+            scan_start = cursor;
         }
 
         if cursor > 0 {
@@ -1231,8 +1244,9 @@ impl StreamSniffer {
             self.pending.copy_within(cursor.., 0);
             self.pending.truncate(remaining);
         }
+        self.scan_offset = self.pending.len();
 
-        if self.client_protocol == ClientProtocol::OpenAiResponses {
+        if self.translator.client_protocol == ClientProtocol::OpenAiResponses {
             Ok(Bytes::copy_from_slice(chunk))
         } else {
             Ok(Bytes::from(chat_out))
@@ -1240,13 +1254,14 @@ impl StreamSniffer {
     }
 
     fn flush_trailing(&mut self) -> Bytes {
+        self.scan_offset = 0;
         if self.pending.is_empty() {
             return Bytes::new();
         }
         let leftover = std::mem::take(&mut self.pending);
         let mut chat_out = String::new();
-        self.handle_frame(&leftover, &mut chat_out);
-        if self.client_protocol == ClientProtocol::OpenAiChat {
+        self.translator.handle_frame(&leftover, &mut chat_out);
+        if self.translator.client_protocol == ClientProtocol::OpenAiChat {
             Bytes::from(chat_out)
         } else {
             Bytes::new()
@@ -1421,6 +1436,90 @@ fn responses_json_to_chat(value: Value, model: &str) -> Value {
     })
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PreExpiryMode {
+    Inference,
+    WhamMetadata,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PreExpiryOutcome {
+    Proceed,
+    SkipSlot,
+}
+
+async fn maybe_pre_expiry_refresh(
+    state: &ProxyRouterState,
+    stored_state: &StoredState,
+    slot: &StoredCodexAccount,
+    config_dir: &std::path::Path,
+    tried: &HashSet<String>,
+    mode: PreExpiryMode,
+) -> PreExpiryOutcome {
+    if slot.is_default || !stored_state.settings.auto_refresh_codex_oauth {
+        return PreExpiryOutcome::Proceed;
+    }
+    let dir_pre = config_dir.to_path_buf();
+    let pre_info = tokio::task::spawn_blocking(move || read_codex_auth_info(&dir_pre))
+        .await
+        .ok()
+        .flatten();
+    let now_ts = Utc::now().timestamp();
+    let needs_pre = pre_info
+        .as_ref()
+        .and_then(|i| i.jwt_exp)
+        .is_some_and(|exp| exp <= now_ts + TOKEN_PRE_EXPIRY_SKEW_SECS);
+    if !needs_pre {
+        return PreExpiryOutcome::Proceed;
+    }
+    let refresh_res = run_isolated_refresh(
+        &state.store,
+        &state.runtime,
+        &state.locks,
+        state.sink.as_ref(),
+        IsolatedRefreshJob {
+            account_id: slot.id.clone(),
+            config_dir: config_dir.to_path_buf(),
+            is_default: slot.is_default,
+            reason: RefreshReason::PreExpiry,
+            known_last_refresh: pre_info.and_then(|i| i.last_refresh.clone()),
+        },
+    )
+    .await;
+    match refresh_res.status {
+        IsolatedRefreshStatus::NeedsLogin => {
+            if mode == PreExpiryMode::Inference
+                || state.runtime.serving_id().as_deref() == Some(slot.id.as_str())
+            {
+                emit_proxy_failover_fresh(
+                    state,
+                    stored_state,
+                    slot,
+                    tried,
+                    FailoverReason::Auth401,
+                )
+                .await;
+            }
+            PreExpiryOutcome::SkipSlot
+        }
+        IsolatedRefreshStatus::TransientError => {
+            if mode == PreExpiryMode::Inference {
+                state.runtime.set_cooldown(&slot.id, 60);
+                emit_proxy_failover_fresh(
+                    state,
+                    stored_state,
+                    slot,
+                    tried,
+                    FailoverReason::NetworkError,
+                )
+                .await;
+            }
+            PreExpiryOutcome::SkipSlot
+        }
+        _ => PreExpiryOutcome::Proceed,
+    }
+}
+
 async fn handle_codex_inference(
     state: ProxyRouterState,
     headers: HeaderMap,
@@ -1518,59 +1617,18 @@ async fn handle_codex_inference(
         };
 
         // Pre-expiry refresh for isolated profiles
-        if !selected.is_default && stored_state.settings.auto_refresh_codex_oauth {
-            let dir_pre = config_dir.clone();
-            let pre_info = tokio::task::spawn_blocking(move || read_codex_auth_info(&dir_pre))
-                .await
-                .ok()
-                .flatten();
-            let now_ts = Utc::now().timestamp();
-            let needs_pre = pre_info
-                .as_ref()
-                .and_then(|i| i.jwt_exp)
-                .is_some_and(|exp| exp <= now_ts + TOKEN_PRE_EXPIRY_SKEW_SECS);
-            if needs_pre {
-                let refresh_res = run_isolated_refresh(
-                    &state.store,
-                    &state.runtime,
-                    &state.locks,
-                    state.sink.as_ref(),
-                    IsolatedRefreshJob {
-                        account_id: selected.id.clone(),
-                        config_dir: config_dir.clone(),
-                        is_default: selected.is_default,
-                        reason: RefreshReason::PreExpiry,
-                        known_last_refresh: pre_info.and_then(|i| i.last_refresh.clone()),
-                    },
-                )
-                .await;
-                match refresh_res.status {
-                    IsolatedRefreshStatus::NeedsLogin => {
-                        emit_proxy_failover_fresh(
-                            &state,
-                            &stored_state,
-                            &selected,
-                            &tried,
-                            FailoverReason::Auth401,
-                        )
-                        .await;
-                        continue;
-                    }
-                    IsolatedRefreshStatus::TransientError => {
-                        state.runtime.set_cooldown(&selected.id, 60);
-                        emit_proxy_failover_fresh(
-                            &state,
-                            &stored_state,
-                            &selected,
-                            &tried,
-                            FailoverReason::NetworkError,
-                        )
-                        .await;
-                        continue;
-                    }
-                    _ => {}
-                }
-            }
+        if maybe_pre_expiry_refresh(
+            &state,
+            &stored_state,
+            &selected,
+            &config_dir,
+            &tried,
+            PreExpiryMode::Inference,
+        )
+        .await
+            == PreExpiryOutcome::SkipSlot
+        {
+            continue;
         }
 
         let mut retried_refresh = false;
@@ -1610,26 +1668,45 @@ async fn handle_codex_inference(
                 &access_token,
                 "text/event-stream",
                 auth.account_id.as_deref(),
-                Some(&originator),
-                Some(&openai_beta),
-                Some(&user_agent),
-                fwd_session_id.as_deref(),
+                CodexForwardHeaders {
+                    originator: Some(&originator),
+                    openai_beta: Some(&openai_beta),
+                    user_agent: Some(&user_agent),
+                    session_id: fwd_session_id.as_deref(),
+                },
             )
             .header(reqwest::header::CONTENT_TYPE, "application/json");
 
-            let resp = match req_builder.json(&upstream_body).send().await {
-                Ok(r) => r,
-                Err(_) => {
-                    state.runtime.set_cooldown(&selected.id, 60);
-                    emit_proxy_failover_fresh(
-                        &state,
-                        &stored_state,
-                        &selected,
-                        &tried,
-                        FailoverReason::NetworkError,
-                    )
-                    .await;
-                    break;
+            let mut cancel_rx = state.stream_cancel_tx.subscribe();
+            if *cancel_rx.borrow_and_update() {
+                return openai_error_response(
+                    ErrorCode::ErrUpstream,
+                    "Proxy stopped before sending upstream request",
+                );
+            }
+
+            let resp = tokio::select! {
+                biased;
+                _ = cancel_rx.changed() => {
+                    return openai_error_response(
+                        ErrorCode::ErrUpstream,
+                        "Proxy stopped while awaiting upstream response",
+                    );
+                }
+                res = req_builder.json(&upstream_body).send() => match res {
+                    Ok(r) => r,
+                    Err(_) => {
+                        state.runtime.set_cooldown(&selected.id, 60);
+                        emit_proxy_failover_fresh(
+                            &state,
+                            &stored_state,
+                            &selected,
+                            &tried,
+                            FailoverReason::NetworkError,
+                        )
+                        .await;
+                        break;
+                    }
                 }
             };
 
@@ -1638,11 +1715,11 @@ async fn handle_codex_inference(
                 StatusCode::from_u16(req_status.as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
             let resp_headers = copy_safe_upstream_headers(resp.headers());
 
-            if matches!(
-                req_status.as_u16(),
-                400 | 404 | 422
-            ) {
-                let err_body = resp.bytes().await.unwrap_or_default();
+            if matches!(req_status.as_u16(), 400 | 404 | 422) {
+                let err_body = match read_response_bytes_bounded(resp, MAX_SSE_BUFFER_BYTES).await {
+                    Ok(b) => b,
+                    Err(e) => return openai_error_response(e.code, e.message),
+                };
                 return (axum_status, resp_headers, err_body).into_response();
             }
 
@@ -1674,7 +1751,11 @@ async fn handle_codex_inference(
                             continue;
                         }
                         IsolatedRefreshStatus::TransientError => {
-                            let err_body = resp.bytes().await.unwrap_or_default();
+                            let err_body =
+                                match read_response_bytes_bounded(resp, MAX_SSE_BUFFER_BYTES).await {
+                                    Ok(b) => b,
+                                    Err(e) => return openai_error_response(e.code, e.message),
+                                };
                             last_upstream_error = Some((axum_status, resp_headers, err_body));
                             state.runtime.set_cooldown(&selected.id, 60);
                             emit_proxy_failover_fresh(
@@ -1688,7 +1769,11 @@ async fn handle_codex_inference(
                             break;
                         }
                         IsolatedRefreshStatus::NeedsLogin | IsolatedRefreshStatus::SkippedDefault => {
-                            let err_body = resp.bytes().await.unwrap_or_default();
+                            let err_body =
+                                match read_response_bytes_bounded(resp, MAX_SSE_BUFFER_BYTES).await {
+                                    Ok(b) => b,
+                                    Err(e) => return openai_error_response(e.code, e.message),
+                                };
                             last_upstream_error = Some((axum_status, resp_headers, err_body));
                             emit_proxy_failover_fresh(
                                 &state,
@@ -1703,7 +1788,10 @@ async fn handle_codex_inference(
                     }
                 }
 
-                let err_body = resp.bytes().await.unwrap_or_default();
+                let err_body = match read_response_bytes_bounded(resp, MAX_SSE_BUFFER_BYTES).await {
+                    Ok(b) => b,
+                    Err(e) => return openai_error_response(e.code, e.message),
+                };
                 last_upstream_error = Some((axum_status, resp_headers, err_body));
                 persist_codex_needs_login(&state.store, &state.runtime, state.sink.as_ref(), &selected.id).await;
                 emit_proxy_failover_fresh(
@@ -1728,7 +1816,10 @@ async fn handle_codex_inference(
                 } else {
                     FailoverReason::Upstream5xx
                 };
-                let err_body = resp.bytes().await.unwrap_or_default();
+                let err_body = match read_response_bytes_bounded(resp, MAX_SSE_BUFFER_BYTES).await {
+                    Ok(b) => b,
+                    Err(e) => return openai_error_response(e.code, e.message),
+                };
                 last_upstream_error = Some((axum_status, resp_headers, err_body));
                 state.runtime.set_cooldown(&selected.id, secs);
                 emit_proxy_failover_fresh(&state, &stored_state, &selected, &tried, reason).await;
@@ -1736,7 +1827,10 @@ async fn handle_codex_inference(
             }
 
             if !req_status.is_success() {
-                let err_body = resp.bytes().await.unwrap_or_default();
+                let err_body = match read_response_bytes_bounded(resp, MAX_SSE_BUFFER_BYTES).await {
+                    Ok(b) => b,
+                    Err(e) => return openai_error_response(e.code, e.message),
+                };
                 return (axum_status, resp_headers, err_body).into_response();
             }
 
@@ -1761,8 +1855,13 @@ async fn handle_codex_inference(
                 .to_string();
 
             if client_wants_stream {
+                if *cancel_rx.borrow_and_update() {
+                    return openai_error_response(
+                        ErrorCode::ErrUpstream,
+                        "Proxy stopped while awaiting upstream stream",
+                    );
+                }
                 let mut upstream_stream = resp.bytes_stream();
-                let mut cancel_rx = state.stream_cancel_tx.subscribe();
                 let first = loop {
                     tokio::select! {
                         biased;
@@ -1905,10 +2004,29 @@ async fn handle_codex_inference(
             }
 
             // Non-streaming client: collect up to 64 MB
+            if *cancel_rx.borrow_and_update() {
+                return openai_error_response(
+                    ErrorCode::ErrUpstream,
+                    "Proxy stopped while reading upstream response",
+                );
+            }
             let mut upstream_stream = resp.bytes_stream();
             let mut collected = Vec::new();
             let mut stream_cut = false;
-            while let Some(chunk_res) = upstream_stream.next().await {
+            loop {
+                let chunk_opt = tokio::select! {
+                    biased;
+                    _ = cancel_rx.changed() => {
+                        return openai_error_response(
+                            ErrorCode::ErrUpstream,
+                            "Proxy stopped while reading upstream response",
+                        );
+                    }
+                    next_item = upstream_stream.next() => next_item,
+                };
+                let Some(chunk_res) = chunk_opt else {
+                    break;
+                };
                 match chunk_res {
                     Ok(chunk) => {
                         if collected.len().saturating_add(chunk.len()) > MAX_NON_STREAM_BUFFER_BYTES
@@ -2115,53 +2233,18 @@ async fn handle_wham_metadata(
         };
 
         // Pre-expiry check
-        if !slot.is_default && stored_state.settings.auto_refresh_codex_oauth {
-            let dir_pre = config_dir.clone();
-            let pre_info = tokio::task::spawn_blocking(move || read_codex_auth_info(&dir_pre))
-                .await
-                .ok()
-                .flatten();
-            let now_ts = Utc::now().timestamp();
-            let needs_pre = pre_info
-                .as_ref()
-                .and_then(|i| i.jwt_exp)
-                .is_some_and(|exp| exp <= now_ts + TOKEN_PRE_EXPIRY_SKEW_SECS);
-            if needs_pre {
-                let refresh_res = run_isolated_refresh(
-                    &state.store,
-                    &state.runtime,
-                    &state.locks,
-                    state.sink.as_ref(),
-                    IsolatedRefreshJob {
-                        account_id: slot.id.clone(),
-                        config_dir: config_dir.clone(),
-                        is_default: slot.is_default,
-                        reason: RefreshReason::PreExpiry,
-                        known_last_refresh: pre_info.and_then(|i| i.last_refresh.clone()),
-                    },
-                )
-                .await;
-                match refresh_res.status {
-                    IsolatedRefreshStatus::NeedsLogin => {
-                        if state.runtime.serving_id().as_deref() == Some(slot.id.as_str()) {
-                            emit_proxy_failover_fresh(
-                                &state,
-                                &stored_state,
-                                &slot,
-                                &tried,
-                                FailoverReason::Auth401,
-                            )
-                            .await;
-                        }
-                        continue;
-                    }
-                    IsolatedRefreshStatus::TransientError => {
-                        // Do NOT set coolingDown or emit auto-switched on WHAM metadata!
-                        continue;
-                    }
-                    _ => {}
-                }
-            }
+        if maybe_pre_expiry_refresh(
+            &state,
+            &stored_state,
+            &slot,
+            &config_dir,
+            &tried,
+            PreExpiryMode::WhamMetadata,
+        )
+        .await
+            == PreExpiryOutcome::SkipSlot
+        {
+            continue;
         }
 
         let mut retried_refresh = false;
@@ -2205,10 +2288,12 @@ async fn handle_wham_metadata(
                 &access_token,
                 "application/json",
                 auth.account_id.as_deref(),
-                Some(&originator),
-                Some(&openai_beta),
-                Some(&user_agent),
-                None,
+                CodexForwardHeaders {
+                    originator: Some(&originator),
+                    openai_beta: Some(&openai_beta),
+                    user_agent: Some(&user_agent),
+                    session_id: None,
+                },
             );
 
             let resp = match req_builder.send().await {
@@ -2229,7 +2314,10 @@ async fn handle_wham_metadata(
 
             if req_status == reqwest::StatusCode::TOO_MANY_REQUESTS || req_status.is_server_error() {
                 // Immediately passthrough without cooldown or auto-switched!
-                let body = resp.bytes().await.unwrap_or_default();
+                let body = match read_response_bytes_bounded(resp, MAX_SSE_BUFFER_BYTES).await {
+                    Ok(b) => b,
+                    Err(e) => return openai_error_response(e.code, e.message),
+                };
                 return (axum_status, resp_headers, body).into_response();
             }
 
@@ -2261,12 +2349,20 @@ async fn handle_wham_metadata(
                             continue;
                         }
                         IsolatedRefreshStatus::TransientError => {
-                            let body = resp.bytes().await.unwrap_or_default();
+                            let body =
+                                match read_response_bytes_bounded(resp, MAX_SSE_BUFFER_BYTES).await {
+                                    Ok(b) => b,
+                                    Err(e) => return openai_error_response(e.code, e.message),
+                                };
                             last_upstream_error = Some((axum_status, resp_headers, body));
                             break;
                         }
                         IsolatedRefreshStatus::NeedsLogin | IsolatedRefreshStatus::SkippedDefault => {
-                            let body = resp.bytes().await.unwrap_or_default();
+                            let body =
+                                match read_response_bytes_bounded(resp, MAX_SSE_BUFFER_BYTES).await {
+                                    Ok(b) => b,
+                                    Err(e) => return openai_error_response(e.code, e.message),
+                                };
                             last_upstream_error = Some((axum_status, resp_headers, body));
                             if state.runtime.serving_id().as_deref() == Some(slot.id.as_str()) {
                                 emit_proxy_failover_fresh(
@@ -2283,7 +2379,10 @@ async fn handle_wham_metadata(
                     }
                 }
 
-                let body = resp.bytes().await.unwrap_or_default();
+                let body = match read_response_bytes_bounded(resp, MAX_SSE_BUFFER_BYTES).await {
+                    Ok(b) => b,
+                    Err(e) => return openai_error_response(e.code, e.message),
+                };
                 last_upstream_error = Some((axum_status, resp_headers, body));
                 persist_codex_needs_login(&state.store, &state.runtime, state.sink.as_ref(), &slot.id).await;
                 if state.runtime.serving_id().as_deref() == Some(slot.id.as_str()) {
@@ -2299,7 +2398,10 @@ async fn handle_wham_metadata(
                 break;
             }
 
-            let body = resp.bytes().await.unwrap_or_default();
+            let body = match read_response_bytes_bounded(resp, MAX_SSE_BUFFER_BYTES).await {
+                Ok(b) => b,
+                Err(e) => return openai_error_response(e.code, e.message),
+            };
             if endpoint == WhamEndpoint::Usage && req_status.is_success() {
                 if let Ok(hv) = HeaderValue::from_str(&slot.id) {
                     resp_headers.insert(HeaderName::from_static("x-aisw-slot-id"), hv);
@@ -3227,6 +3329,218 @@ mod tests {
 
         handle.stop().await;
         mock_srv.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn stream_sniffer_omitted_output_tool_calls_and_bounded_wham_error_502() {
+        let valid_jwt = make_jwt(Utc::now().timestamp() + 3600);
+        let mock_app = Router::new()
+            .route(
+                "/backend-api/codex/responses",
+                post(|Json(body): Json<Value>| async move {
+                    let is_oversized = body["input"].as_str() == Some("oversized-err")
+                        || body["input"]
+                            .as_array()
+                            .and_then(|arr| arr.first())
+                            .and_then(|m| m.pointer("/content/0/text").or_else(|| m.get("content")))
+                            .and_then(Value::as_str)
+                            == Some("oversized-err");
+                    if is_oversized {
+                        let huge_chunks = (0..270).map(|_| {
+                            Ok::<Bytes, std::io::Error>(Bytes::from_static(&[b'e'; 65_536]))
+                        });
+                        return (
+                            StatusCode::BAD_REQUEST,
+                            Body::from_stream(futures_util::stream::iter(huge_chunks)),
+                        )
+                            .into_response();
+                    }
+
+                    // Stream function_call chunks followed by response.completed WITHOUT output array!
+                    // Also split CRLF frame boundaries across tiny chunks to exercise incremental scan_offset.
+                    let chunks: Vec<Result<Bytes, std::io::Error>> = vec![
+                        Ok(Bytes::from_static(
+                            b"data: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"type\":\"function_call\",\"call_id\":\"call_omit\",\"name\":\"ping\"}}\r",
+                        )),
+                        Ok(Bytes::from_static(b"\n\r")),
+                        Ok(Bytes::from_static(
+                            b"\ndata: {\"type\":\"response.function_call_arguments.delta\",\"output_index\":0,\"delta\":\"{}\"}",
+                        )),
+                        Ok(Bytes::from_static(b"\n\n")),
+                        Ok(Bytes::from_static(
+                            b"data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_omit\"}}\n\ndata: [DONE]\n\n",
+                        )),
+                    ];
+                    (
+                        StatusCode::OK,
+                        [(header::CONTENT_TYPE, "text/event-stream")],
+                        Body::from_stream(futures_util::stream::iter(chunks)),
+                    )
+                        .into_response()
+                }),
+            )
+            .route(
+                "/backend-api/wham/usage",
+                get(|| async {
+                    let huge_chunks = (0..270).map(|_| {
+                        Ok::<Bytes, std::io::Error>(Bytes::from_static(&[b'w'; 65_536]))
+                    });
+                    (
+                        StatusCode::OK,
+                        Body::from_stream(futures_util::stream::iter(huge_chunks)),
+                    )
+                        .into_response()
+                }),
+            );
+
+        let mock_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mock_port = mock_listener.local_addr().unwrap().port();
+        let mock_srv = tokio::spawn(async move {
+            let _ = axum::serve(mock_listener, mock_app).await;
+        });
+
+        let endpoints = crate::runtime::EndpointConfig {
+            codex_responses_url: format!("http://127.0.0.1:{mock_port}/backend-api/codex/responses"),
+            wham_usage_url: format!("http://127.0.0.1:{mock_port}/backend-api/wham/usage"),
+            ..Default::default()
+        };
+        let secret = "aisw_BoundTestSecret1234567890";
+        let slots = vec![make_slot("cdx_1", "Slot 1", 1, 90.0)];
+        let (dir, store, _runtime, _sink, port, mut handle) =
+            spawn_proxy_with_endpoints("omit-bound", slots, secret, endpoints).await;
+        let dir1 = store.account_dir(&ToolId::Codex, "cdx_1").unwrap();
+        write_auth(&dir1, &valid_jwt, "rt_1", "2026-12-16T00:00:00Z");
+
+        let client = reqwest::Client::new();
+
+        // 1. response.completed without output must still emit finish_reason: "tool_calls"
+        let stream_resp = client
+            .post(format!("http://127.0.0.1:{port}/v1/chat/completions"))
+            .bearer_auth(secret)
+            .json(&json!({
+                "model": "gpt-5.4",
+                "messages": [{ "role": "user", "content": "stream-omit" }],
+                "stream": true
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(stream_resp.status(), StatusCode::OK);
+        let stream_text = stream_resp.text().await.unwrap();
+        assert!(
+            stream_text.contains("\"finish_reason\":\"tool_calls\""),
+            "expected finish_reason tool_calls even when output omitted: {stream_text}"
+        );
+
+        // 2. Upstream 400 error body > 16 MB must fail closed with 502 ERR_UPSTREAM
+        let big_err = client
+            .post(format!("http://127.0.0.1:{port}/v1/chat/completions"))
+            .bearer_auth(secret)
+            .json(&json!({
+                "model": "gpt-5.4",
+                "messages": [{ "role": "user", "content": "oversized-err" }],
+                "stream": false
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(big_err.status(), StatusCode::BAD_GATEWAY);
+        let big_err_json: Value = big_err.json().await.unwrap();
+        assert_eq!(big_err_json["error"]["code"], "ERR_UPSTREAM");
+
+        // 3. WHAM 200 body > 16 MB must fail closed with 502 ERR_UPSTREAM
+        let big_wham = client
+            .get(format!("http://127.0.0.1:{port}/backend-api/wham/usage"))
+            .bearer_auth(secret)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(big_wham.status(), StatusCode::BAD_GATEWAY);
+        let big_wham_json: Value = big_wham.json().await.unwrap();
+        assert_eq!(big_wham_json["error"]["code"], "ERR_UPSTREAM");
+
+        handle.stop().await;
+        mock_srv.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn stream_sniffer_incremental_framing_and_non_stream_cancel_on_stop() {
+        let dir = std::env::temp_dir().join(format!("aisw-sniffer-{}", Uuid::new_v4()));
+        let store = Store::for_test(dir.clone()).unwrap();
+        let runtime = Arc::new(ProxyRuntimeState::from_stored(&StoredState::default(), "aisw_test".into()));
+
+        // Incremental split across \r\n\r\n, \r\n\r + \n, and multiple events in single chunk
+        let rec = UsageRecorder::new(store.clone(), Arc::clone(&runtime), "cdx_1".into(), "gpt-5.4".into(), false);
+        let mut sniffer = StreamSniffer::new(ClientProtocol::OpenAiChat, "gpt-5.4".into(), rec);
+        let part1 = b"data: {\"type\":\"response.output_text.delta\",\"delta\":\"Hi\"}\r\n\r";
+        assert!(sniffer.process_chunk(part1).unwrap().is_empty());
+        let part2 = b"\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"!\"}\n\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"r1\"}}\n\n";
+        let out2 = String::from_utf8(sniffer.process_chunk(part2).unwrap().to_vec()).unwrap();
+        assert!(out2.contains("\"content\":\"Hi\""));
+        assert!(out2.contains("\"content\":\"!\""));
+        assert!(out2.contains("\"finish_reason\":\"stop\""));
+
+        // Non-stream cancellation when ProxyServerHandle::stop() fires mid-upstream-body
+        let valid_jwt = make_jwt(Utc::now().timestamp() + 3600);
+        let mock_app = Router::new().route(
+            "/backend-api/codex/responses",
+            post(|| async {
+                let slow_stream = futures_util::stream::unfold(0u8, |step| async move {
+                    if step == 0 {
+                        Some((
+                            Ok::<Bytes, std::io::Error>(Bytes::from_static(b"data: {\"type\":\"response.output_text.delta\",\"delta\":\"a\"}\n\n")),
+                            1,
+                        ))
+                    } else {
+                        tokio::time::sleep(Duration::from_secs(30)).await;
+                        None
+                    }
+                });
+                (
+                    StatusCode::OK,
+                    [(header::CONTENT_TYPE, "text/event-stream")],
+                    Body::from_stream(slow_stream),
+                )
+                    .into_response()
+            }),
+        );
+        let mock_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mock_port = mock_listener.local_addr().unwrap().port();
+        let mock_srv = tokio::spawn(async move {
+            let _ = axum::serve(mock_listener, mock_app).await;
+        });
+
+        let endpoints = crate::runtime::EndpointConfig {
+            codex_responses_url: format!("http://127.0.0.1:{mock_port}/backend-api/codex/responses"),
+            ..Default::default()
+        };
+        let secret = "aisw_CancelTestSecret123456789";
+        let slots = vec![make_slot("cdx_1", "Slot 1", 1, 90.0)];
+        let (pdir, pstore, _rt, _sink, port, mut handle) =
+            spawn_proxy_with_endpoints("cancel-nonstream", slots, secret, endpoints).await;
+        write_auth(&pstore.account_dir(&ToolId::Codex, "cdx_1").unwrap(), &valid_jwt, "rt_1", "2026-12-16T00:00:00Z");
+
+        let client = reqwest::Client::new();
+        let req_task = tokio::spawn(async move {
+            client
+                .post(format!("http://127.0.0.1:{port}/v1/responses"))
+                .bearer_auth(secret)
+                .json(&json!({"model": "gpt-5.4", "input": "hang", "stream": false}))
+                .send()
+                .await
+        });
+
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        let stop_started = std::time::Instant::now();
+        handle.stop().await;
+        assert!(stop_started.elapsed() < Duration::from_secs(2));
+        let resp = req_task.await.unwrap().unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_GATEWAY);
+
+        mock_srv.abort();
+        let _ = std::fs::remove_dir_all(&pdir);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -7,7 +7,9 @@ use crate::models::{
 use crate::store::{Store, StoredState};
 use crate::win_cli;
 use crate::win_vault::zeroize_string;
+use axum::body::Bytes;
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
+use futures_util::StreamExt;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, AtomicU8, AtomicUsize, Ordering};
@@ -242,6 +244,9 @@ impl ProxyRuntimeState {
     pub async fn wait_pending_usage_writes(&self, timeout: std::time::Duration) {
         let deadline = tokio::time::Instant::now() + timeout;
         loop {
+            let notified = self.usage_done_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
             if self.pending_usage_count.load(Ordering::Acquire) == 0 {
                 return;
             }
@@ -249,7 +254,7 @@ impl ProxyRuntimeState {
             if remaining.is_zero() {
                 return;
             }
-            let _ = tokio::time::timeout(remaining, self.usage_done_notify.notified()).await;
+            let _ = tokio::time::timeout(remaining, notified).await;
         }
     }
 }
@@ -724,16 +729,6 @@ pub fn emit_snapshot_and_tray(
     sink.rebuild_tray();
 }
 
-pub fn emit_latest_snapshot_and_tray(
-    store: &Store,
-    runtime: &ProxyRuntimeState,
-    sink: &dyn AppEventSink,
-) {
-    if let Ok(outcome) = store.load_state_resilient() {
-        emit_snapshot_and_tray(&outcome.state, runtime, sink);
-    }
-}
-
 pub async fn emit_latest_snapshot_and_tray_async(
     store: &Store,
     runtime: &ProxyRuntimeState,
@@ -805,31 +800,89 @@ pub fn upsert_antigravity_account(
     new_id
 }
 
-#[allow(clippy::too_many_arguments)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct CodexForwardHeaders<'a> {
+    pub originator: Option<&'a str>,
+    pub openai_beta: Option<&'a str>,
+    pub user_agent: Option<&'a str>,
+    pub session_id: Option<&'a str>,
+}
+
 pub fn apply_codex_upstream_headers(
     mut req: reqwest::RequestBuilder,
     access_token: &str,
     accept: &str,
     account_id: Option<&str>,
-    originator: Option<&str>,
-    openai_beta: Option<&str>,
-    user_agent: Option<&str>,
-    session_id: Option<&str>,
+    fwd: CodexForwardHeaders<'_>,
 ) -> reqwest::RequestBuilder {
     req = req
         .bearer_auth(access_token)
         .header(reqwest::header::ACCEPT, accept)
-        .header("OpenAI-Beta", openai_beta.unwrap_or("codex-1"))
-        .header("originator", originator.unwrap_or("Codex Desktop"))
+        .header("OpenAI-Beta", fwd.openai_beta.unwrap_or("codex-1"))
+        .header("originator", fwd.originator.unwrap_or("Codex Desktop"))
         .header(
             reqwest::header::USER_AGENT,
-            user_agent.unwrap_or("codex_cli_rs/0.0.0"),
+            fwd.user_agent.unwrap_or("codex_cli_rs/0.0.0"),
         );
     if let Some(acct_id) = account_id {
         req = req.header("ChatGPT-Account-Id", acct_id);
     }
-    if let Some(sid) = session_id {
+    if let Some(sid) = fwd.session_id {
         req = req.header("session_id", sid);
     }
     req
+}
+
+async fn stream_response_bounded(
+    resp: reqwest::Response,
+    max_bytes: usize,
+    retain_bytes: bool,
+) -> Result<Option<Bytes>, ErrorPayload> {
+    if let Some(cl) = resp.content_length() {
+        if cl > max_bytes as u64 {
+            return Err(ErrorPayload::new(
+                ErrorCode::ErrUpstream,
+                format!("Upstream response exceeded {max_bytes} bytes limit"),
+            ));
+        }
+    }
+    let mut stream = resp.bytes_stream();
+    let mut total = 0usize;
+    let mut buf = Vec::new();
+    while let Some(chunk_res) = stream.next().await {
+        let chunk = chunk_res.map_err(|e| {
+            ErrorPayload::new(
+                ErrorCode::ErrUpstream,
+                format!("Failed reading upstream response body: {e}"),
+            )
+        })?;
+        total = total.saturating_add(chunk.len());
+        if total > max_bytes {
+            return Err(ErrorPayload::new(
+                ErrorCode::ErrUpstream,
+                format!("Upstream response exceeded {max_bytes} bytes limit"),
+            ));
+        }
+        if retain_bytes {
+            buf.extend_from_slice(&chunk);
+        }
+    }
+    Ok(retain_bytes.then(|| Bytes::from(buf)))
+}
+
+pub async fn read_response_bytes_bounded(
+    resp: reqwest::Response,
+    max_bytes: usize,
+) -> Result<Bytes, ErrorPayload> {
+    Ok(stream_response_bounded(resp, max_bytes, true)
+        .await?
+        .unwrap_or_default())
+}
+
+pub async fn drain_response_bounded(
+    resp: reqwest::Response,
+    max_bytes: usize,
+) -> Result<(), ErrorPayload> {
+    stream_response_bounded(resp, max_bytes, false).await?;
+    Ok(())
 }

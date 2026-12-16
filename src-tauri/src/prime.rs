@@ -6,23 +6,25 @@ use crate::quota::{
     WorkerQuotaTickPayload,
 };
 use crate::refresh::{
-    read_codex_auth_info, run_isolated_refresh, IsolatedRefreshJob, IsolatedRefreshStatus,
-    RefreshReason, TOKEN_PRE_EXPIRY_SKEW_SECS,
+    read_codex_auth_info, run_isolated_refresh, CodexAuthInfo, IsolatedRefreshJob,
+    IsolatedRefreshStatus, RefreshReason, TOKEN_PRE_EXPIRY_SKEW_SECS,
 };
 use crate::runtime::{
-    apply_codex_upstream_headers, build_no_redirect_http_client,
-    emit_latest_snapshot_and_tray_async, persist_codex_needs_login, AppLocks, ProxyRuntimeState,
+    apply_codex_upstream_headers, build_no_redirect_http_client, drain_response_bounded,
+    emit_latest_snapshot_and_tray_async, persist_codex_needs_login, read_response_bytes_bounded,
+    AppLocks, CodexForwardHeaders, ProxyRuntimeState,
 };
 use crate::store::Store;
 use chrono::{DateTime, Utc};
 use serde_json::{json, Value};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 const CODEX_PRIME_MODEL: &str = "gpt-5.5";
 const CODEX_FIVE_HOUR_SECS: i64 = 18_000;
 const CODEX_ROLLING_TOLERANCE_SECS: i64 = 90;
+const MAX_PRIME_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug)]
 pub struct PrimeTimingConfig {
@@ -111,10 +113,24 @@ pub struct PrimeNowJob {
     pub auto_refresh_codex_oauth: bool,
 }
 
-fn log_prime_stage(store: &Store, account_id: &str, stage: &str, result: &str) {
+async fn log_prime_stage_async(store: &Store, account_id: &str, stage: &str, result: &str) {
+    let store = store.clone();
+    let account_id = account_id.to_string();
+    let stage = stage.to_string();
     let ts = Utc::now().to_rfc3339();
     let clean_res = redact_and_truncate(result, 120);
-    let _ = store.append_auto_prime_log(&format!("{ts} | {account_id} | {stage} | {clean_res}"));
+    let _ = tokio::task::spawn_blocking(move || {
+        let _ = store.append_auto_prime_log(&format!("{ts} | {account_id} | {stage} | {clean_res}"));
+    })
+    .await;
+}
+
+async fn read_codex_auth_info_async(config_dir: &Path) -> Option<CodexAuthInfo> {
+    let dir = config_dir.to_path_buf();
+    tokio::task::spawn_blocking(move || read_codex_auth_info(&dir))
+        .await
+        .ok()
+        .flatten()
 }
 
 fn emit_prime_done(
@@ -149,10 +165,7 @@ async fn send_prime_prompt(
         access_token,
         "text/event-stream",
         account_id_hdr,
-        None,
-        None,
-        None,
-        None,
+        CodexForwardHeaders::default(),
     )
     .header(reqwest::header::CONTENT_TYPE, "application/json")
     .json(&body);
@@ -161,10 +174,9 @@ async fn send_prime_prompt(
     let status = resp.status().as_u16();
     // Drain entire SSE body cleanly when 2xx so provider registers completed turn
     if (200..300).contains(&status) {
-        let _ = resp
-            .bytes()
+        drain_response_bounded(resp, MAX_PRIME_RESPONSE_BYTES)
             .await
-            .map_err(|e| format!("stream drain: {e}"))?;
+            .map_err(|e| format!("stream drain: {}", e.message))?;
     }
     Ok(status)
 }
@@ -180,15 +192,14 @@ async fn fetch_wham_usage_once(
         access_token,
         "application/json",
         account_id_hdr,
-        None,
-        None,
-        None,
-        None,
+        CodexForwardHeaders::default(),
     );
     let resp = req.send().await.map_err(|e| format!("network: {e}"))?;
     let status = resp.status().as_u16();
     if (200..300).contains(&status) {
-        let bytes = resp.bytes().await.map_err(|e| format!("body: {e}"))?;
+        let bytes = read_response_bytes_bounded(resp, MAX_PRIME_RESPONSE_BYTES)
+            .await
+            .map_err(|e| format!("body: {}", e.message))?;
         let val = serde_json::from_slice::<Value>(&bytes)
             .map_err(|_| "invalid JSON from /wham/usage".to_string())?;
         Ok((status, Some(val)))
@@ -219,8 +230,8 @@ pub async fn run_prime_now_job(
         agy_backend,
     } = deps;
     // D1: Token check & optional pre_expiry refresh
-    log_prime_stage(&store, &job.account_id, "D1", "checking token");
-    let pre_auth = read_codex_auth_info(&job.config_dir);
+    log_prime_stage_async(&store, &job.account_id, "D1", "checking token").await;
+    let pre_auth = read_codex_auth_info_async(&job.config_dir).await;
     if let Some(ref info) = pre_auth {
         if !job.is_default
             && job.auto_refresh_codex_oauth
@@ -244,7 +255,7 @@ pub async fn run_prime_now_job(
             .await;
             match refresh_res.status {
                 IsolatedRefreshStatus::NeedsLogin => {
-                    log_prime_stage(&store, &job.account_id, "D1", "needs_login");
+                    log_prime_stage_async(&store, &job.account_id, "D1", "needs_login").await;
                     emit_prime_done(
                         sink.as_ref(),
                         &job,
@@ -254,7 +265,7 @@ pub async fn run_prime_now_job(
                     return;
                 }
                 IsolatedRefreshStatus::TransientError => {
-                    log_prime_stage(&store, &job.account_id, "D1", "transient_error");
+                    log_prime_stage_async(&store, &job.account_id, "D1", "transient_error").await;
                     runtime.set_cooldown(&job.account_id, 60);
                     emit_latest_snapshot_and_tray_async(&store, &runtime, sink.as_ref()).await;
                     emit_prime_done(
@@ -270,8 +281,8 @@ pub async fn run_prime_now_job(
         }
     }
 
-    let Some(auth) = read_codex_auth_info(&job.config_dir) else {
-        log_prime_stage(&store, &job.account_id, "D1", "missing_auth");
+    let Some(auth) = read_codex_auth_info_async(&job.config_dir).await else {
+        log_prime_stage_async(&store, &job.account_id, "D1", "missing_auth").await;
         persist_codex_needs_login(&store, &runtime, sink.as_ref(), &job.account_id).await;
         emit_prime_done(
             sink.as_ref(),
@@ -282,7 +293,7 @@ pub async fn run_prime_now_job(
         return;
     };
     let Some(access_token) = auth.access_token.clone() else {
-        log_prime_stage(&store, &job.account_id, "D1", "missing_access_token");
+        log_prime_stage_async(&store, &job.account_id, "D1", "missing_access_token").await;
         persist_codex_needs_login(&store, &runtime, sink.as_ref(), &job.account_id).await;
         emit_prime_done(
             sink.as_ref(),
@@ -299,7 +310,7 @@ pub async fn run_prime_now_job(
     ) {
         Ok(c) => c,
         Err(e) => {
-            log_prime_stage(&store, &job.account_id, "D2", &e.message);
+            log_prime_stage_async(&store, &job.account_id, "D2", &e.message).await;
             emit_prime_done(
                 sink.as_ref(),
                 &job,
@@ -321,7 +332,7 @@ pub async fn run_prime_now_job(
     let d2_val = match d2_res {
         Ok((200..=299, Some(val))) => val,
         Ok((code, _)) => {
-            log_prime_stage(&store, &job.account_id, "D2", &format!("http_{code}"));
+            log_prime_stage_async(&store, &job.account_id, "D2", &format!("http_{code}")).await;
             emit_prime_done(
                 sink.as_ref(),
                 &job,
@@ -331,7 +342,7 @@ pub async fn run_prime_now_job(
             return;
         }
         Err(e) => {
-            log_prime_stage(&store, &job.account_id, "D2", &e);
+            log_prime_stage_async(&store, &job.account_id, "D2", &e).await;
             emit_prime_done(
                 sink.as_ref(),
                 &job,
@@ -344,7 +355,7 @@ pub async fn run_prime_now_job(
 
     let now = Utc::now();
     let Ok(parsed_quota) = parse_codex_wham_usage(&d2_val, now) else {
-        log_prime_stage(&store, &job.account_id, "D2", "parse_error");
+        log_prime_stage_async(&store, &job.account_id, "D2", "parse_error").await;
         emit_prime_done(
             sink.as_ref(),
             &job,
@@ -356,7 +367,7 @@ pub async fn run_prime_now_job(
 
     match classify_five_hour_window(&parsed_quota.five_hour, now) {
         PrimeWindowClass::Anchored => {
-            log_prime_stage(&store, &job.account_id, "D2", "anchored");
+            log_prime_stage_async(&store, &job.account_id, "D2", "anchored").await;
             emit_prime_done(
                 sink.as_ref(),
                 &job,
@@ -366,7 +377,7 @@ pub async fn run_prime_now_job(
             return;
         }
         PrimeWindowClass::Unknown => {
-            log_prime_stage(&store, &job.account_id, "D2", "unknown");
+            log_prime_stage_async(&store, &job.account_id, "D2", "unknown").await;
             emit_prime_done(
                 sink.as_ref(),
                 &job,
@@ -375,8 +386,12 @@ pub async fn run_prime_now_job(
             );
             return;
         }
-        PrimeWindowClass::Primeable => log_prime_stage(&store, &job.account_id, "D2", "primeable"),
-        PrimeWindowClass::Ambiguous => log_prime_stage(&store, &job.account_id, "D2", "ambiguous"),
+        PrimeWindowClass::Primeable => {
+            log_prime_stage_async(&store, &job.account_id, "D2", "primeable").await;
+        }
+        PrimeWindowClass::Ambiguous => {
+            log_prime_stage_async(&store, &job.account_id, "D2", "ambiguous").await;
+        }
     }
 
     // D3: Send minimal prompt
@@ -386,7 +401,7 @@ pub async fn run_prime_now_job(
     ) {
         Ok(c) => c,
         Err(e) => {
-            log_prime_stage(&store, &job.account_id, "D3", &e.message);
+            log_prime_stage_async(&store, &job.account_id, "D3", &e.message).await;
             emit_prime_done(
                 sink.as_ref(),
                 &job,
@@ -399,8 +414,8 @@ pub async fn run_prime_now_job(
 
     let mut d3_retried = false;
     loop {
-        let Some(curr_auth) = read_codex_auth_info(&job.config_dir) else {
-            log_prime_stage(&store, &job.account_id, "D3", "missing_auth");
+        let Some(curr_auth) = read_codex_auth_info_async(&job.config_dir).await else {
+            log_prime_stage_async(&store, &job.account_id, "D3", "missing_auth").await;
             persist_codex_needs_login(&store, &runtime, sink.as_ref(), &job.account_id).await;
             emit_prime_done(
                 sink.as_ref(),
@@ -411,7 +426,7 @@ pub async fn run_prime_now_job(
             return;
         };
         let Some(curr_token) = curr_auth.access_token.clone() else {
-            log_prime_stage(&store, &job.account_id, "D3", "missing_token");
+            log_prime_stage_async(&store, &job.account_id, "D3", "missing_token").await;
             persist_codex_needs_login(&store, &runtime, sink.as_ref(), &job.account_id).await;
             emit_prime_done(
                 sink.as_ref(),
@@ -431,7 +446,7 @@ pub async fn run_prime_now_job(
         .await
         {
             Ok(status) if (200..300).contains(&status) => {
-                log_prime_stage(&store, &job.account_id, "D3", "ok");
+                log_prime_stage_async(&store, &job.account_id, "D3", "ok").await;
                 break;
             }
             Ok(401) if !job.is_default && job.auto_refresh_codex_oauth && !d3_retried => {
@@ -455,7 +470,8 @@ pub async fn run_prime_now_job(
                         continue;
                     }
                     IsolatedRefreshStatus::NeedsLogin | IsolatedRefreshStatus::SkippedDefault => {
-                        log_prime_stage(&store, &job.account_id, "D3", "401_needs_login");
+                        log_prime_stage_async(&store, &job.account_id, "D3", "401_needs_login")
+                            .await;
                         emit_prime_done(
                             sink.as_ref(),
                             &job,
@@ -465,7 +481,13 @@ pub async fn run_prime_now_job(
                         return;
                     }
                     IsolatedRefreshStatus::TransientError => {
-                        log_prime_stage(&store, &job.account_id, "D3", "401_transient_error");
+                        log_prime_stage_async(
+                            &store,
+                            &job.account_id,
+                            "D3",
+                            "401_transient_error",
+                        )
+                        .await;
                         runtime.set_cooldown(&job.account_id, 60);
                         emit_latest_snapshot_and_tray_async(&store, &runtime, sink.as_ref()).await;
                         emit_prime_done(
@@ -479,7 +501,7 @@ pub async fn run_prime_now_job(
                 }
             }
             Ok(401 | 403) => {
-                log_prime_stage(&store, &job.account_id, "D3", "auth_rejected");
+                log_prime_stage_async(&store, &job.account_id, "D3", "auth_rejected").await;
                 persist_codex_needs_login(&store, &runtime, sink.as_ref(), &job.account_id).await;
                 emit_prime_done(
                     sink.as_ref(),
@@ -490,7 +512,8 @@ pub async fn run_prime_now_job(
                 return;
             }
             Ok(code @ (400 | 404 | 422)) => {
-                log_prime_stage(&store, &job.account_id, "D3", &format!("client_{code}"));
+                log_prime_stage_async(&store, &job.account_id, "D3", &format!("client_{code}"))
+                    .await;
                 emit_prime_done(
                     sink.as_ref(),
                     &job,
@@ -500,7 +523,8 @@ pub async fn run_prime_now_job(
                 return;
             }
             Ok(code) => {
-                log_prime_stage(&store, &job.account_id, "D3", &format!("upstream_{code}"));
+                log_prime_stage_async(&store, &job.account_id, "D3", &format!("upstream_{code}"))
+                    .await;
                 runtime.set_cooldown(&job.account_id, 60);
                 emit_latest_snapshot_and_tray_async(&store, &runtime, sink.as_ref()).await;
                 emit_prime_done(
@@ -512,7 +536,7 @@ pub async fn run_prime_now_job(
                 return;
             }
             Err(err) => {
-                log_prime_stage(&store, &job.account_id, "D3", &err);
+                log_prime_stage_async(&store, &job.account_id, "D3", &err).await;
                 runtime.set_cooldown(&job.account_id, 60);
                 emit_latest_snapshot_and_tray_async(&store, &runtime, sink.as_ref()).await;
                 emit_prime_done(
@@ -542,7 +566,7 @@ pub async fn run_prime_now_job(
             break;
         }
 
-        let Some(curr_auth) = read_codex_auth_info(&job.config_dir) else {
+        let Some(curr_auth) = read_codex_auth_info_async(&job.config_dir).await else {
             persist_codex_needs_login(&store, &runtime, sink.as_ref(), &job.account_id).await;
             emit_prime_done(
                 sink.as_ref(),
@@ -588,7 +612,7 @@ pub async fn run_prime_now_job(
             .await;
             match res.status {
                 IsolatedRefreshStatus::Refreshed | IsolatedRefreshStatus::AlreadyFresh => {
-                    if let Some(fresh_auth) = read_codex_auth_info(&job.config_dir) {
+                    if let Some(fresh_auth) = read_codex_auth_info_async(&job.config_dir).await {
                         if let Some(ref t) = fresh_auth.access_token {
                             curr_token = t.clone();
                             poll_res = fetch_wham_usage_once(
@@ -602,7 +626,7 @@ pub async fn run_prime_now_job(
                     }
                 }
                 IsolatedRefreshStatus::NeedsLogin | IsolatedRefreshStatus::SkippedDefault => {
-                    log_prime_stage(&store, &job.account_id, "D4", "needs_login");
+                    log_prime_stage_async(&store, &job.account_id, "D4", "needs_login").await;
                     emit_prime_done(
                         sink.as_ref(),
                         &job,
@@ -612,7 +636,8 @@ pub async fn run_prime_now_job(
                     return;
                 }
                 IsolatedRefreshStatus::TransientError => {
-                    log_prime_stage(&store, &job.account_id, "D4", "refresh_transient");
+                    log_prime_stage_async(&store, &job.account_id, "D4", "refresh_transient")
+                        .await;
                     continue;
                 }
             }
@@ -620,7 +645,7 @@ pub async fn run_prime_now_job(
 
         match poll_res {
             Ok((401 | 403, _)) => {
-                log_prime_stage(&store, &job.account_id, "D4", "auth_rejected");
+                log_prime_stage_async(&store, &job.account_id, "D4", "auth_rejected").await;
                 persist_codex_needs_login(&store, &runtime, sink.as_ref(), &job.account_id).await;
                 emit_prime_done(
                     sink.as_ref(),
@@ -632,10 +657,17 @@ pub async fn run_prime_now_job(
             }
             Ok((code, _)) if !(200..300).contains(&code) => {
                 // 429 or 5xx: tolerate and continue within 125s wall-clock budget
-                log_prime_stage(&store, &job.account_id, "D4", &format!("transient_http_{code}"));
+                log_prime_stage_async(
+                    &store,
+                    &job.account_id,
+                    "D4",
+                    &format!("transient_http_{code}"),
+                )
+                .await;
             }
             Err(e) => {
-                log_prime_stage(&store, &job.account_id, "D4", &format!("transient_{e}"));
+                log_prime_stage_async(&store, &job.account_id, "D4", &format!("transient_{e}"))
+                    .await;
             }
             Ok((_, Some(val))) => {
                 let poll_now = Utc::now();
@@ -643,7 +675,8 @@ pub async fn run_prime_now_job(
                     if classify_five_hour_window(&q.five_hour, poll_now)
                         == PrimeWindowClass::Anchored
                     {
-                        log_prime_stage(&store, &job.account_id, "D4", "confirmed_anchored");
+                        log_prime_stage_async(&store, &job.account_id, "D4", "confirmed_anchored")
+                            .await;
                         confirmed = true;
                         break;
                     }
@@ -656,7 +689,13 @@ pub async fn run_prime_now_job(
                         .map(|dt| dt.timestamp())
                     {
                         if previous_future_epoch == Some(epoch) {
-                            log_prime_stage(&store, &job.account_id, "D4", "confirmed_stable_reset");
+                            log_prime_stage_async(
+                                &store,
+                                &job.account_id,
+                                "D4",
+                                "confirmed_stable_reset",
+                            )
+                            .await;
                             confirmed = true;
                             break;
                         }
@@ -692,7 +731,13 @@ pub async fn run_prime_now_job(
             format!("Đã mở cửa sổ 5 giờ mới thành công cho {}.", job.account_name),
         );
     } else {
-        log_prime_stage(&store, &job.account_id, "D4", "unconfirmed_budget_elapsed");
+        log_prime_stage_async(
+            &store,
+            &job.account_id,
+            "D4",
+            "unconfirmed_budget_elapsed",
+        )
+        .await;
         emit_prime_done(
             sink.as_ref(),
             &job,

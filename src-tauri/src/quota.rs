@@ -9,7 +9,7 @@ use crate::refresh::{
 use crate::runtime::{
     apply_codex_upstream_headers, build_no_redirect_http_client, emit_snapshot_and_tray,
     parse_retry_after_secs, resolve_codex_config_dir, sync_serving_account,
-    upsert_antigravity_account, AppLocks, ProxyRuntimeState,
+    upsert_antigravity_account, AppLocks, CodexForwardHeaders, ProxyRuntimeState,
 };
 use crate::store::Store;
 use crate::win_cli::{self, AgyAction, CLI_SLOW_TIMEOUT};
@@ -696,10 +696,7 @@ async fn fetch_single_codex_quota(
             &access_token,
             "application/json",
             auth.account_id.as_deref(),
-            None,
-            None,
-            None,
-            None,
+            CodexForwardHeaders::default(),
         );
 
         let resp = match req.send().await {
@@ -800,10 +797,7 @@ async fn fetch_single_codex_quota(
             &access_token,
             "application/json",
             auth.account_id.as_deref(),
-            None,
-            None,
-            None,
-            None,
+            CodexForwardHeaders::default(),
         );
         if let Ok(credits_resp) = credits_req.send().await {
             if credits_resp.status().is_success() {

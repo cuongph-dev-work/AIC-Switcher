@@ -21,7 +21,6 @@ use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Child;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 use tokio::sync::{watch, Notify};
@@ -87,7 +86,6 @@ impl LoginProcessBackend for RealLoginProcessBackend {
 
 pub struct CodexLoginLockGuard {
     locks: Arc<AppLocks>,
-    finished: Arc<AtomicBool>,
     done_notify: Arc<Notify>,
 }
 
@@ -100,7 +98,6 @@ impl CodexLoginLockGuard {
     ) -> Result<(Self, watch::Receiver<bool>), ErrorPayload> {
         let (cancel_tx, cancel_rx) = watch::channel(false);
         let done_notify = Arc::new(Notify::new());
-        let finished = Arc::new(AtomicBool::new(false));
 
         let mut slot = locks
             .codex_login_lock
@@ -123,7 +120,6 @@ impl CodexLoginLockGuard {
         Ok((
             Self {
                 locks,
-                finished,
                 done_notify,
             },
             cancel_rx,
@@ -138,14 +134,12 @@ impl Drop for CodexLoginLockGuard {
             .codex_login_lock
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = None;
-        self.finished.store(true, Ordering::Release);
         self.done_notify.notify_waiters();
     }
 }
 
 pub struct AgyAuthLockGuard {
     locks: Arc<AppLocks>,
-    finished: Arc<AtomicBool>,
     done_notify: Option<Arc<Notify>>,
 }
 
@@ -168,7 +162,6 @@ impl AgyAuthLockGuard {
         drop(slot);
         Ok(Self {
             locks,
-            finished: Arc::new(AtomicBool::new(false)),
             done_notify: None,
         })
     }
@@ -181,7 +174,6 @@ impl AgyAuthLockGuard {
     ) -> Result<(Self, watch::Receiver<bool>), ErrorPayload> {
         let (cancel_tx, cancel_rx) = watch::channel(false);
         let done_notify = Arc::new(Notify::new());
-        let finished = Arc::new(AtomicBool::new(false));
 
         let mut slot = locks
             .agy_auth_lock
@@ -207,7 +199,6 @@ impl AgyAuthLockGuard {
         Ok((
             Self {
                 locks,
-                finished,
                 done_notify: Some(done_notify),
             },
             cancel_rx,
@@ -223,7 +214,6 @@ impl Drop for AgyAuthLockGuard {
             .agy_auth_lock
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = None;
-        self.finished.store(true, Ordering::Release);
         if let Some(ref notify) = self.done_notify {
             notify.notify_waiters();
         }

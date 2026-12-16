@@ -14,8 +14,9 @@ use crate::models::{
     RefreshAllRequest, RenameAccountRequest, RevealProxyKeyResponse, RotateProxyKeyResponse,
     SetFailoverRequest, SetPoolEnabledRequest, SetWeeklyLockRequest, StartAgyLoginMode,
     StartAgyLoginRequest, StartCodexLoginMode, StartCodexLoginRequest, StoredCodexAccount,
-    SwapAntigravityRequest, SwapAntigravityResponse, ToolId, UpdateSettingsRequest, WeeklyLock,
-    WindowControlAction, WindowControlRequest, MSG17_CREDENTIAL_STORE, MSG20_NOT_FOUND,
+    SwapAntigravityRequest, SwapAntigravityResponse, ToolId, ToolSetupsSnapshot,
+    UpdateSettingsRequest, WeeklyLock, WindowControlAction, WindowControlRequest,
+    MSG17_CREDENTIAL_STORE, MSG20_NOT_FOUND,
 };
 use crate::prime::{run_prime_now_job, PrimeJobDeps, PrimeLockGuard, PrimeNowJob, PrimeTimingConfig};
 use crate::proxy::{ProxyRouterState, ProxyServerHandle};
@@ -46,7 +47,43 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
+use tokio::sync::Notify;
 use uuid::Uuid;
+
+pub trait CliDetectBackend: Send + Sync {
+    fn detect(&self, existing: Option<&ToolSetupsSnapshot>) -> ToolSetupsSnapshot;
+}
+
+#[derive(Default)]
+pub struct RealCliDetectBackend;
+
+impl CliDetectBackend for RealCliDetectBackend {
+    fn detect(&self, existing: Option<&ToolSetupsSnapshot>) -> ToolSetupsSnapshot {
+        win_cli::detect_cli_setups(existing)
+    }
+}
+
+async fn wait_for_lock_release(
+    notify: &Notify,
+    deadline: tokio::time::Instant,
+    is_released: impl Fn() -> bool,
+) {
+    loop {
+        let notified = notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if is_released() {
+            break;
+        }
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        if tokio::time::timeout(remaining, notified).await.is_err() {
+            break;
+        }
+    }
+}
 
 pub trait StartupRegistryBackend: Send + Sync {
     fn set_launch_on_startup(&self, enabled: bool) -> Result<(), ErrorPayload>;
@@ -126,6 +163,7 @@ pub struct AppController {
     pub proc_backend: Arc<dyn LoginProcessBackend>,
     pub startup_backend: Arc<dyn StartupRegistryBackend>,
     pub vault_backend: Arc<dyn ProxyKeyVaultBackend>,
+    pub cli_detect_backend: Arc<dyn CliDetectBackend>,
 }
 
 impl AppController {
@@ -147,6 +185,7 @@ impl AppController {
             proc_backend: Arc::new(RealLoginProcessBackend),
             startup_backend: Arc::new(RealStartupRegistryBackend),
             vault_backend: Arc::new(RealProxyKeyVaultBackend),
+            cli_detect_backend: Arc::new(RealCliDetectBackend),
         }
     }
 
@@ -181,11 +220,6 @@ impl AppController {
 
     /// CMD-01: load_snapshot
     pub async fn load_snapshot(&self) -> Result<AppSnapshot, ErrorPayload> {
-        let store = self.store.clone();
-        let runtime = Arc::clone(&self.runtime);
-        let locks = Arc::clone(&self.locks);
-        let agy_backend = Arc::clone(&self.agy_backend);
-        let vault_backend = Arc::clone(&self.vault_backend);
         let pre_warnings = std::mem::take(
             &mut *self
                 .startup_warnings
@@ -193,51 +227,72 @@ impl AppController {
                 .unwrap_or_else(|e| e.into_inner()),
         );
 
-        let (loaded_state, warnings, proxy_key_ok) = tokio::task::spawn_blocking(move || {
-            let outcome = store
-                .load_state_resilient()
-                .map_err(|e| ErrorPayload::new(ErrorCode::ErrUpstream, e.to_string()))?;
-            let mut warnings = pre_warnings;
-            for w in outcome.warnings {
-                if !warnings.contains(&w) {
-                    warnings.push(w);
-                }
-            }
-            let mut state = outcome.state;
-
-            // Initialize or read proxy-key.dpapi (graceful degrade on DPAPI error)
-            let proxy_key_ok = match vault_backend.load_or_init(&store) {
-                Ok(loaded) => {
-                    if state.proxy_config.key_last4 != loaded.key_last4
-                        || state.proxy_config.key_prefix != loaded.key_prefix
-                    {
-                        let l4 = loaded.key_last4.clone();
-                        let pref = loaded.key_prefix.clone();
-                        let _ = store.update_state(|st| {
-                            st.proxy_config.key_last4 = l4.clone();
-                            st.proxy_config.key_prefix = pref.clone();
-                            Ok(())
-                        });
-                        state.proxy_config.key_last4 = loaded.key_last4.clone();
-                        state.proxy_config.key_prefix = loaded.key_prefix.clone();
+        let (mut state, mut warnings, proxy_key_ok) = {
+            let _rot_guard = self.rotate_key_lock.lock().await;
+            let store = self.store.clone();
+            let runtime = Arc::clone(&self.runtime);
+            let vault_backend = Arc::clone(&self.vault_backend);
+            tokio::task::spawn_blocking(move || {
+                let outcome = store
+                    .load_state_resilient()
+                    .map_err(|e| ErrorPayload::new(ErrorCode::ErrUpstream, e.to_string()))?;
+                let mut warnings = pre_warnings;
+                for w in outcome.warnings {
+                    if !warnings.contains(&w) {
+                        warnings.push(w);
                     }
-                    runtime.set_api_key_secret(loaded.into_secret());
-                    true
                 }
-                Err(_) => {
-                    runtime.set_status(
-                        ProxyServerState::Errored,
-                        Some(MSG17_CREDENTIAL_STORE.to_string()),
-                    );
-                    if !warnings.contains(&MSG17_CREDENTIAL_STORE.to_string()) {
-                        warnings.push(MSG17_CREDENTIAL_STORE.to_string());
-                    }
-                    false
-                }
-            };
+                let mut state = outcome.state;
 
+                // Initialize or read proxy-key.dpapi (graceful degrade on DPAPI error)
+                let proxy_key_ok = match vault_backend.load_or_init(&store) {
+                    Ok(loaded) => {
+                        if state.proxy_config.key_last4 != loaded.key_last4
+                            || state.proxy_config.key_prefix != loaded.key_prefix
+                        {
+                            let l4 = loaded.key_last4.clone();
+                            let pref = loaded.key_prefix.clone();
+                            let _ = store.update_state(|st| {
+                                st.proxy_config.key_last4 = l4.clone();
+                                st.proxy_config.key_prefix = pref.clone();
+                                Ok(())
+                            });
+                            state.proxy_config.key_last4 = loaded.key_last4.clone();
+                            state.proxy_config.key_prefix = loaded.key_prefix.clone();
+                        }
+                        runtime.set_api_key_secret(loaded.into_secret());
+                        true
+                    }
+                    Err(_) => {
+                        runtime.set_status(
+                            ProxyServerState::Errored,
+                            Some(MSG17_CREDENTIAL_STORE.to_string()),
+                        );
+                        if !warnings.contains(&MSG17_CREDENTIAL_STORE.to_string()) {
+                            warnings.push(MSG17_CREDENTIAL_STORE.to_string());
+                        }
+                        false
+                    }
+                };
+
+                Ok::<(StoredState, Vec<String>, bool), ErrorPayload>((
+                    state,
+                    warnings,
+                    proxy_key_ok,
+                ))
+            })
+            .await
+            .map_err(|e| ErrorPayload::new(ErrorCode::ErrUpstream, e.to_string()))??
+        };
+
+        let store = self.store.clone();
+        let runtime = Arc::clone(&self.runtime);
+        let locks = Arc::clone(&self.locks);
+        let agy_backend = Arc::clone(&self.agy_backend);
+        let cli_detect_backend = Arc::clone(&self.cli_detect_backend);
+        let (loaded_state, warnings) = tokio::task::spawn_blocking(move || {
             // Detect CLI setups
-            let detected_setups = win_cli::detect_cli_setups(Some(&state.tool_setups));
+            let detected_setups = cli_detect_backend.detect(Some(&state.tool_setups));
             if detected_setups != state.tool_setups {
                 let setups_clone = detected_setups.clone();
                 if let Ok(updated) = store.update_state(|st| {
@@ -361,7 +416,7 @@ impl AppController {
                 .unwrap_or_else(|e| e.into_inner()) = warnings.clone();
 
             let _ = scan_orphan_profile_dirs(&store, &runtime, &locks);
-            Ok::<(StoredState, Vec<String>, bool), ErrorPayload>((state, warnings, proxy_key_ok))
+            Ok::<(StoredState, Vec<String>), ErrorPayload>((state, warnings))
         })
         .await
         .map_err(|e| ErrorPayload::new(ErrorCode::ErrUpstream, e.to_string()))??;
@@ -726,25 +781,14 @@ impl AppController {
         };
 
         let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
-        loop {
-            let notified = done_notify.notified();
-            if self
-                .locks
+        wait_for_lock_release(&done_notify, deadline, || {
+            self.locks
                 .codex_login_lock
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .is_none()
-            {
-                break;
-            }
-            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-            if remaining.is_zero() {
-                break;
-            }
-            if tokio::time::timeout(remaining, notified).await.is_err() {
-                break;
-            }
-        }
+        })
+        .await;
 
         self.get_snapshot().await
     }
@@ -1149,20 +1193,23 @@ impl AppController {
             return Ok(());
         }
 
-        let store = self.store.clone();
-        let vault_backend = Arc::clone(&self.vault_backend);
-        let key_loaded = tokio::task::spawn_blocking(move || vault_backend.load_or_init(&store))
-            .await
-            .map_err(|e| ErrorPayload::new(ErrorCode::ErrCredentialStore, e.to_string()))?;
+        {
+            let _rot_guard = self.rotate_key_lock.lock().await;
+            let store = self.store.clone();
+            let vault_backend = Arc::clone(&self.vault_backend);
+            let key_loaded = tokio::task::spawn_blocking(move || vault_backend.load_or_init(&store))
+                .await
+                .map_err(|e| ErrorPayload::new(ErrorCode::ErrCredentialStore, e.to_string()))?;
 
-        match key_loaded {
-            Ok(loaded) => {
-                self.runtime.set_api_key_secret(loaded.into_secret());
-            }
-            Err(e) => {
-                self.runtime
-                    .set_status(ProxyServerState::Errored, Some(e.message.clone()));
-                return Err(e);
+            match key_loaded {
+                Ok(loaded) => {
+                    self.runtime.set_api_key_secret(loaded.into_secret());
+                }
+                Err(e) => {
+                    self.runtime
+                        .set_status(ProxyServerState::Errored, Some(e.message.clone()));
+                    return Err(e);
+                }
             }
         }
 
@@ -1375,7 +1422,7 @@ impl AppController {
         let target_email = target.email.clone();
 
         let updated_state = tokio::task::spawn_blocking(move || {
-            // 1. Backup / auto-capture current active session if signed in (fail-closed on login_status Err!)
+            // 1. Backup / auto-capture current active session if signed in (fail-closed on backup/login_status Err!)
             let mut prior_cred: Option<_> = None;
             match agy_backend.login_status(&bin_path) {
                 Ok(Some(prior_email)) => {
@@ -1383,11 +1430,23 @@ impl AppController {
                     if let Some(rec) = cred {
                         prior_cred = Some(rec.clone());
                         let now = Utc::now().to_rfc3339();
-                        let _ = store.update_state(|st| {
+                        let mut save_err: Option<ErrorPayload> = None;
+                        let update_res = store.update_state(|st| {
                             let pid = upsert_antigravity_account(st, &prior_email, &now);
-                            let _ = save_agy_cred_dpapi(&store, &pid, &rec);
+                            if let Err(err) = save_agy_cred_dpapi(&store, &pid, &rec) {
+                                save_err = Some(err);
+                                return Err(anyhow::anyhow!(
+                                    "Failed backing up active Antigravity credential"
+                                ));
+                            }
                             Ok(())
                         });
+                        if let Some(err) = save_err {
+                            return Err(err);
+                        }
+                        update_res.map_err(|e| {
+                            ErrorPayload::new(ErrorCode::ErrCredentialStore, e.to_string())
+                        })?;
                     }
                 }
                 Ok(None) => {}
@@ -1618,25 +1677,14 @@ impl AppController {
         };
 
         let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
-        loop {
-            let notified = done_notify.notified();
-            if self
-                .locks
+        wait_for_lock_release(&done_notify, deadline, || {
+            self.locks
                 .agy_auth_lock
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .is_none()
-            {
-                break;
-            }
-            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-            if remaining.is_zero() {
-                break;
-            }
-            if tokio::time::timeout(remaining, notified).await.is_err() {
-                break;
-            }
-        }
+        })
+        .await;
 
         self.get_snapshot().await
     }
@@ -1644,10 +1692,11 @@ impl AppController {
     /// CMD-22: detect_cli_setups
     pub async fn detect_cli_setups(&self) -> Result<AppSnapshot, ErrorPayload> {
         let store = self.store.clone();
+        let cli_detect_backend = Arc::clone(&self.cli_detect_backend);
         let updated = tokio::task::spawn_blocking(move || {
             store
                 .update_state(|st| {
-                    st.tool_setups = win_cli::detect_cli_setups(Some(&st.tool_setups));
+                    st.tool_setups = cli_detect_backend.detect(Some(&st.tool_setups));
                     Ok(st.clone())
                 })
                 .map_err(|e| ErrorPayload::new(ErrorCode::ErrUpstream, e.to_string()))
@@ -1939,38 +1988,24 @@ impl AppController {
 
         let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
         if let Some(notify) = codex_notify {
-            let notified = notify.notified();
-            tokio::pin!(notified);
-            notified.as_mut().enable();
-            let still_active = self
-                .locks
-                .codex_login_lock
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .is_some();
-            if still_active {
-                let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-                if !remaining.is_zero() {
-                    let _ = tokio::time::timeout(remaining, &mut notified).await;
-                }
-            }
+            wait_for_lock_release(&notify, deadline, || {
+                self.locks
+                    .codex_login_lock
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .is_none()
+            })
+            .await;
         }
         if let Some(notify) = agy_notify {
-            let notified = notify.notified();
-            tokio::pin!(notified);
-            notified.as_mut().enable();
-            let still_active = self
-                .locks
-                .agy_auth_lock
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .is_some();
-            if still_active {
-                let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-                if !remaining.is_zero() {
-                    let _ = tokio::time::timeout(remaining, &mut notified).await;
-                }
-            }
+            wait_for_lock_release(&notify, deadline, || {
+                self.locks
+                    .agy_auth_lock
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .is_none()
+            })
+            .await;
         }
 
         let _ = self.stop_codex_proxy().await;
@@ -2165,6 +2200,13 @@ mod tests {
         }
     }
 
+    struct MockCliDetect;
+    impl CliDetectBackend for MockCliDetect {
+        fn detect(&self, existing: Option<&ToolSetupsSnapshot>) -> ToolSetupsSnapshot {
+            existing.cloned().unwrap_or_default()
+        }
+    }
+
     #[tokio::test]
     async fn cmd01_corrupt_proxy_key_degrades_gracefully_without_blocking_app() {
         let dir = std::env::temp_dir().join(format!("aisw-cmd01-corrupt-{}", Uuid::new_v4()));
@@ -2177,6 +2219,7 @@ mod tests {
         let sink = Arc::new(TestSink::default());
         let mut ctrl = AppController::new(store.clone(), sink);
         ctrl.agy_backend = Arc::new(MockAgy::with_emails(vec![], None));
+        ctrl.cli_detect_backend = Arc::new(MockCliDetect);
 
         let snap = ctrl.load_snapshot().await.unwrap();
         assert_eq!(snap.proxy_status.state, ProxyServerState::Errored);
@@ -2194,6 +2237,14 @@ mod tests {
         let sink = Arc::new(TestSink::default());
         let mut ctrl = AppController::new(store.clone(), sink);
         ctrl.agy_backend = Arc::new(MockAgy::with_emails(vec![], None));
+        ctrl.cli_detect_backend = Arc::new(MockCliDetect);
+        // Disable auto_start_proxy after AppController::new captures MSG22 so test never binds live port 8783.
+        store
+            .update_state(|st| {
+                st.settings.auto_start_proxy = false;
+                Ok(())
+            })
+            .unwrap();
 
         let snap = ctrl.load_snapshot().await.unwrap();
         assert!(
@@ -2439,6 +2490,112 @@ mod tests {
             mock_agy.cred.lock().unwrap().as_ref().unwrap().credential_blob,
             b"prior-active-blob"
         );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn cmd19_swap_antigravity_aborts_without_cred_write_when_backup_fails() {
+        let dir = std::env::temp_dir().join(format!("aisw-cmd19-bkfail-{}", Uuid::new_v4()));
+        let store = Store::for_test(dir.clone()).unwrap();
+
+        let prior_cred = WinCredentialRecord {
+            cred_type: CRED_TYPE_GENERIC,
+            target_name: "gemini:antigravity-unified".into(),
+            user_name: Some("prior@example.com".into()),
+            persist: CRED_PERSIST_LOCAL_MACHINE,
+            credential_blob: b"prior-active-blob".to_vec(),
+        };
+        let target_cred = WinCredentialRecord {
+            cred_type: CRED_TYPE_GENERIC,
+            target_name: "gemini:antigravity-unified".into(),
+            user_name: Some("target@example.com".into()),
+            persist: CRED_PERSIST_LOCAL_MACHINE,
+            credential_blob: b"target-blob".to_vec(),
+        };
+        save_agy_cred_dpapi(&store, "agy_prior", &prior_cred).unwrap();
+        save_agy_cred_dpapi(&store, "agy_target", &target_cred).unwrap();
+
+        let mut state = StoredState::default();
+        state.tool_setups.antigravity = CliSetupInfo {
+            tool_id: ToolId::Antigravity,
+            binary_path: Some(r"C:\fake\agy.exe".into()),
+            default_config_dir: None,
+            detected: true,
+            version: Some("1.5.30".into()),
+            source: CliSetupSource::Default,
+        };
+        state.antigravity_accounts = vec![
+            AntigravityAccount {
+                id: "agy_prior".into(),
+                email: "prior@example.com".into(),
+                name: "Prior".into(),
+                initials: "PR".into(),
+                plan: None,
+                state: AccountState::Idle,
+                quota: None,
+                last_used_at: None,
+            },
+            AntigravityAccount {
+                id: "agy_target".into(),
+                email: "target@example.com".into(),
+                name: "Target".into(),
+                initials: "TA".into(),
+                plan: None,
+                state: AccountState::Idle,
+                quota: None,
+                last_used_at: None,
+            },
+        ];
+        state.active_antigravity_account_id = Some("agy_prior".into());
+        store.save_state(&state).unwrap();
+
+        // Case 1: save_agy_cred_dpapi fails because cred.dpapi path is locked without FILE_SHARE_DELETE
+        let prior_cred_path = store.antigravity_cred_path("agy_prior").unwrap();
+        let _cred_lock = lock_file_no_delete(&prior_cred_path);
+        let mock_agy1 = Arc::new(MockAgy::with_emails(
+            vec![Some("prior@example.com".into())],
+            Some(prior_cred.clone()),
+        ));
+        let sink = Arc::new(TestSink::default());
+        let mut ctrl = AppController::new(store.clone(), sink);
+        ctrl.agy_backend = mock_agy1.clone();
+
+        let err1 = ctrl
+            .swap_antigravity_account(SwapAntigravityRequest {
+                account_id: "agy_target".into(),
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(err1.code, ErrorCode::ErrCredentialStore);
+        assert_eq!(mock_agy1.cred_write_calls.load(Ordering::Acquire), 0);
+        assert_eq!(
+            mock_agy1.cred.lock().unwrap().as_ref().unwrap().credential_blob,
+            b"prior-active-blob"
+        );
+        drop(_cred_lock);
+
+        // Case 2: store.update_state fails because state.json is locked without FILE_SHARE_DELETE
+        let _state_lock = lock_file_no_delete(&store.state_path());
+        let mock_agy2 = Arc::new(MockAgy::with_emails(
+            vec![Some("prior@example.com".into())],
+            Some(prior_cred),
+        ));
+        ctrl.agy_backend = mock_agy2.clone();
+
+        let err2 = ctrl
+            .swap_antigravity_account(SwapAntigravityRequest {
+                account_id: "agy_target".into(),
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(err2.code, ErrorCode::ErrCredentialStore);
+        assert_eq!(mock_agy2.cred_write_calls.load(Ordering::Acquire), 0);
+        assert_eq!(
+            mock_agy2.cred.lock().unwrap().as_ref().unwrap().credential_blob,
+            b"prior-active-blob"
+        );
+        drop(_state_lock);
 
         let _ = fs::remove_dir_all(&dir);
     }

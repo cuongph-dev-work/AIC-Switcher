@@ -539,18 +539,114 @@ fn is_scheme_char(b: u8) -> bool {
     b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.')
 }
 
+fn is_auth_scheme_word(tok: &str) -> bool {
+    !tok.is_empty()
+        && !tok.starts_with("aisw_")
+        && tok
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'+'))
+}
+
+/// Parses a quoted value starting at `pos`, supporting both plain quotes (`"` / `'`)
+/// and 1-level JSON-escaped quotes (`\"` / `\'`). Returns `(val_start, val_end, next_i)`.
+fn parse_quoted_value_span(bytes: &[u8], pos: usize) -> Option<(usize, usize, usize)> {
+    let len = bytes.len();
+    if pos + 1 < len && bytes[pos] == b'\\' && matches!(bytes[pos + 1], b'"' | b'\'') {
+        let q = bytes[pos + 1];
+        let val_start = pos + 2;
+        let mut val_end = val_start;
+        let mut inner_escaped = false;
+        while val_end < len && !matches!(bytes[val_end], b'\r' | b'\n') {
+            if inner_escaped {
+                if bytes[val_end] == b'\\'
+                    && val_end + 1 < len
+                    && (bytes[val_end + 1] == b'\\' || bytes[val_end + 1] == q)
+                {
+                    val_end += 2;
+                } else {
+                    val_end += 1;
+                }
+                inner_escaped = false;
+                continue;
+            }
+            if bytes[val_end] == b'\\' {
+                if val_end + 1 < len && bytes[val_end + 1] == q {
+                    return Some((val_start, val_end, val_end + 2));
+                }
+                if val_end + 1 < len && bytes[val_end + 1] == b'\\' {
+                    inner_escaped = true;
+                    val_end += 2;
+                    continue;
+                }
+                if val_end + 1 < len {
+                    val_end += 2;
+                    continue;
+                }
+            } else if bytes[val_end] == q {
+                // Outer closing quote before escaped inner close.
+                return Some((val_start, val_end, val_end));
+            }
+            val_end += 1;
+        }
+        return Some((val_start, val_end, val_end));
+    }
+
+    if pos < len && matches!(bytes[pos], b'"' | b'\'') {
+        let q = bytes[pos];
+        let val_start = pos + 1;
+        let mut val_end = val_start;
+        let mut escaped = false;
+        while val_end < len && !matches!(bytes[val_end], b'\r' | b'\n') {
+            if escaped {
+                escaped = false;
+            } else if bytes[val_end] == b'\\' {
+                escaped = true;
+            } else if bytes[val_end] == q {
+                return Some((val_start, val_end, val_end + 1));
+            }
+            val_end += 1;
+        }
+        return Some((val_start, val_end, val_end));
+    }
+
+    None
+}
+
+fn scan_unquoted_token_end(bytes: &[u8], start: usize, inside_escaped_quote: bool) -> usize {
+    let len = bytes.len();
+    let mut end = start;
+    while end < len
+        && !bytes[end].is_ascii_whitespace()
+        && !matches!(bytes[end], b'&' | b',' | b';' | b'"' | b'\'' | b')')
+    {
+        if inside_escaped_quote
+            && bytes[end] == b'\\'
+            && end + 1 < len
+            && matches!(bytes[end + 1], b'"' | b'\'')
+        {
+            break;
+        }
+        end += 1;
+    }
+    end
+}
+
 /// Linear-time `O(n)` secret redaction covering `aisw_...`, `Bearer ...`,
-/// quoted `key="..."` / `key='...'` (and common token/secret keys), `scheme://:secret@host`,
-/// and multiline PEM blocks.
+/// quoted `key="..."` / `key='...'` (plain and JSON-escaped, plus common token/secret keys),
+/// `scheme://:secret@host`, and multiline PEM blocks.
 pub fn redact_sensitive_text(input: &str) -> String {
     let bytes = input.as_bytes();
     let len = bytes.len();
     let mut out = String::with_capacity(len);
     let mut i = 0usize;
+    let mut open_quote: Option<(u8, bool)> = None;
+    let mut trailing_backslashes = 0usize;
 
     while i < len {
         // 1. PEM blocks: -----BEGIN ...----- ... -----END ...-----
         if input[i..].starts_with("-----BEGIN ") {
+            open_quote = None;
+            trailing_backslashes = 0;
             if let Some(end_rel) = input[i + 11..].find("-----END ") {
                 let after_end = i + 11 + end_rel + 9;
                 let line_end = input[after_end..]
@@ -575,6 +671,8 @@ pub fn redact_sensitive_text(input: &str) -> String {
             if end > i + 5 {
                 out.push_str("aisw_[REDACTED]");
                 i = end;
+                open_quote = None;
+                trailing_backslashes = 0;
                 continue;
             }
         }
@@ -589,16 +687,12 @@ pub fn redact_sensitive_text(input: &str) -> String {
             while tok_start < len && matches!(bytes[tok_start], b' ' | b'\t') {
                 tok_start += 1;
             }
-            let mut tok_end = tok_start;
-            while tok_end < len
-                && !bytes[tok_end].is_ascii_whitespace()
-                && !matches!(bytes[tok_end], b'"' | b'\'' | b',' | b';')
-            {
-                tok_end += 1;
-            }
+            let tok_end = scan_unquoted_token_end(bytes, tok_start, false);
             if tok_end > tok_start {
                 out.push_str("Bearer [REDACTED]");
                 i = tok_end;
+                open_quote = None;
+                trailing_backslashes = 0;
                 continue;
             }
         }
@@ -627,15 +721,18 @@ pub fn redact_sensitive_text(input: &str) -> String {
                         out.push_str(&userinfo[..=colon_rel]);
                         out.push_str("[REDACTED]@");
                         i = auth_start + at_rel + 1;
+                        open_quote = None;
+                        trailing_backslashes = 0;
                         continue;
                     }
                 }
             }
         }
 
-        // 5. Quoted key="..." / key='...' and sensitive key-value pairs
-        if i == 0 || is_key_boundary(bytes[i - 1]) {
+        // 5. Quoted key="..." / key='...' (plain or JSON-escaped) and sensitive key-value pairs
+        if i == 0 || !is_ident_byte(bytes[i - 1]) {
             const SENSITIVE_KEYS: &[&str] = &[
+                "proxy-authorization",
                 "refresh_token",
                 "client_secret",
                 "authorization",
@@ -665,10 +762,18 @@ pub fn redact_sensitive_text(input: &str) -> String {
                 .max_by_key(|k| k.len());
             if let Some(&key_name) = matched_key {
                 let mut pos = i + key_name.len();
-                // Allow optional closing quote on JSON keys like `"api_key": "..."`
-                let had_open_quote = i > 0 && matches!(bytes[i - 1], b'"' | b'\'');
-                if had_open_quote && pos < len && bytes[pos] == bytes[i - 1] {
-                    pos += 1;
+                let inside_escaped_quote = matches!(open_quote, Some((_, true)));
+                // Allow optional closing quote on plain or JSON-escaped keys like `"api_key": "..."`
+                match open_quote {
+                    Some((q, false)) if pos < len && bytes[pos] == q => {
+                        pos += 1;
+                    }
+                    Some((q, true))
+                        if pos + 1 < len && bytes[pos] == b'\\' && bytes[pos + 1] == q =>
+                    {
+                        pos += 2;
+                    }
+                    _ => {}
                 }
                 while pos < len && matches!(bytes[pos], b' ' | b'\t') {
                     pos += 1;
@@ -678,79 +783,37 @@ pub fn redact_sensitive_text(input: &str) -> String {
                     while pos < len && matches!(bytes[pos], b' ' | b'\t') {
                         pos += 1;
                     }
-                    if pos < len && matches!(bytes[pos], b'"' | b'\'') {
-                        let q = bytes[pos];
-                        let val_start = pos + 1;
-                        let mut val_end = val_start;
-                        let mut escaped = false;
-                        while val_end < len && !matches!(bytes[val_end], b'\r' | b'\n') {
-                            if escaped {
-                                escaped = false;
-                            } else if bytes[val_end] == b'\\' {
-                                escaped = true;
-                            } else if bytes[val_end] == q {
-                                break;
-                            }
-                            val_end += 1;
-                        }
+                    if let Some((val_start, val_end, next_i)) = parse_quoted_value_span(bytes, pos) {
                         out.push_str(&input[i..val_start]);
                         out.push_str("[REDACTED]");
-                        if val_end < len && bytes[val_end] == q {
-                            out.push(q as char);
-                            i = val_end + 1;
-                        } else {
-                            i = val_end;
-                        }
+                        out.push_str(&input[val_end..next_i]);
+                        i = next_i;
+                        open_quote = None;
+                        trailing_backslashes = 0;
                         continue;
                     } else if key_name != "key" && pos < len {
-                        let mut val_end = pos;
-                        while val_end < len
-                            && !bytes[val_end].is_ascii_whitespace()
-                            && !matches!(bytes[val_end], b'&' | b',' | b';' | b'"' | b'\'' | b')')
-                        {
-                            val_end += 1;
-                        }
+                        let mut val_end =
+                            scan_unquoted_token_end(bytes, pos, inside_escaped_quote);
                         if val_end > pos {
                             let first_tok = &input[pos..val_end];
-                            if key_name == "authorization"
-                                && (first_tok.eq_ignore_ascii_case("bearer")
-                                    || first_tok.eq_ignore_ascii_case("basic")
-                                    || first_tok.eq_ignore_ascii_case("token"))
-                            {
+                            let is_auth_key = key_name.eq_ignore_ascii_case("authorization")
+                                || key_name.eq_ignore_ascii_case("proxy-authorization");
+                            if is_auth_key && is_auth_scheme_word(first_tok) {
                                 let mut ws = val_end;
                                 while ws < len && matches!(bytes[ws], b' ' | b'\t') {
                                     ws += 1;
                                 }
                                 if ws > val_end && ws < len {
-                                    if matches!(bytes[ws], b'"' | b'\'') {
-                                        let q = bytes[ws];
-                                        let mut tok2_end = ws + 1;
-                                        let mut escaped = false;
-                                        while tok2_end < len
-                                            && !matches!(bytes[tok2_end], b'\r' | b'\n')
-                                        {
-                                            if escaped {
-                                                escaped = false;
-                                            } else if bytes[tok2_end] == b'\\' {
-                                                escaped = true;
-                                            } else if bytes[tok2_end] == q {
-                                                tok2_end += 1;
-                                                break;
-                                            }
-                                            tok2_end += 1;
-                                        }
-                                        val_end = tok2_end;
+                                    if let Some((_, _, next_i)) =
+                                        parse_quoted_value_span(bytes, ws)
+                                    {
+                                        val_end = next_i;
                                     } else {
-                                        let mut tok2_end = ws;
-                                        while tok2_end < len
-                                            && !bytes[tok2_end].is_ascii_whitespace()
-                                            && !matches!(
-                                                bytes[tok2_end],
-                                                b'&' | b',' | b';' | b'"' | b'\'' | b')'
-                                            )
-                                        {
-                                            tok2_end += 1;
-                                        }
+                                        let tok2_end = scan_unquoted_token_end(
+                                            bytes,
+                                            ws,
+                                            inside_escaped_quote,
+                                        );
                                         if tok2_end > ws {
                                             val_end = tok2_end;
                                         }
@@ -760,6 +823,8 @@ pub fn redact_sensitive_text(input: &str) -> String {
                             out.push_str(&input[i..pos]);
                             out.push_str("[REDACTED]");
                             i = val_end;
+                            open_quote = None;
+                            trailing_backslashes = 0;
                             continue;
                         }
                     }
@@ -768,6 +833,19 @@ pub fn redact_sensitive_text(input: &str) -> String {
         }
 
         let ch = input[i..].chars().next().unwrap();
+        if ch == '\\' {
+            trailing_backslashes += 1;
+            open_quote = None;
+        } else if matches!(ch, '"' | '\'') {
+            let escaped = trailing_backslashes % 2 == 1;
+            trailing_backslashes = 0;
+            open_quote = Some((ch as u8, escaped));
+        } else {
+            trailing_backslashes = 0;
+            if !(ch.is_ascii() && (is_ident_byte(ch as u8) || ch == '-')) {
+                open_quote = None;
+            }
+        }
         out.push(ch);
         i += ch.len_utf8();
     }
@@ -1055,6 +1133,52 @@ mod tests {
         assert!(auth_redacted.contains("\"refreshToken\": \"[REDACTED]\""));
         assert!(auth_redacted.contains("\"idToken\": \"[REDACTED]\""));
         assert!(auth_redacted.contains("\"apiKey\": \"[REDACTED]\""));
+    }
+
+    #[test]
+    fn redact_sensitive_text_covers_dashed_headers_escaped_json_and_arbitrary_auth_schemes() {
+        let cases = concat!(
+            "Proxy-Authorization: Basic dXNlcjpwYXNz; ",
+            "X-Auth-Token: secret-99; ",
+            "X-Access-Token: access-val-1; ",
+            "X-Refresh-Token: refresh-val-2; ",
+            "X-Client-Secret: client-sec-3; ",
+            "access-token=tok-123 ",
+            r#"{\"x-api-key\": \"sk-escaped\", \"Authorization\": \"Basic dXNlcjpwYXNz\", \"X-Auth-Token\": \"json-esc-99\"} "#,
+            "{\"X-Auth-Token\": \"json-plain-88\"} ",
+            "Authorization: DPoP jwt-secret; ",
+            "Authorization: ApiKey ak-custom-77; ",
+            "token-count=5 key-id=\"keep-me\" secret-type=\"keep-type\""
+        );
+        let redacted = redact_sensitive_text(cases);
+        for leaked in [
+            "dXNlcjpwYXNz",
+            "secret-99",
+            "access-val-1",
+            "refresh-val-2",
+            "client-sec-3",
+            "tok-123",
+            "sk-escaped",
+            "json-esc-99",
+            "json-plain-88",
+            "jwt-secret",
+            "ak-custom-77",
+        ] {
+            assert!(
+                !redacted.contains(leaked),
+                "leaked `{leaked}` in `{redacted}`"
+            );
+        }
+        assert!(redacted.contains("Proxy-Authorization: [REDACTED];"));
+        assert!(redacted.contains("X-Auth-Token: [REDACTED];"));
+        assert!(redacted.contains("X-Access-Token: [REDACTED];"));
+        assert!(redacted.contains("X-Refresh-Token: [REDACTED];"));
+        assert!(redacted.contains("X-Client-Secret: [REDACTED];"));
+        assert!(redacted.contains("access-token=[REDACTED]"));
+        assert!(redacted.contains(r#"{\"x-api-key\": \"[REDACTED]\", \"Authorization\": \"[REDACTED]\", \"X-Auth-Token\": \"[REDACTED]\"}"#));
+        assert!(redacted.contains("{\"X-Auth-Token\": \"[REDACTED]\"}"));
+        assert!(redacted.contains("Authorization: [REDACTED];"));
+        assert!(redacted.contains("token-count=5 key-id=\"keep-me\" secret-type=\"keep-type\""));
     }
 
     #[test]
