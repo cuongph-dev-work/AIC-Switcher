@@ -1751,12 +1751,11 @@ async fn handle_codex_inference(
                             continue;
                         }
                         IsolatedRefreshStatus::TransientError => {
-                            let err_body =
-                                match read_response_bytes_bounded(resp, MAX_SSE_BUFFER_BYTES).await {
-                                    Ok(b) => b,
-                                    Err(e) => return openai_error_response(e.code, e.message),
-                                };
-                            last_upstream_error = Some((axum_status, resp_headers, err_body));
+                            if let Ok(err_body) =
+                                read_response_bytes_bounded(resp, MAX_SSE_BUFFER_BYTES).await
+                            {
+                                last_upstream_error = Some((axum_status, resp_headers, err_body));
+                            }
                             state.runtime.set_cooldown(&selected.id, 60);
                             emit_proxy_failover_fresh(
                                 &state,
@@ -1769,12 +1768,22 @@ async fn handle_codex_inference(
                             break;
                         }
                         IsolatedRefreshStatus::NeedsLogin | IsolatedRefreshStatus::SkippedDefault => {
-                            let err_body =
-                                match read_response_bytes_bounded(resp, MAX_SSE_BUFFER_BYTES).await {
-                                    Ok(b) => b,
-                                    Err(e) => return openai_error_response(e.code, e.message),
-                                };
-                            last_upstream_error = Some((axum_status, resp_headers, err_body));
+                            if let Ok(err_body) =
+                                read_response_bytes_bounded(resp, MAX_SSE_BUFFER_BYTES).await
+                            {
+                                last_upstream_error = Some((axum_status, resp_headers, err_body));
+                            }
+                            if refresh_res.status == IsolatedRefreshStatus::SkippedDefault
+                                && !selected.is_default
+                            {
+                                persist_codex_needs_login(
+                                    &state.store,
+                                    &state.runtime,
+                                    state.sink.as_ref(),
+                                    &selected.id,
+                                )
+                                .await;
+                            }
                             emit_proxy_failover_fresh(
                                 &state,
                                 &stored_state,
@@ -1788,11 +1797,9 @@ async fn handle_codex_inference(
                     }
                 }
 
-                let err_body = match read_response_bytes_bounded(resp, MAX_SSE_BUFFER_BYTES).await {
-                    Ok(b) => b,
-                    Err(e) => return openai_error_response(e.code, e.message),
-                };
-                last_upstream_error = Some((axum_status, resp_headers, err_body));
+                if let Ok(err_body) = read_response_bytes_bounded(resp, MAX_SSE_BUFFER_BYTES).await {
+                    last_upstream_error = Some((axum_status, resp_headers, err_body));
+                }
                 persist_codex_needs_login(&state.store, &state.runtime, state.sink.as_ref(), &selected.id).await;
                 emit_proxy_failover_fresh(
                     &state,
@@ -1816,11 +1823,9 @@ async fn handle_codex_inference(
                 } else {
                     FailoverReason::Upstream5xx
                 };
-                let err_body = match read_response_bytes_bounded(resp, MAX_SSE_BUFFER_BYTES).await {
-                    Ok(b) => b,
-                    Err(e) => return openai_error_response(e.code, e.message),
-                };
-                last_upstream_error = Some((axum_status, resp_headers, err_body));
+                if let Ok(err_body) = read_response_bytes_bounded(resp, MAX_SSE_BUFFER_BYTES).await {
+                    last_upstream_error = Some((axum_status, resp_headers, err_body));
+                }
                 state.runtime.set_cooldown(&selected.id, secs);
                 emit_proxy_failover_fresh(&state, &stored_state, &selected, &tried, reason).await;
                 break;
@@ -2349,21 +2354,30 @@ async fn handle_wham_metadata(
                             continue;
                         }
                         IsolatedRefreshStatus::TransientError => {
-                            let body =
-                                match read_response_bytes_bounded(resp, MAX_SSE_BUFFER_BYTES).await {
-                                    Ok(b) => b,
-                                    Err(e) => return openai_error_response(e.code, e.message),
-                                };
-                            last_upstream_error = Some((axum_status, resp_headers, body));
+                            if let Ok(body) =
+                                read_response_bytes_bounded(resp, MAX_SSE_BUFFER_BYTES).await
+                            {
+                                last_upstream_error = Some((axum_status, resp_headers, body));
+                            }
                             break;
                         }
                         IsolatedRefreshStatus::NeedsLogin | IsolatedRefreshStatus::SkippedDefault => {
-                            let body =
-                                match read_response_bytes_bounded(resp, MAX_SSE_BUFFER_BYTES).await {
-                                    Ok(b) => b,
-                                    Err(e) => return openai_error_response(e.code, e.message),
-                                };
-                            last_upstream_error = Some((axum_status, resp_headers, body));
+                            if let Ok(body) =
+                                read_response_bytes_bounded(resp, MAX_SSE_BUFFER_BYTES).await
+                            {
+                                last_upstream_error = Some((axum_status, resp_headers, body));
+                            }
+                            if refresh_res.status == IsolatedRefreshStatus::SkippedDefault
+                                && !slot.is_default
+                            {
+                                persist_codex_needs_login(
+                                    &state.store,
+                                    &state.runtime,
+                                    state.sink.as_ref(),
+                                    &slot.id,
+                                )
+                                .await;
+                            }
                             if state.runtime.serving_id().as_deref() == Some(slot.id.as_str()) {
                                 emit_proxy_failover_fresh(
                                     &state,
@@ -2379,11 +2393,9 @@ async fn handle_wham_metadata(
                     }
                 }
 
-                let body = match read_response_bytes_bounded(resp, MAX_SSE_BUFFER_BYTES).await {
-                    Ok(b) => b,
-                    Err(e) => return openai_error_response(e.code, e.message),
-                };
-                last_upstream_error = Some((axum_status, resp_headers, body));
+                if let Ok(body) = read_response_bytes_bounded(resp, MAX_SSE_BUFFER_BYTES).await {
+                    last_upstream_error = Some((axum_status, resp_headers, body));
+                }
                 persist_codex_needs_login(&state.store, &state.runtime, state.sink.as_ref(), &slot.id).await;
                 if state.runtime.serving_id().as_deref() == Some(slot.id.as_str()) {
                     emit_proxy_failover_fresh(
@@ -3541,6 +3553,248 @@ mod tests {
 
         mock_srv.abort();
         let _ = std::fs::remove_dir_all(&pdir);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn failover_continues_when_429_or_500_error_body_is_oversized_or_truncated() {
+        let valid_jwt = make_jwt(Utc::now().timestamp() + 3600);
+        let mock_app = Router::new().route(
+            "/backend-api/codex/responses",
+            post(|headers: HeaderMap, Json(body): Json<Value>| async move {
+                let auth = headers
+                    .get(header::AUTHORIZATION)
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("")
+                    .to_string();
+                if auth.contains("tok_slot1") {
+                    if body["input"] == "oversized-429" {
+                        let huge_chunks = (0..270).map(|_| {
+                            Ok::<Bytes, std::io::Error>(Bytes::from_static(&[b'r'; 65_536]))
+                        });
+                        return (
+                            StatusCode::TOO_MANY_REQUESTS,
+                            [("retry-after", "12")],
+                            Body::from_stream(futures_util::stream::iter(huge_chunks)),
+                        )
+                            .into_response();
+                    }
+                    if body["input"] == "truncated-500" {
+                        let trunc_stream = futures_util::stream::unfold(0u8, |step| async move {
+                            match step {
+                                0 => Some((Ok(Bytes::from_static(b"{\"error\":")), 1)),
+                                1 => {
+                                    tokio::time::sleep(Duration::from_millis(20)).await;
+                                    Some((
+                                        Err(std::io::Error::new(
+                                            std::io::ErrorKind::ConnectionReset,
+                                            "truncated",
+                                        )),
+                                        2,
+                                    ))
+                                }
+                                _ => None,
+                            }
+                        });
+                        return (StatusCode::INTERNAL_SERVER_ERROR, Body::from_stream(trunc_stream))
+                            .into_response();
+                    }
+                }
+                let ok_sse = concat!(
+                    "data: {\"type\":\"response.output_text.delta\",\"delta\":\"Recovered slot 2\"}\n\n",
+                    "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"r2\",\"output\":[],\"usage\":{\"input_tokens\":10,\"cached_input_tokens\":0,\"output_tokens\":5}}}\n\n",
+                    "data: [DONE]\n\n"
+                );
+                (
+                    StatusCode::OK,
+                    [(header::CONTENT_TYPE, "text/event-stream")],
+                    ok_sse,
+                )
+                    .into_response()
+            }),
+        );
+
+        let mock_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mock_port = mock_listener.local_addr().unwrap().port();
+        let mock_srv = tokio::spawn(async move {
+            let _ = axum::serve(mock_listener, mock_app).await;
+        });
+
+        let endpoints = crate::runtime::EndpointConfig {
+            codex_responses_url: format!("http://127.0.0.1:{mock_port}/backend-api/codex/responses"),
+            ..Default::default()
+        };
+        let secret = "aisw_OversizedFailover12345678";
+        let slots = vec![
+            make_slot("cdx_1", "Slot 1", 1, 90.0),
+            make_slot("cdx_2", "Slot 2", 2, 80.0),
+        ];
+        let (dir, store, runtime, sink, port, mut handle) =
+            spawn_proxy_with_endpoints("oversized-infer", slots, secret, endpoints).await;
+        write_auth(
+            &store.account_dir(&ToolId::Codex, "cdx_1").unwrap(),
+            &format!("tok_slot1_{valid_jwt}"),
+            "rt_1",
+            "2026-12-16T00:00:00Z",
+        );
+        write_auth(
+            &store.account_dir(&ToolId::Codex, "cdx_2").unwrap(),
+            &format!("tok_slot2_{valid_jwt}"),
+            "rt_2",
+            "2026-12-16T00:00:00Z",
+        );
+
+        let client = reqwest::Client::new();
+
+        // 1. 429 with >16MB error body -> cooldown slot 1, emit auto-switched, succeed on slot 2
+        let r1 = client
+            .post(format!("http://127.0.0.1:{port}/v1/responses"))
+            .bearer_auth(secret)
+            .json(&json!({"model": "gpt-5.4", "input": "oversized-429", "stream": false}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r1.status(), StatusCode::OK);
+        let j1: Value = r1.json().await.unwrap();
+        assert_eq!(j1["output"][0]["content"][0]["text"], "Recovered slot 2");
+        assert!(runtime.cooldowns.lock().unwrap().contains_key("cdx_1"));
+        assert_eq!(runtime.serving_id().as_deref(), Some("cdx_2"));
+        {
+            let failovers = sink.failovers.lock().unwrap();
+            assert_eq!(failovers.len(), 1);
+            assert_eq!(failovers[0].from_account_id, "cdx_1");
+            assert_eq!(failovers[0].to_account_id.as_deref(), Some("cdx_2"));
+            assert_eq!(failovers[0].reason, FailoverReason::RateLimit429);
+        }
+
+        // 2. 500 with truncated chunked error body -> cooldown slot 1, emit auto-switched, succeed on slot 2
+        runtime.cooldowns.lock().unwrap().clear();
+        runtime.set_serving_id(Some("cdx_1".into()));
+        sink.failovers.lock().unwrap().clear();
+
+        let r2 = client
+            .post(format!("http://127.0.0.1:{port}/v1/responses"))
+            .bearer_auth(secret)
+            .json(&json!({"model": "gpt-5.4", "input": "truncated-500", "stream": false}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r2.status(), StatusCode::OK);
+        let j2: Value = r2.json().await.unwrap();
+        assert_eq!(j2["output"][0]["content"][0]["text"], "Recovered slot 2");
+        assert!(runtime.cooldowns.lock().unwrap().contains_key("cdx_1"));
+        assert_eq!(runtime.serving_id().as_deref(), Some("cdx_2"));
+        {
+            let failovers = sink.failovers.lock().unwrap();
+            assert_eq!(failovers.len(), 1);
+            assert_eq!(failovers[0].from_account_id, "cdx_1");
+            assert_eq!(failovers[0].to_account_id.as_deref(), Some("cdx_2"));
+            assert_eq!(failovers[0].reason, FailoverReason::Upstream5xx);
+        }
+
+        handle.stop().await;
+        mock_srv.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn wham_401_needs_login_with_oversized_error_body_persists_needs_login_and_retries_slot2() {
+        let valid_jwt = make_jwt(Utc::now().timestamp() + 3600);
+        let mock_app = Router::new()
+            .route(
+                "/backend-api/wham/usage",
+                get(|headers: HeaderMap| async move {
+                    let auth = headers
+                        .get(header::AUTHORIZATION)
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("")
+                        .to_string();
+                    if auth.contains("tok_wham1") {
+                        let huge_chunks = (0..270).map(|_| {
+                            Ok::<Bytes, std::io::Error>(Bytes::from_static(&[b'u'; 65_536]))
+                        });
+                        return (
+                            StatusCode::UNAUTHORIZED,
+                            Body::from_stream(futures_util::stream::iter(huge_chunks)),
+                        )
+                            .into_response();
+                    }
+                    (StatusCode::OK, Json(json!({"plan_type": "pro"}))).into_response()
+                }),
+            )
+            .route(
+                "/oauth/token",
+                post(|| async {
+                    (
+                        StatusCode::BAD_REQUEST,
+                        Json(json!({"error": "invalid_grant"})),
+                    )
+                }),
+            );
+
+        let mock_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mock_port = mock_listener.local_addr().unwrap().port();
+        let mock_srv = tokio::spawn(async move {
+            let _ = axum::serve(mock_listener, mock_app).await;
+        });
+
+        let endpoints = crate::runtime::EndpointConfig {
+            wham_usage_url: format!("http://127.0.0.1:{mock_port}/backend-api/wham/usage"),
+            oauth_token_url: format!("http://127.0.0.1:{mock_port}/oauth/token"),
+            allow_test_oauth_origin: true,
+            ..Default::default()
+        };
+        let secret = "aisw_WhamOversizedSecret123456";
+        let slots = vec![
+            make_slot("cdx_1", "Slot 1", 1, 90.0),
+            make_slot("cdx_2", "Slot 2", 2, 80.0),
+        ];
+        let (dir, store, runtime, sink, port, mut handle) =
+            spawn_proxy_with_endpoints("oversized-wham", slots, secret, endpoints).await;
+        write_auth(
+            &store.account_dir(&ToolId::Codex, "cdx_1").unwrap(),
+            &format!("tok_wham1_{valid_jwt}"),
+            "rt_1",
+            "2026-12-16T00:00:00Z",
+        );
+        write_auth(
+            &store.account_dir(&ToolId::Codex, "cdx_2").unwrap(),
+            &format!("tok_wham2_{valid_jwt}"),
+            "rt_2",
+            "2026-12-16T00:00:00Z",
+        );
+
+        let client = reqwest::Client::new();
+        let resp = client
+            .get(format!("http://127.0.0.1:{port}/backend-api/wham/usage"))
+            .bearer_auth(secret)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(resp.headers().get("x-aisw-slot-id").unwrap(), "cdx_2");
+
+        let saved = store.load_state_resilient().unwrap().state;
+        assert_eq!(
+            saved
+                .codex_accounts
+                .iter()
+                .find(|a| a.id == "cdx_1")
+                .unwrap()
+                .state,
+            AccountState::NeedsLogin
+        );
+        assert_eq!(runtime.serving_id().as_deref(), Some("cdx_2"));
+        {
+            let failovers = sink.failovers.lock().unwrap();
+            assert_eq!(failovers.len(), 1);
+            assert_eq!(failovers[0].from_account_id, "cdx_1");
+            assert_eq!(failovers[0].to_account_id.as_deref(), Some("cdx_2"));
+            assert_eq!(failovers[0].reason, FailoverReason::Auth401);
+        }
+
+        handle.stop().await;
+        mock_srv.abort();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

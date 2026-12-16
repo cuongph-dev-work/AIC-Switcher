@@ -539,12 +539,127 @@ fn is_scheme_char(b: u8) -> bool {
     b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.')
 }
 
-fn is_auth_scheme_word(tok: &str) -> bool {
-    !tok.is_empty()
-        && !tok.starts_with("aisw_")
-        && tok
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'+'))
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SensitiveKeyKind {
+    None,
+    QuotedOnly,
+    Secret,
+}
+
+fn ends_with_ignore_ascii_case(s: &str, suffix: &str) -> bool {
+    s.len() >= suffix.len()
+        && s.as_bytes()[s.len() - suffix.len()..].eq_ignore_ascii_case(suffix.as_bytes())
+}
+
+fn classify_sensitive_key(full_key: &str) -> SensitiveKeyKind {
+    if full_key.is_empty() {
+        return SensitiveKeyKind::None;
+    }
+    const NON_SECRET_KEYS: &[&str] = &[
+        "max-token",
+        "max_token",
+        "token-count",
+        "token_count",
+        "non-secret",
+        "non_secret",
+        "public-key",
+        "public_key",
+        "cache-key",
+        "cache_key",
+        "prompt_cache_key",
+        "idempotency-key",
+        "idempotency_key",
+        "key-id",
+        "key_id",
+        "secret-type",
+        "secret_type",
+    ];
+    if NON_SECRET_KEYS
+        .iter()
+        .any(|&k| full_key.eq_ignore_ascii_case(k))
+    {
+        return SensitiveKeyKind::None;
+    }
+    if full_key.eq_ignore_ascii_case("key") {
+        return SensitiveKeyKind::QuotedOnly;
+    }
+    const EXACT_SECRET_KEYS: &[&str] = &[
+        "authorization",
+        "proxy-authorization",
+        "proxy_authorization",
+        "secret",
+        "token",
+        "password",
+        "apikey",
+        "api_key",
+        "api-key",
+        "secret_key",
+        "secret-key",
+        "secretkey",
+        "auth_key",
+        "auth-key",
+        "authkey",
+        "private_key",
+        "private-key",
+        "privatekey",
+        "accesstoken",
+        "refreshtoken",
+        "idtoken",
+        "authtoken",
+        "clientsecret",
+        "apisecret",
+    ];
+    if EXACT_SECRET_KEYS
+        .iter()
+        .any(|&k| full_key.eq_ignore_ascii_case(k))
+    {
+        return SensitiveKeyKind::Secret;
+    }
+    const SECRET_SUFFIXES: &[&str] = &[
+        "_secret",
+        "-secret",
+        "_token",
+        "-token",
+        "_password",
+        "-password",
+        "_api_key",
+        "-api-key",
+        "_secret_key",
+        "-secret-key",
+        "_auth_key",
+        "-auth-key",
+        "_private_key",
+        "-private-key",
+        "_authorization",
+        "-authorization",
+    ];
+    if SECRET_SUFFIXES
+        .iter()
+        .any(|&s| ends_with_ignore_ascii_case(full_key, s))
+    {
+        return SensitiveKeyKind::Secret;
+    }
+    SensitiveKeyKind::None
+}
+
+fn is_auth_scheme_word(tok: &str, is_auth_header: bool) -> bool {
+    const KNOWN_SCHEMES: &[&str] = &[
+        "bearer",
+        "basic",
+        "token",
+        "apikey",
+        "dpop",
+        "digest",
+        "oauth",
+        "negotiate",
+        "ntlm",
+    ];
+    if KNOWN_SCHEMES.iter().any(|&s| tok.eq_ignore_ascii_case(s)) {
+        return true;
+    }
+    is_auth_header
+        && (1..=20).contains(&tok.len())
+        && tok.bytes().all(|b| b.is_ascii_alphabetic())
 }
 
 /// Parses a quoted value starting at `pos`, supporting both plain quotes (`"` / `'`)
@@ -558,6 +673,9 @@ fn parse_quoted_value_span(bytes: &[u8], pos: usize) -> Option<(usize, usize, us
         let mut inner_escaped = false;
         while val_end < len && !matches!(bytes[val_end], b'\r' | b'\n') {
             if inner_escaped {
+                if bytes[val_end] == q {
+                    return Some((val_start, val_end, val_end));
+                }
                 if bytes[val_end] == b'\\'
                     && val_end + 1 < len
                     && (bytes[val_end + 1] == b'\\' || bytes[val_end + 1] == q)
@@ -681,13 +799,14 @@ pub fn redact_sensitive_text(input: &str) -> String {
         if i + 7 <= len
             && bytes[i..i + 6].eq_ignore_ascii_case(b"bearer")
             && matches!(bytes[i + 6], b' ' | b'\t')
-            && (i == 0 || (!is_ident_byte(bytes[i - 1]) && bytes[i - 1] != b'-'))
+            && (i == 0 || is_key_boundary(bytes[i - 1]))
         {
             let mut tok_start = i + 7;
             while tok_start < len && matches!(bytes[tok_start], b' ' | b'\t') {
                 tok_start += 1;
             }
-            let tok_end = scan_unquoted_token_end(bytes, tok_start, false);
+            let inside_escaped_quote = matches!(open_quote, Some((_, true)));
+            let tok_end = scan_unquoted_token_end(bytes, tok_start, inside_escaped_quote);
             if tok_end > tok_start {
                 out.push_str("Bearer [REDACTED]");
                 i = tok_end;
@@ -711,6 +830,7 @@ pub fn redact_sensitive_text(input: &str) -> String {
                         bytes[auth_end],
                         b'/' | b'?' | b'#' | b'"' | b'\'' | b' ' | b'\t' | b'\r' | b'\n'
                     )
+                    && !bytes[auth_end..].starts_with(b"://")
                 {
                     auth_end += 1;
                 }
@@ -729,39 +849,20 @@ pub fn redact_sensitive_text(input: &str) -> String {
             }
         }
 
-        // 5. Quoted key="..." / key='...' (plain or JSON-escaped) and sensitive key-value pairs
-        if i == 0 || !is_ident_byte(bytes[i - 1]) {
-            const SENSITIVE_KEYS: &[&str] = &[
-                "proxy-authorization",
-                "refresh_token",
-                "client_secret",
-                "authorization",
-                "access_token",
-                "refreshToken",
-                "accessToken",
-                "x-api-key",
-                "id_token",
-                "password",
-                "idToken",
-                "api_key",
-                "api-key",
-                "apikey",
-                "apiKey",
-                "secret",
-                "token",
-                "key",
-            ];
-            let matched_key = SENSITIVE_KEYS
-                .iter()
-                .filter(|&&k| {
-                    let kl = k.len();
-                    i + kl <= len
-                        && bytes[i..i + kl].eq_ignore_ascii_case(k.as_bytes())
-                        && (i + kl == len || is_key_boundary(bytes[i + kl]))
-                })
-                .max_by_key(|k| k.len());
-            if let Some(&key_name) = matched_key {
-                let mut pos = i + key_name.len();
+        // 5. Full-key token scanner for quoted key="..." / key='...' and sensitive key-value pairs
+        if i == 0 || is_key_boundary(bytes[i - 1]) {
+            let mut key_end = i;
+            while key_end < len && !is_key_boundary(bytes[key_end]) {
+                key_end += 1;
+            }
+            let full_key = &input[i..key_end];
+            let key_kind = if key_end > i && (key_end == len || is_key_boundary(bytes[key_end])) {
+                classify_sensitive_key(full_key)
+            } else {
+                SensitiveKeyKind::None
+            };
+            if key_kind != SensitiveKeyKind::None {
+                let mut pos = key_end;
                 let inside_escaped_quote = matches!(open_quote, Some((_, true)));
                 // Allow optional closing quote on plain or JSON-escaped keys like `"api_key": "..."`
                 match open_quote {
@@ -791,14 +892,14 @@ pub fn redact_sensitive_text(input: &str) -> String {
                         open_quote = None;
                         trailing_backslashes = 0;
                         continue;
-                    } else if key_name != "key" && pos < len {
+                    } else if key_kind == SensitiveKeyKind::Secret && pos < len {
                         let mut val_end =
                             scan_unquoted_token_end(bytes, pos, inside_escaped_quote);
                         if val_end > pos {
                             let first_tok = &input[pos..val_end];
-                            let is_auth_key = key_name.eq_ignore_ascii_case("authorization")
-                                || key_name.eq_ignore_ascii_case("proxy-authorization");
-                            if is_auth_key && is_auth_scheme_word(first_tok) {
+                            let is_auth_header = full_key.eq_ignore_ascii_case("authorization")
+                                || full_key.eq_ignore_ascii_case("proxy-authorization");
+                            if is_auth_scheme_word(first_tok, is_auth_header) {
                                 let mut ws = val_end;
                                 while ws < len && matches!(bytes[ws], b' ' | b'\t') {
                                     ws += 1;
@@ -1202,5 +1303,68 @@ mod tests {
         let final_key = read_proxy_key(&store).unwrap();
         assert!(final_key.starts_with("aisw_"));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn redact_sensitive_text_full_key_scanner_schemes_escaped_quotes_and_no_false_positives() {
+        let secret_cases = [
+            ("X-Auth-Token: Bearer eyJ.tok.123", "X-Auth-Token: [REDACTED]", &["eyJ.tok.123", "Bearer"][..]),
+            ("X-Access-Token: Bearer tok-2", "X-Access-Token: [REDACTED]", &["tok-2", "Bearer"][..]),
+            ("access-token=Bearer tok-3", "access-token=[REDACTED]", &["tok-3", "Bearer"][..]),
+            ("token: Bearer tok-4", "token: [REDACTED]", &["tok-4", "Bearer"][..]),
+            ("Proxy-Authorization: Basic dXNlcjpwYXNz", "Proxy-Authorization: [REDACTED]", &["dXNlcjpwYXNz", "Basic"][..]),
+            ("X-Auth-Key: sec-1", "X-Auth-Key: [REDACTED]", &["sec-1"][..]),
+            ("X-Secret-Key: sec-2", "X-Secret-Key: [REDACTED]", &["sec-2"][..]),
+            ("secret-key=sec-3", "secret-key=[REDACTED]", &["sec-3"][..]),
+            ("auth_token=tok-5", "auth_token=[REDACTED]", &["tok-5"][..]),
+            ("api_secret=sec-4", "api_secret=[REDACTED]", &["sec-4"][..]),
+            (r#"{\"x-api-key\": \"sk-esc\"}"#, r#"{\"x-api-key\": \"[REDACTED]\"}"#, &["sk-esc"][..]),
+            (r#"{\"Authorization\": \"Basic dXNlcjpwYXNz\"}"#, r#"{\"Authorization\": \"[REDACTED]\"}"#, &["dXNlcjpwYXNz", "Basic"][..]),
+            (r#"\"{\"err\": \"Bearer tok-esc\"}\""#, r#"\"{\"err\": \"Bearer [REDACTED]\"}\""#, &["tok-esc"][..]),
+            (r#"\"api_key\": \"abc\\\\\""#, r#"\"api_key\": \"[REDACTED]\""#, &["abc"][..]),
+            (r#"{"err": "{\"api_key\": \"abc\\"}"}"#, r#"{"err": "{\"api_key\": \"[REDACTED]"}"}"#, &["abc"][..]),
+        ];
+        for (input, expected, forbidden) in secret_cases {
+            let out = redact_sensitive_text(input);
+            assert_eq!(out, expected, "mismatch for input `{input}`");
+            for secret in forbidden {
+                assert!(!out.contains(secret), "leaked `{secret}` in `{out}`");
+            }
+        }
+
+        let safe_cases = [
+            "max-token=100",
+            "max_token=100",
+            "token-count=5",
+            "token_count=5",
+            "public-key=\"ssh-ed25519 AAAA\"",
+            "public_key=\"ssh-ed25519 AAAA\"",
+            "cache-key=\"id\"",
+            "cache_key=\"id\"",
+            "prompt_cache_key=\"pck-1\"",
+            "idempotency-key=\"idem-1\"",
+            "idempotency_key=\"idem-2\"",
+            "key-id=\"keep-me\"",
+            "key_id=\"keep-me\"",
+            "secret-type=\"keep-type\"",
+            "secret_type=\"keep-type\"",
+            "non-secret=false",
+            "non_secret=false",
+        ];
+        for safe in safe_cases {
+            assert_eq!(
+                redact_sensitive_text(safe),
+                safe,
+                "false positive redaction on `{safe}`"
+            );
+        }
+
+        // Crafted multi-:// input must remain O(n) and still redact valid URI credentials.
+        let multi_scheme = format!("{}https://:dsnpass@host/v1", "a://".repeat(5_000));
+        let start = std::time::Instant::now();
+        let multi_redacted = redact_sensitive_text(&multi_scheme);
+        assert!(start.elapsed() < std::time::Duration::from_millis(500));
+        assert!(!multi_redacted.contains("dsnpass"));
+        assert!(multi_redacted.ends_with("https://:[REDACTED]@host/v1"));
     }
 }

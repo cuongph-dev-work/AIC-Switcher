@@ -1327,6 +1327,7 @@ impl AppController {
 
     /// CMD-17: reveal_proxy_api_key
     pub async fn reveal_proxy_api_key(&self) -> Result<RevealProxyKeyResponse, ErrorPayload> {
+        let _rotate_guard = self.rotate_key_lock.lock().await;
         let store = self.store.clone();
         let vault = Arc::clone(&self.vault_backend);
         let secret = tokio::task::spawn_blocking(move || vault.read(&store))
@@ -1426,28 +1427,31 @@ impl AppController {
             let mut prior_cred: Option<_> = None;
             match agy_backend.login_status(&bin_path) {
                 Ok(Some(prior_email)) => {
-                    let cred = agy_backend.cred_read()?;
-                    if let Some(rec) = cred {
-                        prior_cred = Some(rec.clone());
-                        let now = Utc::now().to_rfc3339();
-                        let mut save_err: Option<ErrorPayload> = None;
-                        let update_res = store.update_state(|st| {
-                            let pid = upsert_antigravity_account(st, &prior_email, &now);
-                            if let Err(err) = save_agy_cred_dpapi(&store, &pid, &rec) {
-                                save_err = Some(err);
-                                return Err(anyhow::anyhow!(
-                                    "Failed backing up active Antigravity credential"
-                                ));
-                            }
-                            Ok(())
-                        });
-                        if let Some(err) = save_err {
-                            return Err(err);
+                    let Some(rec) = agy_backend.cred_read()? else {
+                        return Err(ErrorPayload::new(
+                            ErrorCode::ErrCredentialStore,
+                            MSG17_CREDENTIAL_STORE,
+                        ));
+                    };
+                    prior_cred = Some(rec.clone());
+                    let now = Utc::now().to_rfc3339();
+                    let mut save_err: Option<ErrorPayload> = None;
+                    let update_res = store.update_state(|st| {
+                        let pid = upsert_antigravity_account(st, &prior_email, &now);
+                        if let Err(err) = save_agy_cred_dpapi(&store, &pid, &rec) {
+                            save_err = Some(err);
+                            return Err(anyhow::anyhow!(
+                                "Failed backing up active Antigravity credential"
+                            ));
                         }
-                        update_res.map_err(|e| {
-                            ErrorPayload::new(ErrorCode::ErrCredentialStore, e.to_string())
-                        })?;
+                        Ok(())
+                    });
+                    if let Some(err) = save_err {
+                        return Err(err);
                     }
+                    update_res.map_err(|e| {
+                        ErrorPayload::new(ErrorCode::ErrCredentialStore, e.to_string())
+                    })?;
                 }
                 Ok(None) => {}
                 Err(err) => return Err(err),
@@ -2779,6 +2783,110 @@ mod tests {
             persisted.codex_accounts[0].last_used_at.as_deref(),
             Some("2026-05-01T12:00:00Z")
         );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn cmd19_swap_antigravity_fails_closed_when_login_status_some_but_cred_read_none() {
+        let dir = std::env::temp_dir().join(format!("aisw-cmd19-emptycred-{}", Uuid::new_v4()));
+        let store = Store::for_test(dir.clone()).unwrap();
+
+        let target_cred = WinCredentialRecord {
+            cred_type: CRED_TYPE_GENERIC,
+            target_name: "gemini:antigravity-unified".into(),
+            user_name: Some("target@example.com".into()),
+            persist: CRED_PERSIST_LOCAL_MACHINE,
+            credential_blob: b"target-blob".to_vec(),
+        };
+        save_agy_cred_dpapi(&store, "agy_target", &target_cred).unwrap();
+
+        let mut state = StoredState::default();
+        state.tool_setups.antigravity = CliSetupInfo {
+            tool_id: ToolId::Antigravity,
+            binary_path: Some(r"C:\fake\agy.exe".into()),
+            default_config_dir: None,
+            detected: true,
+            version: Some("1.5.30".into()),
+            source: CliSetupSource::Default,
+        };
+        state.antigravity_accounts = vec![
+            AntigravityAccount {
+                id: "agy_prior".into(),
+                email: "prior@example.com".into(),
+                name: "Prior".into(),
+                initials: "PR".into(),
+                plan: None,
+                state: AccountState::Idle,
+                quota: None,
+                last_used_at: None,
+            },
+            AntigravityAccount {
+                id: "agy_target".into(),
+                email: "target@example.com".into(),
+                name: "Target".into(),
+                initials: "TA".into(),
+                plan: None,
+                state: AccountState::Idle,
+                quota: None,
+                last_used_at: None,
+            },
+        ];
+        state.active_antigravity_account_id = Some("agy_prior".into());
+        store.save_state(&state).unwrap();
+
+        let mock_agy = Arc::new(MockAgy::with_emails(
+            vec![Some("prior@example.com".into())],
+            None,
+        ));
+        let sink = Arc::new(TestSink::default());
+        let mut ctrl = AppController::new(store.clone(), sink);
+        ctrl.agy_backend = mock_agy.clone();
+
+        let err = ctrl
+            .swap_antigravity_account(SwapAntigravityRequest {
+                account_id: "agy_target".into(),
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::ErrCredentialStore);
+        assert_eq!(err.message, MSG17_CREDENTIAL_STORE);
+        assert_eq!(mock_agy.cred_write_calls.load(Ordering::Acquire), 0);
+        assert_eq!(mock_agy.cred_delete_calls.load(Ordering::Acquire), 0);
+        assert_eq!(
+            store
+                .load_state_resilient()
+                .unwrap()
+                .state
+                .active_antigravity_account_id
+                .as_deref(),
+            Some("agy_prior")
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn cmd17_reveal_proxy_api_key_waits_for_rotate_key_lock() {
+        let dir = std::env::temp_dir().join(format!("aisw-cmd17-lock-{}", Uuid::new_v4()));
+        let store = Store::for_test(dir.clone()).unwrap();
+        let init = load_or_init_proxy_key(&store).unwrap();
+
+        let sink = Arc::new(TestSink::default());
+        let ctrl = Arc::new(AppController::new(store.clone(), sink));
+
+        let guard = ctrl.rotate_key_lock.lock().await;
+        let ctrl_task = Arc::clone(&ctrl);
+        let task = tokio::spawn(async move { ctrl_task.reveal_proxy_api_key().await });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(
+            !task.is_finished(),
+            "CMD-17 must wait on rotate_key_lock while rotation holds the lock"
+        );
+        drop(guard);
+
+        let revealed = task.await.unwrap().unwrap();
+        assert_eq!(revealed.secret, init.secret);
 
         let _ = fs::remove_dir_all(&dir);
     }
