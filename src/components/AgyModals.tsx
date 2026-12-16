@@ -184,7 +184,7 @@ export function AgyRenameModal({
         </>
       }
     >
-      <form id="agy-rename-form" onSubmit={handleSubmit} className="field-group">
+      <form id="agy-rename-form" onSubmit={handleSubmit} noValidate className="field-group">
         <label className="field-group">
           <span className="field-label">Display alias</span>
           <input
@@ -192,7 +192,6 @@ export function AgyRenameModal({
             className="text-input"
             data-testid="agy-rename-input"
             value={name}
-            maxLength={64}
             onChange={(e) => {
               setName(e.target.value);
               if (fieldError) setFieldError(null);

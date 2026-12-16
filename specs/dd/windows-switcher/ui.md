@@ -105,7 +105,7 @@ Tài liệu đặc tả 4 màn hình chính của ứng dụng desktop **AI Swit
 | 5 | Thao tác Dòng Queue | Controls | `codex-row-{id}-reorder`, `codex-row-{id}-relogin-btn`, `codex-row-{id}-prime-btn`, `codex-row-{id}-pool-toggle`, `codex-row-{id}-menu-btn` | `CMD-08`, `CMD-06`, `CMD-11`, `CMD-09`, `CMD-10`/`12`/`04`/`13` | Menu gồm `codex-row-menu-{lock\|rename\|refresh\|delete}` |
 | 6 | Modal Add Codex | Dialog | `codex-add-modal`, `codex-add-mode-import`, `codex-add-mode-oauth`, `codex-add-name-input`, `codex-add-submit-btn`, `codex-add-cancel-btn` | `CMD-05`, `CMD-06` | Chọn Import `~/.codex` hoặc tạo mới profile cô lập |
 | 7 | Modal chờ Codex OAuth | Dialog | `codex-login-watch-modal`, `codex-login-cancel-btn`, `codex-login-retry-btn`, `codex-login-close-btn` | `CMD-06`, `CMD-07` | Khi `pending` hiện `-cancel-btn`; khi `codex-login-done` trả `error` hiện `role="alert"` cùng `-retry-btn` và `-close-btn` |
-| 8 | Modal Weekly Lock / Rename / Delete / Rotate | Dialogs | `codex-weekly-lock-modal` (`-toggle`, `-threshold-input`, `-save-btn`, `-cancel-btn`), `codex-rename-modal` (`-input`, `-save-btn`, `-cancel-btn`), `codex-delete-modal` (`-delete-files-checkbox`, `-confirm-btn`, `-cancel-btn`), `codex-rotate-key-modal` (`-confirm-btn`, `-cancel-btn`) | `CMD-10`, `CMD-12`, `CMD-13`, `CMD-18` | Checkbox xóa file mặc định `true` cho `!isDefault` và bị ẩn/tắt cho `isDefault == true` |
+| 8 | Modal Weekly Lock / Rename / Delete / Rotate | Dialogs | `codex-weekly-lock-modal`, `codex-weekly-lock-toggle`, `codex-weekly-lock-threshold-input`, `codex-weekly-lock-save-btn`, `codex-weekly-lock-cancel-btn`, `codex-rename-modal`, `codex-rename-input`, `codex-rename-save-btn`, `codex-rename-cancel-btn`, `codex-delete-modal`, `codex-delete-files-checkbox`, `codex-delete-confirm-btn`, `codex-delete-cancel-btn`, `codex-rotate-key-modal`, `codex-rotate-key-confirm-btn`, `codex-rotate-key-cancel-btn` | `CMD-10`, `CMD-12`, `CMD-13`, `CMD-18` | Checkbox xóa file mặc định `true` cho `!isDefault` và bị ẩn/tắt cho `isDefault == true` |
 
 #### II. Kiểm tra hợp lệ (`UI-WIN-01`)
 
@@ -161,7 +161,7 @@ Tài liệu đặc tả 4 màn hình chính của ứng dụng desktop **AI Swit
 | 2 | Thẻ Quota 2 Nhóm | Read-only Meters | `agy-active-gemini-box`, `agy-active-claude-box` | `quota.antigravityBuckets[]` |
 | 3 | Nút Swap & Menu Dòng | Controls | `agy-row-{id}-swap-btn`, `agy-row-{id}-menu-btn`, `agy-row-menu-{rename\|refresh\|reauth\|delete}` | `CMD-19`, `CMD-12`, `CMD-04`, `CMD-20` (`mode: "reauth", accountId`), `CMD-13` |
 | 4 | Modal chờ OAuth AGY | Dialog | `agy-login-watch-modal`, `agy-login-cancel-btn`, `agy-login-restore-btn`, `agy-login-close-btn` | `CMD-20`, `CMD-21`, `CMD-19` |
-| 5 | Modal Đổi tên / Xóa | Dialogs | `agy-rename-modal` (`-input`, `-save-btn`, `-cancel-btn`), `agy-delete-modal` (`-confirm-btn`, `-cancel-btn`) | `CMD-12`, `CMD-13` |
+| 5 | Modal Đổi tên / Xóa | Dialogs | `agy-rename-modal`, `agy-rename-input`, `agy-rename-save-btn`, `agy-rename-cancel-btn`, `agy-delete-modal`, `agy-delete-confirm-btn`, `agy-delete-cancel-btn` | `CMD-12`, `CMD-13` |
 
 #### II. Hành vi Sự kiện, Validate & A11y (`UI-WIN-02`)
 

@@ -92,7 +92,7 @@ export function AddCodexModal({
         </>
       }
     >
-      <form id="codex-add-form" onSubmit={handleSubmit} className="field-group">
+      <form id="codex-add-form" onSubmit={handleSubmit} noValidate className="field-group">
         <div className="mode-selector">
           <button
             type="button"
@@ -128,7 +128,6 @@ export function AddCodexModal({
             className="text-input"
             data-testid="codex-add-name-input"
             value={name}
-            maxLength={64}
             onChange={(e) => {
               setName(e.target.value);
               if (fieldError) setFieldError(null);
@@ -320,7 +319,7 @@ export function WeeklyLockModal({
         </>
       }
     >
-      <form id="codex-weekly-lock-form" onSubmit={handleSubmit} className="field-group">
+      <form id="codex-weekly-lock-form" onSubmit={handleSubmit} noValidate className="field-group">
         <div className="settings-row">
           <div className="settings-row-info">
             <span className="settings-row-label">Enable Weekly Lock</span>
@@ -436,7 +435,7 @@ export function CodexRenameModal({
         </>
       }
     >
-      <form id="codex-rename-form" onSubmit={handleSubmit} className="field-group">
+      <form id="codex-rename-form" onSubmit={handleSubmit} noValidate className="field-group">
         <label className="field-group">
           <span className="field-label">Display name</span>
           <input
@@ -444,7 +443,6 @@ export function CodexRenameModal({
             className="text-input"
             data-testid="codex-rename-input"
             value={name}
-            maxLength={64}
             onChange={(e) => {
               setName(e.target.value);
               if (fieldError) setFieldError(null);

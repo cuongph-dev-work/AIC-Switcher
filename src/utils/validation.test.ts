@@ -13,6 +13,11 @@ describe("frontend input validation", () => {
   it("validates account name length 1..64 and rejects control chars", () => {
     expect(validateAccountName("  Work Slot  ")).toEqual({ ok: true, value: "Work Slot" });
     expect(validateAccountName("A".repeat(64))).toEqual({ ok: true, value: "A".repeat(64) });
+    const emoji64 = "Ab1!Ａ１あア漢😀" + "a".repeat(54);
+    expect([...emoji64].length).toBe(64);
+    expect(emoji64.length).toBe(65);
+    expect(validateAccountName(emoji64)).toEqual({ ok: true, value: emoji64 });
+    expect(validateAccountName(emoji64 + "z")).toEqual({ ok: false, message: MESSAGES.MSG01 });
     expect(validateAccountName("")).toEqual({ ok: false, message: MESSAGES.MSG01 });
     expect(validateAccountName("   ")).toEqual({ ok: false, message: MESSAGES.MSG01 });
     expect(validateAccountName("A".repeat(65))).toEqual({ ok: false, message: MESSAGES.MSG01 });

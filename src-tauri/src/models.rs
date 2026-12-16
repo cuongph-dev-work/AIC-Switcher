@@ -1109,11 +1109,10 @@ pub fn normalize_proxy_port(port: u16) -> u16 {
 }
 
 pub fn normalize_max_body_bytes(bytes: u64) -> u64 {
-    if bytes == 0 {
+    if !(MIN_MAX_BODY_BYTES..=MAX_MAX_BODY_BYTES).contains(&bytes) {
         return DEFAULT_MAX_BODY_BYTES;
     }
-    let clamped = bytes.clamp(MIN_MAX_BODY_BYTES, MAX_MAX_BODY_BYTES);
-    let rounded = ((clamped + (BYTES_PER_MIB / 2)) / BYTES_PER_MIB) * BYTES_PER_MIB;
+    let rounded = ((bytes + (BYTES_PER_MIB / 2)) / BYTES_PER_MIB) * BYTES_PER_MIB;
     rounded.clamp(MIN_MAX_BODY_BYTES, MAX_MAX_BODY_BYTES)
 }
 
@@ -1433,9 +1432,14 @@ mod tests {
         assert_eq!(normalize_proxy_port(9999), 9999);
 
         assert_eq!(normalize_max_body_bytes(0), 67_108_864);
-        assert_eq!(normalize_max_body_bytes(1024), 2_097_152);
+        assert_eq!(normalize_max_body_bytes(100), 67_108_864);
+        assert_eq!(normalize_max_body_bytes(1024), 67_108_864);
+        assert_eq!(normalize_max_body_bytes(2_097_151), 67_108_864);
+        assert_eq!(normalize_max_body_bytes(2_097_152), 2_097_152);
         assert_eq!(normalize_max_body_bytes(10_000_000), 10_485_760);
-        assert_eq!(normalize_max_body_bytes(500_000_000), 268_435_456);
+        assert_eq!(normalize_max_body_bytes(268_435_456), 268_435_456);
+        assert_eq!(normalize_max_body_bytes(268_435_457), 67_108_864);
+        assert_eq!(normalize_max_body_bytes(500_000_000), 67_108_864);
         assert_eq!(normalize_max_body_bytes(67_108_864), 67_108_864);
 
         assert_eq!(normalize_failover_pct(25), 5);

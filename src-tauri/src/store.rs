@@ -617,7 +617,7 @@ mod tests {
         assert!(!outcome.was_corrupt);
         assert!(outcome.warnings.is_empty());
         assert_eq!(outcome.state.proxy_config.port, 8783);
-        assert_eq!(outcome.state.proxy_config.max_body_bytes, 268_435_456);
+        assert_eq!(outcome.state.proxy_config.max_body_bytes, 67_108_864);
         assert_eq!(outcome.state.proxy_config.failover_remaining_pct, 5);
         assert_eq!(outcome.state.codex_accounts[0].id, "cdx_2");
         assert_eq!(outcome.state.codex_accounts[0].order, 1);
@@ -641,6 +641,33 @@ mod tests {
         let saved_text = fs::read_to_string(store.state_path()).unwrap();
         assert!(!saved_text.contains("runtimeState"));
         assert!(!saved_text.contains("\"active\""));
+
+        // Under-min maxBodyBytes (e.g., 100) falls back cleanly to 64 MiB default without corrupt warning.
+        let under_min = serde_json::json!({
+            "version": 1,
+            "codexAccounts": [
+                {
+                    "id": "cdx_under",
+                    "name": "Under Min",
+                    "isDefault": false,
+                    "order": 1,
+                    "state": "active",
+                    "poolEnabled": true
+                }
+            ],
+            "proxyConfig": {
+                "port": 80,
+                "maxBodyBytes": 100u64,
+                "failoverRemainingPct": 10
+            }
+        });
+        fs::write(store.state_path(), serde_json::to_vec(&under_min).unwrap()).unwrap();
+        let under_outcome = store.load_state_resilient().unwrap();
+        assert!(!under_outcome.was_corrupt);
+        assert!(under_outcome.warnings.is_empty());
+        assert_eq!(under_outcome.state.proxy_config.port, 8783);
+        assert_eq!(under_outcome.state.proxy_config.max_body_bytes, 67_108_864);
+        assert_eq!(under_outcome.state.codex_accounts[0].state, AccountState::Idle);
 
         let _ = fs::remove_dir_all(&dir);
     }
