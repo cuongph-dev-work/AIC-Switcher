@@ -7,7 +7,7 @@ Tài liệu đặc tả 4 màn hình chính của ứng dụng desktop **AI Swit
 | Bộ màn hình | `UI-WIN-01` (`Codex Proxy & Pool`), `UI-WIN-02` (`Antigravity Saved Sessions`), `UI-WIN-03` (`Settings — CLI & Windows`), `UI-WIN-04` (`Windows System Tray Popover`) |
 | Nền tảng / Kích thước | Windows Desktop (Tauri WebView2) · Cửa sổ chính không viền `900×620` (`minWidth: 820`, `minHeight: 560`; không áp dụng mobile breakpoint `375px`) · Tray Popover `316×412` |
 | Quyền truy cập | `Local Desktop User` (ứng dụng cục bộ 1 người dùng trên phiên Windows hiện hành; không có đa tenant hay phân quyền RBAC từ xa) |
-| IPC / API liên quan | Tauri IPC `CMD-01`..`CMD-26` và Local HTTP Proxy `API-PROXY-01`..`API-PROXY-07` |
+| IPC / API liên quan | Tauri IPC `CMD-01`..`CMD-27` và Local HTTP Proxy `API-PROXY-01`..`API-PROXY-07` |
 
 ---
 
@@ -52,7 +52,7 @@ Tài liệu đặc tả 4 màn hình chính của ứng dụng desktop **AI Swit
    - `Codex` (`nav-codex-btn`): phụ đề động `{enabledPoolCount} of {totalCodexCount} in pool`, chấm xanh `#148568` khi `proxyStatus.state == "running"`.
    - `Antigravity` (`nav-agy-btn`): phụ đề lấy tên tài khoản đang active (`activeAccount.email.split("@")[0]` nếu chưa đặt alias khác email, hoặc `activeAccount.name`; `Not signed in` khi `activeAntigravityAccountId == null`).
    - **Proxy Dock (`nav-proxy-dock`):** hiển thị `Proxy running` / `Proxy stopped` / `Proxy errored`, `127.0.0.1:{proxyConfig.port}`, và dòng phụ `Serving {proxyStatus.servingAccountName}` (hoặc `No eligible slot` / tóm tắt lỗi).
-   - `Settings` (`nav-settings-btn`): mở `UI-WIN-03`.
+   - `Settings` (`nav-settings-btn`): mở `UI-WIN-03`; hiển thị chấm cam `nav-settings-update-dot` (`#C2610C`) khi `toolSetups.codex.updateAvailable || toolSetups.antigravity.updateAvailable`.
 3. **Global Alert / Toast Slot (`global-alert-banner`, nút đóng `global-alert-close-btn`):** gắn `role="alert"`, tự ẩn sau `4s` với toast thông thường; giữ nguyên banner lỗi/cảnh báo khởi động (`warnings` từ `CMD-01`) tới khi người dùng đóng.
 
 ### 0.3. Bảng Ánh Xạ Dữ Liệu Dùng Chung (từ `AppSnapshot`)
@@ -78,7 +78,7 @@ Tài liệu đặc tả 4 màn hình chính của ứng dụng desktop **AI Swit
 - **Page Header:** Tiêu đề `Codex proxy`, phụ đề **`Fill-first queue · OAuth auto-refresh ON`** hoặc **`Fill-first queue · OAuth auto-refresh OFF`** theo `settings.autoRefreshCodexOauth`, nút `Refresh all` (`codex-refresh-btn`) và `+ Add account` (`codex-add-account-btn`).
 - **Proxy Control Deck:**
   - Chấm trạng thái + nhãn `Proxy running` / `Proxy stopped` / `Proxy errored` + `Serving {servingAccountName}` (hoặc `No eligible slot`). Bên phải: `Failover at` (`10%`, `5%`, `0%`) và `Stop` / `Start`.
-  - **Patchbay Strip (`#EAECEF`):** `Endpoint http://127.0.0.1:{port}/v1` + `codex-copy-endpoint-btn`; `API key aisw_••••{keyLast4}` + `codex-reveal-key-btn` + `codex-copy-key-btn` + `codex-rotate-key-btn`.
+  - **Patchbay Strip (`#EAECEF`):** `Endpoint http://127.0.0.1:{port}/v1` + `codex-copy-endpoint-btn`; `API key aisw_••••{keyLast4}` + `codex-copy-key-btn` + `codex-rotate-key-btn`.
 - **Fill-First Queue Table:**
   - Mỗi dòng đánh giá **đúng 1 trạng thái chính** theo thứ tự ưu tiên từ cao xuống thấp:
     1. `state == "needs-login"` → `Needs login` (`#C53030`) + nút `Re-login` (`codex-row-{id}-relogin-btn`); switch Pool tắt (`disabled`).
@@ -101,7 +101,7 @@ Tài liệu đặc tả 4 màn hình chính của ứng dụng desktop **AI Swit
 | 1 | Nút Empty State | Buttons | `codex-empty-import-btn`, `codex-empty-login-btn` | — | Mở `codex-add-modal` chọn sẵn mode `import_default` (tên mặc định `"Machine Default"`) hoặc `new_profile` (`"Codex Account 1"`) |
 | 2 | Nút Refresh / Add | Icon / Primary Button | `codex-refresh-btn`, `codex-add-account-btn` | `CMD-03` (`toolId: "codex", force: true`), — | `codex-add-account-btn` mở `codex-add-modal` |
 | 3 | Segmented Failover & Start/Stop | Buttons | `codex-failover-{10\|5\|0}-btn`, `codex-proxy-toggle-btn` | `CMD-16`, `CMD-14` / `CMD-15` | Cập nhật vạch mốc ngay |
-| 4 | Nút Patchbay (Endpoint / Reveal / Copy / Rotate) | Icon Buttons | `codex-copy-endpoint-btn`, `codex-reveal-key-btn`, `codex-copy-key-btn`, `codex-rotate-key-btn` | `CMD-17`, `CMD-18` | Gắn đủ `aria-label`; `Reveal` tự ẩn sau `15s`; `Rotate` mở `codex-rotate-key-modal` |
+| 4 | Nút Patchbay (Endpoint / Copy / Rotate) | Icon Buttons | `codex-copy-endpoint-btn`, `codex-copy-key-btn`, `codex-rotate-key-btn` | `CMD-17`, `CMD-18` | Gắn đủ `aria-label`; `Rotate` mở `codex-rotate-key-modal` |
 | 5 | Thao tác Dòng Queue | Controls | `codex-row-{id}-reorder`, `codex-row-{id}-relogin-btn`, `codex-row-{id}-prime-btn`, `codex-row-{id}-pool-toggle`, `codex-row-{id}-menu-btn` | `CMD-08`, `CMD-06`, `CMD-11`, `CMD-09`, `CMD-10`/`12`/`04`/`13` | Menu gồm `codex-row-menu-{lock\|rename\|refresh\|delete}` |
 | 6 | Modal Add Codex | Dialog | `codex-add-modal`, `codex-add-mode-import`, `codex-add-mode-oauth`, `codex-add-name-input`, `codex-add-submit-btn`, `codex-add-cancel-btn` | `CMD-05`, `CMD-06` | Chọn Import `~/.codex` hoặc tạo mới profile cô lập |
 | 7 | Modal chờ Codex OAuth | Dialog | `codex-login-watch-modal`, `codex-login-cancel-btn`, `codex-login-retry-btn`, `codex-login-close-btn` | `CMD-06`, `CMD-07` | Khi `pending` hiện `-cancel-btn`; khi `codex-login-done` trả `error` hiện `role="alert"` cùng `-retry-btn` và `-close-btn` |
@@ -121,7 +121,7 @@ Tài liệu đặc tả 4 màn hình chính của ứng dụng desktop **AI Swit
 | STT | Sự kiện | Điều kiện | Xử lý |
 |---|---|---|---|
 | 1 | Bấm `Failover at` / `Start` / `Stop` | Cổng hợp lệ | Gọi `CMD-16` / `CMD-14` / `CMD-15`; lỗi `ERR_CONFLICT` → `MSG07` |
-| 2 | Copy Endpoint / Reveal / Copy Key / Rotate Key | Có `proxyConfig` | `Copy Endpoint` → `MSG05`; `Reveal` (`CMD-17`) chỉ hiện secret trong DOM rồi tự ẩn sau `15s` (không ghi clipboard/toast); `Copy Key` (`CMD-17`) ghi clipboard + toast `MSG06`; `Rotate` mở modal gọi `CMD-18` → toast `MSG23` |
+| 2 | Copy Endpoint / Copy Key / Rotate Key | Có `proxyConfig` | `Copy Endpoint` → `MSG05`; `Copy Key` (`CMD-17`) ghi clipboard + toast `MSG06`; `Rotate` mở modal gọi `CMD-18` → toast `MSG23` |
 | 3 | Kéo / Đổi `Order` (`CMD-08`) hoặc Toggle `Pool` (`CMD-09`) | Queue hợp lệ | Optimistic update rồi gọi `CMD-08`/`CMD-09`; lỗi thì rollback và báo `role="alert"` |
 | 4 | Lưu `Weekly Lock` (`CMD-10`), `Rename` (`CMD-12`), `Delete` (`CMD-13`) | Input hợp lệ | Gọi IPC tương ứng; `Delete` gửi `deleteProfileData: false` nếu là `isDefault`, ngược lại theo checkbox; đóng modal và đồng bộ `AppSnapshot` |
 | 5 | Bấm `Import ~/.codex` (`CMD-05`) | `name` hợp lệ | Thành công đóng modal; `ERR_NOT_FOUND` → `MSG24`; `ERR_CONFLICT` → `MSG25` |
@@ -193,7 +193,7 @@ Tài liệu đặc tả 4 màn hình chính của ứng dụng desktop **AI Swit
 | STT | Tên logic | Loại | `data-testid` | Lệnh / Trường | Quy tắc / Ghi chú |
 |---|---|---|---|---|---|
 | 1 | Nút dò lại CLIs | Secondary Button | `settings-redetect-cli-btn` | `CMD-22` | Nằm ở header nhóm `CLI executables` |
-| 2 | Hàng Codex / AGY CLI | Path + Buttons | `settings-browse-{codex\|agy}-btn`, `settings-reset-{codex\|agy}-btn` | `CMD-23` | `Browse` (`*.exe;*.cmd;*.bat`) gửi `{ action: "manual", path }` (`MSG15` nếu sai); nút `Auto` gửi `{ action: "auto" }` |
+| 2 | Hàng Codex / AGY CLI | Path + Badge + Buttons | `settings-{codex\|agy}-outdated-badge`, `settings-update-{codex\|agy}-btn`, `settings-browse-{codex\|agy}-btn`, `settings-reset-{codex\|agy}-btn` | `CMD-23`, `CMD-27` | Hiện pill cảnh báo cam `Update v{latestVersion}` (`settings-{codex\|agy}-outdated-badge`) khi `detected && updateAvailable && latestVersion`; nút `Update` (`settings-update-{codex\|agy}-btn`) gọi `CMD-27` (`btn--primary` khi `updateAvailable`, `disabled` khi `!detected` hoặc hàng đang bận, đổi nhãn `Updating...` khi chạy); `Browse` (`*.exe;*.cmd;*.bat`) gửi `{ action: "manual", path }` (`MSG15` nếu sai); nút `Auto` gửi `{ action: "auto" }` |
 | 3 | Ô Proxy Port & Nút Apply | Input + Button | `settings-proxy-port-input`, `settings-proxy-port-apply-btn` | `proxyConfig.port`, `CMD-23` | Nhập cổng `1024..65535`; nút `Apply` bị **`disabled`** khi input rỗng/sai phạm vi (`MSG14` gắn `role="alert"`) hoặc bằng giá trị đang lưu (nhấn `Enter` chỉ gửi `CMD-23` khi nút `Apply` đang bật). Nếu `CMD-23` trả `ERR_CONFLICT` (cổng đang bị tiến trình khác chiếm), giữ nguyên cổng cũ trên Proxy và hiện `MSG07` gắn `role="alert"` cạnh input. |
 | 4 | Ô Max Request Body (MB) & Nút Apply | Input + Button | `settings-proxy-max-body-input`, `settings-proxy-max-body-apply-btn` | `proxyConfig.maxBodyBytes`, `CMD-23` (`proxyMaxBodyMb`) | Nhập số nguyên `2..256` (mặc định `64` MB, phụ đề `Supports gzip / zstd · 2–256 MB`); nút `Apply` bị **`disabled`** khi input rỗng/sai phạm vi (`MSG29` gắn `role="alert"`) hoặc bằng giá trị đang lưu (nhấn `Enter` chỉ gửi `CMD-23` khi nút `Apply` đang bật). Cập nhật nóng giới hạn RAM của Proxy mà không cần khởi động lại socket. |
 | 5 | 4 Toggle Switches | Switches | `settings-autostart-proxy-toggle`, `settings-autorefresh-oauth-toggle`, `settings-windows-startup-toggle`, `settings-minimize-tray-toggle` | `CMD-23` | Lưu ngay khi gạt; **`Auto-start proxy` mặc định `ON` (`true`)**, `Auto-refresh` mặc định `ON` (`true`, kèm giải thích chỉ áp dụng profile cô lập). |
@@ -225,7 +225,7 @@ Tài liệu đặc tả 4 màn hình chính của ứng dụng desktop **AI Swit
 
 ---
 
-## 5. Danh mục Thông báo & Mã lỗi Dùng chung (`MSG01..MSG29`)
+## 5. Danh mục Thông báo & Mã lỗi Dùng chung (`MSG01..MSG32`)
 
 | Mã thông báo | Loại | Mã lỗi Backend ánh xạ (`ERR_*`) | Nội dung hiển thị chuẩn |
 |---|---|---|---|
@@ -258,6 +258,9 @@ Tài liệu đặc tả 4 màn hình chính của ứng dụng desktop **AI Swit
 | `MSG27` | Lỗi thao tác | `ERR_CONFLICT` | Đang có thao tác làm mới quota thủ công khác cho công cụ này, vui lòng đợi hoàn tất. |
 | `MSG28` | Cảnh báo | `ERR_CONFLICT` (`reauth` mismatch) | Tài khoản Google vừa đăng nhập khác với tài khoản cần xác thực lại (phiên mới đã được lưu riêng). |
 | `MSG29` | Lỗi form | `ERR_VALIDATION` | Giới hạn kích thước request body phải là số nguyên từ 2 MB đến 256 MB. |
+| `MSG30` | Cảnh báo | `ERR_CONFLICT` | Đang có tác vụ cập nhật CLI khác cho công cụ này, vui lòng đợi hoàn tất. |
+| `MSG31` | Thành công | — | Đã cập nhật {toolName} CLI thành công ({version}). |
+| `MSG32` | Lỗi | `ERR_UPSTREAM` | Không thể cập nhật CLI ({detail}). |
 
 ---
 

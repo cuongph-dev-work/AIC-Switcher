@@ -1,4 +1,4 @@
-import { AlertCircle, Copy, Eye, EyeOff, RotateCw } from "lucide-react";
+import { AlertCircle, Copy, RotateCw } from "lucide-react";
 import type { FailoverThreshold, ProxyConfig, ProxyStatus } from "../types";
 import {
   getProxyStatusMeta,
@@ -12,11 +12,9 @@ interface ProxyControlDeckProps {
   proxyConfig: ProxyConfig;
   proxyStatus: ProxyStatus;
   togglingProxy: boolean;
-  revealedSecret: string | null;
   onSetFailover: (pct: FailoverThreshold) => Promise<void>;
   onToggleProxy: () => Promise<void>;
   onCopyEndpoint: () => Promise<void>;
-  onRevealKey: () => Promise<void>;
   onCopyKey: () => Promise<void>;
   onOpenRotateKey: (triggerEl: HTMLElement) => void;
 }
@@ -25,11 +23,9 @@ export function ProxyControlDeck({
   proxyConfig,
   proxyStatus,
   togglingProxy,
-  revealedSecret,
   onSetFailover,
   onToggleProxy,
   onCopyEndpoint,
-  onRevealKey,
   onCopyKey,
   onOpenRotateKey,
 }: ProxyControlDeckProps) {
@@ -112,18 +108,7 @@ export function ProxyControlDeck({
 
         <div className="patchbay-group">
           <span className="patchbay-label">API key</span>
-          <span className="patchbay-value mono tabular">
-            {revealedSecret ?? maskedKey}
-          </span>
-          <button
-            type="button"
-            className="icon-btn"
-            data-testid="codex-reveal-key-btn"
-            aria-label={revealedSecret ? "Hide API key" : "Reveal API key"}
-            onClick={() => void onRevealKey()}
-          >
-            {revealedSecret ? <EyeOff size={13} /> : <Eye size={13} />}
-          </button>
+          <span className="patchbay-value mono tabular">{maskedKey}</span>
           <button
             type="button"
             className="icon-btn"

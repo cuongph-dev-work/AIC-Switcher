@@ -1,5 +1,4 @@
 import {
-  useCallback,
   useEffect,
   useMemo,
   useRef,
@@ -94,14 +93,9 @@ export function CodexScreen({
   const [togglingPoolIds, setTogglingPoolIds] = useState<Set<string>>(
     () => new Set(),
   );
-  const [revealedSecret, setRevealedSecret] = useState<string | null>(null);
 
   const mountedRef = useRef(true);
-  const revealTimerRef = useRef<number | null>(null);
-  const revealEpochRef = useRef(0);
-  const revealInFlightRef = useRef(false);
   const copyKeyInFlightRef = useRef(false);
-  const prevKeyLast4Ref = useRef(snapshot.proxyConfig.keyLast4);
 
   const refreshAllInFlightRef = useRef(false);
   const refreshSingleInFlightRef = useRef(false);
@@ -147,46 +141,12 @@ export function CodexScreen({
     [sortedAccounts],
   );
 
-  const clearRevealedKey = useCallback(() => {
-    if (revealTimerRef.current !== null) {
-      window.clearTimeout(revealTimerRef.current);
-      revealTimerRef.current = null;
-    }
-    setRevealedSecret(null);
-  }, []);
-
   useEffect(() => {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
-      revealEpochRef.current += 1;
-      if (revealTimerRef.current !== null) {
-        window.clearTimeout(revealTimerRef.current);
-        revealTimerRef.current = null;
-      }
     };
   }, []);
-
-  useEffect(() => {
-    if (prevKeyLast4Ref.current !== snapshot.proxyConfig.keyLast4) {
-      prevKeyLast4Ref.current = snapshot.proxyConfig.keyLast4;
-      revealEpochRef.current += 1;
-      clearRevealedKey();
-    }
-  }, [snapshot.proxyConfig.keyLast4, clearRevealedKey]);
-
-  useEffect(() => {
-    const handleVisibilityChange = () => {
-      if (document.visibilityState === "hidden") {
-        revealEpochRef.current += 1;
-        clearRevealedKey();
-      }
-    };
-    document.addEventListener("visibilitychange", handleVisibilityChange);
-    return () => {
-      document.removeEventListener("visibilitychange", handleVisibilityChange);
-    };
-  }, [clearRevealedKey]);
 
   useEffect(() => {
     if (!hasCoolingAccount) return;
@@ -297,46 +257,6 @@ export function CodexScreen({
       onShowAlert(MESSAGES.MSG05, "success");
     } catch {
       onShowAlert("Failed to copy Proxy Endpoint to clipboard.", "error", true);
-    }
-  };
-
-  const handleRevealKey = async () => {
-    if (revealedSecret !== null) {
-      revealEpochRef.current += 1;
-      clearRevealedKey();
-      return;
-    }
-    if (revealInFlightRef.current) {
-      return;
-    }
-    revealInFlightRef.current = true;
-    const epoch = revealEpochRef.current;
-
-    try {
-      const res = await api.revealProxyApiKey();
-      if (!mountedRef.current || revealEpochRef.current !== epoch) {
-        return;
-      }
-      clearRevealedKey();
-      setRevealedSecret(res.secret);
-      revealTimerRef.current = window.setTimeout(() => {
-        if (!mountedRef.current || revealEpochRef.current !== epoch) {
-          return;
-        }
-        setRevealedSecret(null);
-        revealTimerRef.current = null;
-      }, 15_000);
-    } catch (err: unknown) {
-      if (!mountedRef.current || revealEpochRef.current !== epoch) {
-        return;
-      }
-      onShowAlert(
-        mapErrorToMessage("proxy_key", extractErrorPayload(err)),
-        "error",
-        true,
-      );
-    } finally {
-      revealInFlightRef.current = false;
     }
   };
 
@@ -697,11 +617,9 @@ export function CodexScreen({
         proxyConfig={snapshot.proxyConfig}
         proxyStatus={snapshot.proxyStatus}
         togglingProxy={togglingProxy}
-        revealedSecret={revealedSecret}
         onSetFailover={handleSetFailover}
         onToggleProxy={handleToggleProxy}
         onCopyEndpoint={handleCopyEndpoint}
-        onRevealKey={handleRevealKey}
         onCopyKey={handleCopyKey}
         onOpenRotateKey={(triggerEl) => {
           setModalError(null);
@@ -1096,10 +1014,6 @@ export function CodexScreen({
             setModalError(null);
             try {
               const res = await api.rotateProxyApiKey();
-              revealEpochRef.current += 1;
-              if (mountedRef.current) {
-                clearRevealedKey();
-              }
               if (modalSeqRef.current === seq) {
                 onCommitSnapshot(res.snapshot);
                 if (mountedRef.current) {
