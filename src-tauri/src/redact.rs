@@ -347,19 +347,33 @@ fn detect_quote_opener_at(bytes: &[u8], pos: usize) -> Option<(usize, u8, usize)
 
 fn contains_json_kv_separator(slice: &[u8]) -> bool {
     let len = slice.len();
-    for (i, &b) in slice.iter().enumerate() {
-        if !matches!(b, b'"' | b'\'') {
+    let mut i = 0usize;
+    while i < len {
+        let Some((depth, q, qlen)) = detect_quote_opener_at(slice, i) else {
+            i += 1;
+            continue;
+        };
+        let valid_prefix =
+            i == 0 || matches!(slice[i - 1], b' ' | b'\t' | b'{' | b'[' | b',' | b';');
+        if q == b'`' || !valid_prefix {
+            i += qlen;
             continue;
         }
-        let q_bs = count_trailing_backslashes(slice, i);
-        // Escaped or unescaped JSON key closing quote (`"` / `\"` / `\\\"`), not literal `\\"`.
-        if matches!(q_bs % 4, 2) {
-            continue;
+        let key_start = i + qlen;
+        let mut k = key_start;
+        while k < len && is_key_namespace_byte(slice[k]) {
+            k += 1;
         }
-        let next = skip_horiz_ws(slice, i + 1);
-        if next < len && slice[next] == b':' {
+        if k > key_start
+            && detect_quote_opener_at(slice, k).is_some_and(|(cd, cq, cqlen)| {
+                cd == depth
+                    && cq == q
+                    && slice.get(skip_horiz_ws(slice, k + cqlen)) == Some(&b':')
+            })
+        {
             return true;
         }
+        i = if k > key_start { k } else { i + qlen };
     }
     false
 }
@@ -419,7 +433,18 @@ fn is_after_closing_quote_boundary(bytes: &[u8], next_i: usize) -> bool {
     b.is_ascii_whitespace()
         || matches!(
             b,
-            b',' | b';' | b')' | b']' | b'}' | b'"' | b'\'' | b'`' | b'\\'
+            b',' | b';'
+                | b'.'
+                | b'!'
+                | b'?'
+                | b':'
+                | b')'
+                | b']'
+                | b'}'
+                | b'"'
+                | b'\''
+                | b'`'
+                | b'\\'
         )
 }
 
@@ -436,9 +461,6 @@ fn parse_quoted_value_span(
     let (bs_depth, q, open_len) = detect_quote_opener_at(bytes, pos)?;
 
     let same_in_enclosing = enclosing.contains(&(q, bs_depth));
-    if bs_depth == 0 && same_in_enclosing {
-        return None;
-    }
 
     let val_start = pos + open_len;
     let mut val_end = val_start;
@@ -499,16 +521,18 @@ fn parse_quoted_value_span(
         }
     };
 
-    if bs_depth > 0 && same_in_enclosing {
+    if same_in_enclosing {
         let peek = skip_horiz_ws(bytes, start);
         let after_boundary = is_after_closing_quote_boundary(bytes, next_i);
-        let glued_compact_value = !bytes[start..end].iter().any(u8::is_ascii_whitespace);
-        let valid_legacy_inner = next_i > end
+        let glued_compact_value = start < end
+            && !bytes[start..end].iter().any(u8::is_ascii_whitespace)
+            && !matches!(bytes[end - 1], b'=' | b':');
+        let valid_same_enclosing = next_i > end
             && peek < end
             && !matches!(bytes[peek], b',' | b'}' | b']' | b';')
             && !contains_json_kv_separator(&bytes[start..end])
             && (after_boundary || glued_compact_value);
-        if !valid_legacy_inner {
+        if !valid_same_enclosing {
             return None;
         }
     }
@@ -630,7 +654,8 @@ fn step_unquoted_backslash(input: &str, bytes: &[u8], end: usize) -> Result<usiz
         if matches!(next_b, Some(b'n' | b'r' | b't')) {
             return Err(bs_end - 1);
         }
-    } else if k == 2
+    } else if k >= 2
+        && k.is_multiple_of(2)
         && matches!(next_b, Some(b'n' | b'r' | b't'))
         && bs_end + 1 < bytes.len()
         && starts_next_line_redaction(input, bytes, bs_end + 1)
@@ -675,14 +700,11 @@ fn scan_json_container_end(bytes: &[u8], start: usize, enclosing: &[(u8, usize)]
 
     while p < len && !matches!(bytes[p], b'\r' | b'\n') {
         if let Some((bs_depth, q, _)) = detect_quote_opener_at(bytes, p) {
-            if bs_depth == 0 && enclosing.contains(&(q, 0)) {
-                return p;
-            }
             if let Some((_, _, next_i)) = parse_quoted_value_span(bytes, p, enclosing) {
                 p = next_i.max(p + 1);
                 continue;
             }
-            if bs_depth > 0 && enclosing.contains(&(q, bs_depth)) {
+            if enclosing.contains(&(q, bs_depth)) {
                 return p;
             }
         }
@@ -1872,6 +1894,71 @@ mod tests {
                 r#"{"error":"{\"msg\":\"token=abc\\nLỗi kết nối\"}"}"#,
                 r#"{"error":"{\"msg\":\"token=[REDACTED] kết nối\"}"}"#,
                 &["abc", "Lỗi"][..],
+            ),
+            (
+                r#"Error near ": access_token="eyJ.real.secret""#,
+                r#"Error near ": access_token="[REDACTED]""#,
+                &["eyJ.real.secret"][..],
+            ),
+            (
+                r#"SyntaxError: unexpected ' near api_key='sk-live-secret'"#,
+                r#"SyntaxError: unexpected ' near api_key='[REDACTED]'"#,
+                &["sk-live-secret"][..],
+            ),
+            (
+                r#"Error near ": Bearer "eyJ.real.secret""#,
+                r#"Error near ": Bearer "[REDACTED]""#,
+                &["eyJ.real.secret"][..],
+            ),
+            (
+                r#"{"error": "Unexpected ' at pos 1; api_key='sk-live-secret'"}"#,
+                r#"{"error": "Unexpected ' at pos 1; api_key='[REDACTED]'"}"#,
+                &["sk-live-secret"][..],
+            ),
+            (
+                r#"{"error": "Unexpected ` at pos 1; Bearer `eyJ.secret.jwt`"}"#,
+                r#"{"error": "Unexpected ` at pos 1; Bearer `[REDACTED]`"}"#,
+                &["eyJ.secret.jwt"][..],
+            ),
+            (
+                r#"Unexpected " near Authorization: Bearer "eyJ.secret.jwt""#,
+                r#"Unexpected " near Authorization: [REDACTED]"#,
+                &["eyJ.secret.jwt", "Bearer"][..],
+            ),
+            (
+                r#"Error near ": api_key=["sk-1", "sk-2"]"#,
+                r#"Error near ": api_key=[REDACTED]"#,
+                &["sk-1", "sk-2"][..],
+            ),
+            (
+                r#"{"error": "bad \" near Authorization=\"DPoP eyJ.real.secret\"."}"#,
+                r#"{"error": "bad \" near Authorization=\"[REDACTED]\"."}"#,
+                &["DPoP", "eyJ.real.secret"][..],
+            ),
+            (
+                r#"{"error": "bad \" near password=\"my secret\"."}"#,
+                r#"{"error": "bad \" near password=\"[REDACTED]\"."}"#,
+                &["my secret"][..],
+            ),
+            (
+                r#"{"error": "bad \" near password=\"abc':def\""}"#,
+                r#"{"error": "bad \" near password=\"[REDACTED]\""}"#,
+                &["abc':def"][..],
+            ),
+            (
+                r#"{"error":"{\"msg\":\"{\\\"err\\\":\\\"token=abc\\\\nBearer sk-real-secret\\\"}\"}"}"#,
+                r#"{"error":"{\"msg\":\"{\\\"err\\\":\\\"token=[REDACTED]\\\\nBearer [REDACTED]\\\"}\"}"}"#,
+                &["abc", "sk-real-secret"][..],
+            ),
+            (
+                r#"token=abc\\\\nAuthorization: DPoP sk-real-secret"#,
+                r#"token=[REDACTED]\\\\nAuthorization: [REDACTED]"#,
+                &["abc", "DPoP", "sk-real-secret"][..],
+            ),
+            (
+                r#"msg="missing token="access_token="eyJ.secret""#,
+                r#"msg="missing token="access_token="[REDACTED]""#,
+                &["eyJ.secret"][..],
             ),
         ];
         for (input, expected, forbidden) in secret_cases {
