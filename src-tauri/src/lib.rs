@@ -13,6 +13,7 @@ pub mod refresh;
 pub mod runtime;
 pub mod store;
 pub mod tray;
+pub mod usage;
 pub mod win_cli;
 pub mod win_junction;
 pub mod win_registry;
@@ -540,6 +541,11 @@ pub fn run() {
             ops_ipc::save_schedule,
             ops_ipc::run_diagnostics,
             ops_ipc::prepare_assistance,
+            ops_ipc::get_usage,
+            ops_ipc::get_switch_detail,
+            ops_ipc::clear_telemetry,
+            ops_ipc::export_usage,
+            ops_ipc::retry_wakeup,
             load_snapshot,
             get_snapshot,
             refresh_all_quotas,

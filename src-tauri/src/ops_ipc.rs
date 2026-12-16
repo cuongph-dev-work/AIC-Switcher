@@ -87,6 +87,11 @@ pub async fn get_today(
 ops_command!(save_schedule, ScheduleWrite, TodayView);
 ops_command!(run_diagnostics, DiagnosticQuery, DiagnosticReport);
 ops_command!(prepare_assistance, AssistanceQuery, AssistancePreview);
+ops_command!(get_usage, UsageQuery, UsageView);
+ops_command!(get_switch_detail, SwitchQuery, SwitchDetail);
+ops_command!(clear_telemetry, ClearQuery, ClearResult);
+ops_command!(export_usage, ExportQuery, ExportView);
+ops_command!(retry_wakeup, RetryQuery, Run);
 
 #[cfg(test)]
 mod tests {

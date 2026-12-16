@@ -227,6 +227,68 @@ pub(crate) fn first_valid_minute<T: TimeZone>(
 }
 
 impl AppController {
+    pub async fn get_usage(&self, query: UsageQuery) -> Result<UsageView, ErrorPayload> {
+        query.validate()?;
+        let db = self.ops.db.as_ref().cloned().ok_or_else(storage_error)?;
+        tokio::task::spawn_blocking(move || crate::usage::get_usage(&db, &query))
+            .await
+            .map_err(|_| storage_error())?
+    }
+
+    pub async fn get_switch_detail(
+        &self,
+        query: SwitchQuery,
+    ) -> Result<SwitchDetail, ErrorPayload> {
+        validate_ops_id(&query.switch_id)?;
+        let db = self.ops.db.as_ref().cloned().ok_or_else(storage_error)?;
+        tokio::task::spawn_blocking(move || crate::usage::get_switch_detail(&db, &query))
+            .await
+            .map_err(|_| storage_error())?
+    }
+
+    pub async fn export_usage(&self, query: ExportQuery) -> Result<ExportView, ErrorPayload> {
+        let db = self.ops.db.as_ref().cloned().ok_or_else(storage_error)?;
+        tokio::task::spawn_blocking(move || crate::usage::export_usage(&db, query))
+            .await
+            .map_err(|_| storage_error())?
+    }
+
+    pub async fn clear_telemetry(&self, query: ClearQuery) -> Result<ClearResult, ErrorPayload> {
+        query.validate()?;
+        let db = self.ops.db.as_ref().cloned().ok_or_else(storage_error)?;
+        let result = tokio::task::spawn_blocking(move || db.clear_telemetry(Utc::now()))
+            .await
+            .map_err(|_| storage_error())??;
+        for area in [OpsArea::Usage, OpsArea::Today] {
+            self.ops
+                .changed(area, Arc::clone(&self.sink), Arc::clone(&self.runtime));
+        }
+        Ok(result)
+    }
+
+    pub async fn retry_wakeup(&self, query: RetryQuery) -> Result<Run, ErrorPayload> {
+        validate_ops_id(&query.run_id)?;
+        let guard = self.ops_account_lock.lock().await;
+        let db = self.ops.db.as_ref().cloned().ok_or_else(storage_error)?;
+        let store = self.store.clone();
+        let run = tokio::task::spawn_blocking(move || {
+            let state = store
+                .load_state_resilient()
+                .map_err(|_| storage_error())?
+                .state;
+            db.retry_wakeup(&query.run_id, &account_ids(&state), Utc::now())
+        })
+        .await
+        .map_err(|_| storage_error())??;
+        drop(guard);
+        self.ops.changed(
+            OpsArea::Today,
+            Arc::clone(&self.sink),
+            Arc::clone(&self.runtime),
+        );
+        Ok(run)
+    }
+
     pub async fn get_today(&self) -> Result<TodayView, ErrorPayload> {
         let _guard = self.ops_account_lock.lock().await;
         let (store, ops, runtime) = (
@@ -317,6 +379,92 @@ mod tests {
         fn emit_agy_login_done(&self, _: &crate::models::LoginDoneEvent) {}
         fn emit_navigate_tab(&self, _: &crate::models::NavigateTabEvent) {}
         fn rebuild_tray(&self) {}
+    }
+
+    #[tokio::test]
+    async fn ops_usage_commands_validate_and_use_isolated_storage() {
+        let root = std::env::temp_dir().join(format!("aisw-ops-usage-{}", uuid::Uuid::new_v4()));
+        let store = Store::for_test(root.clone()).unwrap();
+        let ctrl = AppController::new(store, Arc::new(NoopEventSink));
+        let from = Utc.with_ymd_and_hms(2026, 12, 17, 10, 0, 0).unwrap();
+        let to = from + Duration::hours(1);
+        let query = UsageQuery {
+            from,
+            to,
+            account_id: None,
+            model: None,
+            offset: None,
+        };
+        assert_eq!(
+            ctrl.get_usage(query.clone())
+                .await
+                .unwrap()
+                .summary
+                .requests,
+            Counter(0)
+        );
+        assert_eq!(
+            ctrl.export_usage(ExportQuery {
+                from,
+                to,
+                account_id: None,
+                model: None
+            })
+            .await
+            .unwrap()
+            .version,
+            1
+        );
+        let mut invalid = query;
+        invalid.to = from;
+        assert_eq!(
+            ctrl.get_usage(invalid).await.unwrap_err().code,
+            ErrorCode::ErrValidation
+        );
+        assert_eq!(
+            ctrl.clear_telemetry(ClearQuery { confirm: false })
+                .await
+                .unwrap_err()
+                .code,
+            ErrorCode::ErrValidation
+        );
+        assert_eq!(ctrl.ops.db.as_ref().unwrap().epoch(), 0);
+        assert_eq!(
+            ctrl.clear_telemetry(ClearQuery { confirm: true })
+                .await
+                .unwrap()
+                .epoch,
+            Counter(1)
+        );
+        assert_eq!(
+            ctrl.get_switch_detail(SwitchQuery {
+                switch_id: "invalid".into()
+            })
+            .await
+            .unwrap_err()
+            .code,
+            ErrorCode::ErrValidation
+        );
+        assert_eq!(
+            ctrl.get_switch_detail(SwitchQuery {
+                switch_id: uuid::Uuid::new_v4().to_string()
+            })
+            .await
+            .unwrap_err()
+            .code,
+            ErrorCode::ErrNotFound
+        );
+        assert_eq!(
+            ctrl.retry_wakeup(RetryQuery {
+                run_id: uuid::Uuid::new_v4().to_string()
+            })
+            .await
+            .unwrap_err()
+            .code,
+            ErrorCode::ErrNotFound
+        );
+        drop(ctrl);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[tokio::test(start_paused = true)]

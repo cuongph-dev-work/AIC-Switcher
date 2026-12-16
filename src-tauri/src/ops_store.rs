@@ -1,4 +1,6 @@
 mod privacy;
+mod telemetry;
+pub use telemetry::*;
 
 use crate::models::ops::*;
 use crate::models::{ErrorCode, ErrorPayload};
