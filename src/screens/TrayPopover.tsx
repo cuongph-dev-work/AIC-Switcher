@@ -63,6 +63,30 @@ function TrayCodexGlyph({ glyph }: { glyph: TrayGlyph }) {
   }
 }
 
+function TrayAgyGlyph({
+  needsLogin,
+  isActive,
+}: {
+  needsLogin: boolean;
+  isActive: boolean;
+}) {
+  if (needsLogin) {
+    return (
+      <span className="tray-glyph tray-glyph--critical" aria-hidden="true">
+        <AlertCircle size={12} />
+      </span>
+    );
+  }
+  if (isActive) {
+    return (
+      <span className="tray-glyph tray-glyph--pine" aria-hidden="true">
+        <Check size={12} />
+      </span>
+    );
+  }
+  return <span className="tray-dot tray-dot--muted" aria-hidden="true" />;
+}
+
 export function TrayPopover() {
   const [snapshot, setSnapshot] = useState<AppSnapshot | null>(null);
   const [alertText, setAlertText] = useState<string | null>(null);
@@ -139,13 +163,19 @@ export function TrayPopover() {
       if (!mountedRef.current) return;
       snapshotSeqRef.current += 1;
       setSnapshot(nextSnap);
-    }).then((fn) => {
-      if (mountedRef.current) {
-        unlisten = fn;
-      } else {
-        fn();
-      }
-    });
+    })
+      .then((fn) => {
+        if (mountedRef.current) {
+          unlisten = fn;
+        } else {
+          fn();
+        }
+      })
+      .catch(() => {
+        if (mountedRef.current) {
+          setAlertText("Failed to subscribe to live tray updates.");
+        }
+      });
 
     void refreshFromBackend();
 
@@ -447,20 +477,7 @@ export function TrayPopover() {
                       onClick={() => void handleAgyRowClick(acc.id)}
                     >
                       <div className="tray-row-left">
-                        {isNeedsLogin ? (
-                          <span
-                            className="tray-glyph tray-glyph--critical"
-                            aria-hidden="true"
-                          >
-                            <AlertCircle size={12} />
-                          </span>
-                        ) : isActive ? (
-                          <span className="tray-glyph tray-glyph--pine" aria-hidden="true">
-                            <Check size={12} />
-                          </span>
-                        ) : (
-                          <span className="tray-dot tray-dot--muted" aria-hidden="true" />
-                        )}
+                        <TrayAgyGlyph needsLogin={isNeedsLogin} isActive={isActive} />
                         <span className="tray-row-name" title={acc.email}>
                           {acc.name && acc.name !== acc.email ? acc.name : acc.email}
                         </span>

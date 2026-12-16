@@ -123,20 +123,19 @@ export function SettingsScreen({
   };
 
   const handleRedetectCli = async () => {
-    if (redetectingRef.current) return;
+    if (redetectingRef.current || busyCliToolsRef.current.size > 0) return;
     redetectingRef.current = true;
     setRedetecting(true);
     setCliError(null);
     try {
       const next = await api.detectCliSetups();
-      if (mountedRef.current) {
-        onCommitSnapshot(next);
-      }
+      onCommitSnapshot(next);
     } catch (err: unknown) {
+      const msg = mapErrorToMessage("settings_cli", extractErrorPayload(err));
       if (mountedRef.current) {
-        setCliError(
-          mapErrorToMessage("settings_cli", extractErrorPayload(err)),
-        );
+        setCliError(msg);
+      } else {
+        onShowAlert(msg, "error", true);
       }
     } finally {
       redetectingRef.current = false;
@@ -161,9 +160,7 @@ export function SettingsScreen({
       try {
         picked = await browseCliExecutable(title, setup.binaryPath);
       } catch {
-        if (mountedRef.current) {
-          onShowAlert("Failed to open file picker dialog.", "error", true);
-        }
+        onShowAlert("Failed to open file picker dialog.", "error", true);
         return;
       }
       if (!picked) return;
@@ -173,15 +170,13 @@ export function SettingsScreen({
           ? { codexBinaryPatch: { action: "manual", path: picked } }
           : { agyBinaryPatch: { action: "manual", path: picked } };
       const next = await api.updateAppSettings(req);
-      if (mountedRef.current) {
-        onCommitSnapshot(next);
-      }
+      onCommitSnapshot(next);
     } catch (err: unknown) {
+      const msg = mapErrorToMessage("settings_cli", extractErrorPayload(err));
       if (mountedRef.current) {
-        const msg = mapErrorToMessage("settings_cli", extractErrorPayload(err));
         setCliError(msg);
-        onShowAlert(msg, "error", true);
       }
+      onShowAlert(msg, "error", true);
     } finally {
       setCliToolBusy(toolId, false);
     }
@@ -197,15 +192,13 @@ export function SettingsScreen({
           ? { codexBinaryPatch: { action: "auto" } }
           : { agyBinaryPatch: { action: "auto" } };
       const next = await api.updateAppSettings(req);
-      if (mountedRef.current) {
-        onCommitSnapshot(next);
-      }
+      onCommitSnapshot(next);
     } catch (err: unknown) {
+      const msg = mapErrorToMessage("settings_cli", extractErrorPayload(err));
       if (mountedRef.current) {
-        const msg = mapErrorToMessage("settings_cli", extractErrorPayload(err));
         setCliError(msg);
-        onShowAlert(msg, "error", true);
       }
+      onShowAlert(msg, "error", true);
     } finally {
       setCliToolBusy(toolId, false);
     }
@@ -225,16 +218,16 @@ export function SettingsScreen({
     setPortServerError(null);
     try {
       const next = await api.updateAppSettings({ proxyPort: targetPort });
-      if (mountedRef.current) {
-        onCommitSnapshot(next);
-      }
+      onCommitSnapshot(next);
     } catch (err: unknown) {
+      const payload = extractErrorPayload(err);
+      const msg = mapErrorToMessage("settings_proxy_port", payload, {
+        port: targetPort,
+      });
       if (mountedRef.current) {
-        const payload = extractErrorPayload(err);
-        const msg = mapErrorToMessage("settings_proxy_port", payload, {
-          port: targetPort,
-        });
         setPortServerError(msg);
+      } else {
+        onShowAlert(msg, "error", true);
       }
     } finally {
       applyingPortRef.current = false;
@@ -259,14 +252,16 @@ export function SettingsScreen({
       const next = await api.updateAppSettings({
         proxyMaxBodyMb: maxBodyValidation.value,
       });
-      if (mountedRef.current) {
-        onCommitSnapshot(next);
-      }
+      onCommitSnapshot(next);
     } catch (err: unknown) {
+      const msg = mapErrorToMessage(
+        "settings_proxy_max_body",
+        extractErrorPayload(err),
+      );
       if (mountedRef.current) {
-        setMaxBodyServerError(
-          mapErrorToMessage("settings_proxy_max_body", extractErrorPayload(err)),
-        );
+        setMaxBodyServerError(msg);
+      } else {
+        onShowAlert(msg, "error", true);
       }
     } finally {
       applyingMaxBodyRef.current = false;
@@ -286,17 +281,15 @@ export function SettingsScreen({
     try {
       const req: UpdateSettingsRequest = { [key]: nextValue };
       const next = await api.updateAppSettings(req);
-      if (mountedRef.current) {
-        onCommitSnapshot(next);
-      }
+      onCommitSnapshot(next);
     } catch (err: unknown) {
-      if (mountedRef.current) {
-        onShowAlert(
-          mapErrorToMessage("settings_general", extractErrorPayload(err)),
-          "error",
-          true,
-        );
-      }
+      onShowAlert(
+        mapErrorToMessage("settings_general", extractErrorPayload(err), {
+          port: snapshot.proxyConfig.port,
+        }),
+        "error",
+        true,
+      );
     } finally {
       togglingKeysRef.current.delete(key);
       if (mountedRef.current) {
@@ -317,22 +310,20 @@ export function SettingsScreen({
     setOrphanError(null);
     try {
       const res = await api.scanOrphanProfileDirs();
+      onPatchSnapshot((prev) => ({
+        ...prev,
+        orphanSummary: res.summary,
+      }));
       if (mountedRef.current) {
         setOrphanItems(res.items);
         setOrphanModalOpen(true);
-        onPatchSnapshot((prev) => ({
-          ...prev,
-          orphanSummary: res.summary,
-        }));
       }
     } catch (err: unknown) {
-      if (mountedRef.current) {
-        onShowAlert(
-          mapErrorToMessage("generic", extractErrorPayload(err)),
-          "error",
-          true,
-        );
-      }
+      onShowAlert(
+        mapErrorToMessage("generic", extractErrorPayload(err)),
+        "error",
+        true,
+      );
     } finally {
       scanningOrphansRef.current = false;
       if (mountedRef.current) {
@@ -349,18 +340,19 @@ export function SettingsScreen({
     setOrphanError(null);
     try {
       const res = await api.deleteOrphanProfileDir({ toolId, id });
+      onPatchSnapshot((prev) => ({
+        ...prev,
+        orphanSummary: res.summary,
+      }));
       if (mountedRef.current) {
         setOrphanItems(res.items);
-        onPatchSnapshot((prev) => ({
-          ...prev,
-          orphanSummary: res.summary,
-        }));
       }
     } catch (err: unknown) {
+      const msg = mapErrorToMessage("orphan_delete", extractErrorPayload(err));
       if (mountedRef.current) {
-        setOrphanError(
-          mapErrorToMessage("orphan_delete", extractErrorPayload(err)),
-        );
+        setOrphanError(msg);
+      } else {
+        onShowAlert(msg, "error", true);
       }
     } finally {
       deletingOrphanKeysRef.current.delete(key);

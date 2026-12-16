@@ -201,14 +201,10 @@ export function CodexScreen({
     setRefreshingAll(true);
     try {
       const next = await api.refreshAllQuotas({ toolId: "codex", force: true });
-      if (mountedRef.current) {
-        onCommitSnapshot(next);
-      }
+      onCommitSnapshot(next);
     } catch (err: unknown) {
-      if (mountedRef.current) {
-        const payload = extractErrorPayload(err);
-        onShowAlert(mapErrorToMessage("refresh_all", payload), "error", true);
-      }
+      const payload = extractErrorPayload(err);
+      onShowAlert(mapErrorToMessage("refresh_all", payload), "error", true);
     } finally {
       refreshAllInFlightRef.current = false;
       if (mountedRef.current) {
@@ -226,24 +222,20 @@ export function CodexScreen({
       const next = shouldStart
         ? await api.startCodexProxy()
         : await api.stopCodexProxy();
-      if (mountedRef.current) {
-        onCommitSnapshot(next);
-      }
+      onCommitSnapshot(next);
     } catch (err: unknown) {
-      if (mountedRef.current) {
-        const payload = extractErrorPayload(err);
-        onShowAlert(
-          mapErrorToMessage("proxy_toggle", payload, {
-            port: snapshot.proxyConfig.port,
-          }),
-          "error",
-          true,
-        );
-        try {
-          onCommitSnapshot(await api.getSnapshot());
-        } catch {
-          // Ignore follow-up snapshot error
-        }
+      const payload = extractErrorPayload(err);
+      onShowAlert(
+        mapErrorToMessage("proxy_toggle", payload, {
+          port: snapshot.proxyConfig.port,
+        }),
+        "error",
+        true,
+      );
+      try {
+        onCommitSnapshot(await api.getSnapshot());
+      } catch {
+        // Ignore follow-up snapshot error
       }
     } finally {
       toggleProxyInFlightRef.current = false;
@@ -275,11 +267,11 @@ export function CodexScreen({
       const next = await api.setProxyFailoverThreshold({
         failoverRemainingPct: chk.value,
       });
-      if (mountedRef.current && failoverSeqRef.current === reqSeq) {
+      if (failoverSeqRef.current === reqSeq) {
         onCommitSnapshot(next);
       }
     } catch (err: unknown) {
-      if (mountedRef.current && failoverSeqRef.current === reqSeq) {
+      if (failoverSeqRef.current === reqSeq) {
         onPatchSnapshot((prev) => ({
           ...prev,
           proxyConfig: {
@@ -287,8 +279,6 @@ export function CodexScreen({
             failoverRemainingPct: previousPct,
           },
         }));
-      }
-      if (mountedRef.current) {
         onShowAlert(
           mapErrorToMessage("proxy_failover", extractErrorPayload(err)),
           "error",
@@ -397,24 +387,22 @@ export function CodexScreen({
       if (mountedRef.current) {
         setActiveModal(null);
         setModalError(null);
-        setLoginWatch({
-          status: "pending",
-          pendingId: started.pendingId,
-          mode: req.mode,
-          name: req.name,
-          accountId: req.accountId,
-          returnFocusElement,
-        });
       }
+      setLoginWatch({
+        status: "pending",
+        pendingId: started.pendingId,
+        mode: req.mode,
+        name: req.name,
+        accountId: req.accountId,
+        returnFocusElement,
+      });
       return true;
     } catch (err: unknown) {
-      if (mountedRef.current) {
-        const msg = mapErrorToMessage("codex_login", extractErrorPayload(err));
-        if (fromAddModal) {
-          setModalError(msg);
-        } else {
-          onShowAlert(msg, "error", true);
-        }
+      const msg = mapErrorToMessage("codex_login", extractErrorPayload(err));
+      if (fromAddModal && mountedRef.current) {
+        setModalError(msg);
+      } else {
+        onShowAlert(msg, "error", true);
       }
       return false;
     } finally {
@@ -435,16 +423,23 @@ export function CodexScreen({
     try {
       if (mode === "import_default") {
         const next = await api.importDefaultCodexAccount({ name });
-        if (mountedRef.current && modalSeqRef.current === seq) {
+        if (modalSeqRef.current === seq) {
           onCommitSnapshot(next);
-          setActiveModal(null);
+          if (mountedRef.current) {
+            setActiveModal(null);
+          }
         }
       } else {
         await startLoginFlow({ mode: "new_profile", name }, triggerEl, true);
       }
     } catch (err: unknown) {
-      if (mountedRef.current && modalSeqRef.current === seq) {
-        setModalError(mapErrorToMessage("import_default", extractErrorPayload(err)));
+      if (modalSeqRef.current === seq) {
+        const msg = mapErrorToMessage("import_default", extractErrorPayload(err));
+        if (mountedRef.current) {
+          setModalError(msg);
+        } else {
+          onShowAlert(msg, "error", true);
+        }
       }
     } finally {
       if (modalSeqRef.current === seq) {
@@ -479,11 +474,11 @@ export function CodexScreen({
 
     try {
       const next = await api.reorderCodexQueue({ orderedAccountIds });
-      if (mountedRef.current && reorderSeqRef.current === reqSeq) {
+      if (reorderSeqRef.current === reqSeq) {
         onCommitSnapshot(next);
       }
     } catch (err: unknown) {
-      if (mountedRef.current && reorderSeqRef.current === reqSeq) {
+      if (reorderSeqRef.current === reqSeq) {
         onPatchSnapshot((prev) => ({
           ...prev,
           codexAccounts: prev.codexAccounts.map((acc) => {
@@ -575,11 +570,11 @@ export function CodexScreen({
         accountId: account.id,
         enabled: nextEnabled,
       });
-      if (mountedRef.current && poolToggleSeqRef.current[account.id] === reqSeq) {
+      if (poolToggleSeqRef.current[account.id] === reqSeq) {
         onCommitSnapshot(next);
       }
     } catch (err: unknown) {
-      if (mountedRef.current && poolToggleSeqRef.current[account.id] === reqSeq) {
+      if (poolToggleSeqRef.current[account.id] === reqSeq) {
         onPatchSnapshot((prev) => ({
           ...prev,
           codexAccounts: prev.codexAccounts.map((a) =>
@@ -610,18 +605,14 @@ export function CodexScreen({
     setPrimingAccountId(account.id);
     try {
       const res = await api.primeCodexNow({ accountId: account.id });
-      if (mountedRef.current) {
-        onShowAlert(redactSensitiveUiText(res.message), "info");
-      }
+      onShowAlert(redactSensitiveUiText(res.message), "info");
     } catch (err: unknown) {
-      if (mountedRef.current) {
-        setPrimingAccountId(null);
-        onShowAlert(
-          mapErrorToMessage("codex_prime", extractErrorPayload(err)),
-          "error",
-          true,
-        );
-      }
+      setPrimingAccountId(null);
+      onShowAlert(
+        mapErrorToMessage("codex_prime", extractErrorPayload(err)),
+        "error",
+        true,
+      );
     } finally {
       primeInFlightRef.current = false;
     }
@@ -636,17 +627,13 @@ export function CodexScreen({
         toolId: "codex",
         accountId: account.id,
       });
-      if (mountedRef.current) {
-        onCommitSnapshot(next);
-      }
+      onCommitSnapshot(next);
     } catch (err: unknown) {
-      if (mountedRef.current) {
-        onShowAlert(
-          mapErrorToMessage("refresh_single", extractErrorPayload(err)),
-          "error",
-          true,
-        );
-      }
+      onShowAlert(
+        mapErrorToMessage("refresh_single", extractErrorPayload(err)),
+        "error",
+        true,
+      );
     } finally {
       refreshSingleInFlightRef.current = false;
     }
@@ -872,26 +859,22 @@ export function CodexScreen({
             const pendingId = loginWatch.pendingId;
             try {
               const next = await api.cancelCodexLogin({ pendingId });
-              if (mountedRef.current) {
-                onCommitSnapshot(next);
+              onCommitSnapshot(next);
+              setLoginWatch((prev) =>
+                prev?.pendingId === pendingId ? null : prev,
+              );
+            } catch (err: unknown) {
+              const payload = extractErrorPayload(err);
+              if (payload.code === "ERR_NOT_FOUND") {
                 setLoginWatch((prev) =>
                   prev?.pendingId === pendingId ? null : prev,
                 );
-              }
-            } catch (err: unknown) {
-              if (mountedRef.current) {
-                const payload = extractErrorPayload(err);
-                if (payload.code === "ERR_NOT_FOUND") {
-                  setLoginWatch((prev) =>
-                    prev?.pendingId === pendingId ? null : prev,
-                  );
-                } else {
-                  onShowAlert(
-                    mapErrorToMessage("codex_login", payload),
-                    "error",
-                    true,
-                  );
-                }
+              } else {
+                onShowAlert(
+                  mapErrorToMessage("codex_login", payload),
+                  "error",
+                  true,
+                );
               }
             } finally {
               loginWatchBusyRef.current = false;
@@ -911,34 +894,30 @@ export function CodexScreen({
                   ? { mode: "relogin", accountId: loginWatch.accountId }
                   : { mode: "new_profile", name: loginWatch.name };
               const started = await api.startCodexLogin(req);
-              if (mountedRef.current) {
-                setLoginWatch((prev) =>
-                  prev && prev.pendingId === currentPendingId
-                    ? {
-                        ...prev,
-                        status: "pending",
-                        pendingId: started.pendingId,
-                        errorMessage: undefined,
-                      }
-                    : prev,
-                );
-              }
+              setLoginWatch((prev) =>
+                prev && prev.pendingId === currentPendingId
+                  ? {
+                      ...prev,
+                      status: "pending",
+                      pendingId: started.pendingId,
+                      errorMessage: undefined,
+                    }
+                  : prev,
+              );
             } catch (err: unknown) {
-              if (mountedRef.current) {
-                const errMsg = mapErrorToMessage(
-                  "codex_login",
-                  extractErrorPayload(err),
-                );
-                setLoginWatch((prev) =>
-                  prev && prev.pendingId === currentPendingId
-                    ? {
-                        ...prev,
-                        status: "error",
-                        errorMessage: errMsg,
-                      }
-                    : prev,
-                );
-              }
+              const errMsg = mapErrorToMessage(
+                "codex_login",
+                extractErrorPayload(err),
+              );
+              setLoginWatch((prev) =>
+                prev && prev.pendingId === currentPendingId
+                  ? {
+                      ...prev,
+                      status: "error",
+                      errorMessage: errMsg,
+                    }
+                  : prev,
+              );
             } finally {
               loginWatchBusyRef.current = false;
               if (mountedRef.current) {
@@ -973,15 +952,23 @@ export function CodexScreen({
                 enabled,
                 remainingThreshold,
               });
-              if (mountedRef.current && modalSeqRef.current === seq) {
+              if (modalSeqRef.current === seq) {
                 onCommitSnapshot(next);
-                setActiveModal(null);
+                if (mountedRef.current) {
+                  setActiveModal(null);
+                }
               }
             } catch (err: unknown) {
-              if (mountedRef.current && modalSeqRef.current === seq) {
-                setModalError(
-                  mapErrorToMessage("codex_weekly_lock", extractErrorPayload(err)),
+              if (modalSeqRef.current === seq) {
+                const msg = mapErrorToMessage(
+                  "codex_weekly_lock",
+                  extractErrorPayload(err),
                 );
+                if (mountedRef.current) {
+                  setModalError(msg);
+                } else {
+                  onShowAlert(msg, "error", true);
+                }
               }
             } finally {
               if (modalSeqRef.current === seq) {
@@ -1017,15 +1004,23 @@ export function CodexScreen({
                 accountId: targetId,
                 name,
               });
-              if (mountedRef.current && modalSeqRef.current === seq) {
+              if (modalSeqRef.current === seq) {
                 onCommitSnapshot(next);
-                setActiveModal(null);
+                if (mountedRef.current) {
+                  setActiveModal(null);
+                }
               }
             } catch (err: unknown) {
-              if (mountedRef.current && modalSeqRef.current === seq) {
-                setModalError(
-                  mapErrorToMessage("rename_account", extractErrorPayload(err)),
+              if (modalSeqRef.current === seq) {
+                const msg = mapErrorToMessage(
+                  "rename_account",
+                  extractErrorPayload(err),
                 );
+                if (mountedRef.current) {
+                  setModalError(msg);
+                } else {
+                  onShowAlert(msg, "error", true);
+                }
               }
             } finally {
               if (modalSeqRef.current === seq) {
@@ -1061,15 +1056,23 @@ export function CodexScreen({
                 accountId: targetId,
                 deleteProfileData,
               });
-              if (mountedRef.current && modalSeqRef.current === seq) {
+              if (modalSeqRef.current === seq) {
                 onCommitSnapshot(next);
-                setActiveModal(null);
+                if (mountedRef.current) {
+                  setActiveModal(null);
+                }
               }
             } catch (err: unknown) {
-              if (mountedRef.current && modalSeqRef.current === seq) {
-                setModalError(
-                  mapErrorToMessage("delete_account", extractErrorPayload(err)),
+              if (modalSeqRef.current === seq) {
+                const msg = mapErrorToMessage(
+                  "delete_account",
+                  extractErrorPayload(err),
                 );
+                if (mountedRef.current) {
+                  setModalError(msg);
+                } else {
+                  onShowAlert(msg, "error", true);
+                }
               }
             } finally {
               if (modalSeqRef.current === seq) {
@@ -1100,17 +1103,24 @@ export function CodexScreen({
             try {
               const res = await api.rotateProxyApiKey();
               revealEpochRef.current += 1;
-              clearRevealedKey();
-              if (mountedRef.current && modalSeqRef.current === seq) {
+              if (mountedRef.current) {
+                clearRevealedKey();
+              }
+              if (modalSeqRef.current === seq) {
                 onCommitSnapshot(res.snapshot);
-                setActiveModal(null);
+                if (mountedRef.current) {
+                  setActiveModal(null);
+                }
                 onShowAlert(MESSAGES.MSG23, "success");
               }
             } catch (err: unknown) {
-              if (mountedRef.current && modalSeqRef.current === seq) {
-                setModalError(
-                  mapErrorToMessage("proxy_key", extractErrorPayload(err)),
-                );
+              if (modalSeqRef.current === seq) {
+                const msg = mapErrorToMessage("proxy_key", extractErrorPayload(err));
+                if (mountedRef.current) {
+                  setModalError(msg);
+                } else {
+                  onShowAlert(msg, "error", true);
+                }
               }
             } finally {
               if (modalSeqRef.current === seq) {

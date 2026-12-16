@@ -237,8 +237,36 @@ describe("message catalog, error mapping, and edge helpers", () => {
       "-----BEGIN CERTIFICATE-----\nBBB\n-----END CERTIFICATE-----";
     expect(redactSensitiveUiText(adjacentPem)).toBe("[REDACTED_PEM][REDACTED_PEM]");
     expect(
-      redactSensitiveUiText("Bearer `backtick-token` and Basic dXNlcjpwYXNz"),
-    ).toBe("Bearer [REDACTED] and Basic [REDACTED]");
+      redactSensitiveUiText("Bearer `backtick-token` and Basic dXNlcjpwYXNz and Bearer tok:123|xyz"),
+    ).toBe("Bearer [REDACTED] and Basic [REDACTED] and Bearer [REDACTED]");
+
+    const jsonSecretPayload =
+      '{"access_token":"ya29.super-secret","refresh_token": "1//ref-tok",\'api_key\':\'sk-single\',\\"client_secret\\":\\"cs-esc\\"}';
+    const jsonRedacted = redactSensitiveUiText(jsonSecretPayload);
+    expect(jsonRedacted).not.toContain("ya29.super-secret");
+    expect(jsonRedacted).not.toContain("1//ref-tok");
+    expect(jsonRedacted).not.toContain("sk-single");
+    expect(jsonRedacted).not.toContain("cs-esc");
+    expect(jsonRedacted).toContain('"access_token":"[REDACTED]"');
+    expect(jsonRedacted).toContain('\\"client_secret\\":\\"[REDACTED]\\"');
+    expect(
+      redactSensitiveUiText("max-token=100 token-count=5 non-secret=false"),
+    ).toBe("max-token=100 token-count=5 non-secret=false");
+    expect(
+      redactSensitiveUiText("Authorization: Api-Key custom-secret-val"),
+    ).toBe("Authorization: [REDACTED]");
+
+    const unicodeShiftPem = `${"İ".repeat(24)}-----BEGIN PRIVATE KEY-----\nTOP_SECRET_BODY\n-----END PRIVATE KEY-----tail`;
+    const unicodeRedacted = redactSensitiveUiText(unicodeShiftPem);
+    expect(unicodeRedacted).toBe(`${"İ".repeat(24)}[REDACTED_PEM]tail`);
+    expect(unicodeRedacted).not.toContain("TOP_SECRET_BODY");
+    expect(unicodeRedacted).not.toContain("-----BEGIN");
+
+    const redosStart = performance.now();
+    const badDsnLike = `${"a+".repeat(50_000)}:${"a".repeat(50_000)}`;
+    const redosOut = redactSensitiveUiText(badDsnLike);
+    expect(performance.now() - redosStart).toBeLessThan(250);
+    expect(redosOut).toBe(badDsnLike);
 
     expect(
       getProxyStatusMeta(

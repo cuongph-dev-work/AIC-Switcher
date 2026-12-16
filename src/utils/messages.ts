@@ -85,30 +85,35 @@ const PRIME_ERROR_PREFIX = "Không thể Prime now:";
 const DEFAULT_ERROR_DETAIL = "Lỗi kết nối";
 
 const DSN_CREDENTIALS_REGEX =
-  /([a-zA-Z][a-zA-Z0-9+.-]*:\/\/)([^/\s:@]*):([^/\s@]+)@/g;
-const KV_SECRET_REGEX =
-  /\b(authorization|api[_-]?key|access[_-]?token|refresh[_-]?token|id[_-]?token|client[_-]?secret|token|secret|password)\b([ \t]*[:=][ \t]*)(?:(?:Bearer|Basic)[ \t]+)?(?:"[^"\r\n]*"|'[^'\r\n]*'|`[^`\r\n]*`|[^\s,;'"`\]})]+)/gi;
+  /(?<![a-zA-Z0-9+.-])([a-zA-Z][a-zA-Z0-9+.-]{0,31}:\/\/)([^/\s:@]*):([^/\s@]+)@/g;
+const SENSITIVE_KEY_NAMES =
+  "authorization|proxy[-_]authorization|x[-_]api[-_]key|x[-_]auth[-_]token|x[-_]access[-_]token|x[-_]secret[-_]key|api[-_]?key|access[-_]?token|refresh[-_]?token|id[-_]?token|client[-_]?secret|private[-_]?key|token|secret|password";
+const AUTH_SCHEME_PREFIX =
+  "(?:Bearer|Basic|Token|ApiKey|Api-Key|OAuth2?|Digest|DPoP|Negotiate|NTLM)";
+const KV_SECRET_REGEX = new RegExp(
+  `((?:(\\\\?["'\`])(?:${SENSITIVE_KEY_NAMES})\\2|(?<![a-zA-Z0-9_-])(?:${SENSITIVE_KEY_NAMES})(?![a-zA-Z0-9_-]))[ \\t]*[:=][ \\t]*)(?:${AUTH_SCHEME_PREFIX}[ \\t]+)?(\\\\"[^"\\r\\n]*?\\\\"|\\\\'[^'\\r\\n]*?\\\\'|"[^"\\r\\n]*"|'[^'\\r\\n]*'|\`[^\`\\r\\n]*\`|[^\\s,;'"\`\\]})]+)`,
+  "gi",
+);
 const AUTH_SCHEME_REGEX =
-  /\b(Bearer|Basic)\s+(?:"[^"\r\n]*"|'[^'\r\n]*'|`[^`\r\n]*`|[A-Za-z0-9._~+/=-]+)/gi;
+  /\b(Bearer|Basic)\s+(?:"[^"\r\n]*"|'[^'\r\n]*'|`[^`\r\n]*`|[^\s,;'"`\]})]+)/gi;
 const PROXY_KEY_REGEX = /\baisw_[A-Za-z0-9_-]+/g;
 
-// Linear O(n) two-marker scan so multi-line or truncated PEM blocks cannot cause ReDoS.
+// Linear O(n) two-marker scan on raw UTF-16 input (never shift indices with toLowerCase()).
 function redactPemBlocks(input: string): string {
-  const BEGIN_MARKER = "-----begin ";
-  const END_MARKER = "-----end ";
-  const LINE_END = "-----";
-
-  const lower = input.toLowerCase();
+  const beginRe = /-----begin /gi;
+  const endRe = /-----end /gi;
   let cursor = 0;
   let output = "";
 
   while (cursor < input.length) {
-    const beginIdx = lower.indexOf(BEGIN_MARKER, cursor);
-    if (beginIdx === -1) {
+    beginRe.lastIndex = cursor;
+    const beginMatch = beginRe.exec(input);
+    if (!beginMatch) {
       output += input.slice(cursor);
       break;
     }
-    const beginLineEnd = lower.indexOf(LINE_END, beginIdx + BEGIN_MARKER.length);
+    const beginIdx = beginMatch.index;
+    const beginLineEnd = input.indexOf("-----", beginIdx + 11);
     if (beginLineEnd === -1) {
       output += input.slice(cursor);
       break;
@@ -117,18 +122,30 @@ function redactPemBlocks(input: string): string {
     output += input.slice(cursor, beginIdx);
     output += "[REDACTED_PEM]";
 
-    const searchFrom = beginLineEnd + LINE_END.length;
-    const endIdx = lower.indexOf(END_MARKER, searchFrom);
-    if (endIdx === -1) {
+    endRe.lastIndex = beginLineEnd + 5;
+    const endMatch = endRe.exec(input);
+    if (!endMatch) {
       cursor = input.length;
       break;
     }
-    const endLineClose = lower.indexOf(LINE_END, endIdx + END_MARKER.length);
-    if (endLineClose === -1) {
-      cursor = input.length;
-      break;
+    const afterEnd = endMatch.index + 9;
+    let q = afterEnd;
+    while (q < input.length) {
+      if (input[q] === "\n") {
+        q += 1;
+        break;
+      }
+      if (input.startsWith("-----", q)) {
+        let k = q + 5;
+        while (k < input.length && input[k] === "-") {
+          k += 1;
+        }
+        q = input.slice(k, k + 6).toLowerCase() === "begin " ? k - 5 : q + 5;
+        break;
+      }
+      q += 1;
     }
-    cursor = endLineClose + LINE_END.length;
+    cursor = q;
   }
 
   return output;
@@ -138,8 +155,33 @@ export function redactSensitiveUiText(text: string): string {
   if (!text) return text;
   let sanitized = redactPemBlocks(text);
   sanitized = sanitized.replace(DSN_CREDENTIALS_REGEX, "$1$2:[REDACTED]@");
-  sanitized = sanitized.replace(KV_SECRET_REGEX, "$1$2[REDACTED]");
-  sanitized = sanitized.replace(AUTH_SCHEME_REGEX, "$1 [REDACTED]");
+  sanitized = sanitized.replace(
+    KV_SECRET_REGEX,
+    (_full, prefix: string, _quote: string | undefined, value: string) => {
+      if (
+        (value.length >= 4 && value.startsWith('\\"') && value.endsWith('\\"')) ||
+        (value.length >= 4 && value.startsWith("\\'") && value.endsWith("\\'"))
+      ) {
+        const delim = value.slice(0, 2);
+        const inner = value.slice(2, -2).trim();
+        return `${prefix}${delim}${inner === "[REDACTED_PEM]" ? "[REDACTED_PEM]" : "[REDACTED]"}${delim}`;
+      }
+      if (
+        value.length >= 2 &&
+        ((value.startsWith('"') && value.endsWith('"')) ||
+          (value.startsWith("'") && value.endsWith("'")) ||
+          (value.startsWith("`") && value.endsWith("`")))
+      ) {
+        const inner = value.slice(1, -1).trim();
+        return `${prefix}${value[0]}${inner === "[REDACTED_PEM]" ? "[REDACTED_PEM]" : "[REDACTED]"}${value[0]}`;
+      }
+      return `${prefix}${value === "[REDACTED_PEM]" ? "[REDACTED_PEM]" : "[REDACTED]"}`;
+    },
+  );
+  sanitized = sanitized.replace(
+    AUTH_SCHEME_REGEX,
+    (_full, scheme: string) => `${scheme} [REDACTED]`,
+  );
   sanitized = sanitized.replace(PROXY_KEY_REGEX, "[REDACTED_KEY]");
   return sanitized;
 }
@@ -414,9 +456,10 @@ export function getProxyStatusMeta(
   proxyStatus: Pick<ProxyStatus, "state" | "servingAccountName" | "error">,
   port?: number,
 ): ProxyStatusMeta {
-  const servingText = proxyStatus.servingAccountName
-    ? `Serving ${proxyStatus.servingAccountName}`
-    : "No eligible slot";
+  const safeServing = proxyStatus.servingAccountName
+    ? redactSensitiveUiText(proxyStatus.servingAccountName)
+    : null;
+  const servingText = safeServing ? `Serving ${safeServing}` : "No eligible slot";
   const safeError = proxyStatus.error
     ? redactSensitiveUiText(proxyStatus.error).trim()
     : "";

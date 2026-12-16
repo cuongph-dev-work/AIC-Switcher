@@ -212,17 +212,13 @@ export function AntigravityScreen({
         toolId: "antigravity",
         accountId: account.id,
       });
-      if (mountedRef.current) {
-        onCommitSnapshot(next);
-      }
+      onCommitSnapshot(next);
     } catch (err: unknown) {
-      if (mountedRef.current) {
-        onShowAlert(
-          mapErrorToMessage("refresh_single", extractErrorPayload(err)),
-          "error",
-          true,
-        );
-      }
+      onShowAlert(
+        mapErrorToMessage("refresh_single", extractErrorPayload(err)),
+        "error",
+        true,
+      );
     } finally {
       refreshSingleInFlightRef.current = false;
     }
@@ -234,20 +230,18 @@ export function AntigravityScreen({
     setSwappingId(accountId);
     try {
       const res = await api.swapAntigravityAccount({ accountId });
+      const safeReminder = redactSensitiveUiText(res.handoffReminder);
+      onCommitSnapshot(res.snapshot);
       if (mountedRef.current) {
-        const safeReminder = redactSensitiveUiText(res.handoffReminder);
-        onCommitSnapshot(res.snapshot);
         setHandoffBanner(safeReminder);
-        onShowAlert(safeReminder, "success");
       }
+      onShowAlert(safeReminder, "success");
     } catch (err: unknown) {
-      if (mountedRef.current) {
-        onShowAlert(
-          mapErrorToMessage("agy_swap", extractErrorPayload(err)),
-          "error",
-          true,
-        );
-      }
+      onShowAlert(
+        mapErrorToMessage("agy_swap", extractErrorPayload(err)),
+        "error",
+        true,
+      );
     } finally {
       swappingInFlightRef.current = false;
       if (mountedRef.current) {
@@ -268,22 +262,18 @@ export function AntigravityScreen({
     setStartingLogin(true);
     try {
       const started = await api.startAntigravityLogin({ mode, accountId });
-      if (mountedRef.current) {
-        setLoginWatch({
-          status: "pending",
-          pendingId: started.pendingId,
-          previousAccountId: started.previousAccountId,
-          returnFocusElement,
-        });
-      }
+      setLoginWatch({
+        status: "pending",
+        pendingId: started.pendingId,
+        previousAccountId: started.previousAccountId,
+        returnFocusElement,
+      });
     } catch (err: unknown) {
-      if (mountedRef.current) {
-        onShowAlert(
-          mapErrorToMessage("agy_login", extractErrorPayload(err)),
-          "error",
-          true,
-        );
-      }
+      onShowAlert(
+        mapErrorToMessage("agy_login", extractErrorPayload(err)),
+        "error",
+        true,
+      );
     } finally {
       startingLoginInFlightRef.current = false;
       if (mountedRef.current) {
@@ -612,26 +602,22 @@ export function AntigravityScreen({
             const pendingId = loginWatch.pendingId;
             try {
               const next = await api.cancelAntigravityLogin({ pendingId });
-              if (mountedRef.current) {
-                onCommitSnapshot(next);
+              onCommitSnapshot(next);
+              setLoginWatch((prev) =>
+                prev?.pendingId === pendingId ? null : prev,
+              );
+            } catch (err: unknown) {
+              const payload = extractErrorPayload(err);
+              if (payload.code === "ERR_NOT_FOUND") {
                 setLoginWatch((prev) =>
                   prev?.pendingId === pendingId ? null : prev,
                 );
-              }
-            } catch (err: unknown) {
-              if (mountedRef.current) {
-                const payload = extractErrorPayload(err);
-                if (payload.code === "ERR_NOT_FOUND") {
-                  setLoginWatch((prev) =>
-                    prev?.pendingId === pendingId ? null : prev,
-                  );
-                } else {
-                  onShowAlert(
-                    mapErrorToMessage("agy_login", payload),
-                    "error",
-                    true,
-                  );
-                }
+              } else {
+                onShowAlert(
+                  mapErrorToMessage("agy_login", payload),
+                  "error",
+                  true,
+                );
               }
             } finally {
               loginWatchBusyRef.current = false;
@@ -649,27 +635,25 @@ export function AntigravityScreen({
               const res = await api.swapAntigravityAccount({
                 accountId: previousAccountId,
               });
+              const safeReminder = redactSensitiveUiText(res.handoffReminder);
+              onCommitSnapshot(res.snapshot);
               if (mountedRef.current) {
-                const safeReminder = redactSensitiveUiText(res.handoffReminder);
-                onCommitSnapshot(res.snapshot);
                 setHandoffBanner(safeReminder);
-                setLoginWatch((prev) =>
-                  prev?.pendingId === currentPendingId ? null : prev,
-                );
-                onShowAlert(safeReminder, "success");
               }
+              setLoginWatch((prev) =>
+                prev?.pendingId === currentPendingId ? null : prev,
+              );
+              onShowAlert(safeReminder, "success");
             } catch (err: unknown) {
-              if (mountedRef.current) {
-                const errMsg = mapErrorToMessage(
-                  "agy_swap",
-                  extractErrorPayload(err),
-                );
-                setLoginWatch((prev) =>
-                  prev && prev.pendingId === currentPendingId
-                    ? { ...prev, errorMessage: errMsg }
-                    : prev,
-                );
-              }
+              const errMsg = mapErrorToMessage(
+                "agy_swap",
+                extractErrorPayload(err),
+              );
+              setLoginWatch((prev) =>
+                prev && prev.pendingId === currentPendingId
+                  ? { ...prev, errorMessage: errMsg }
+                  : prev,
+              );
             } finally {
               loginWatchBusyRef.current = false;
               if (mountedRef.current) {
@@ -704,15 +688,23 @@ export function AntigravityScreen({
                 accountId: targetId,
                 name,
               });
-              if (mountedRef.current && modalSeqRef.current === seq) {
+              if (modalSeqRef.current === seq) {
                 onCommitSnapshot(next);
-                setActiveModal(null);
+                if (mountedRef.current) {
+                  setActiveModal(null);
+                }
               }
             } catch (err: unknown) {
-              if (mountedRef.current && modalSeqRef.current === seq) {
-                setModalError(
-                  mapErrorToMessage("rename_account", extractErrorPayload(err)),
+              if (modalSeqRef.current === seq) {
+                const msg = mapErrorToMessage(
+                  "rename_account",
+                  extractErrorPayload(err),
                 );
+                if (mountedRef.current) {
+                  setModalError(msg);
+                } else {
+                  onShowAlert(msg, "error", true);
+                }
               }
             } finally {
               if (modalSeqRef.current === seq) {
@@ -748,15 +740,23 @@ export function AntigravityScreen({
                 accountId: targetId,
                 deleteProfileData: true,
               });
-              if (mountedRef.current && modalSeqRef.current === seq) {
+              if (modalSeqRef.current === seq) {
                 onCommitSnapshot(next);
-                setActiveModal(null);
+                if (mountedRef.current) {
+                  setActiveModal(null);
+                }
               }
             } catch (err: unknown) {
-              if (mountedRef.current && modalSeqRef.current === seq) {
-                setModalError(
-                  mapErrorToMessage("delete_account", extractErrorPayload(err)),
+              if (modalSeqRef.current === seq) {
+                const msg = mapErrorToMessage(
+                  "delete_account",
+                  extractErrorPayload(err),
                 );
+                if (mountedRef.current) {
+                  setModalError(msg);
+                } else {
+                  onShowAlert(msg, "error", true);
+                }
               }
             } finally {
               if (modalSeqRef.current === seq) {

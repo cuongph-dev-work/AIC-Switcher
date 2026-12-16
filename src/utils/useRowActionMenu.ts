@@ -1,6 +1,15 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState, type RefObject } from "react";
 
-export function useRowActionMenu() {
+export interface UseRowActionMenuResult {
+  openMenuId: string | null;
+  menuContainerRef: RefObject<HTMLDivElement>;
+  closeMenu: () => void;
+  toggleMenu: (id: string) => void;
+  registerMenuButton: (id: string) => (el: HTMLButtonElement | null) => void;
+  getMenuButton: (id: string) => HTMLButtonElement | null;
+}
+
+export function useRowActionMenu(): UseRowActionMenuResult {
   const [openMenuId, setOpenMenuId] = useState<string | null>(null);
   const menuBtnRefs = useRef<Record<string, HTMLButtonElement | null>>({});
   const menuContainerRef = useRef<HTMLDivElement | null>(null);
@@ -45,7 +54,11 @@ export function useRowActionMenu() {
 
   const registerMenuButton = useCallback(
     (id: string) => (el: HTMLButtonElement | null) => {
-      menuBtnRefs.current[id] = el;
+      if (el) {
+        menuBtnRefs.current[id] = el;
+      } else {
+        delete menuBtnRefs.current[id];
+      }
     },
     [],
   );

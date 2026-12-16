@@ -45,7 +45,7 @@ export function ProxyControlDeck({
       <div className="proxy-deck-top">
         <div className="proxy-deck-status">
           <span className={`status-dot status-dot--${proxyStatus.state}`} />
-          <div>
+          <div className="proxy-deck-status-text">
             <div className="proxy-deck-title">{proxyMeta.label}</div>
             <div className="proxy-deck-serving">{proxyMeta.deckSubline}</div>
           </div>
