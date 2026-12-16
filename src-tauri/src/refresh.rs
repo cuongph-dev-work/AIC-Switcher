@@ -1056,4 +1056,79 @@ mod tests {
         srv.abort();
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[tokio::test]
+    async fn isolated_refresh_401_and_403_with_oversized_body_still_mark_needs_login() {
+        for status_code in [
+            axum::http::StatusCode::UNAUTHORIZED,
+            axum::http::StatusCode::FORBIDDEN,
+        ] {
+            let app = Router::new().route(
+                "/oauth/token",
+                post(move || async move {
+                    (
+                        status_code,
+                        format!(
+                            r#"{{"error":"revoked","pad":"{}"}}"#,
+                            "x".repeat(MAX_OAUTH_RESPONSE_BYTES + 128)
+                        ),
+                    )
+                }),
+            );
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let mock_port = listener.local_addr().unwrap().port();
+            let srv = tokio::spawn(async move {
+                let _ = axum::serve(listener, app).await;
+            });
+
+            let tag = format!("oversized-{}", status_code.as_u16());
+            let (dir, store, state) = setup_store(&tag, None);
+            let acc_dir = store.account_dir(&crate::models::ToolId::Codex, "cdx_1").unwrap();
+            fs::create_dir_all(&acc_dir).unwrap();
+            fs::write(
+                acc_dir.join("auth.json"),
+                serde_json::to_vec(&serde_json::json!({
+                    "tokens": {
+                        "access_token": make_jwt(Utc::now().timestamp() - 60),
+                        "refresh_token": "rt_revoked"
+                    }
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+
+            let mut runtime = ProxyRuntimeState::from_stored(&state, "aisw_test1234".into());
+            runtime.endpoints.oauth_token_url = format!("http://127.0.0.1:{mock_port}/oauth/token");
+            runtime.endpoints.allow_test_oauth_origin = true;
+            let locks = AppLocks::default();
+            let sink = TestSink::default();
+
+            let res = run_isolated_refresh(
+                &store,
+                &runtime,
+                &locks,
+                &sink,
+                IsolatedRefreshJob {
+                    account_id: "cdx_1".into(),
+                    config_dir: acc_dir,
+                    is_default: false,
+                    reason: RefreshReason::PreExpiry,
+                    known_last_refresh: None,
+                },
+            )
+            .await;
+            assert_eq!(
+                res.status,
+                IsolatedRefreshStatus::NeedsLogin,
+                "expected NeedsLogin for HTTP {} with oversized body",
+                status_code.as_u16()
+            );
+            let saved = store.load_state_resilient().unwrap().state;
+            assert_eq!(saved.codex_accounts[0].state, AccountState::NeedsLogin);
+            assert_eq!(sink.snapshots.lock().unwrap().len(), 1);
+
+            srv.abort();
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
 }

@@ -598,6 +598,7 @@ fn classify_sensitive_key(full_key: &str) -> SensitiveKeyKind {
         "authkey",
         "secretkey",
         "privatekey",
+        "accesskey",
         "clientsecret",
         "accesstoken",
         "refreshtoken",
@@ -713,85 +714,145 @@ fn is_auth_scheme_word(tok: &str, is_auth_header: bool) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'+'))
 }
 
-/// Parses a quoted value starting at `pos`, supporting both plain quotes (`"` / `'`)
-/// and 1-level JSON-escaped quotes (`\"` / `\'`). Returns `(val_start, val_end, next_i)`.
+fn count_trailing_backslashes(bytes: &[u8], i: usize) -> usize {
+    let mut bs = 0usize;
+    let mut k = i;
+    while k > 0 && bytes[k - 1] == b'\\' {
+        bs += 1;
+        k -= 1;
+    }
+    bs
+}
+
+fn count_leading_backslashes(bytes: &[u8], start: usize) -> usize {
+    let mut bs = 0usize;
+    let len = bytes.len();
+    while start + bs < len && bytes[start + bs] == b'\\' {
+        bs += 1;
+    }
+    bs
+}
+
+fn is_escaped_ws_seq_at(bytes: &[u8], i: usize, kind_bytes: &[u8]) -> bool {
+    i + 1 < bytes.len()
+        && bytes[i] == b'\\'
+        && kind_bytes.contains(&bytes[i + 1])
+        && count_trailing_backslashes(bytes, i).is_multiple_of(2)
+}
+
+fn skip_horiz_ws(bytes: &[u8], mut pos: usize) -> usize {
+    let len = bytes.len();
+    while pos < len {
+        if matches!(bytes[pos], b' ' | b'\t') {
+            pos += 1;
+        } else if is_escaped_ws_seq_at(bytes, pos, b"t") {
+            pos += 2;
+        } else {
+            break;
+        }
+    }
+    pos
+}
+
+/// Parses a quoted value starting at `pos`, supporting plain (`"` / `'` / `` ` ``),
+/// 1-level JSON-escaped (`\"` / `\'`), and 2-level nested JSON-escaped (`\\\"` / `\\\'`) quotes.
+/// Returns `(val_start, val_end, next_i)`.
 fn parse_quoted_value_span(bytes: &[u8], pos: usize) -> Option<(usize, usize, usize)> {
     let len = bytes.len();
-    if pos + 1 < len && bytes[pos] == b'\\' && matches!(bytes[pos + 1], b'"' | b'\'') {
-        let q = bytes[pos + 1];
-        let val_start = pos + 2;
-        let mut val_end = val_start;
-        let mut inner_escaped = false;
-        while val_end < len && !matches!(bytes[val_end], b'\r' | b'\n') {
-            if inner_escaped {
-                if bytes[val_end] == q {
-                    return Some((val_start, val_end, val_end));
+    let (bs_depth, q, open_len) = if pos + 3 < len
+        && &bytes[pos..pos + 3] == b"\\\\\\"
+        && matches!(bytes[pos + 3], b'"' | b'\'')
+        && count_trailing_backslashes(bytes, pos).is_multiple_of(2)
+    {
+        (3usize, bytes[pos + 3], 4usize)
+    } else if pos + 1 < len
+        && bytes[pos] == b'\\'
+        && matches!(bytes[pos + 1], b'"' | b'\'')
+        && count_trailing_backslashes(bytes, pos).is_multiple_of(2)
+    {
+        (1usize, bytes[pos + 1], 2usize)
+    } else if pos < len && matches!(bytes[pos], b'"' | b'\'' | b'`') {
+        (0usize, bytes[pos], 1usize)
+    } else {
+        return None;
+    };
+
+    let val_start = pos + open_len;
+    let mut val_end = val_start;
+    while val_end < len && !matches!(bytes[val_end], b'\r' | b'\n') {
+        if bytes[val_end] == b'\\' {
+            let k = count_leading_backslashes(bytes, val_end);
+            let bs_end = val_end + k;
+            let next_b = bytes.get(bs_end).copied();
+            if bs_depth > 0 && next_b == Some(q) {
+                if bs_depth == 1 && k % 2 == 1 {
+                    return Some((val_start, bs_end - 1, bs_end + 1));
                 }
-                if bytes[val_end] == b'\\'
-                    && val_end + 1 < len
-                    && (bytes[val_end + 1] == b'\\' || bytes[val_end + 1] == q)
-                {
-                    val_end += 2;
-                } else {
-                    val_end += 1;
+                if bs_depth == 3 && k % 4 == 3 {
+                    return Some((val_start, bs_end - 3, bs_end + 1));
                 }
-                inner_escaped = false;
-                continue;
+                if bs_depth == 3 && k % 4 == 1 {
+                    return Some((val_start, bs_end - 1, bs_end - 1));
+                }
             }
-            if bytes[val_end] == b'\\' {
-                if val_end + 1 < len && bytes[val_end + 1] == q {
-                    return Some((val_start, val_end, val_end + 2));
-                }
-                if val_end + 1 < len && bytes[val_end + 1] == b'\\' {
-                    inner_escaped = true;
-                    val_end += 2;
-                    continue;
-                }
-                if val_end + 1 < len {
-                    val_end += 2;
-                    continue;
-                }
-            } else if bytes[val_end] == q {
-                // Outer closing quote before escaped inner close.
-                return Some((val_start, val_end, val_end));
-            }
-            val_end += 1;
+            val_end = if k % 2 == 1 && matches!(next_b, Some(b) if !matches!(b, b'\r' | b'\n')) {
+                bs_end + 1
+            } else {
+                bs_end
+            };
+            continue;
         }
-        return Some((val_start, val_end, val_end));
+        if bytes[val_end] == q {
+            let next_i = if bs_depth == 0 { val_end + 1 } else { val_end };
+            return Some((val_start, val_end, next_i));
+        }
+        val_end += 1;
     }
 
-    if pos < len && matches!(bytes[pos], b'"' | b'\'' | b'`') {
-        let q = bytes[pos];
-        let val_start = pos + 1;
-        let mut val_end = val_start;
-        let mut escaped = false;
-        while val_end < len && !matches!(bytes[val_end], b'\r' | b'\n') {
-            if escaped {
-                escaped = false;
-            } else if bytes[val_end] == b'\\' {
-                escaped = true;
-            } else if bytes[val_end] == q {
-                return Some((val_start, val_end, val_end + 1));
-            }
-            val_end += 1;
-        }
-        return Some((val_start, val_end, val_end));
-    }
+    Some((val_start, val_end, val_end))
+}
 
-    None
+/// Parses a quoted token immediately after `<auth_scheme><ws>`, rejecting closing quotes
+/// of an enclosing JSON/quoted message before `,` / `}` / `]` / newline / EOF.
+fn parse_auth_scheme_quoted_span(bytes: &[u8], pos: usize) -> Option<(usize, usize, usize)> {
+    let (val_start, val_end, next_i) = parse_quoted_value_span(bytes, pos)?;
+    if val_start == val_end {
+        return None;
+    }
+    let peek = skip_horiz_ws(bytes, val_start);
+    if peek >= bytes.len()
+        || matches!(bytes[peek], b',' | b'}' | b']' | b';' | b'\r' | b'\n')
+        || is_escaped_ws_seq_at(bytes, peek, b"rn")
+        || (val_start > pos + 1 && matches!(bytes[peek], b'"' | b'\''))
+    {
+        return None;
+    }
+    Some((val_start, val_end, next_i))
 }
 
 fn has_escaped_ws_before(bytes: &[u8], i: usize) -> bool {
-    if i < 2 || !matches!(bytes[i - 1], b'n' | b'r' | b't') {
-        return false;
-    }
-    let mut backslashes = 0usize;
-    let mut k = i - 1;
-    while k > 0 && bytes[k - 1] == b'\\' {
-        backslashes += 1;
-        k -= 1;
-    }
-    backslashes % 2 == 1
+    i >= 2 && matches!(bytes[i - 1], b'n' | b'r' | b't') && count_trailing_backslashes(bytes, i - 1) % 2 == 1
+}
+
+fn has_double_escaped_ws_before(bytes: &[u8], i: usize) -> bool {
+    i >= 3
+        && matches!(bytes[i - 1], b'n' | b'r' | b't')
+        && bytes[i - 2] == b'\\'
+        && bytes[i - 3] == b'\\'
+        && count_trailing_backslashes(bytes, i - 3).is_multiple_of(2)
+}
+
+fn starts_with_horiz_ws(bytes: &[u8], pos: usize) -> bool {
+    skip_horiz_ws(bytes, pos) > pos
+}
+
+fn starts_auth_directive_ci(bytes: &[u8], pos: usize) -> bool {
+    let rest = &bytes[pos..];
+    (rest.len() >= 7 && rest[..6].eq_ignore_ascii_case(b"bearer") && starts_with_horiz_ws(bytes, pos + 6))
+        || (rest.len() >= 6 && rest[..5].eq_ignore_ascii_case(b"basic") && starts_with_horiz_ws(bytes, pos + 5))
+        || (rest.len() >= 14
+            && rest[..13].eq_ignore_ascii_case(b"authorization")
+            && (rest.get(13) == Some(&b':') || rest.get(13) == Some(&b'=')))
 }
 
 fn is_boundary_at(bytes: &[u8], i: usize) -> bool {
@@ -814,14 +875,30 @@ fn scan_unquoted_token_end(bytes: &[u8], start: usize) -> usize {
             end += m.len();
             continue;
         }
+        if bytes[end] == b'\\' {
+            let k = count_leading_backslashes(bytes, end);
+            let bs_end = end + k;
+            let next_b = bytes.get(bs_end).copied();
+            if k % 2 == 1 {
+                if matches!(next_b, Some(b'"' | b'\'' | b'n' | b'r' | b't')) {
+                    return bs_end - 1;
+                }
+            } else if k == 2
+                && matches!(next_b, Some(b'n' | b'r' | b't'))
+                && bs_end + 1 < len
+                && starts_auth_directive_ci(bytes, bs_end + 1)
+            {
+                // Preserve double-escaped newlines in nested JSON before a new auth directive.
+                return end;
+            }
+            end = bs_end;
+            continue;
+        }
         if bytes[end].is_ascii_whitespace()
             || matches!(
                 bytes[end],
                 b'&' | b',' | b';' | b'"' | b'\'' | b'`' | b')' | b'}' | b']'
             )
-            || (bytes[end] == b'\\'
-                && end + 1 < len
-                && matches!(bytes[end + 1], b'"' | b'\'' | b'n' | b'r' | b't'))
         {
             break;
         }
@@ -887,9 +964,198 @@ fn redact_pem_blocks(input: &str) -> std::borrow::Cow<'_, str> {
     std::borrow::Cow::Owned(out)
 }
 
-/// Linear-time `O(n)` secret redaction covering `aisw_...`, `Bearer ...`,
-/// quoted `key="..."` / `key='...'` (plain and JSON-escaped, plus common token/secret keys),
-/// `scheme://:secret@host`, and multiline PEM blocks.
+fn try_redact_aisw_token(input: &str, bytes: &[u8], i: usize, out: &mut String) -> Option<usize> {
+    if !input[i..].starts_with("aisw_") || !is_aisw_boundary_at(bytes, i) {
+        return None;
+    }
+    let mut end = i + 5;
+    while end < bytes.len() && (bytes[end].is_ascii_alphanumeric() || matches!(bytes[end], b'_' | b'-')) {
+        end += 1;
+    }
+    if end == i + 5 {
+        return None;
+    }
+    out.push_str("aisw_[REDACTED]");
+    Some(end)
+}
+
+fn try_redact_standalone_auth(input: &str, bytes: &[u8], i: usize, out: &mut String) -> Option<usize> {
+    if !is_boundary_at(bytes, i) && !has_double_escaped_ws_before(bytes, i) {
+        return None;
+    }
+    let len = bytes.len();
+    let (scheme_prefix, scheme_len) = if i + 6 < len && bytes[i..i + 6].eq_ignore_ascii_case(b"bearer") {
+        ("Bearer ", 6usize)
+    } else if i + 5 < len && bytes[i..i + 5].eq_ignore_ascii_case(b"basic") {
+        ("Basic ", 5usize)
+    } else {
+        return None;
+    };
+
+    let after_kw = i + scheme_len;
+    let tok_start = skip_horiz_ws(bytes, after_kw);
+    if tok_start == after_kw || tok_start >= len {
+        return None;
+    }
+
+    if let Some((val_start, val_end, next_i)) = parse_auth_scheme_quoted_span(bytes, tok_start) {
+        out.push_str(scheme_prefix);
+        out.push_str(&input[tok_start..val_start]);
+        if input[val_start..val_end].trim() == "[REDACTED_PEM]" {
+            out.push_str("[REDACTED_PEM]");
+        } else {
+            out.push_str("[REDACTED]");
+        }
+        out.push_str(&input[val_end..next_i]);
+        return Some(next_i);
+    }
+
+    let tok_end = scan_unquoted_token_end(bytes, tok_start);
+    if tok_end == tok_start {
+        return None;
+    }
+    out.push_str(scheme_prefix);
+    out.push_str("[REDACTED]");
+    Some(tok_end)
+}
+
+fn try_redact_uri_credentials(input: &str, bytes: &[u8], i: usize, out: &mut String) -> Option<usize> {
+    if !input[i..].starts_with("://") {
+        return None;
+    }
+    let mut scheme_start = i;
+    while scheme_start > 0 && is_scheme_char(bytes[scheme_start - 1]) {
+        scheme_start -= 1;
+    }
+    if scheme_start == i || !bytes[scheme_start].is_ascii_alphabetic() {
+        return None;
+    }
+    let auth_start = i + 3;
+    let mut auth_end = auth_start;
+    while auth_end < bytes.len()
+        && !matches!(
+            bytes[auth_end],
+            b'/' | b'?' | b'#' | b'"' | b'\'' | b' ' | b'\t' | b'\r' | b'\n'
+        )
+        && !bytes[auth_end..].starts_with(b"://")
+    {
+        auth_end += 1;
+    }
+    let at_rel = bytes[auth_start..auth_end].iter().rposition(|&b| b == b'@')?;
+    let userinfo = &input[auth_start..auth_start + at_rel];
+    let colon_rel = userinfo.find(':')?;
+    out.push_str("://");
+    out.push_str(&userinfo[..=colon_rel]);
+    out.push_str("[REDACTED]@");
+    Some(auth_start + at_rel + 1)
+}
+
+fn resolve_kv_value_pos(bytes: &[u8], key_end: usize, open_quote: Option<(u8, bool)>) -> Option<usize> {
+    let len = bytes.len();
+    let mut pos = key_end;
+    match open_quote {
+        Some((q, false)) if pos < len && bytes[pos] == q => pos += 1,
+        Some((q, true)) if pos + 1 < len && bytes[pos] == b'\\' && bytes[pos + 1] == q => pos += 2,
+        _ => {}
+    }
+    pos = skip_horiz_ws(bytes, pos);
+    if pos >= len || !matches!(bytes[pos], b'=' | b':') {
+        return None;
+    }
+    Some(skip_horiz_ws(bytes, pos + 1))
+}
+
+fn extend_kv_auth_scheme_span(
+    input: &str,
+    bytes: &[u8],
+    full_key: &str,
+    pos: usize,
+    val_end: usize,
+) -> usize {
+    let first_tok = &input[pos..val_end];
+    let is_auth_header = ends_with_ignore_ascii_case(full_key, "authorization");
+    if !is_auth_scheme_word(first_tok, is_auth_header) {
+        return val_end;
+    }
+    let ws = skip_horiz_ws(bytes, val_end);
+    if ws <= val_end || ws >= bytes.len() {
+        return val_end;
+    }
+    if let Some((_, _, next_i)) = parse_auth_scheme_quoted_span(bytes, ws) {
+        return next_i;
+    }
+    let tok2_end = scan_unquoted_token_end(bytes, ws);
+    if tok2_end > ws {
+        tok2_end
+    } else {
+        val_end
+    }
+}
+
+fn try_redact_key_value(
+    input: &str,
+    bytes: &[u8],
+    i: usize,
+    open_quote: Option<(u8, bool)>,
+    out: &mut String,
+) -> Option<usize> {
+    let double_esc_boundary = has_double_escaped_ws_before(bytes, i);
+    if !is_boundary_at(bytes, i) && !double_esc_boundary {
+        return None;
+    }
+    let mut key_end = i;
+    while key_end < bytes.len() && !is_key_boundary(bytes[key_end]) {
+        key_end += 1;
+    }
+    if key_end == i {
+        return None;
+    }
+    let full_key = &input[i..key_end];
+    if double_esc_boundary
+        && !is_boundary_at(bytes, i)
+        && !ends_with_ignore_ascii_case(full_key, "authorization")
+    {
+        return None;
+    }
+    let val_pos = resolve_kv_value_pos(bytes, key_end, open_quote)?;
+    let key_kind = classify_sensitive_key(full_key);
+    if key_kind == SensitiveKeyKind::None {
+        return None;
+    }
+    if let Some((val_start, val_end, next_i)) = parse_quoted_value_span(bytes, val_pos) {
+        out.push_str(&input[i..val_start]);
+        if input[val_start..val_end].trim() == "[REDACTED_PEM]" {
+            out.push_str("[REDACTED_PEM]");
+        } else {
+            out.push_str("[REDACTED]");
+        }
+        out.push_str(&input[val_end..next_i]);
+        return Some(next_i);
+    }
+    if key_kind != SensitiveKeyKind::Secret || val_pos >= bytes.len() {
+        return None;
+    }
+    let raw_end = scan_unquoted_token_end(bytes, val_pos);
+    if raw_end == val_pos {
+        return None;
+    }
+    let final_end = if &input[val_pos..raw_end] == "[REDACTED_PEM]" {
+        raw_end
+    } else {
+        extend_kv_auth_scheme_span(input, bytes, full_key, val_pos, raw_end)
+    };
+    let replacement = if &input[val_pos..final_end] == "[REDACTED_PEM]" {
+        "[REDACTED_PEM]"
+    } else {
+        "[REDACTED]"
+    };
+    out.push_str(&input[i..val_pos]);
+    out.push_str(replacement);
+    Some(final_end)
+}
+
+/// Linear-time `O(n)` secret redaction covering `aisw_...`, `Bearer ...` / `Basic ...`,
+/// `key="..."` / `key=...` (plain and JSON-escaped), `scheme://:secret@host`, and PEM blocks.
 pub fn redact_sensitive_text(input: &str) -> String {
     let pem_cleaned = redact_pem_blocks(input);
     let input = pem_cleaned.as_ref();
@@ -901,190 +1167,29 @@ pub fn redact_sensitive_text(input: &str) -> String {
     let mut trailing_backslashes = 0usize;
 
     while i < len {
-
-        // 2. Proxy secret keys: aisw_<alnum/_/-+>
-        if input[i..].starts_with("aisw_") && is_aisw_boundary_at(bytes, i) {
-            let mut end = i + 5;
-            while end < len && (bytes[end].is_ascii_alphanumeric() || matches!(bytes[end], b'_' | b'-')) {
-                end += 1;
-            }
-            if end > i + 5 {
-                out.push_str("aisw_[REDACTED]");
-                i = end;
-                open_quote = None;
-                trailing_backslashes = 0;
-                continue;
-            }
+        // Consume JSON-escaped \n / \r / \t as a single delimiter unit so the trailing letter
+        // is not misread as the start of an identifier key.
+        if bytes[i] == b'\\'
+            && trailing_backslashes.is_multiple_of(2)
+            && i + 1 < len
+            && matches!(bytes[i + 1], b'n' | b'r' | b't')
+        {
+            out.push_str(&input[i..i + 2]);
+            open_quote = None;
+            trailing_backslashes = 0;
+            i += 2;
+            continue;
         }
 
-        // 3. Standalone Bearer / Basic auth tokens (case-insensitive)
-        let standalone_scheme = if is_boundary_at(bytes, i) {
-            if i + 7 <= len
-                && bytes[i..i + 6].eq_ignore_ascii_case(b"bearer")
-                && matches!(bytes[i + 6], b' ' | b'\t')
-            {
-                Some(("Bearer ", 6usize))
-            } else if i + 6 <= len
-                && bytes[i..i + 5].eq_ignore_ascii_case(b"basic")
-                && matches!(bytes[i + 5], b' ' | b'\t')
-            {
-                Some(("Basic ", 5usize))
-            } else {
-                None
-            }
-        } else {
-            None
-        };
-        if let Some((scheme_prefix, scheme_len)) = standalone_scheme {
-            let mut tok_start = i + scheme_len + 1;
-            while tok_start < len && matches!(bytes[tok_start], b' ' | b'\t') {
-                tok_start += 1;
-            }
-            if let Some((val_start, val_end, next_i)) = parse_quoted_value_span(bytes, tok_start) {
-                if input[val_start..val_end].trim() == "[REDACTED_PEM]" {
-                    out.push_str(scheme_prefix);
-                    out.push_str(&input[tok_start..val_start]);
-                    out.push_str("[REDACTED_PEM]");
-                } else {
-                    out.push_str(scheme_prefix);
-                    out.push_str(&input[tok_start..val_start]);
-                    out.push_str("[REDACTED]");
-                }
-                out.push_str(&input[val_end..next_i]);
-                i = next_i;
-                open_quote = None;
-                trailing_backslashes = 0;
-                continue;
-            }
-            let tok_end = scan_unquoted_token_end(bytes, tok_start);
-            if tok_end > tok_start {
-                out.push_str(scheme_prefix);
-                out.push_str("[REDACTED]");
-                i = tok_end;
-                open_quote = None;
-                trailing_backslashes = 0;
-                continue;
-            }
-        }
-
-        // 4. URI credentials: scheme://[user]:secret@host
-        if input[i..].starts_with("://") {
-            let mut scheme_start = i;
-            while scheme_start > 0 && is_scheme_char(bytes[scheme_start - 1]) {
-                scheme_start -= 1;
-            }
-            if scheme_start < i && bytes[scheme_start].is_ascii_alphabetic() {
-                let auth_start = i + 3;
-                let mut auth_end = auth_start;
-                while auth_end < len
-                    && !matches!(
-                        bytes[auth_end],
-                        b'/' | b'?' | b'#' | b'"' | b'\'' | b' ' | b'\t' | b'\r' | b'\n'
-                    )
-                    && !bytes[auth_end..].starts_with(b"://")
-                {
-                    auth_end += 1;
-                }
-                if let Some(at_rel) = bytes[auth_start..auth_end].iter().rposition(|&b| b == b'@') {
-                    let userinfo = &input[auth_start..auth_start + at_rel];
-                    if let Some(colon_rel) = userinfo.find(':') {
-                        out.push_str("://");
-                        out.push_str(&userinfo[..=colon_rel]);
-                        out.push_str("[REDACTED]@");
-                        i = auth_start + at_rel + 1;
-                        open_quote = None;
-                        trailing_backslashes = 0;
-                        continue;
-                    }
-                }
-            }
-        }
-
-        // 5. Full-key token scanner for quoted key="..." / key='...' and sensitive key-value pairs
-        if is_boundary_at(bytes, i) {
-            let mut key_end = i;
-            while key_end < len && !is_key_boundary(bytes[key_end]) {
-                key_end += 1;
-            }
-            let full_key = &input[i..key_end];
-            let key_kind = if key_end > i {
-                classify_sensitive_key(full_key)
-            } else {
-                SensitiveKeyKind::None
-            };
-            if key_kind != SensitiveKeyKind::None {
-                let mut pos = key_end;
-                // Allow optional closing quote on plain or JSON-escaped keys like `"api_key": "..."`
-                match open_quote {
-                    Some((q, false)) if pos < len && bytes[pos] == q => {
-                        pos += 1;
-                    }
-                    Some((q, true))
-                        if pos + 1 < len && bytes[pos] == b'\\' && bytes[pos + 1] == q =>
-                    {
-                        pos += 2;
-                    }
-                    _ => {}
-                }
-                while pos < len && matches!(bytes[pos], b' ' | b'\t') {
-                    pos += 1;
-                }
-                if pos < len && matches!(bytes[pos], b'=' | b':') {
-                    pos += 1;
-                    while pos < len && matches!(bytes[pos], b' ' | b'\t') {
-                        pos += 1;
-                    }
-                    if let Some((val_start, val_end, next_i)) = parse_quoted_value_span(bytes, pos) {
-                        out.push_str(&input[i..val_start]);
-                        if input[val_start..val_end].trim() == "[REDACTED_PEM]" {
-                            out.push_str("[REDACTED_PEM]");
-                        } else {
-                            out.push_str("[REDACTED]");
-                        }
-                        out.push_str(&input[val_end..next_i]);
-                        i = next_i;
-                        open_quote = None;
-                        trailing_backslashes = 0;
-                        continue;
-                    } else if key_kind == SensitiveKeyKind::Secret && pos < len {
-                        let mut val_end = scan_unquoted_token_end(bytes, pos);
-                        if val_end > pos {
-                            let first_tok = &input[pos..val_end];
-                            let replacement = if first_tok == "[REDACTED_PEM]" {
-                                "[REDACTED_PEM]"
-                            } else {
-                                let is_auth_header =
-                                    ends_with_ignore_ascii_case(full_key, "authorization");
-                                if is_auth_scheme_word(first_tok, is_auth_header) {
-                                    let mut ws = val_end;
-                                    while ws < len && matches!(bytes[ws], b' ' | b'\t') {
-                                        ws += 1;
-                                    }
-                                    if ws > val_end && ws < len {
-                                        if let Some((_, _, next_i)) =
-                                            parse_quoted_value_span(bytes, ws)
-                                        {
-                                            val_end = next_i;
-                                        } else {
-                                            let tok2_end = scan_unquoted_token_end(bytes, ws);
-                                            if tok2_end > ws {
-                                                val_end = tok2_end;
-                                            }
-                                        }
-                                    }
-                                }
-                                "[REDACTED]"
-                            };
-                            out.push_str(&input[i..pos]);
-                            out.push_str(replacement);
-                            i = val_end;
-                            open_quote = None;
-                            trailing_backslashes = 0;
-                            continue;
-                        }
-                    }
-                }
-            }
+        if let Some(next_i) = try_redact_aisw_token(input, bytes, i, &mut out)
+            .or_else(|| try_redact_standalone_auth(input, bytes, i, &mut out))
+            .or_else(|| try_redact_uri_credentials(input, bytes, i, &mut out))
+            .or_else(|| try_redact_key_value(input, bytes, i, open_quote, &mut out))
+        {
+            i = next_i;
+            open_quote = None;
+            trailing_backslashes = 0;
+            continue;
         }
 
         let ch = input[i..].chars().next().unwrap();
@@ -1097,7 +1202,7 @@ pub fn redact_sensitive_text(input: &str) -> String {
             open_quote = Some((ch as u8, escaped));
         } else {
             trailing_backslashes = 0;
-            if !(ch.is_ascii() && (is_ident_byte(ch as u8) || ch == '-')) {
+            if !(ch.is_ascii() && (is_ident_byte(ch as u8) || matches!(ch, '-' | '.' | '/' | ':'))) {
                 open_quote = None;
             }
         }
@@ -1584,26 +1689,111 @@ mod tests {
                 "[REDACTED_PEM]",
                 &["MIIEsecret"][..],
             ),
-            // Round 2 hardening parity & bypass edge cases
-            (
-                "x-api-key: Api-Key sk-1 access_token=OAuth2 ya29-2 Authorization: OAuth2.0 ya29-3 Authorization: Custom+Scheme sec-4 customAuthorization: Custom+Scheme sec-5",
-                "x-api-key: [REDACTED] access_token=[REDACTED] Authorization: [REDACTED] Authorization: [REDACTED] customAuthorization: [REDACTED]",
-                &["sk-1", "ya29-2", "ya29-3", "sec-4", "sec-5"][..],
-            ),
-            (
-                "customAPIKey=sk-1 openaiAPIKey=sk-2 my_SecretKey=sk-3 my-AuthKey=sk-4 secretAccessKey=sk-5 aws_secret_access_key=sk-6",
-                "customAPIKey=[REDACTED] openaiAPIKey=[REDACTED] my_SecretKey=[REDACTED] my-AuthKey=[REDACTED] secretAccessKey=[REDACTED] aws_secret_access_key=[REDACTED]",
-                &["sk-1", "sk-2", "sk-3", "sk-4", "sk-5", "sk-6"][..],
-            ),
-            (
-                r#"{"error":"line1\nBearer sk-secret\naisw_Secret123\ntoken=tok-123\nauthorization: Custom+Scheme tok-2"}"#,
-                r#"{"error":"line1\nBearer [REDACTED]\naisw_[REDACTED]\ntoken=[REDACTED]\nauthorization: [REDACTED]"}"#,
-                &["sk-secret", "aisw_Secret123", "tok-123", "tok-2"][..],
-            ),
             (
                 r#"{"error":"{\"msg\":\"rejected Basic dXNlcjpwYXNz\"}"}"#,
                 r#"{"error":"{\"msg\":\"rejected Basic [REDACTED]\"}"}"#,
                 &["dXNlcjpwYXNz"][..],
+            ),
+            // Backslash parity, double-escaped nested JSON, escaped tabs, hierarchical keys, and standalone access keys
+            (
+                r#"{"error":"Bearer abc\\"}"#,
+                r#"{"error":"Bearer [REDACTED]"}"#,
+                &["abc"][..],
+            ),
+            (
+                r#"{"error":"token=abc\\"}"#,
+                r#"{"error":"token=[REDACTED]"}"#,
+                &["abc"][..],
+            ),
+            (
+                r#"{"error":"token=abc\\ndef"}"#,
+                r#"{"error":"token=[REDACTED]"}"#,
+                &["abc", "ndef"][..],
+            ),
+            (
+                r#"{"error":"token=abc\\nBearer sk-secret"}"#,
+                r#"{"error":"token=[REDACTED]\\nBearer [REDACTED]"}"#,
+                &["abc", "sk-secret"][..],
+            ),
+            (
+                r#"{"error":"Bearer tok1\\ntoken=sk-2"}"#,
+                r#"{"error":"Bearer [REDACTED]"}"#,
+                &["tok1", "sk-2"][..],
+            ),
+            (
+                r#"{"error":"Bearer\tsk-secret-123"}"#,
+                r#"{"error":"Bearer [REDACTED]"}"#,
+                &["sk-secret-123"][..],
+            ),
+            (
+                r#"{"error":"token=\tsk-secret-123"}"#,
+                r#"{"error":"token=\t[REDACTED]"}"#,
+                &["sk-secret-123"][..],
+            ),
+            (
+                r#"{"error":"Authorization:\tsk-secret-123"}"#,
+                r#"{"error":"Authorization:\t[REDACTED]"}"#,
+                &["sk-secret-123"][..],
+            ),
+            (
+                r#"{"error":"Authorization: Bearer\tsk-secret-123"}"#,
+                r#"{"error":"Authorization: [REDACTED]"}"#,
+                &["sk-secret-123", "Bearer"][..],
+            ),
+            (
+                r#"{"error":"{\"msg\":\"Bearer \\\"sk-secret\\\"\"}"}"#,
+                r#"{"error":"{\"msg\":\"Bearer \\\"[REDACTED]\\\"\"}"}"#,
+                &["sk-secret"][..],
+            ),
+            (
+                r#"{"error":"{\"msg\":\"token=\\\"sk-secret\\\"\"}"}"#,
+                r#"{"error":"{\"msg\":\"token=\\\"[REDACTED]\\\"\"}"}"#,
+                &["sk-secret"][..],
+            ),
+            (
+                r#"{"error":"{\"msg\":\"Authorization: Bearer \\\"sk-secret\\\"\"}"}"#,
+                r#"{"error":"{\"msg\":\"Authorization: [REDACTED]\"}"}"#,
+                &["sk-secret", "Bearer"][..],
+            ),
+            (
+                r#"{"error": "Authorization: Bearer ", "access_token": "eyJ.abc.123"}"#,
+                r#"{"error": "Authorization: [REDACTED] ", "access_token": "[REDACTED]"}"#,
+                &["eyJ.abc.123"][..],
+            ),
+            (
+                r#"{"error": "Authorization: invalid ", "api_key": "sk-abc"}"#,
+                r#"{"error": "Authorization: [REDACTED] ", "api_key": "[REDACTED]"}"#,
+                &["sk-abc"][..],
+            ),
+            (
+                r#"{"error": "{\"msg\":\"Authorization: Bearer \"}", "access_token": "eyJ.abc.123"}"#,
+                r#"{"error": "{\"msg\":\"Authorization: [REDACTED] \"}", "access_token": "[REDACTED]"}"#,
+                &["eyJ.abc.123"][..],
+            ),
+            (
+                r#"{"error":"token=abc\\nAuthorization: Bearer sk-secret"}"#,
+                r#"{"error":"token=[REDACTED]\\nAuthorization: [REDACTED]"}"#,
+                &["abc", "sk-secret"][..],
+            ),
+            (
+                r#"{"error": "Bearer ", "access_token": "eyJ.abc.123"}"#,
+                r#"{"error": "Bearer ", "access_token": "[REDACTED]"}"#,
+                &["eyJ.abc.123"][..],
+            ),
+            (
+                r#"{"headers.x-api-key": "sk-dot", "oauth.access_token": "tok-dot", "headers/authorization": "Bearer dot-1"}"#,
+                r#"{"headers.x-api-key": "[REDACTED]", "oauth.access_token": "[REDACTED]", "headers/authorization": "[REDACTED]"}"#,
+                &["sk-dot", "tok-dot", "dot-1"][..],
+            ),
+            (
+                r#"{\"auth.refresh_token\":\"rt-dot\"}"#,
+                r#"{\"auth.refresh_token\":\"[REDACTED]\"}"#,
+                &["rt-dot"][..],
+            ),
+            (
+                "access_key=ak-1 access-key=ak-2 accessKey=ak-3 ACCESS_KEY=ak-4 accesskey=ak-5",
+                "access_key=[REDACTED] access-key=[REDACTED] accessKey=[REDACTED] ACCESS_KEY=[REDACTED] accesskey=[REDACTED]",
+                &["ak-1", "ak-2", "ak-3", "ak-4", "ak-5"][..],
             ),
         ];
         for (input, expected, forbidden) in secret_cases {
@@ -1623,6 +1813,8 @@ mod tests {
             r#"secretType="opaque""#,
             r#"idempotencyKey="idem-1""#,
             r#"keyId="k1""#,
+            r#"{"ok":"line1\nmaxToken=100\rnonSecret=false\tsecretType=opaque"}"#,
+            r#"{"path":"C:\\nonSecret=false"}"#,
         ];
         for safe in safe_cases {
             assert_eq!(

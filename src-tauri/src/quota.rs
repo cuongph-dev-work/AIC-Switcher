@@ -2124,6 +2124,10 @@ mod tests {
             } => {
                 assert!(!set_cooldown);
                 assert!(
+                    message.contains("HTTP 500") && message.contains("exceeded"),
+                    "expected HTTP 500 size limit error, got `{message}`"
+                );
+                assert!(
                     message.len() <= 512,
                     "expected concise bounded error message, got len {}",
                     message.len()
