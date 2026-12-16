@@ -812,19 +812,30 @@ fn parse_quoted_value_span(bytes: &[u8], pos: usize) -> Option<(usize, usize, us
     Some((val_start, val_end, val_end))
 }
 
-/// Parses a quoted token immediately after `<auth_scheme><ws>`, rejecting closing quotes
-/// of an enclosing JSON/quoted message before `,` / `}` / `]` / newline / EOF.
-fn parse_auth_scheme_quoted_span(bytes: &[u8], pos: usize) -> Option<(usize, usize, usize)> {
-    let (val_start, val_end, next_i) = parse_quoted_value_span(bytes, pos)?;
-    if val_start == val_end {
-        return None;
-    }
+fn is_enclosing_quote_delimiter(bytes: &[u8], pos: usize, val_start: usize) -> bool {
     let peek = skip_horiz_ws(bytes, val_start);
-    if peek >= bytes.len()
+    peek >= bytes.len()
         || matches!(bytes[peek], b',' | b'}' | b']' | b';' | b'\r' | b'\n')
         || is_escaped_ws_seq_at(bytes, peek, b"rn")
         || (val_start > pos + 1 && matches!(bytes[peek], b'"' | b'\''))
-    {
+}
+
+/// Parses a quoted token immediately after `<auth_scheme><ws>`, rejecting empty quotes
+/// or closing quotes of an enclosing JSON/quoted message before `,` / `}` / `]` / newline / EOF.
+fn parse_auth_scheme_quoted_span(bytes: &[u8], pos: usize) -> Option<(usize, usize, usize)> {
+    let (val_start, val_end, next_i) = parse_quoted_value_span(bytes, pos)?;
+    if val_start == val_end || is_enclosing_quote_delimiter(bytes, pos, val_start) {
+        return None;
+    }
+    Some((val_start, val_end, next_i))
+}
+
+/// Parses a quoted `key=val` / `key:val` value, rejecting an enclosing string's closing quote
+/// (e.g. `{"error": "missing token=", "access_token": "..."}`) while preserving legitimate empty
+/// quoted values (`{"api_key": "", ...}`).
+fn parse_kv_quoted_value_span(bytes: &[u8], pos: usize) -> Option<(usize, usize, usize)> {
+    let (val_start, val_end, next_i) = parse_quoted_value_span(bytes, pos)?;
+    if val_start != val_end && is_enclosing_quote_delimiter(bytes, pos, val_start) {
         return None;
     }
     Some((val_start, val_end, next_i))
@@ -1050,12 +1061,17 @@ fn try_redact_uri_credentials(input: &str, bytes: &[u8], i: usize, out: &mut Str
     Some(auth_start + at_rel + 1)
 }
 
-fn resolve_kv_value_pos(bytes: &[u8], key_end: usize, open_quote: Option<(u8, bool)>) -> Option<usize> {
+fn resolve_kv_value_pos(bytes: &[u8], key_end: usize, open_quote: Option<(u8, usize)>) -> Option<usize> {
     let len = bytes.len();
     let mut pos = key_end;
     match open_quote {
-        Some((q, false)) if pos < len && bytes[pos] == q => pos += 1,
-        Some((q, true)) if pos + 1 < len && bytes[pos] == b'\\' && bytes[pos + 1] == q => pos += 2,
+        Some((q, 0)) if pos < len && bytes[pos] == q => pos += 1,
+        Some((q, 1)) if pos + 1 < len && bytes[pos] == b'\\' && bytes[pos + 1] == q => pos += 2,
+        Some((q, 3))
+            if pos + 3 < len && &bytes[pos..pos + 3] == b"\\\\\\" && bytes[pos + 3] == q =>
+        {
+            pos += 4
+        }
         _ => {}
     }
     pos = skip_horiz_ws(bytes, pos);
@@ -1096,7 +1112,7 @@ fn try_redact_key_value(
     input: &str,
     bytes: &[u8],
     i: usize,
-    open_quote: Option<(u8, bool)>,
+    open_quote: Option<(u8, usize)>,
     out: &mut String,
 ) -> Option<usize> {
     let double_esc_boundary = has_double_escaped_ws_before(bytes, i);
@@ -1122,7 +1138,7 @@ fn try_redact_key_value(
     if key_kind == SensitiveKeyKind::None {
         return None;
     }
-    if let Some((val_start, val_end, next_i)) = parse_quoted_value_span(bytes, val_pos) {
+    if let Some((val_start, val_end, next_i)) = parse_kv_quoted_value_span(bytes, val_pos) {
         out.push_str(&input[i..val_start]);
         if input[val_start..val_end].trim() == "[REDACTED_PEM]" {
             out.push_str("[REDACTED_PEM]");
@@ -1163,7 +1179,7 @@ pub fn redact_sensitive_text(input: &str) -> String {
     let len = bytes.len();
     let mut out = String::with_capacity(len);
     let mut i = 0usize;
-    let mut open_quote: Option<(u8, bool)> = None;
+    let mut open_quote: Option<(u8, usize)> = None;
     let mut trailing_backslashes = 0usize;
 
     while i < len {
@@ -1197,9 +1213,15 @@ pub fn redact_sensitive_text(input: &str) -> String {
             trailing_backslashes += 1;
             open_quote = None;
         } else if matches!(ch, '"' | '\'' | '`') {
-            let escaped = trailing_backslashes % 2 == 1;
+            let depth = if trailing_backslashes.is_multiple_of(2) {
+                0
+            } else if trailing_backslashes % 4 == 3 {
+                3
+            } else {
+                1
+            };
             trailing_backslashes = 0;
-            open_quote = Some((ch as u8, escaped));
+            open_quote = Some((ch as u8, depth));
         } else {
             trailing_backslashes = 0;
             if !(ch.is_ascii() && (is_ident_byte(ch as u8) || matches!(ch, '-' | '.' | '/' | ':'))) {
@@ -1794,6 +1816,26 @@ mod tests {
                 "access_key=ak-1 access-key=ak-2 accessKey=ak-3 ACCESS_KEY=ak-4 accesskey=ak-5",
                 "access_key=[REDACTED] access-key=[REDACTED] accessKey=[REDACTED] ACCESS_KEY=[REDACTED] accesskey=[REDACTED]",
                 &["ak-1", "ak-2", "ak-3", "ak-4", "ak-5"][..],
+            ),
+            (
+                r#"{"error": "missing token=", "access_token": "eyJ.abc.123"}"#,
+                r#"{"error": "missing token=", "access_token": "[REDACTED]"}"#,
+                &["eyJ.abc.123"][..],
+            ),
+            (
+                r#"{"error": "missing Authorization: ", "api_key": "sk-abc"}"#,
+                r#"{"error": "missing Authorization: ", "api_key": "[REDACTED]"}"#,
+                &["sk-abc"][..],
+            ),
+            (
+                r#"{"error":"{\"msg\":\"{\\\"api_key\\\":\\\"sk-secret\\\"}\"}"}"#,
+                r#"{"error":"{\"msg\":\"{\\\"api_key\\\":\\\"[REDACTED]\\\"}\"}"}"#,
+                &["sk-secret"][..],
+            ),
+            (
+                r#"{"api_key": "", "secret": "xyz"}"#,
+                r#"{"api_key": "[REDACTED]", "secret": "[REDACTED]"}"#,
+                &["xyz"][..],
             ),
         ];
         for (input, expected, forbidden) in secret_cases {
