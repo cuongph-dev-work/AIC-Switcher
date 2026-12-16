@@ -40,6 +40,16 @@ pub struct ScheduleSnapshot {
     pub rules: Vec<StoredRule>,
 }
 
+pub struct TodayData {
+    pub schedule: ScheduleSnapshot,
+    pub runs: Vec<Run>,
+    pub occupied_minutes: HashSet<(String, String)>,
+    pub recent: Vec<Switch>,
+    pub last_success_at: Option<DateTime<Utc>>,
+    pub storage: StorageState,
+    pub quota_observed: HashMap<String, DateTime<Utc>>,
+}
+
 pub struct OpsStore {
     connection: Mutex<Connection>,
     epoch: AtomicU64,
@@ -79,6 +89,81 @@ impl OpsStore {
 
     pub fn epoch(&self) -> u64 {
         self.epoch.load(Ordering::Acquire)
+    }
+
+    pub fn today_data(
+        &self,
+        date: NaiveDate,
+        from: DateTime<Utc>,
+        to: DateTime<Utc>,
+        accounts: &HashSet<String>,
+        now: DateTime<Utc>,
+    ) -> Result<TodayData, ErrorPayload> {
+        let mut connection = self.connection()?;
+        let tx = connection.transaction().map_err(|_| storage_error())?;
+        let schedule = read_schedule(&tx).map_err(|_| storage_error())?;
+        let runs = read_day_runs(&tx, date, accounts, now, &schedule.rules)?;
+        let occupied_minutes = {
+            let mut stmt = tx
+                .prepare("SELECT account_id,minute FROM runs WHERE local_date=?1")
+                .map_err(|_| storage_error())?;
+            let rows = stmt
+                .query_map([date.to_string()], |r| Ok((r.get(0)?, r.get(1)?)))
+                .map_err(|_| storage_error())?;
+            rows.collect::<rusqlite::Result<HashSet<_>>>()
+                .map_err(|_| storage_error())?
+        };
+        let recent = {
+            let mut stmt=tx.prepare("SELECT id,at,kind,from_slot,to_slot,reason,model,before_id,after_id FROM switches WHERE at>=?1 AND at<?2 ORDER BY at DESC,id DESC LIMIT 50").map_err(|_|storage_error())?;
+            let rows = stmt
+                .query_map(
+                    params![from.timestamp_millis(), to.timestamp_millis()],
+                    read_switch,
+                )
+                .map_err(|_| storage_error())?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()
+                .map_err(|_| storage_error())?
+        };
+        let last: Option<i64> = tx
+            .query_row(
+                "SELECT max(ended_at) FROM requests WHERE status='success'",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(|_| storage_error())?;
+        let last_success_at = last
+            .map(timestamp)
+            .transpose()
+            .map_err(|_| storage_error())?;
+        let partial: Option<i64> = tx
+            .query_row("SELECT partial_since FROM meta WHERE id=1", [], |r| {
+                r.get(0)
+            })
+            .map_err(|_| storage_error())?;
+        let quota_observed = {
+            let mut stmt=tx.prepare("SELECT account_id,max(observed_at) FROM quota_samples WHERE observed_at<=?1 GROUP BY account_id").map_err(|_|storage_error())?;
+            let rows = stmt
+                .query_map([now.timestamp_millis()], |r| {
+                    Ok((r.get(0)?, timestamp(r.get(1)?)?))
+                })
+                .map_err(|_| storage_error())?;
+            rows.collect::<rusqlite::Result<HashMap<_, _>>>()
+                .map_err(|_| storage_error())?
+        };
+        tx.commit().map_err(|_| storage_error())?;
+        Ok(TodayData {
+            schedule,
+            runs,
+            occupied_minutes,
+            recent,
+            last_success_at,
+            storage: if partial.is_some() {
+                StorageState::Partial
+            } else {
+                StorageState::Ok
+            },
+            quota_observed,
+        })
     }
 
     pub fn schedule_snapshot(&self) -> Result<ScheduleSnapshot, ErrorPayload> {
@@ -249,28 +334,7 @@ impl OpsStore {
         let mut connection = self.connection()?;
         let tx = connection.transaction().map_err(|_| storage_error())?;
         let rules = read_schedule(&tx).map_err(|_| storage_error())?.rules;
-        let mut stmt=tx.prepare("SELECT id FROM runs WHERE local_date=?1 OR (status='failed' AND reason='preflight' AND claim_at IS NULL AND retry_count=0 AND due_at<=?2 AND due_at>?3) ORDER BY due_at,id").map_err(|_|storage_error())?;
-        let ids = stmt
-            .query_map(
-                params![
-                    date.to_string(),
-                    now.timestamp_millis(),
-                    (now - Duration::minutes(5)).timestamp_millis()
-                ],
-                |r| r.get::<_, String>(0),
-            )
-            .map_err(|_| storage_error())?
-            .collect::<rusqlite::Result<Vec<_>>>()
-            .map_err(|_| storage_error())?;
-        drop(stmt);
-        let mut runs = Vec::new();
-        for id in ids {
-            let mut record = read_run(&tx, &id)?;
-            record.run.retryable = record.can_retry(&rules, accounts, now);
-            if record.local_date == date || record.run.retryable {
-                runs.push(record.run);
-            }
-        }
+        let runs = read_day_runs(&tx, date, accounts, now, &rules)?;
         tx.commit().map_err(|_| storage_error())?;
         Ok(runs)
     }
@@ -332,6 +396,55 @@ impl OpsStore {
             epoch: Counter(next as u128),
         })
     }
+}
+
+pub(crate) fn read_switch(row: &rusqlite::Row<'_>) -> rusqlite::Result<Switch> {
+    fn enum_value<T: serde::de::DeserializeOwned>(text: String) -> rusqlite::Result<T> {
+        serde_json::from_value(serde_json::Value::String(text))
+            .map_err(|_| rusqlite::Error::InvalidQuery)
+    }
+    Ok(Switch {
+        id: row.get(0)?,
+        at: timestamp(row.get(1)?)?,
+        kind: enum_value(row.get(2)?)?,
+        from_slot: row.get(3)?,
+        to_slot: row.get(4)?,
+        reason: enum_value(row.get(5)?)?,
+        model: row.get(6)?,
+        before_id: row.get(7)?,
+        after_id: row.get(8)?,
+    })
+}
+
+fn read_day_runs(
+    connection: &Connection,
+    date: NaiveDate,
+    accounts: &HashSet<String>,
+    now: DateTime<Utc>,
+    rules: &[StoredRule],
+) -> Result<Vec<Run>, ErrorPayload> {
+    let mut stmt=connection.prepare("SELECT id FROM runs WHERE local_date=?1 OR (status='failed' AND reason='preflight' AND claim_at IS NULL AND retry_count=0 AND due_at<=?2 AND due_at>?3) ORDER BY due_at,id").map_err(|_|storage_error())?;
+    let ids = stmt
+        .query_map(
+            params![
+                date.to_string(),
+                now.timestamp_millis(),
+                (now - Duration::minutes(5)).timestamp_millis()
+            ],
+            |r| r.get::<_, String>(0),
+        )
+        .map_err(|_| storage_error())?
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .map_err(|_| storage_error())?;
+    let mut runs = Vec::new();
+    for id in ids {
+        let mut record = read_run(connection, &id)?;
+        record.run.retryable = record.can_retry(rules, accounts, now);
+        if record.local_date == date || record.run.retryable {
+            runs.push(record.run);
+        }
+    }
+    Ok(runs)
 }
 
 #[derive(Clone, Debug)]
@@ -414,21 +527,30 @@ fn read_schedule(connection: &Connection) -> rusqlite::Result<ScheduleSnapshot> 
     let revision = connection.query_row("SELECT revision FROM meta WHERE id=1", [], |r| {
         r.get::<_, i64>(0)
     })?;
-    let mut stmt = connection.prepare("SELECT rule_json,effective_from FROM rules ORDER BY id")?;
+    let mut stmt = connection
+        .prepare("SELECT rule_json,effective_from,id,account_id FROM rules ORDER BY id")?;
     let rules = stmt
         .query_map([], |row| {
             let json: String = row.get(0)?;
-            let rule = serde_json::from_str(&json).map_err(|_| rusqlite::Error::InvalidQuery)?;
+            let rule: Rule =
+                serde_json::from_str(&json).map_err(|_| rusqlite::Error::InvalidQuery)?;
+            if rule.id != row.get::<_, String>(2)? || rule.account_id != row.get::<_, String>(3)? {
+                return Err(rusqlite::Error::InvalidQuery);
+            }
             Ok(StoredRule {
                 rule,
                 effective_from: timestamp(row.get(1)?)?,
             })
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-    Ok(ScheduleSnapshot {
-        revision: Counter(u128::try_from(revision).map_err(|_| rusqlite::Error::InvalidQuery)?),
-        rules,
-    })
+    let revision = Counter(u128::try_from(revision).map_err(|_| rusqlite::Error::InvalidQuery)?);
+    ScheduleWrite {
+        expected_revision: revision,
+        rules: rules.iter().map(|r| r.rule.clone()).collect(),
+    }
+    .validate()
+    .map_err(|_| rusqlite::Error::InvalidQuery)?;
+    Ok(ScheduleSnapshot { revision, rules })
 }
 
 fn invalidate_changed_runs(
@@ -774,5 +896,49 @@ mod tests {
                 .unwrap(),
             99
         );
+    }
+
+    #[test]
+    fn ops_store_today_reads_bounded_switches_success_and_quota_in_one_snapshot() {
+        let (store, at, _) = fixture();
+        let db = OpsStore::open(&store).unwrap();
+        let from = at.date_naive().and_hms_opt(0, 0, 0).unwrap().and_utc();
+        let to = from + Duration::days(1);
+        {
+            let connection = db.connection().unwrap();
+            connection.execute("INSERT INTO requests VALUES('r',0,?1,?2,NULL,'unknown','success','cdx_test',NULL,100,1)",params![(at-Duration::seconds(1)).timestamp_millis(),at.timestamp_millis()]).unwrap();
+            connection.execute("INSERT INTO attempts VALUES('r',1,'cdx_test',?1,?2,200,'success','10','5','3',1)",params![(at-Duration::seconds(1)).timestamp_millis(),at.timestamp_millis()]).unwrap();
+            for i in 0..55 {
+                connection.execute("INSERT INTO switches VALUES(?1,?2,'serving','cdx_a','cdx_test','quota_threshold',NULL,NULL,NULL)",params![Uuid::new_v4().to_string(),(from+Duration::seconds(i)).timestamp_millis()]).unwrap();
+            }
+            connection.execute("INSERT INTO switches VALUES(?1,?2,'serving','cdx_a','cdx_test','quota_threshold',NULL,NULL,NULL)",params![Uuid::new_v4().to_string(),to.timestamp_millis()]).unwrap();
+            connection
+                .execute(
+                    "INSERT INTO quota_samples VALUES('cdx_test',?1,'{}','{}')",
+                    [(at - Duration::minutes(1)).timestamp_millis()],
+                )
+                .unwrap();
+            connection
+                .execute(
+                    "UPDATE meta SET partial_since=?1 WHERE id=1",
+                    [from.timestamp_millis()],
+                )
+                .unwrap();
+        }
+        let data = db
+            .today_data(
+                at.date_naive(),
+                from,
+                to,
+                &HashSet::from(["cdx_test".into()]),
+                at,
+            )
+            .unwrap();
+        assert_eq!(data.recent.len(), 50);
+        assert_eq!(data.recent[0].at, from + Duration::seconds(54));
+        assert_eq!(data.recent[0].reason, SwitchReason::QuotaThreshold);
+        assert_eq!(data.last_success_at, Some(at));
+        assert_eq!(data.quota_observed["cdx_test"], at - Duration::minutes(1));
+        assert_eq!(data.storage, StorageState::Partial);
     }
 }

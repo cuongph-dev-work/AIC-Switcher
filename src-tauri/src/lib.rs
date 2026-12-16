@@ -1,6 +1,9 @@
 pub mod app_state;
+pub mod diagnostics;
 pub mod login_watch;
 pub mod models;
+pub mod ops;
+pub mod ops_ipc;
 pub mod ops_store;
 pub mod prime;
 pub mod proxy;
@@ -40,6 +43,9 @@ struct TauriEventSink {
 }
 
 impl AppEventSink for TauriEventSink {
+    fn emit_ops_changed(&self, event: &models::OpsChanged) {
+        let _ = self.app.emit_to("main", "ops-changed", event);
+    }
     fn emit_snapshot_changed(&self, snapshot: &AppSnapshot) {
         let _ = self.app.emit("snapshot-changed", snapshot);
     }
@@ -530,6 +536,10 @@ pub fn run() {
             }
         })
         .invoke_handler(tauri::generate_handler![
+            ops_ipc::get_today,
+            ops_ipc::save_schedule,
+            ops_ipc::run_diagnostics,
+            ops_ipc::prepare_assistance,
             load_snapshot,
             get_snapshot,
             refresh_all_quotas,

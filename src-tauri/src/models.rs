@@ -1458,6 +1458,7 @@ pub fn is_version_outdated(installed: Option<&str>, latest: Option<&str>) -> boo
 }
 
 pub trait AppEventSink: Send + Sync {
+    fn emit_ops_changed(&self, _event: &OpsChanged) {}
     fn emit_snapshot_changed(&self, snapshot: &AppSnapshot);
     fn emit_auto_switched(&self, event: &FailoverEvent);
     fn emit_prime_now_done(&self, event: &PrimeNowDoneEvent);

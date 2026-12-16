@@ -1099,6 +1099,12 @@ fn detect_single_tool(
     }
 }
 
+pub(crate) fn first_codex_candidate() -> Option<PathBuf> {
+    collect_codex_candidates().into_iter().find_map(|(path, _)| {
+        path.to_str().and_then(|text| validate_manual_cli_path(text).ok())
+    })
+}
+
 pub fn detect_single_tool_auto(tool_id: ToolId) -> CliSetupInfo {
     match tool_id {
         ToolId::Codex => detect_single_tool(

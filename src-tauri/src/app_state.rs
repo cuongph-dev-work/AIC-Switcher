@@ -228,10 +228,14 @@ fn sync_runtime_config_from_state(
 
 pub struct AppController {
     pub store: Store,
+    pub ops: Arc<crate::ops::OpsRuntime>,
+    pub ops_account_lock: tokio::sync::Mutex<()>,
+    pub diagnostics: crate::diagnostics::Diagnostics,
+    pub diagnostic_backend: Arc<dyn crate::diagnostics::DiagnosticBackend>,
     pub runtime: Arc<ProxyRuntimeState>,
     pub locks: Arc<AppLocks>,
     pub sink: Arc<dyn AppEventSink>,
-    pub proxy_handle: tokio::sync::Mutex<Option<ProxyServerHandle>>,
+    pub proxy_handle: Arc<tokio::sync::Mutex<Option<ProxyServerHandle>>>,
     pub rotate_key_lock: tokio::sync::Mutex<()>,
     pub startup_warnings: std::sync::Mutex<Vec<String>>,
     pub agy_backend: Arc<dyn AgyCliBackend>,
@@ -244,17 +248,30 @@ pub struct AppController {
 
 impl AppController {
     pub fn new(store: Store, sink: Arc<dyn AppEventSink>) -> Self {
-        let (state, initial_warnings) = match store.load_state_resilient() {
-            Ok(outcome) => (outcome.state, outcome.warnings),
-            Err(_) => (StoredState::default(), Vec::new()),
+        let (state, initial_warnings, state_loaded) = match store.load_state_resilient() {
+            Ok(outcome) => (outcome.state, outcome.warnings, true),
+            Err(_) => (StoredState::default(), Vec::new(), false),
         };
+        let ops = Arc::new(crate::ops::OpsRuntime::new(
+            &store,
+            state_loaded.then_some(&state),
+        ));
         let runtime = Arc::new(ProxyRuntimeState::from_stored(&state, String::new()));
+        let proxy_handle = Arc::new(tokio::sync::Mutex::new(None));
+        let diagnostic_backend = Arc::new(crate::diagnostics::RealDiagnosticBackend::new(
+            Arc::clone(&proxy_handle),
+            Arc::clone(&runtime),
+        ));
         Self {
             store,
+            ops,
+            ops_account_lock: tokio::sync::Mutex::new(()),
+            diagnostics: crate::diagnostics::Diagnostics::default(),
+            diagnostic_backend,
             runtime,
             locks: Arc::new(AppLocks::default()),
             sink,
-            proxy_handle: tokio::sync::Mutex::new(None),
+            proxy_handle,
             rotate_key_lock: tokio::sync::Mutex::new(()),
             startup_warnings: std::sync::Mutex::new(initial_warnings),
             agy_backend: Arc::new(RealAgyCliBackend),
@@ -1144,6 +1161,7 @@ impl AppController {
         req: DeleteAccountRequest,
     ) -> Result<AppSnapshot, ErrorPayload> {
         validate_account_id(&req.account_id)?;
+        let _ops_guard = self.ops_account_lock.lock().await;
 
         match req.tool_id {
             ToolId::Codex => {
@@ -1182,6 +1200,7 @@ impl AppController {
                         }
                     })?;
 
+                self.reconcile_ops_accounts(updated.clone()).await;
                 self.runtime.clear_account_runtime(&req.account_id);
                 sync_serving_account(
                     &updated,

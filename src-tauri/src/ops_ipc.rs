@@ -1,0 +1,145 @@
+use crate::app_state::AppController;
+use crate::models::ops::*;
+use crate::models::{ErrorCode, ErrorPayload};
+use serde::de::DeserializeOwned;
+use std::sync::Arc;
+use tauri::{State, Url, Webview};
+
+fn unauthorized() -> ErrorPayload {
+    ErrorPayload::new(
+        ErrorCode::ErrUnauthorized,
+        "This window cannot access operations data",
+    )
+}
+
+fn allowed_source(label: &str, window: &str, url: &Url, allow_dev: bool) -> bool {
+    if label != "main" || window != "main" || !url.username().is_empty() || url.password().is_some()
+    {
+        return false;
+    }
+    match (url.scheme(), url.host_str(), url.port()) {
+        ("tauri", Some("localhost"), None) => true,
+        ("http" | "https", Some("tauri.localhost"), None) => true,
+        ("http", Some("127.0.0.1"), Some(5173)) => allow_dev,
+        _ => false,
+    }
+}
+
+fn authorize(webview: &Webview) -> Result<(), ErrorPayload> {
+    let url = webview.url().map_err(|_| unauthorized())?;
+    if allowed_source(
+        webview.label(),
+        webview.window().label(),
+        &url,
+        cfg!(debug_assertions),
+    ) {
+        Ok(())
+    } else {
+        Err(unauthorized())
+    }
+}
+
+fn parse<T: DeserializeOwned>(req: tauri::ipc::Request<'_>) -> Result<T, ErrorPayload> {
+    let value = match req.body() {
+        tauri::ipc::InvokeBody::Json(value) => value.clone(),
+        tauri::ipc::InvokeBody::Raw(bytes) => serde_json::from_slice(bytes)
+            .map_err(|_| ops_validation("Invalid operations request"))?,
+    };
+    let value = if let Some(object) = value.as_object().filter(|obj| obj.len() == 1) {
+        object
+            .get("input")
+            .or_else(|| object.get("request"))
+            .or_else(|| object.get("req"))
+            .unwrap_or(&value)
+            .clone()
+    } else {
+        value
+    };
+    serde_json::from_value(value).map_err(|_| ops_validation("Invalid operations request"))
+}
+
+macro_rules! ops_command {
+    ($name:ident,$query:ty,$result:ty) => {
+        #[tauri::command]
+        pub async fn $name(
+            webview: Webview,
+            ctrl: State<'_, Arc<AppController>>,
+            req: tauri::ipc::Request<'_>,
+        ) -> Result<$result, ErrorPayload> {
+            authorize(&webview)?;
+            let query: $query = parse(req)?;
+            ctrl.$name(query).await
+        }
+    };
+}
+
+#[tauri::command]
+pub async fn get_today(
+    webview: Webview,
+    ctrl: State<'_, Arc<AppController>>,
+    req: tauri::ipc::Request<'_>,
+) -> Result<TodayView, ErrorPayload> {
+    authorize(&webview)?;
+    let _: TodayQuery = parse(req)?;
+    ctrl.get_today().await
+}
+
+ops_command!(save_schedule, ScheduleWrite, TodayView);
+ops_command!(run_diagnostics, DiagnosticQuery, DiagnosticReport);
+ops_command!(prepare_assistance, AssistanceQuery, AssistancePreview);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ops_ipc_rejects_tray_remote_and_spoofed_origins() {
+        let internal = Url::parse("http://tauri.localhost/").unwrap();
+        assert!(allowed_source("main", "main", &internal, false));
+        assert!(!allowed_source("tray", "tray", &internal, true));
+        assert!(!allowed_source("main", "tray", &internal, true));
+        for raw in [
+            "https://evil.example/",
+            "http://tauri.localhost.evil/",
+            "http://tauri.localhost:8783/",
+            "http://evil@tauri.localhost/",
+            "file:///C:/app.html",
+        ] {
+            assert!(!allowed_source(
+                "main",
+                "main",
+                &Url::parse(raw).unwrap(),
+                true
+            ));
+        }
+        let dev = Url::parse("http://127.0.0.1:5173/").unwrap();
+        assert!(allowed_source("main", "main", &dev, true));
+        assert!(!allowed_source("main", "main", &dev, false));
+        assert_eq!(unauthorized().code, ErrorCode::ErrUnauthorized);
+    }
+
+    #[test]
+    fn ops_ipc_capabilities_keep_operations_main_only() {
+        let main: serde_json::Value =
+            serde_json::from_str(include_str!("../capabilities/default.json")).unwrap();
+        let tray: serde_json::Value =
+            serde_json::from_str(include_str!("../capabilities/tray.json")).unwrap();
+        assert_eq!(main["windows"], serde_json::json!(["main"]));
+        assert_eq!(main["local"], true);
+        assert!(main["permissions"]
+            .as_array()
+            .unwrap()
+            .contains(&serde_json::json!("ops-commands")));
+        assert!(!tray["permissions"]
+            .as_array()
+            .unwrap()
+            .contains(&serde_json::json!("ops-commands")));
+        assert!(main.get("remote").is_none() && tray.get("remote").is_none());
+        for capability in [&main, &tray] {
+            assert!(capability["permissions"]
+                .as_array()
+                .unwrap()
+                .contains(&serde_json::json!("legacy-commands")));
+        }
+    }
+}

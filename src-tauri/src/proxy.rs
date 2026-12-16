@@ -90,12 +90,18 @@ impl ProxyRouterState {
 }
 
 pub struct ProxyServerHandle {
+    address: Option<SocketAddr>,
     stream_cancel_tx: Option<watch::Sender<bool>>,
     shutdown_tx: Option<oneshot::Sender<()>>,
     join_handle: Option<tokio::task::JoinHandle<()>>,
 }
 
 impl ProxyServerHandle {
+    pub(crate) fn owns_loopback(&self, port: u16) -> bool {
+        self.address.is_some_and(|address| {
+            address.ip() == std::net::IpAddr::V4(Ipv4Addr::LOCALHOST) && address.port() == port
+        }) && self.join_handle.as_ref().is_some_and(|handle| !handle.is_finished())
+    }
     pub async fn bind_loopback(port: u16) -> Result<TcpListener, ErrorPayload> {
         let addr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port));
         TcpListener::bind(addr).await.map_err(|_| {
@@ -107,6 +113,7 @@ impl ProxyServerHandle {
     }
 
     pub fn spawn_with_listener(listener: TcpListener, state: ProxyRouterState) -> Self {
+        let address = listener.local_addr().ok();
         let stream_cancel_tx = state.stream_cancel_tx.clone();
         let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
         let router = build_router(state);
@@ -118,6 +125,7 @@ impl ProxyServerHandle {
                 .await;
         });
         Self {
+            address,
             stream_cancel_tx: Some(stream_cancel_tx),
             shutdown_tx: Some(shutdown_tx),
             join_handle: Some(join_handle),

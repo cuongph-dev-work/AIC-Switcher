@@ -49,3 +49,6 @@ windows-sys = { version = "0.59", features = [
 ] }
 winreg = "0.55"
 zstd = "0.13"
+
+[dev-dependencies]
+tokio = { version = "1.42", features = ["test-util"] }

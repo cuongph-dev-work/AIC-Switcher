@@ -3,7 +3,9 @@
   "identifier": "tray",
   "description": "Minimal permissions for tray popover",
   "windows": ["tray"],
+  "local": true,
   "permissions": [
+    "legacy-commands",
     "core:default",
     "notification:allow-is-permission-granted",
     "notification:allow-request-permission",

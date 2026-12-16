@@ -102,7 +102,7 @@ impl ProxyRuntimeState {
     }
 
     pub fn signal_shutdown(&self) {
-        let _ = self.shutdown_tx.send(true);
+        let _ = self.shutdown_tx.send_replace(true);
     }
 
     pub fn subscribe_shutdown(&self) -> watch::Receiver<bool> {
