@@ -561,3 +561,34 @@ fn usage_switch_detail_rejects_mismatched_overlapping_and_expired_pairs() {
     assert_eq!(expired.reason, Some(MissingSampleReason::MissingSample));
     assert!(expired.event.before_id.is_none());
 }
+
+#[test]
+fn usage_last_representable_bucket_does_not_overflow() {
+    let (store, _, _) = fixture();
+    let db = OpsStore::open(&store).unwrap();
+    let query = UsageQuery {
+        from: DateTime::<Utc>::MAX_UTC - Duration::minutes(1),
+        to: DateTime::<Utc>::MAX_UTC,
+        account_id: None,
+        model: None,
+        offset: None,
+    };
+    let view = get_usage(&db, &query).unwrap();
+    assert_eq!(view.buckets.len(), 1);
+    assert_eq!(view.buckets[0].end, query.to);
+}
+
+#[test]
+fn usage_switch_sample_clips_quota_window_at_minimum_timestamp() {
+    let (store, _, _) = fixture();
+    let db = OpsStore::open(&store).unwrap();
+    let at = DateTime::<Utc>::MIN_UTC + Duration::seconds(1);
+    let before = request(at, "cdx_a", Some(10), Some(8));
+    let after = request(at + Duration::minutes(1), "cdx_b", Some(10), Some(2));
+    insert(&db, vec![before.clone(), after.clone()]);
+    let id = Uuid::new_v4().to_string();
+    db.connection().unwrap().execute("INSERT INTO switches(id,at,kind,from_slot,to_slot,reason,model,before_id,after_id) VALUES(?1,?2,'session','cdx_a','cdx_b','observed','gpt-5.4',?3,?4)",params![id,after.ended_at.timestamp_millis(),before.id,after.id]).unwrap();
+    let detail = get_switch_detail(&db, &SwitchQuery { switch_id: id }).unwrap();
+    assert_eq!(detail.delta_uncached, Some(SignedCounter(6)));
+    assert!(detail.before.unwrap().observed_at.is_none());
+}

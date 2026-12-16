@@ -279,12 +279,6 @@ impl OpsStore {
     }
 
     pub fn mark_telemetry_partial(&self, now: DateTime<Utc>) -> Result<(), TelemetryWriteError> {
-        self.connection()
-            .map_err(|_| TelemetryWriteError::Unavailable)?
-            .execute(
-                "UPDATE meta SET partial_since=COALESCE(partial_since,?1) WHERE id=1",
-                [now.timestamp_millis()],
-            )?;
-        Ok(())
+        self.mark_telemetry_partial_for_epoch(self.epoch(), now)
     }
 }

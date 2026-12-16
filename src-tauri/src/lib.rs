@@ -12,6 +12,7 @@ pub mod redact;
 pub mod refresh;
 pub mod runtime;
 pub mod store;
+pub mod telemetry;
 pub mod tray;
 pub mod usage;
 pub mod win_cli;
@@ -421,6 +422,8 @@ pub fn run() {
             let controller = Arc::clone(&*app.state::<Arc<AppController>>());
             let store = controller.store.clone();
             let sink = Arc::clone(&controller.sink);
+
+            telemetry::start_app_worker(&controller);
 
             tray::create(app.handle())?;
             tray::rebuild(app.handle());

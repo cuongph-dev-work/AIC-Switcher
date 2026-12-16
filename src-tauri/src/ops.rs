@@ -259,6 +259,9 @@ impl AppController {
         let result = tokio::task::spawn_blocking(move || db.clear_telemetry(Utc::now()))
             .await
             .map_err(|_| storage_error())??;
+        if let Some(telemetry) = self.runtime.telemetry.get() {
+            telemetry.on_clear(u64::try_from(result.epoch.0).map_err(|_| storage_error())?);
+        }
         for area in [OpsArea::Usage, OpsArea::Today] {
             self.ops
                 .changed(area, Arc::clone(&self.sink), Arc::clone(&self.runtime));

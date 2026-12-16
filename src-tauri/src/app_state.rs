@@ -2151,6 +2151,9 @@ impl AppController {
         }
 
         let _ = self.stop_codex_proxy().await;
+        if let Some(telemetry) = self.runtime.telemetry.get() {
+            let _ = telemetry.shutdown().await;
+        }
         let store = self.store.clone();
         let runtime = Arc::clone(&self.runtime);
         let _ = tokio::task::spawn_blocking(move || {

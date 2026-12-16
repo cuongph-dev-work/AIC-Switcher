@@ -67,7 +67,11 @@ fn sample(connection: &Connection, request: &RequestFinal) -> rusqlite::Result<S
     let pair = input
         .zip(last.cached)
         .filter(|(i, c)| last.complete && c <= i);
-    let quota: Option<(i64,String,String)> = connection.query_row("SELECT observed_at,five_hour,weekly FROM quota_samples WHERE account_id=?1 AND observed_at<=?2 AND observed_at>=?3 ORDER BY observed_at DESC LIMIT 1",params![last.account_id,request.ended_at.timestamp_millis(),(request.ended_at-Duration::minutes(5)).timestamp_millis()],|row|Ok((row.get(0)?,row.get(1)?,row.get(2)?))).optional()?;
+    let earliest = request
+        .ended_at
+        .checked_sub_signed(Duration::minutes(5))
+        .unwrap_or(DateTime::<Utc>::MIN_UTC);
+    let quota: Option<(i64,String,String)> = connection.query_row("SELECT observed_at,five_hour,weekly FROM quota_samples WHERE account_id=?1 AND observed_at<=?2 AND observed_at>=?3 ORDER BY observed_at DESC LIMIT 1",params![last.account_id,request.ended_at.timestamp_millis(),earliest.timestamp_millis()],|row|Ok((row.get(0)?,row.get(1)?,row.get(2)?))).optional()?;
     let (five_hour, weekly, observed_at) = match quota {
         Some((at, five, weekly)) => (
             Some(serde_json::from_str(&five).map_err(|_| rusqlite::Error::InvalidQuery)?),

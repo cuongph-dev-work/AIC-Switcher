@@ -13,7 +13,7 @@ use futures_util::StreamExt;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, AtomicU8, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::Duration;
 use tokio::sync::{watch, Notify};
 use uuid::Uuid;
@@ -54,6 +54,7 @@ impl Default for EndpointConfig {
 }
 
 pub struct ProxyRuntimeState {
+    pub telemetry: OnceLock<Arc<crate::telemetry::Telemetry>>,
     pub port: AtomicU16,
     pub max_body_bytes: AtomicUsize,
     pub api_key_secret: RwLock<String>,
@@ -79,6 +80,7 @@ impl ProxyRuntimeState {
     pub fn from_stored(state: &StoredState, secret: String) -> Self {
         let (shutdown_tx, _) = watch::channel(false);
         Self {
+            telemetry: OnceLock::new(),
             port: AtomicU16::new(state.proxy_config.port),
             max_body_bytes: AtomicUsize::new(state.proxy_config.max_body_bytes as usize),
             api_key_secret: RwLock::new(secret),

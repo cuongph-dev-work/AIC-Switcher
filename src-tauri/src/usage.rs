@@ -276,7 +276,10 @@ pub fn get_usage(db: &OpsStore, query: &UsageQuery) -> Result<UsageView, ErrorPa
     let mut start = DateTime::from_timestamp(first, 0).ok_or_else(storage_error)?;
     let mut buckets = Vec::new();
     while start < query.to {
-        let end = (start + width).min(query.to);
+        let end = start
+            .checked_add_signed(width)
+            .unwrap_or(query.to)
+            .min(query.to);
         let clipped = start.max(query.from);
         buckets.push(Bucket {
             start: clipped,
