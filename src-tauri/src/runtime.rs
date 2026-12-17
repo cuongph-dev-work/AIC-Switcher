@@ -661,6 +661,7 @@ pub fn sync_serving_account(
     reason: FailoverReason,
     removed_account: Option<(&str, &str)>,
     force_best_on_reorder: bool,
+    telemetry: Option<&crate::telemetry::TelemetryJob>,
 ) {
     if !runtime.is_running() {
         return;
@@ -704,14 +705,18 @@ pub fn sync_serving_account(
     runtime.remove_affinity_for_account(&curr_id);
     runtime.set_serving_id(next_slot.map(|a| a.id.clone()));
 
-    sink.emit_auto_switched(&FailoverEvent {
+    let event = FailoverEvent {
         from_account_id: curr_id,
         from_account_name: from_name,
         to_account_id: next_slot.map(|a| a.id.clone()),
         to_account_name: next_slot.map(|a| a.name.clone()),
         reason,
         timestamp: now.to_rfc3339(),
-    });
+    };
+    if let Some(job) = telemetry {
+        job.publish_serving(&event);
+    }
+    sink.emit_auto_switched(&event);
 }
 
 pub fn build_no_redirect_http_client(

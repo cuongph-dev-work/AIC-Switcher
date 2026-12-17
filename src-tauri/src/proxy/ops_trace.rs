@@ -5,7 +5,7 @@ use super::{
 use crate::ops_store::{
     AttemptFinal, AttemptOutcome, RequestFinal, RequestStatus, TelemetryRecord,
 };
-use crate::telemetry::TelemetryJob;
+use crate::telemetry::{SessionAdmission, TelemetryJob};
 use chrono::Utc;
 use serde_json::Value;
 use std::sync::{Arc, Mutex};
@@ -68,12 +68,12 @@ struct TraceState {
 pub(super) struct InferenceTrace {
     job: TelemetryJob,
     state: Arc<Mutex<TraceState>>,
+    session: Option<SessionAdmission>,
 }
 pub(super) struct TraceAdmission {
     id: String,
     job: TelemetryJob,
-    at: chrono::DateTime<Utc>,
-    start: Instant,
+    session: SessionAdmission,
 }
 
 fn elapsed_ms(start: Instant) -> u64 {
@@ -96,15 +96,26 @@ fn finish_attempt(state: &mut TraceState, index: usize) {
 impl TraceAdmission {
     pub(super) fn begin(runtime: &ProxyRuntimeState) -> Option<Self> {
         let job = runtime.telemetry.get()?.begin()?;
+        let session = job.admit_session();
         Some(Self {
             id: Uuid::new_v4().to_string(),
             job,
-            at: Utc::now(),
-            start: Instant::now(),
+            session,
         })
     }
 
+    #[cfg(test)]
     pub(super) fn accept(self, runtime: &ProxyRuntimeState, model: &str) -> InferenceTrace {
+        self.accept_with_session(runtime, model, &axum::http::HeaderMap::new(), &Value::Null)
+    }
+
+    pub(super) fn accept_with_session(
+        mut self,
+        runtime: &ProxyRuntimeState,
+        model: &str,
+        headers: &axum::http::HeaderMap,
+        body: &Value,
+    ) -> InferenceTrace {
         let model = if runtime
             .model_registry
             .lock()
@@ -116,11 +127,14 @@ impl TraceAdmission {
         } else {
             "unknown".into()
         };
+        self.session
+            .resolve(headers, body, &model, self.job.current_session_context());
         let record = RequestFinal {
+            routing_reason: None,
             id: self.id,
             epoch: self.job.epoch(),
-            started_at: self.at,
-            ended_at: self.at,
+            started_at: self.session.at,
+            ended_at: self.session.at,
             session_tag: None,
             model,
             status: RequestStatus::Cancelled,
@@ -137,17 +151,50 @@ impl TraceAdmission {
                 finalized: Vec::new(),
                 emitted: false,
                 finished: false,
-                start: self.start,
+                start: self.session.start,
             })),
+            session: Some(self.session),
         }
     }
 }
 
 impl InferenceTrace {
+    fn note_failover(&self, reason: crate::models::FailoverReason) {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .record
+            .routing_reason = Some(reason.into());
+    }
     pub(super) fn error(&self) {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         state.record.status = RequestStatus::Error;
         state.finished = true;
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct FailoverTelemetry<'a> {
+    job: Option<&'a TelemetryJob>,
+    trace: Option<&'a InferenceTrace>,
+}
+impl<'a> FailoverTelemetry<'a> {
+    pub(super) fn from_trace(trace: Option<&'a InferenceTrace>) -> Self {
+        Self {
+            job: trace.map(|trace| &trace.job),
+            trace,
+        }
+    }
+    pub(super) fn from_job(job: Option<&'a TelemetryJob>) -> Self {
+        Self { job, trace: None }
+    }
+    pub(super) fn publish(&self, event: &crate::models::FailoverEvent) {
+        if let Some(trace) = self.trace {
+            trace.note_failover(event.reason);
+        }
+        if let Some(job) = self.job {
+            job.publish_serving(event);
+        }
     }
 }
 
@@ -164,10 +211,20 @@ impl Drop for InferenceTrace {
             state.record.status = RequestStatus::Cancelled;
         }
         state.emitted = true;
-        state.record.ended_at = Utc::now();
-        state.record.duration_ms = elapsed_ms(state.start);
-        self.job
-            .submit(TelemetryRecord::Request(state.record.clone()));
+        let context = self.job.current_session_context();
+        let session = self.session.take();
+        let mut publish = |tag, at| {
+            state.record.session_tag = tag;
+            state.record.ended_at = at;
+            state.record.duration_ms = elapsed_ms(state.start);
+            self.job
+                .submit(TelemetryRecord::Request(state.record.clone()));
+        };
+        if let Some(session) = session {
+            session.complete(context, publish);
+        } else {
+            publish(None, Utc::now());
+        }
     }
 }
 

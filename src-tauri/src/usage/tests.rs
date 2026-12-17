@@ -38,6 +38,7 @@ fn fixture() -> (TempStore, DateTime<Utc>, UsageQuery) {
 
 fn request(at: DateTime<Utc>, slot: &str, input: Option<u64>, cached: Option<u64>) -> RequestFinal {
     RequestFinal {
+        routing_reason: None,
         id: Uuid::new_v4().to_string(),
         epoch: 0,
         started_at: at - Duration::milliseconds(100),
@@ -591,4 +592,84 @@ fn usage_switch_sample_clips_quota_window_at_minimum_timestamp() {
     let detail = get_switch_detail(&db, &SwitchQuery { switch_id: id }).unwrap();
     assert_eq!(detail.delta_uncached, Some(SignedCounter(6)));
     assert!(detail.before.unwrap().observed_at.is_none());
+}
+
+#[test]
+fn usage_session_switch_is_atomic_idempotent_and_uses_related_attempt_reason() {
+    let (store, at, query) = fixture();
+    let db = OpsStore::open(&store).unwrap();
+    let before = request(at, "cdx_a", Some(10_000), Some(8_000));
+    let mut after = request(
+        at + Duration::minutes(1),
+        "cdx_b",
+        Some(11_000),
+        Some(2_000),
+    );
+    let mut failed = after.attempts[0].clone();
+    failed.account_id = "cdx_a".into();
+    failed.http_status = Some(429);
+    failed.outcome = AttemptOutcome::Http;
+    failed.complete = false;
+    after.attempts[0].ordinal = 2;
+    after.attempts.insert(0, failed);
+    insert(&db, vec![before.clone(), after.clone()]);
+    let view = get_usage(&db, &query).unwrap();
+    assert_eq!(view.switches.len(), 1);
+    let event = &view.switches[0];
+    assert_eq!(event.kind, SwitchKind::Session);
+    assert_eq!(event.before_id, Some(before.id));
+    assert_eq!(event.after_id, Some(after.id.clone()));
+    assert_eq!(event.reason, SwitchReason::RateLimit429);
+    let detail = get_switch_detail(
+        &db,
+        &SwitchQuery {
+            switch_id: event.id.clone(),
+        },
+    )
+    .unwrap();
+    assert_eq!(detail.delta_uncached, Some(SignedCounter(7_000)));
+    let records = vec![TelemetryRecord::Request(after)];
+    assert_eq!(
+        db.commit_telemetry(&records, &HashSet::from(["gpt-5.4".into()]))
+            .unwrap(),
+        0
+    );
+    assert_eq!(get_usage(&db, &query).unwrap().switches.len(), 1);
+}
+
+#[test]
+fn usage_session_switch_rejects_unknown_model_overlap_failure_and_expired_gap() {
+    for case in ["model", "overlap", "failure", "gap", "same_slot"] {
+        let (store, at, query) = fixture();
+        let db = OpsStore::open(&store).unwrap();
+        let mut before = request(at, "cdx_a", Some(10), Some(8));
+        let mut after = request(at + Duration::seconds(1), "cdx_b", Some(11), Some(2));
+        match case {
+            "model" => {
+                before.model = "unknown".into();
+                after.model = "unknown".into();
+            }
+            "overlap" => {
+                after.started_at = before.ended_at - Duration::milliseconds(1);
+            }
+            "failure" => {
+                before.status = RequestStatus::Error;
+                before.attempts[0].outcome = AttemptOutcome::Http;
+            }
+            "gap" => {
+                after.started_at = at + Duration::minutes(30) + Duration::milliseconds(1);
+                after.ended_at = after.started_at + Duration::milliseconds(100);
+            }
+            "same_slot" => {
+                after.final_slot = Some("cdx_a".into());
+                after.attempts[0].account_id = "cdx_a".into();
+            }
+            _ => unreachable!(),
+        }
+        insert(&db, vec![before, after]);
+        assert!(
+            get_usage(&db, &query).unwrap().switches.is_empty(),
+            "{case}"
+        );
+    }
 }

@@ -1,8 +1,10 @@
 use super::OpsStore;
 use crate::models::ops::{validate_ops_id, Switch, SwitchKind, SwitchReason};
 use crate::models::{validate_account_id, QuotaWindow};
-use chrono::{DateTime, Utc};
-use rusqlite::{params, Connection, ErrorCode as SqliteCode, TransactionBehavior};
+use chrono::{DateTime, Duration, Utc};
+use rusqlite::{
+    params, Connection, ErrorCode as SqliteCode, OptionalExtension, TransactionBehavior,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 
@@ -39,6 +41,8 @@ pub struct AttemptFinal {
 
 #[derive(Clone)]
 pub struct RequestFinal {
+    // This hint is consumed while deriving a switch, and is never stored on a request row.
+    pub routing_reason: Option<SwitchReason>,
     pub id: String,
     pub epoch: u64,
     pub started_at: DateTime<Utc>,
@@ -198,7 +202,55 @@ fn insert_request(connection: &Connection, record: &RequestFinal) -> rusqlite::R
         connection.execute("INSERT INTO attempts(request_id,ordinal,account_id,started_at,ended_at,http_status,outcome,input,cached,output,complete)
             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",params![record.id,attempt.ordinal,attempt.account_id,attempt.started_at.timestamp_millis(),attempt.ended_at.timestamp_millis(),attempt.http_status,word(attempt.outcome)?,attempt.input.map(|v|v.to_string()),attempt.cached.map(|v|v.to_string()),attempt.output.map(|v|v.to_string()),attempt.complete])?;
     }
+    insert_session_switch(connection, record)?;
     Ok(inserted)
+}
+
+fn insert_session_switch(connection: &Connection, request: &RequestFinal) -> rusqlite::Result<()> {
+    let Some(tag) = request.session_tag.as_deref() else {
+        return Ok(());
+    };
+    if request.status != RequestStatus::Success || request.model == "unknown" {
+        return Ok(());
+    }
+    let cutoff = request
+        .started_at
+        .checked_sub_signed(Duration::minutes(30))
+        .unwrap_or(DateTime::<Utc>::MIN_UTC)
+        .timestamp_millis();
+    let before:Option<(String,i64,i64,String,Option<String>)>=connection.query_row("SELECT id,epoch,ended_at,status,final_slot FROM requests WHERE session_tag=?1 AND model=?2 AND id<>?3 AND ended_at>=?4 ORDER BY ended_at DESC,id DESC LIMIT 1",params![tag,request.model,request.id,cutoff],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?))).optional()?;
+    let Some((id, epoch, ended, status, slot)) = before else {
+        return Ok(());
+    };
+    if status != "success"
+        || u64::try_from(epoch).ok() != Some(request.epoch)
+        || slot.is_none()
+        || request.final_slot.is_none()
+        || slot == request.final_slot
+        || ended > request.started_at.timestamp_millis()
+    {
+        return Ok(());
+    }
+    let reason = request
+        .attempts
+        .windows(2)
+        .rev()
+        .find(|pair| {
+            pair[0].account_id != pair[1].account_id
+                && Some(&pair[1].account_id) == request.final_slot.as_ref()
+        })
+        .map(|pair| match pair[0].http_status {
+            Some(401 | 403) => SwitchReason::Auth401,
+            Some(429) => SwitchReason::RateLimit429,
+            Some(500..=599) => SwitchReason::Upstream5xx,
+            _ if pair[0].outcome == AttemptOutcome::Network => SwitchReason::NetworkError,
+            _ => SwitchReason::Observed,
+        })
+        .filter(|reason| *reason != SwitchReason::Observed)
+        .or(request.routing_reason)
+        .unwrap_or(SwitchReason::Observed);
+    connection.execute("INSERT INTO switches(id,at,kind,from_slot,to_slot,reason,model,before_id,after_id) VALUES(?1,?2,'session',?3,?4,?5,?6,?7,?8)",params![uuid::Uuid::new_v4().to_string(),request.ended_at.timestamp_millis(),slot,request.final_slot,word(reason)?,request.model,id,request.id])?;
+    Ok(())
 }
 
 fn normalized_window(window: &QuotaWindow, label: &str) -> QuotaWindow {

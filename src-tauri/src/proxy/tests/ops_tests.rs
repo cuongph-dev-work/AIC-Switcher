@@ -157,3 +157,128 @@ async fn proxy_ops_tracks_real_attempts_stream_eof_cancel_and_preserves_legacy_u
     drop(db);
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[tokio::test]
+async fn proxy_session_switch_requires_actual_requests_after_idle_serving_change() {
+    use crate::models::ops::*;
+    let app=Router::new().route("/responses",post(|headers:HeaderMap|async move {
+        let a=headers.get(header::AUTHORIZATION).and_then(|v|v.to_str().ok()).unwrap_or("").contains("ops_fake_a");
+        Json(json!({"id":"synthetic","output":[],"usage":{"input_tokens":if a {10_000} else {11_000},"cached_input_tokens":if a {8_000} else {2_000},"output_tokens":1}}))
+    }));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mock_port = listener.local_addr().unwrap().port();
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    let endpoint = crate::runtime::EndpointConfig {
+        codex_responses_url: format!("http://127.0.0.1:{mock_port}/responses"),
+        ..Default::default()
+    };
+    let secret = "aisw_OpsSyntheticSessionTestKey123";
+    let (dir, store, runtime, sink, port, mut handle) = spawn_proxy_with_endpoints(
+        "ops-session",
+        vec![
+            make_slot("cdx_a", "Private name", 1, 90.0),
+            make_slot("cdx_b", "Private name", 2, 90.0),
+        ],
+        secret,
+        endpoint,
+    )
+    .await;
+    for (id, token) in [("cdx_a", "ops_fake_a"), ("cdx_b", "ops_fake_b")] {
+        write_auth(
+            &store.account_dir(&ToolId::Codex, id).unwrap(),
+            token,
+            "synthetic-refresh",
+            "2026-12-16T00:00:00Z",
+        );
+    }
+    *runtime.model_registry.lock().unwrap() = vec!["gpt-5.4".into()];
+    let db = Arc::new(OpsStore::open(&store).unwrap());
+    let (producer, writer) = Telemetry::channel(db.clone());
+    assert!(runtime.telemetry.set(producer.clone()).is_ok());
+    let writing = tokio::spawn(writer.run(
+        Arc::new(|| HashSet::from(["gpt-5.4".into()])),
+        Arc::new(|| {}),
+    ));
+    let at = Utc::now();
+    let query = UsageQuery {
+        from: at - chrono::Duration::hours(1),
+        to: at + chrono::Duration::hours(1),
+        account_id: None,
+        model: None,
+        offset: None,
+    };
+    let client = reqwest::Client::new();
+    let url = format!("http://127.0.0.1:{port}/v1/responses");
+    let first = client
+        .post(&url)
+        .bearer_auth(secret)
+        .header("session_id", "ops-private-session")
+        .json(&json!({"model":"gpt-5.4","input":"synthetic","stream":false}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(first.status(), StatusCode::OK);
+    let _: Value = first.json().await.unwrap();
+    let job = producer.begin().unwrap();
+    let updated = store
+        .update_state(|state| {
+            state.codex_accounts[0].order = 2;
+            state.codex_accounts[1].order = 1;
+            Ok(state.clone())
+        })
+        .unwrap();
+    crate::runtime::sync_serving_account(
+        &updated,
+        &runtime,
+        sink.as_ref(),
+        FailoverReason::QueueReordered,
+        None,
+        true,
+        Some(&job),
+    );
+    drop(job);
+    let second = client
+        .post(&url)
+        .bearer_auth(secret)
+        .header("session_id", "ops-private-session")
+        .json(&json!({"model":"gpt-5.4","input":"synthetic","stream":false}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(second.status(), StatusCode::OK);
+    let _: Value = second.json().await.unwrap();
+    handle.stop().await;
+    assert!(producer.shutdown().await);
+    writing.await.unwrap();
+    let view = crate::usage::get_usage(&db, &query).unwrap();
+    assert_eq!(view.summary.requests, Counter(2));
+    let sessions: Vec<_> = view
+        .switches
+        .iter()
+        .filter(|event| event.kind == SwitchKind::Session)
+        .collect();
+    assert_eq!(sessions.len(), 1);
+    assert_eq!(sessions[0].reason, SwitchReason::Observed);
+    let detail = crate::usage::get_switch_detail(
+        &db,
+        &SwitchQuery {
+            switch_id: sessions[0].id.clone(),
+        },
+    )
+    .unwrap();
+    assert_eq!(detail.delta_uncached, Some(SignedCounter(7_000)));
+    let serving: Vec<_> = view
+        .switches
+        .iter()
+        .filter(|event| event.kind == SwitchKind::Serving)
+        .collect();
+    assert_eq!(serving.len(), 1);
+    assert_eq!(serving[0].reason, SwitchReason::QueueReordered);
+    server.abort();
+    drop(producer);
+    drop(runtime);
+    drop(db);
+    let _ = std::fs::remove_dir_all(dir);
+}

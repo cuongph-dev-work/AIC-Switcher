@@ -24,6 +24,7 @@ fn token(row: &rusqlite::Row<'_>, index: usize) -> rusqlite::Result<Option<u64>>
 
 fn read_request(row: &rusqlite::Row<'_>) -> rusqlite::Result<RequestFinal> {
     Ok(RequestFinal {
+        routing_reason: None,
         id: row.get(0)?,
         epoch: row.get::<_, i64>(1)? as u64,
         started_at: timestamp(row.get(2)?)?,

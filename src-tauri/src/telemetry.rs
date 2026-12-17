@@ -1,5 +1,7 @@
 mod integration;
+mod sessions;
 pub use integration::start_app_worker;
+pub(crate) use sessions::{Context as SessionContext, SessionAdmission};
 
 use crate::ops_store::{OpsStore, TelemetryRecord, TelemetryWriteError};
 use chrono::{DateTime, Utc};
@@ -33,6 +35,7 @@ struct Envelope {
 }
 
 pub struct Telemetry {
+    sessions: Arc<sessions::SessionTracker>,
     db: Arc<OpsStore>,
     sender: mpsc::Sender<Envelope>,
     jobs: Mutex<Jobs>,
@@ -64,6 +67,7 @@ impl Telemetry {
         let (sender, receiver) = mpsc::channel(capacity);
         let (finished, _) = watch::channel(None);
         let owner = Arc::new(Self {
+            sessions: Arc::new(sessions::SessionTracker::new()),
             db,
             sender,
             jobs: Mutex::new(Jobs {
@@ -129,11 +133,13 @@ impl Telemetry {
     }
 
     pub fn on_clear(&self, epoch: u64) {
-        self.continuity.fetch_add(1, Ordering::AcqRel);
+        let generation = self.continuity.fetch_add(1, Ordering::AcqRel) + 1;
         let mut loss = self.loss.lock().unwrap_or_else(|e| e.into_inner());
         if loss.is_some_and(|loss| loss.epoch < epoch) {
             *loss = None;
         }
+        drop(loss);
+        self.sessions.reset(SessionContext { epoch, generation });
         self.changed.notify_one();
     }
 
@@ -170,6 +176,38 @@ impl Telemetry {
 }
 
 impl TelemetryJob {
+    pub fn publish_serving(&self, event: &crate::models::FailoverEvent) -> bool {
+        let Ok(at) = DateTime::parse_from_rfc3339(&event.timestamp) else {
+            return false;
+        };
+        self.submit(TelemetryRecord::Serving {
+            epoch: self.epoch,
+            event: crate::models::ops::Switch {
+                id: uuid::Uuid::new_v4().to_string(),
+                at: at.with_timezone(&Utc),
+                kind: crate::models::ops::SwitchKind::Serving,
+                from_slot: Some(event.from_account_id.clone()),
+                to_slot: event.to_account_id.clone(),
+                reason: event.reason.into(),
+                model: None,
+                before_id: None,
+                after_id: None,
+            },
+        })
+    }
+    pub(crate) fn current_session_context(&self) -> SessionContext {
+        SessionContext {
+            epoch: self.owner.db.epoch(),
+            generation: self.owner.generation(),
+        }
+    }
+
+    pub(crate) fn admit_session(&self) -> SessionAdmission {
+        self.owner.sessions.admit(SessionContext {
+            epoch: self.epoch,
+            generation: self.generation,
+        })
+    }
     pub fn epoch(&self) -> u64 {
         self.epoch
     }

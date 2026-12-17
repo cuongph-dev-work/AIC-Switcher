@@ -907,6 +907,7 @@ pub async fn run_quota_tick(
     agy_backend: &Arc<dyn AgyCliBackend>,
     payload: WorkerQuotaTickPayload,
 ) -> Result<SingleRefreshStatus, ErrorPayload> {
+    let telemetry_job = runtime.telemetry.get().and_then(|producer| producer.begin());
     let want_codex = payload.tool_id.is_none() || payload.tool_id == Some(ToolId::Codex);
     let want_agy = payload.tool_id.is_none() || payload.tool_id == Some(ToolId::Antigravity);
 
@@ -1170,7 +1171,7 @@ pub async fn run_quota_tick(
     } else {
         None
     };
-    let (updated_state, failover_reason, single_codex_status) = tokio::task::spawn_blocking(move || {
+    let merged = tokio::task::spawn_blocking(move || {
         let mut failover_reason: Option<FailoverReason> = None;
         let mut clear_errored: Vec<String> = Vec::new();
         let mut set_cooldown: Vec<(String, u64)> = Vec::new();
@@ -1379,6 +1380,20 @@ pub async fn run_quota_tick(
         })
         .map_err(|e| ErrorPayload::new(ErrorCode::ErrUpstream, e.to_string()))?;
 
+        let quota_samples: Vec<_> = st_res.codex_accounts.iter().filter_map(|account| {
+            let CodexFetchOutcome::Ok(quota) = codex_results.get(&account.id)? else {
+                return None;
+            };
+            if quota.error.is_some() {
+                return None;
+            }
+            let observed = DateTime::parse_from_rfc3339(quota.updated_at.as_deref()?)
+                .ok()?.with_timezone(&Utc);
+            Some(crate::ops_store::QuotaSample {
+                account_id: account.id.clone(), observed_at: observed,
+                five_hour: quota.five_hour.clone(), weekly: quota.weekly.clone(),
+            })
+        }).collect();
         let single_codex_status = single_codex_id.as_deref().and_then(|single_id| {
             codex_results.get(single_id).map(|outcome| match outcome {
                 CodexFetchOutcome::Ok(_) => SingleRefreshStatus::Success,
@@ -1406,15 +1421,18 @@ pub async fn run_quota_tick(
             clear_errored,
             set_cooldown,
             single_codex_status,
+            quota_samples,
         ))
     })
     .await
     .map_err(|e| ErrorPayload::new(ErrorCode::ErrUpstream, e.to_string()))?
-    .map(|(st, fr, ce, sc, single_codex_status)| {
+    .map(|(st, fr, ce, sc, single_codex_status, quota_samples)| {
         actions_clear_errored = ce;
         actions_set_cooldown = sc;
-        (st, fr, single_codex_status)
+        (st, fr, single_codex_status, quota_samples)
     })?;
+
+    let (updated_state, failover_reason, single_codex_status, quota_samples) = merged;
 
     for acc_id in actions_clear_errored {
         runtime_merge.clear_errored_and_cooldown(&acc_id);
@@ -1430,7 +1448,12 @@ pub async fn run_quota_tick(
     }
 
     let reason = failover_reason.unwrap_or(FailoverReason::QuotaThreshold);
-    sync_serving_account(&updated_state, runtime, sink, reason, None, false);
+    if let Some(job) = &telemetry_job {
+        for sample in quota_samples {
+            job.submit(crate::ops_store::TelemetryRecord::Quota { epoch: job.epoch(), sample });
+        }
+    }
+    sync_serving_account(&updated_state, runtime, sink, reason, None, false, telemetry_job.as_ref());
 
     emit_snapshot_and_tray(&updated_state, runtime, sink);
 
@@ -1456,6 +1479,7 @@ pub async fn run_quota_tick(
 
 #[cfg(test)]
 mod tests {
+    mod ops_tests;
     use super::*;
     use crate::models::{AntigravityAccount, AppSnapshot, WeeklyLock};
     use crate::store::StoredState;

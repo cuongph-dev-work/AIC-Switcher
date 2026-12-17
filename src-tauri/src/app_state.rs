@@ -879,6 +879,7 @@ impl AppController {
         &self,
         ordered_ids: Vec<String>,
     ) -> Result<AppSnapshot, ErrorPayload> {
+        let telemetry = self.runtime.telemetry.get().and_then(|producer| producer.begin());
         let mut seen = HashSet::new();
         for id in &ordered_ids {
             validate_account_id(id)?;
@@ -935,6 +936,7 @@ impl AppController {
             FailoverReason::QueueReordered,
             None,
             true,
+            telemetry.as_ref(),
         );
 
         let snap = build_app_snapshot(&updated, &self.runtime, Vec::new());
@@ -947,6 +949,7 @@ impl AppController {
         &self,
         req: SetPoolEnabledRequest,
     ) -> Result<AppSnapshot, ErrorPayload> {
+        let telemetry = self.runtime.telemetry.get().and_then(|producer| producer.begin());
         validate_account_id(&req.account_id)?;
 
         let updated = self
@@ -988,6 +991,7 @@ impl AppController {
             FailoverReason::PoolDisabled,
             None,
             false,
+            telemetry.as_ref(),
         );
         let snap = build_app_snapshot(&updated, &self.runtime, Vec::new());
         emit_snapshot_and_tray(&updated, &self.runtime, self.sink.as_ref());
@@ -999,6 +1003,7 @@ impl AppController {
         &self,
         req: SetWeeklyLockRequest,
     ) -> Result<AppSnapshot, ErrorPayload> {
+        let telemetry = self.runtime.telemetry.get().and_then(|producer| producer.begin());
         validate_account_id(&req.account_id)?;
         validate_weekly_threshold(req.remaining_threshold)?;
 
@@ -1043,6 +1048,7 @@ impl AppController {
             FailoverReason::WeeklyLock,
             None,
             false,
+            telemetry.as_ref(),
         );
         let snap = build_app_snapshot(&updated, &self.runtime, Vec::new());
         emit_snapshot_and_tray(&updated, &self.runtime, self.sink.as_ref());
@@ -1156,6 +1162,7 @@ impl AppController {
         &self,
         req: DeleteAccountRequest,
     ) -> Result<AppSnapshot, ErrorPayload> {
+        let telemetry = self.runtime.telemetry.get().and_then(|producer| producer.begin());
         validate_account_id(&req.account_id)?;
         let _ops_guard = self.ops_account_lock.lock().await;
 
@@ -1205,6 +1212,7 @@ impl AppController {
                     FailoverReason::AccountRemoved,
                     Some((&req.account_id, &removed_name)),
                     false,
+                    telemetry.as_ref(),
                 );
 
                 if req.delete_profile_data && !was_default {
@@ -1379,6 +1387,7 @@ impl AppController {
         &self,
         req: SetFailoverRequest,
     ) -> Result<AppSnapshot, ErrorPayload> {
+        let telemetry = self.runtime.telemetry.get().and_then(|producer| producer.begin());
         validate_failover_pct(req.failover_remaining_pct)?;
 
         let pct = req.failover_remaining_pct;
@@ -1401,6 +1410,7 @@ impl AppController {
             FailoverReason::QuotaThreshold,
             None,
             false,
+            telemetry.as_ref(),
         );
 
         let snap = build_app_snapshot(&updated, &self.runtime, Vec::new());

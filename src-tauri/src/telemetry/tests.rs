@@ -28,6 +28,7 @@ fn fixture() -> (TempStore, Arc<OpsStore>, DateTime<Utc>) {
 
 fn record(at: DateTime<Utc>, epoch: u64) -> TelemetryRecord {
     TelemetryRecord::Request(RequestFinal {
+        routing_reason: None,
         id: Uuid::new_v4().to_string(),
         epoch,
         started_at: at,
@@ -294,4 +295,73 @@ async fn telemetry_shutdown_timeout_keeps_unclean_marker() {
         .finish_telemetry_session_before(std::time::Instant::now() - Duration::from_millis(1))
         .is_err());
     assert!(running(&db));
+}
+
+#[tokio::test]
+async fn telemetry_idle_serving_event_has_original_reason_and_no_session_comparison() {
+    use crate::models::ops::*;
+    use crate::models::{
+        AccountState, FailoverReason, NoopEventSink, ProxyServerState, StoredCodexAccount,
+    };
+    let (_store, db, _) = fixture();
+    let (producer, writer) = Telemetry::channel(db.clone());
+    let mut state = crate::store::StoredState::default();
+    for (id, order) in [("cdx_a", 2), ("cdx_b", 1)] {
+        state.codex_accounts.push(StoredCodexAccount {
+            id: id.into(),
+            name: "ops-private-serving-name".into(),
+            plan: None,
+            is_default: false,
+            order,
+            state: AccountState::Idle,
+            pool_enabled: true,
+            weekly_lock: None,
+            quota: None,
+            last_used_at: None,
+        });
+    }
+    let runtime = crate::runtime::ProxyRuntimeState::from_stored(&state, String::new());
+    runtime.set_status(ProxyServerState::Running, None);
+    runtime.set_serving_id(Some("cdx_a".into()));
+    let job = producer.begin().unwrap();
+    for _ in 0..2 {
+        crate::runtime::sync_serving_account(
+            &state,
+            &runtime,
+            &NoopEventSink,
+            FailoverReason::QueueReordered,
+            None,
+            true,
+            Some(&job),
+        );
+    }
+    drop(job);
+    let task = tokio::spawn(writer.run(Arc::new(HashSet::new), Arc::new(|| {})));
+    assert!(producer.shutdown().await);
+    task.await.unwrap();
+    let at = Utc::now();
+    let view = crate::usage::get_usage(
+        &db,
+        &UsageQuery {
+            from: at - ChronoDuration::hours(1),
+            to: at + ChronoDuration::hours(1),
+            account_id: None,
+            model: None,
+            offset: None,
+        },
+    )
+    .unwrap();
+    assert_eq!(view.summary.requests, Counter(0));
+    assert_eq!(view.switches.len(), 1);
+    assert_eq!(view.switches[0].reason, SwitchReason::QueueReordered);
+    let detail = crate::usage::get_switch_detail(
+        &db,
+        &SwitchQuery {
+            switch_id: view.switches[0].id.clone(),
+        },
+    )
+    .unwrap();
+    assert_eq!(detail.reason, Some(MissingSampleReason::ServingOnly));
+    assert!(detail.before.is_none());
+    assert!(detail.after.is_none());
 }

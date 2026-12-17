@@ -185,6 +185,23 @@ ops_enum!(MissingSampleReason {
     ServingOnly
 });
 
+impl From<super::FailoverReason> for SwitchReason {
+    fn from(reason: super::FailoverReason) -> Self {
+        use super::FailoverReason as R;
+        match reason {
+            R::QuotaThreshold => Self::QuotaThreshold,
+            R::RateLimit429 => Self::RateLimit429,
+            R::Upstream5xx => Self::Upstream5xx,
+            R::Auth401 => Self::Auth401,
+            R::WeeklyLock => Self::WeeklyLock,
+            R::NetworkError => Self::NetworkError,
+            R::QueueReordered => Self::QueueReordered,
+            R::PoolDisabled => Self::PoolDisabled,
+            R::AccountRemoved => Self::AccountRemoved,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct TodayQuery {}

@@ -1,6 +1,6 @@
 pub use crate::runtime::ProxyRuntimeState;
 mod ops_trace;
-use ops_trace::{AttemptObserver, TraceAdmission};
+use ops_trace::{AttemptObserver, FailoverTelemetry, TraceAdmission};
 
 use crate::models::{
     sanitize_slot_name_header, AccountState, ApiUsageTokens, AppEventSink, ErrorCode, ErrorPayload,
@@ -843,6 +843,7 @@ fn emit_proxy_failover(
     from_slot: &StoredCodexAccount,
     tried: &HashSet<String>,
     reason: FailoverReason,
+    telemetry: FailoverTelemetry<'_>,
 ) {
     let now = Utc::now();
     let eligible = eligible_codex_accounts(stored, &state.runtime, tried, now);
@@ -857,14 +858,16 @@ fn emit_proxy_failover(
             .set_serving_id(next_slot.map(|a| a.id.clone()));
     }
 
-    state.sink.emit_auto_switched(&FailoverEvent {
+    let event = FailoverEvent {
         from_account_id: from_slot.id.clone(),
         from_account_name: from_slot.name.clone(),
         to_account_id: next_slot.map(|a| a.id.clone()),
         to_account_name: next_slot.map(|a| a.name.clone()),
         reason,
         timestamp: now.to_rfc3339(),
-    });
+    };
+    telemetry.publish(&event);
+    state.sink.emit_auto_switched(&event);
     emit_snapshot_and_tray(stored, &state.runtime, state.sink.as_ref());
 }
 
@@ -874,6 +877,7 @@ async fn emit_proxy_failover_fresh(
     from_slot: &StoredCodexAccount,
     tried: &HashSet<String>,
     reason: FailoverReason,
+    telemetry: FailoverTelemetry<'_>,
 ) {
     let st_clone = state.store.clone();
     let latest = tokio::task::spawn_blocking(move || st_clone.load_state_resilient())
@@ -882,7 +886,7 @@ async fn emit_proxy_failover_fresh(
         .and_then(Result::ok)
         .map(|o| o.state)
         .unwrap_or_else(|| fallback_stored.clone());
-    emit_proxy_failover(state, &latest, from_slot, tried, reason);
+    emit_proxy_failover(state, &latest, from_slot, tried, reason, telemetry);
 }
 
 fn extract_usage_tokens_from_obj(usage: &Value) -> ApiUsageTokens {
@@ -1465,6 +1469,7 @@ async fn maybe_pre_expiry_refresh(
     config_dir: &std::path::Path,
     tried: &HashSet<String>,
     mode: PreExpiryMode,
+    telemetry: FailoverTelemetry<'_>,
 ) -> PreExpiryOutcome {
     if slot.is_default || !stored_state.settings.auto_refresh_codex_oauth {
         return PreExpiryOutcome::Proceed;
@@ -1507,6 +1512,7 @@ async fn maybe_pre_expiry_refresh(
                     slot,
                     tried,
                     FailoverReason::Auth401,
+                    telemetry,
                 )
                 .await;
             }
@@ -1521,6 +1527,7 @@ async fn maybe_pre_expiry_refresh(
                     slot,
                     tried,
                     FailoverReason::NetworkError,
+                    telemetry,
                 )
                 .await;
             }
@@ -1568,7 +1575,9 @@ async fn handle_codex_inference(
         .get("stream")
         .and_then(Value::as_bool)
         .unwrap_or(false);
-    let mut trace = admission.map(|admission| admission.accept(&state.runtime, &model));
+    let mut trace = admission.map(|admission| {
+        admission.accept_with_session(&state.runtime, &model, &headers, &raw_body)
+    });
     let session_id = extract_session_id(&headers, &raw_body, &raw_bytes);
 
     let mut upstream_body = match protocol {
@@ -1656,6 +1665,7 @@ async fn handle_codex_inference(
             &config_dir,
             &tried,
             PreExpiryMode::Inference,
+            FailoverTelemetry::from_trace(trace.as_ref()),
         )
         .await
             == PreExpiryOutcome::SkipSlot
@@ -1684,6 +1694,7 @@ async fn handle_codex_inference(
                     &selected,
                     &tried,
                     FailoverReason::Auth401,
+                    FailoverTelemetry::from_trace(trace.as_ref()),
                 )
                 .await;
                 break;
@@ -1702,6 +1713,7 @@ async fn handle_codex_inference(
                     &selected,
                     &tried,
                     FailoverReason::Auth401,
+                    FailoverTelemetry::from_trace(trace.as_ref()),
                 )
                 .await;
                 break;
@@ -1751,8 +1763,7 @@ async fn handle_codex_inference(
                             &stored_state,
                             &selected,
                             &tried,
-                            FailoverReason::NetworkError,
-                        )
+                            FailoverReason::NetworkError, FailoverTelemetry::from_trace(trace.as_ref()),)
                         .await;
                         break;
                     }
@@ -1814,6 +1825,7 @@ async fn handle_codex_inference(
                                 &selected,
                                 &tried,
                                 FailoverReason::NetworkError,
+                                FailoverTelemetry::from_trace(trace.as_ref()),
                             )
                             .await;
                             break;
@@ -1842,6 +1854,7 @@ async fn handle_codex_inference(
                                 &selected,
                                 &tried,
                                 FailoverReason::Auth401,
+                                FailoverTelemetry::from_trace(trace.as_ref()),
                             )
                             .await;
                             break;
@@ -1865,6 +1878,7 @@ async fn handle_codex_inference(
                     &selected,
                     &tried,
                     FailoverReason::Auth401,
+                    FailoverTelemetry::from_trace(trace.as_ref()),
                 )
                 .await;
                 break;
@@ -1886,7 +1900,15 @@ async fn handle_codex_inference(
                     last_upstream_error = Some((axum_status, resp_headers, err_body));
                 }
                 state.runtime.set_cooldown(&selected.id, secs);
-                emit_proxy_failover_fresh(&state, &stored_state, &selected, &tried, reason).await;
+                emit_proxy_failover_fresh(
+                    &state,
+                    &stored_state,
+                    &selected,
+                    &tried,
+                    reason,
+                    FailoverTelemetry::from_trace(trace.as_ref()),
+                )
+                .await;
                 break;
             }
 
@@ -1946,8 +1968,7 @@ async fn handle_codex_inference(
                                         &stored_state,
                                         &selected,
                                         &tried,
-                                        FailoverReason::NetworkError,
-                                    )
+                                        FailoverReason::NetworkError, FailoverTelemetry::from_trace(trace.as_ref()),)
                                     .await;
                                     return openai_error_response(
                                         ErrorCode::ErrUpstream,
@@ -2051,6 +2072,7 @@ async fn handle_codex_inference(
                                                     &slot,
                                                     &tried_set,
                                                     FailoverReason::NetworkError,
+                                                    FailoverTelemetry::from_trace(trace.as_ref()),
                                                 )
                                                 .await;
                                                 return Some((
@@ -2072,6 +2094,7 @@ async fn handle_codex_inference(
                                             &slot,
                                             &tried_set,
                                             FailoverReason::NetworkError,
+                                            FailoverTelemetry::from_trace(trace.as_ref()),
                                         )
                                         .await;
                                         return None;
@@ -2161,6 +2184,7 @@ async fn handle_codex_inference(
                     &selected,
                     &tried,
                     FailoverReason::NetworkError,
+                    FailoverTelemetry::from_trace(trace.as_ref()),
                 )
                 .await;
                 break;
@@ -2188,6 +2212,7 @@ async fn handle_codex_inference(
                             &selected,
                             &tried,
                             FailoverReason::NetworkError,
+                            FailoverTelemetry::from_trace(trace.as_ref()),
                         )
                         .await;
                         break;
@@ -2205,6 +2230,7 @@ async fn handle_codex_inference(
                             &selected,
                             &tried,
                             FailoverReason::NetworkError,
+                            FailoverTelemetry::from_trace(trace.as_ref()),
                         )
                         .await;
                         break;
@@ -2272,7 +2298,10 @@ async fn wham_accounts_check_handler(
     handle_wham_metadata(state, headers, WhamEndpoint::AccountsCheck).await
 }
 
-fn wham_candidate_slots(state: &StoredState, runtime: &ProxyRuntimeState) -> Vec<StoredCodexAccount> {
+fn wham_candidate_slots(
+    state: &StoredState,
+    runtime: &ProxyRuntimeState,
+) -> Vec<StoredCodexAccount> {
     let mut candidates = Vec::new();
     let mut seen = HashSet::new();
 
@@ -2318,9 +2347,13 @@ async fn handle_wham_metadata(
         return openai_error_response(err.code, err.message);
     }
 
+    let telemetry_job = state
+        .runtime
+        .telemetry
+        .get()
+        .and_then(|producer| producer.begin());
     let st_init = state.store.clone();
-    let Ok(Ok(outcome)) =
-        tokio::task::spawn_blocking(move || st_init.load_state_resilient()).await
+    let Ok(Ok(outcome)) = tokio::task::spawn_blocking(move || st_init.load_state_resilient()).await
     else {
         return openai_error_response(ErrorCode::ErrUpstream, "Failed to load state");
     };
@@ -2363,6 +2396,7 @@ async fn handle_wham_metadata(
             &config_dir,
             &tried,
             PreExpiryMode::WhamMetadata,
+            FailoverTelemetry::from_job(telemetry_job.as_ref()),
         )
         .await
             == PreExpiryOutcome::SkipSlot
@@ -2378,7 +2412,13 @@ async fn handle_wham_metadata(
                 .ok()
                 .flatten()
             else {
-                persist_codex_needs_login(&state.store, &state.runtime, state.sink.as_ref(), &slot.id).await;
+                persist_codex_needs_login(
+                    &state.store,
+                    &state.runtime,
+                    state.sink.as_ref(),
+                    &slot.id,
+                )
+                .await;
                 if state.runtime.serving_id().as_deref() == Some(slot.id.as_str()) {
                     emit_proxy_failover_fresh(
                         &state,
@@ -2386,13 +2426,20 @@ async fn handle_wham_metadata(
                         &slot,
                         &tried,
                         FailoverReason::Auth401,
+                        FailoverTelemetry::from_job(telemetry_job.as_ref()),
                     )
                     .await;
                 }
                 break;
             };
             let Some(access_token) = auth.access_token.clone() else {
-                persist_codex_needs_login(&state.store, &state.runtime, state.sink.as_ref(), &slot.id).await;
+                persist_codex_needs_login(
+                    &state.store,
+                    &state.runtime,
+                    state.sink.as_ref(),
+                    &slot.id,
+                )
+                .await;
                 if state.runtime.serving_id().as_deref() == Some(slot.id.as_str()) {
                     emit_proxy_failover_fresh(
                         &state,
@@ -2400,6 +2447,7 @@ async fn handle_wham_metadata(
                         &slot,
                         &tried,
                         FailoverReason::Auth401,
+                        FailoverTelemetry::from_job(telemetry_job.as_ref()),
                     )
                     .await;
                 }
@@ -2435,7 +2483,8 @@ async fn handle_wham_metadata(
                 StatusCode::from_u16(req_status.as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
             let mut resp_headers = copy_safe_upstream_headers(resp.headers());
 
-            if req_status == reqwest::StatusCode::TOO_MANY_REQUESTS || req_status.is_server_error() {
+            if req_status == reqwest::StatusCode::TOO_MANY_REQUESTS || req_status.is_server_error()
+            {
                 // Immediately passthrough without cooldown or auto-switched!
                 let body = match read_response_bytes_bounded(resp, MAX_SSE_BUFFER_BYTES).await {
                     Ok(b) => b,
@@ -2479,7 +2528,8 @@ async fn handle_wham_metadata(
                             }
                             break;
                         }
-                        IsolatedRefreshStatus::NeedsLogin | IsolatedRefreshStatus::SkippedDefault => {
+                        IsolatedRefreshStatus::NeedsLogin
+                        | IsolatedRefreshStatus::SkippedDefault => {
                             if let Ok(body) =
                                 read_response_bytes_bounded(resp, MAX_SSE_BUFFER_BYTES).await
                             {
@@ -2503,6 +2553,7 @@ async fn handle_wham_metadata(
                                     &slot,
                                     &tried,
                                     FailoverReason::Auth401,
+                                    FailoverTelemetry::from_job(telemetry_job.as_ref()),
                                 )
                                 .await;
                             }
@@ -2514,7 +2565,13 @@ async fn handle_wham_metadata(
                 if let Ok(body) = read_response_bytes_bounded(resp, MAX_SSE_BUFFER_BYTES).await {
                     last_upstream_error = Some((axum_status, resp_headers, body));
                 }
-                persist_codex_needs_login(&state.store, &state.runtime, state.sink.as_ref(), &slot.id).await;
+                persist_codex_needs_login(
+                    &state.store,
+                    &state.runtime,
+                    state.sink.as_ref(),
+                    &slot.id,
+                )
+                .await;
                 if state.runtime.serving_id().as_deref() == Some(slot.id.as_str()) {
                     emit_proxy_failover_fresh(
                         &state,
@@ -2522,6 +2579,7 @@ async fn handle_wham_metadata(
                         &slot,
                         &tried,
                         FailoverReason::Auth401,
+                        FailoverTelemetry::from_job(telemetry_job.as_ref()),
                     )
                     .await;
                 }

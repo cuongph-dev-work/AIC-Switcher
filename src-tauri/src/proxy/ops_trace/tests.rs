@@ -111,7 +111,7 @@ async fn proxy_trace_final_snapshot_is_not_max_or_sum_and_contains_no_content() 
     }
 }
 
-async fn stats_for(run: impl FnOnce(&crate::runtime::ProxyRuntimeState)) -> Stats {
+async fn view_for(run: impl FnOnce(&crate::runtime::ProxyRuntimeState)) -> UsageView {
     let store = TempStore(
         Store::for_test(std::env::temp_dir().join(format!("aisw-proxy-trace-{}", Uuid::new_v4())))
             .unwrap(),
@@ -141,7 +141,150 @@ async fn stats_for(run: impl FnOnce(&crate::runtime::ProxyRuntimeState)) -> Stat
         },
     )
     .unwrap()
-    .summary
+}
+
+async fn stats_for(run: impl FnOnce(&crate::runtime::ProxyRuntimeState)) -> Stats {
+    view_for(run).await.summary
+}
+
+#[tokio::test]
+async fn proxy_sessions_interleave_without_using_routing_cache_key_or_global_events_as_evidence() {
+    let view=view_for(|runtime| {
+        for (session,slot,input,cached,failover) in [("one","cdx_a",10_000,8_000,false),("two","cdx_b",20,0,false),("one","cdx_b",11_000,2_000,true),("two","cdx_a",30,0,false)] {
+            let body=json!({"prompt_cache_key":"shared-routing-key","metadata":{"session_id":session}});
+            let trace=TraceAdmission::begin(runtime).unwrap().accept_with_session(runtime,"gpt-5.4",&axum::http::HeaderMap::new(),&body);
+            if failover {
+                FailoverTelemetry::from_trace(Some(&trace)).publish(&crate::models::FailoverEvent {from_account_id:"cdx_a".into(),from_account_name:"ops-private-name".into(),to_account_id:Some("cdx_b".into()),to_account_name:Some("ops-private-name".into()),reason:crate::models::FailoverReason::Auth401,timestamp:Utc::now().to_rfc3339()});
+            }
+            let mut observer=AttemptObserver::new(Some(&trace),slot);observer.http_status(200);observer.json(&json!({"usage":{"input_tokens":input,"cached_input_tokens":cached,"output_tokens":1}}));observer.end_response();
+        }
+    }).await;
+    assert_eq!(view.summary.requests, Counter(4));
+    let session: Vec<_> = view
+        .switches
+        .iter()
+        .filter(|event| event.kind == SwitchKind::Session)
+        .collect();
+    assert_eq!(session.len(), 2);
+    assert!(session
+        .iter()
+        .any(|event| event.reason == SwitchReason::Auth401));
+    assert!(session
+        .iter()
+        .any(|event| event.reason == SwitchReason::Observed));
+    assert_eq!(
+        view.switches
+            .iter()
+            .filter(|event| event.kind == SwitchKind::Serving)
+            .count(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn proxy_session_late_body_overlap_cuts_both_requests_and_prior_chain() {
+    let view = view_for(|runtime| {
+        let body = json!({"metadata":{"session_id":"late-body-session"}});
+        let headers = axum::http::HeaderMap::new();
+        let emit = |slot: &str| {
+            let trace = TraceAdmission::begin(runtime)
+                .unwrap()
+                .accept_with_session(runtime, "gpt-5.4", &headers, &body);
+            let mut observer = AttemptObserver::new(Some(&trace), slot);
+            observer.http_status(200);
+            observer.json(&json!({"usage":{"input_tokens":10,"cached_input_tokens":5}}));
+            observer.end_response();
+        };
+        emit("cdx_a");
+        let first = TraceAdmission::begin(runtime)
+            .unwrap()
+            .accept_with_session(runtime, "gpt-5.4", &headers, &body);
+        let pending = TraceAdmission::begin(runtime).unwrap();
+        {
+            let mut observer = AttemptObserver::new(Some(&first), "cdx_b");
+            observer.http_status(200);
+            observer.json(&json!({"usage":{"input_tokens":10,"cached_input_tokens":5}}));
+            observer.end_response();
+        }
+        drop(first);
+        let second = pending.accept_with_session(runtime, "gpt-5.4", &headers, &body);
+        {
+            let mut observer = AttemptObserver::new(Some(&second), "cdx_a");
+            observer.http_status(200);
+            observer.json(&json!({"usage":{"input_tokens":10,"cached_input_tokens":5}}));
+            observer.end_response();
+        }
+        drop(second);
+        emit("cdx_b");
+        emit("cdx_a");
+    })
+    .await;
+    assert_eq!(view.summary.requests, Counter(5));
+    assert_eq!(
+        view.switches
+            .iter()
+            .filter(|event| event.kind == SwitchKind::Session)
+            .count(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn proxy_session_clear_discards_queued_pairs_and_starts_a_new_chain() {
+    let store = TempStore(
+        Store::for_test(
+            std::env::temp_dir().join(format!("aisw-session-clear-{}", Uuid::new_v4())),
+        )
+        .unwrap(),
+    );
+    let db = Arc::new(OpsStore::open(&store.0).unwrap());
+    let (producer, worker) = Telemetry::channel(db.clone());
+    let runtime =
+        crate::runtime::ProxyRuntimeState::from_stored(&StoredState::default(), String::new());
+    *runtime.model_registry.lock().unwrap() = vec!["gpt-5.4".into()];
+    assert!(runtime.telemetry.set(producer.clone()).is_ok());
+    let emit = |slot: &str| {
+        let trace = TraceAdmission::begin(&runtime)
+            .unwrap()
+            .accept_with_session(
+                &runtime,
+                "gpt-5.4",
+                &axum::http::HeaderMap::new(),
+                &json!({"metadata":{"session_id":"private-clear-session"}}),
+            );
+        let mut observer = AttemptObserver::new(Some(&trace), slot);
+        observer.http_status(200);
+        observer.json(&json!({"usage":{"input_tokens":10,"cached_input_tokens":5}}));
+        observer.end_response();
+    };
+    let at = Utc::now();
+    emit("cdx_a");
+    emit("cdx_b");
+    db.clear_telemetry(at).unwrap();
+    producer.on_clear(1);
+    emit("cdx_a");
+    emit("cdx_b");
+    let task = tokio::spawn(worker.run(
+        Arc::new(|| std::collections::HashSet::from(["gpt-5.4".into()])),
+        Arc::new(|| {}),
+    ));
+    assert!(producer.shutdown().await);
+    task.await.unwrap();
+    let view = crate::usage::get_usage(
+        &db,
+        &UsageQuery {
+            from: at - ChronoDuration::hours(1),
+            to: at + ChronoDuration::hours(1),
+            account_id: None,
+            model: None,
+            offset: None,
+        },
+    )
+    .unwrap();
+    assert_eq!(view.summary.requests, Counter(2));
+    assert_eq!(view.switches.len(), 1);
+    assert_eq!(view.switches[0].kind, SwitchKind::Session);
+    assert_eq!(view.storage, StorageState::Ok);
 }
 
 #[tokio::test]
