@@ -12,6 +12,7 @@ import type {
   UpdateSettingsRequest,
 } from "../types";
 import { browseCliExecutable } from "../utils/mainWindowPlugins";
+import { executeCliToolUpdate, getCliUpdateButtonState } from "../utils/cliUpdate";
 import { mapErrorToMessage } from "../utils/messages";
 import { validateProxyMaxBodyMb, validateProxyPort } from "../utils/validation";
 
@@ -251,31 +252,20 @@ export function SettingsScreen({
   };
 
   const handleUpdateCli = async (toolId: ToolId) => {
-    const setup = snapshot.toolSetups[toolId];
-    if (
-      updatingCliToolsRef.current.has(toolId) ||
-      busyCliToolsRef.current.has(toolId) ||
-      redetectingRef.current ||
-      !setup.detected ||
-      (toolId === "codex" && !setup.updateAvailable)
-    ) {
-      return;
-    }
-    setCliToolUpdating(toolId, true);
-    setCliError(null);
-    try {
-      const res = await api.updateCliTool({ toolId });
-      onCommitSnapshot(res.snapshot);
-      onShowAlert(res.message, "success", false);
-    } catch (err: unknown) {
-      const msg = mapErrorToMessage("settings_cli_update", extractErrorPayload(err));
-      if (mountedRef.current) {
-        setCliError(msg);
-      }
-      onShowAlert(msg, "error", true);
-    } finally {
-      setCliToolUpdating(toolId, false);
-    }
+    await executeCliToolUpdate({
+      toolId,
+      setup: snapshot.toolSetups[toolId],
+      updatingTools: updatingCliToolsRef.current,
+      busyTools: busyCliToolsRef.current,
+      redetecting: redetectingRef.current,
+      onSetUpdating: setCliToolUpdating,
+      onClearError: () => setCliError(null),
+      onSetError: (msg) => setCliError(msg),
+      onCommitSnapshot,
+      onShowAlert,
+      isMounted: () => mountedRef.current,
+      invokeUpdate: (req) => api.updateCliTool(req),
+    });
   };
 
   const handleApplyPort = async () => {
@@ -469,10 +459,12 @@ export function SettingsScreen({
   ) => {
     const isUpdating = updatingCliTools.has(toolId);
     const rowBusy = busyCliTools.has(toolId) || isUpdating || redetecting;
-    const showUpdateButton =
-      toolId === "antigravity" ||
-      (setup.detected && setup.updateAvailable) ||
-      isUpdating;
+    const updateBtn = getCliUpdateButtonState({
+      toolId,
+      setup,
+      isUpdating,
+      rowBusy,
+    });
     return (
       <div className="settings-row">
         <div className="settings-row-info">
@@ -498,16 +490,12 @@ export function SettingsScreen({
           </div>
         </div>
         <div className="settings-row-controls">
-          {showUpdateButton ? (
+          {updateBtn.visible ? (
             <button
               type="button"
-              className={`btn btn--sm${setup.updateAvailable ? " btn--primary" : ""}`}
+              className={updateBtn.className}
               data-testid={updateTestId}
-              disabled={
-                !setup.detected ||
-                (toolId === "codex" && !setup.updateAvailable) ||
-                rowBusy
-              }
+              disabled={updateBtn.disabled}
               onClick={() => void handleUpdateCli(toolId)}
             >
               {isUpdating ? (

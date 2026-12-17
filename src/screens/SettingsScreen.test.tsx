@@ -128,9 +128,10 @@ describe("CLI outdated detection & update UI", () => {
     expect(outdatedHtml).toContain("Update v0.178.0");
     expect(outdatedHtml).toContain('data-testid="settings-update-codex-btn"');
     expect(outdatedHtml).toContain('class="btn btn--sm btn--primary" data-testid="settings-update-codex-btn"');
-    expect(outdatedHtml).not.toMatch(/data-testid="settings-update-codex-btn"[^>]*disabled/);
+    expect(outdatedHtml).not.toMatch(/<button[^>]*data-testid="settings-update-codex-btn"[^>]*disabled/);
     expect(outdatedHtml).toContain('data-testid="settings-update-agy-btn"');
-    expect(outdatedHtml).not.toMatch(/data-testid="settings-update-agy-btn"[^>]*disabled/);
+    expect(outdatedHtml).toContain('class="btn btn--sm" data-testid="settings-update-agy-btn"');
+    expect(outdatedHtml).not.toMatch(/<button[^>]*data-testid="settings-update-agy-btn"[^>]*disabled/);
     expect(outdatedHtml).not.toContain('data-testid="settings-agy-outdated-badge"');
 
     const codexUpToDateHtml = renderToStaticMarkup(
@@ -155,6 +156,8 @@ describe("CLI outdated detection & update UI", () => {
     );
     expect(codexUpToDateHtml).not.toContain('data-testid="settings-codex-outdated-badge"');
     expect(codexUpToDateHtml).not.toContain('data-testid="settings-update-codex-btn"');
+    expect(codexUpToDateHtml).toContain('data-testid="settings-browse-codex-btn"');
+    expect(codexUpToDateHtml).toContain('data-testid="settings-reset-codex-btn"');
     expect(codexUpToDateHtml).toContain('data-testid="settings-update-agy-btn"');
 
     const missingHtml = renderToStaticMarkup(
@@ -190,7 +193,32 @@ describe("CLI outdated detection & update UI", () => {
     );
     expect(missingHtml).not.toContain('data-testid="settings-codex-outdated-badge"');
     expect(missingHtml).not.toContain('data-testid="settings-update-codex-btn"');
+    expect(missingHtml).toContain('data-testid="settings-browse-codex-btn"');
+    expect(missingHtml).toContain('data-testid="settings-reset-codex-btn"');
     expect(missingHtml).toContain('data-testid="settings-update-agy-btn"');
-    expect(missingHtml).toMatch(/data-testid="settings-update-agy-btn"[^>]*disabled/);
+    expect(missingHtml).toMatch(/<button[^>]*data-testid="settings-update-agy-btn"[^>]*disabled/);
+
+    const codexMissingUpToDateHtml = renderToStaticMarkup(
+      <SettingsScreen
+        snapshot={makeSnapshot({
+          codex: {
+            toolId: "codex",
+            binaryPath: null,
+            defaultConfigDir: null,
+            detected: false,
+            version: null,
+            source: "default",
+            latestVersion: null,
+            updateAvailable: false,
+            versionCheckedAt: null,
+          },
+        })}
+        onCommitSnapshot={noop}
+        onPatchSnapshot={noop}
+        onShowAlert={noop}
+      />,
+    );
+    expect(codexMissingUpToDateHtml).not.toContain('data-testid="settings-codex-outdated-badge"');
+    expect(codexMissingUpToDateHtml).not.toContain('data-testid="settings-update-codex-btn"');
   });
 });
