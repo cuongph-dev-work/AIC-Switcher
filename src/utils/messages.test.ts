@@ -394,6 +394,31 @@ describe("message catalog, error mapping, and edge helpers", () => {
     expect(
       getAgyRowStatus({ id: "agy_1", state: "needs-login" }, "agy_1"),
     ).toBe("needs-login");
+
+    // Step 2.2 security redaction hardening checks:
+    const multilineJson = '{\n  "access_token":\n  "ya29.super-secret-value",\n  "user":"ok"\n}';
+    expect(redactSensitiveUiText(multilineJson)).toBe(
+      '{\n  "access_token":\n  "[REDACTED]",\n  "user":"ok"\n}',
+    );
+    expect(redactSensitiveUiText('{\n  "access_token"\n  :\n  "sec-val"\n}')).toBe(
+      '{\n  "access_token"\n  :\n  "[REDACTED]"\n}',
+    );
+    expect(redactSensitiveUiText("Bearer: secret-tok and Basic: dXNlcjpwYXNz and Bearer:nospace")).toBe(
+      "Bearer: [REDACTED] and Basic: [REDACTED] and Bearer:[REDACTED]",
+    );
+    expect(redactSensitiveUiText("Cookie: sid=abc; tok=xyz\nSet-Cookie: session=secret; Path=/; HttpOnly")).toBe(
+      "Cookie: [REDACTED]\nSet-Cookie: [REDACTED]",
+    );
+    const bareJwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTYifQ.signature1234";
+    const twoPartJwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTYifQ";
+    const bareOpenAi = "sk-proj-1234567890abcdef";
+    const bareGoogle = "ya29.abcdef12345678";
+    const bareLeakLog = `Upstream failed with ${bareOpenAi}, ${bareGoogle}, ${bareJwt}, and ${twoPartJwt}.`;
+    const bareRedacted = redactSensitiveUiText(bareLeakLog);
+    expect(bareRedacted).toBe("Upstream failed with [REDACTED], [REDACTED], [REDACTED], and [REDACTED].");
+    expect(bareRedacted).not.toContain("sk-proj-");
+    expect(bareRedacted).not.toContain("ya29.");
+    expect(bareRedacted).not.toContain("eyJhbGci");
   });
 
   it("distinguishes conflict reasons for refresh, delete, orphan, and login contexts", () => {

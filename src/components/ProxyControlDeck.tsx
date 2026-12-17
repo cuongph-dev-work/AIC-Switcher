@@ -14,22 +14,26 @@ interface ProxyControlDeckProps {
   proxyConfig: ProxyConfig;
   proxyStatus: ProxyStatus;
   togglingProxy: boolean;
+  opsUnauthorized?: boolean;
   onSetFailover: (pct: FailoverThreshold) => Promise<void>;
   onToggleProxy: () => Promise<void>;
   onCopyEndpoint: () => Promise<void>;
   onCopyKey: () => Promise<void>;
   onOpenRotateKey: (triggerEl: HTMLElement) => void;
+  onOpsUnauthorized?: () => void;
 }
 
 export function ProxyControlDeck({
   proxyConfig,
   proxyStatus,
   togglingProxy,
+  opsUnauthorized = false,
   onSetFailover,
   onToggleProxy,
   onCopyEndpoint,
   onCopyKey,
   onOpenRotateKey,
+  onOpsUnauthorized,
 }: ProxyControlDeckProps) {
   const [askKind, setAskKind] = useState<Extract<AssistanceKind, "provider" | "synara">>("provider");
   const proxyStartMode = shouldShowProxyStartButton(proxyStatus);
@@ -156,7 +160,12 @@ export function ProxyControlDeck({
               Synara Client
             </button>
           </div>
-          <AskAiBox kind={askKind} compact />
+          <AskAiBox
+            kind={askKind}
+            compact
+            opsUnauthorized={opsUnauthorized}
+            onUnauthorized={onOpsUnauthorized}
+          />
         </div>
       </details>
     </section>

@@ -12,6 +12,7 @@ interface AskAiBoxProps {
   title?: string;
   compact?: boolean;
   initialPreview?: AssistancePreview | null;
+  opsUnauthorized?: boolean;
   onUnauthorized?: () => void;
 }
 
@@ -21,18 +22,22 @@ export function AskAiBox({
   title,
   compact = false,
   initialPreview = null,
+  opsUnauthorized = false,
   onUnauthorized,
 }: AskAiBoxProps) {
   const [preview, setPreview] = useState<AssistancePreview | null>(
     initialPreview,
   );
   const [loading, setLoading] = useState(false);
+  const [localUnauthorized, setLocalUnauthorized] = useState(false);
   const [copyStatus, setCopyStatus] = useState<"idle" | "copied" | "failed">(
     "idle",
   );
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const mountedRef = useRef(true);
   const loadingRef = useRef(false);
+  const unauthorizedRef = useRef(opsUnauthorized);
+  unauthorizedRef.current = opsUnauthorized || localUnauthorized;
   const previewSeqRef = useRef(0);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
 
@@ -46,16 +51,32 @@ export function AskAiBox({
   }, []);
 
   useEffect(() => {
+    if (opsUnauthorized) {
+      unauthorizedRef.current = true;
+      setLocalUnauthorized(true);
+      setPreview(null);
+      setCopyStatus("idle");
+      setLoading(false);
+      loadingRef.current = false;
+      previewSeqRef.current += 1;
+    }
+  }, [opsUnauthorized]);
+
+  useEffect(() => {
     previewSeqRef.current += 1;
     loadingRef.current = false;
     setLoading(false);
     setCopyStatus("idle");
+    if (unauthorizedRef.current) {
+      setPreview(null);
+      return;
+    }
     setErrorMessage(null);
     setPreview(initialPreview);
   }, [kind, accountId, initialPreview]);
 
   const handlePreview = async () => {
-    if (loadingRef.current) return;
+    if (loadingRef.current || unauthorizedRef.current) return;
     loadingRef.current = true;
     const seq = ++previewSeqRef.current;
     setLoading(true);
@@ -73,10 +94,16 @@ export function AskAiBox({
       if (!mountedRef.current || result.status === "stale") return;
 
       if (result.status === "ok") {
+        if (unauthorizedRef.current) {
+          setPreview(null);
+          return;
+        }
         setPreview(result.preview);
         return;
       }
       if (result.status === "unauthorized") {
+        unauthorizedRef.current = true;
+        setLocalUnauthorized(true);
         setPreview(null);
         onUnauthorized?.();
       }
@@ -125,7 +152,7 @@ export function AskAiBox({
             type="button"
             className="btn btn--sm"
             data-testid="ask-preview"
-            disabled={loading}
+            disabled={loading || opsUnauthorized || localUnauthorized}
             onClick={() => void handlePreview()}
           >
             <Eye size={12} />

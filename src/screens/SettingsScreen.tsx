@@ -17,6 +17,8 @@ import { validateProxyMaxBodyMb, validateProxyPort } from "../utils/validation";
 
 interface SettingsScreenProps {
   snapshot: AppSnapshot;
+  opsUnauthorized?: boolean;
+  onOpsUnauthorized?: () => void;
   onCommitSnapshot: (snapshot: AppSnapshot) => void;
   onPatchSnapshot: (updater: (prev: AppSnapshot) => AppSnapshot) => void;
   onShowAlert: (message: string, kind: AlertBannerKind, persistent?: boolean) => void;
@@ -31,6 +33,8 @@ type BooleanSettingKey =
 
 export function SettingsScreen({
   snapshot,
+  opsUnauthorized = false,
+  onOpsUnauthorized,
   onCommitSnapshot,
   onPatchSnapshot,
   onShowAlert,
@@ -541,6 +545,7 @@ export function SettingsScreen({
               type="button"
               className="btn"
               data-testid="settings-diagnostics-btn"
+              disabled={opsUnauthorized}
               onClick={(e) => onOpenDiagnostics(e.currentTarget)}
             >
               <Stethoscope size={13} />
@@ -593,7 +598,12 @@ export function SettingsScreen({
           </div>
         ) : null}
 
-        <AskAiBox kind="install" compact />
+        <AskAiBox
+          kind="install"
+          compact
+          opsUnauthorized={opsUnauthorized}
+          onUnauthorized={onOpsUnauthorized}
+        />
       </section>
 
       {/* Group 2: Codex Local Proxy */}

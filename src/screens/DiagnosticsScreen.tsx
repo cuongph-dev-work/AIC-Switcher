@@ -25,6 +25,7 @@ interface DiagnosticsScreenProps {
   initialReport?: DiagnosticReport | null;
   initialAssistancePreview?: AssistancePreview | null;
   returnFocusElement?: HTMLElement | null;
+  opsUnauthorized?: boolean;
   onUnauthorized?: () => void;
   onClose: () => void;
 }
@@ -77,6 +78,7 @@ export function DiagnosticsScreen({
   initialReport = null,
   initialAssistancePreview = null,
   returnFocusElement,
+  opsUnauthorized = false,
   onUnauthorized,
   onClose,
 }: DiagnosticsScreenProps) {
@@ -104,7 +106,7 @@ export function DiagnosticsScreen({
   }, [accounts, selectedAccountId]);
 
   const handleRunDiagnostics = async () => {
-    if (runningRef.current) return;
+    if (runningRef.current || opsUnauthorized) return;
     runningRef.current = true;
     setRunning(true);
     setErrorMessage(null);
@@ -118,6 +120,8 @@ export function DiagnosticsScreen({
       if (!mountedRef.current) return;
       const payload = extractErrorPayload(err);
       if (payload.code === "ERR_UNAUTHORIZED") {
+        setReport(null);
+        setErrorMessage(mapOpsErrorToMessage(payload));
         onUnauthorized?.();
         onClose();
         return;
@@ -184,7 +188,7 @@ export function DiagnosticsScreen({
             type="button"
             className="btn btn--primary"
             data-testid="diagnostics-run"
-            disabled={running}
+            disabled={running || opsUnauthorized}
             onClick={() => void handleRunDiagnostics()}
           >
             <Play size={13} />
@@ -258,6 +262,7 @@ export function DiagnosticsScreen({
             kind={assistKind}
             accountId={selectedAccountId || null}
             initialPreview={initialAssistancePreview}
+            opsUnauthorized={opsUnauthorized}
             onUnauthorized={onUnauthorized}
           />
         </section>

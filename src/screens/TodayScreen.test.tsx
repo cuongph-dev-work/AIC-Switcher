@@ -443,4 +443,16 @@ describe("TodayScreen (UI-WIN-05)", () => {
       }),
     ).toBe("consume_missing");
   });
+
+  it("renders fail-closed unauthorized banner and disables diagnostics, schedule, and refresh when opsUnauthorized is true", () => {
+    const html = renderToStaticMarkup(
+      <TodayScreen snapshot={makeSnapshot()} opsUnauthorized={true} />,
+    );
+    expect(html).toContain('data-testid="today-error-banner"');
+    expect(html).toContain("Cửa sổ này không được phép.");
+    expect(html).not.toContain('aria-busy="true"');
+    expect(html).toContain('data-testid="today-diagnostics-btn" disabled=""');
+    expect(html).toContain('data-testid="today-schedule-open-btn" disabled=""');
+    expect(html).toContain('data-testid="today-refresh" disabled=""');
+  });
 });

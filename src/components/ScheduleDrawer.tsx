@@ -8,7 +8,7 @@ import type {
   ScheduleRule,
   TodayView,
 } from "../types";
-import { submitScheduleDraft } from "../utils/opsControllers";
+import { querySelectorSafe, submitScheduleDraft } from "../utils/opsControllers";
 import { DAY_SHORT_LABELS, formatDaysLabel } from "../utils/opsFormat";
 import { createEmptyScheduleRule } from "../utils/opsValidation";
 
@@ -162,7 +162,8 @@ export function ScheduleDrawer({
           const dialogContainer =
             drawerRootRef.current?.closest('[role="dialog"]') ??
             drawerRootRef.current;
-          const target = dialogContainer?.querySelector<HTMLElement>(
+          const target = querySelectorSafe(
+            dialogContainer,
             outcome.fieldSelector,
           );
           target?.focus();

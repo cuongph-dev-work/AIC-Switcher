@@ -68,7 +68,8 @@ describe("notifications & toast activation (UI-WIN-05 / Row 4.5)", () => {
     expect(res).toEqual({ focusedAlertId: null, unauthorized: false });
   });
 
-  it("handles ERR_UNAUTHORIZED fail-closed without throwing", async () => {
+  it("handles ERR_UNAUTHORIZED fail-closed without navigating or throwing", async () => {
+    const onSelectToday = vi.fn();
     const onFocusAlert = vi.fn();
     const onUnauthorized = vi.fn();
     const res = await resolveOpsToastActivation({
@@ -77,14 +78,34 @@ describe("notifications & toast activation (UI-WIN-05 / Row 4.5)", () => {
       fetchToday: async () => {
         throw { code: "ERR_UNAUTHORIZED", message: "Forbidden" };
       },
-      onSelectToday: vi.fn(),
+      onSelectToday,
       onFocusAlert,
       onUnauthorized,
     });
 
+    expect(onSelectToday).not.toHaveBeenCalled();
     expect(onUnauthorized).toHaveBeenCalledTimes(1);
     expect(onFocusAlert).toHaveBeenCalledWith(null);
     expect(res).toEqual({ focusedAlertId: null, unauthorized: true });
+  });
+
+  it("navigates to today only after fetchToday runs", async () => {
+    const order: string[] = [];
+    const res = await resolveOpsToastActivation({
+      alertId: "alert-order",
+      openMain: async () => {
+        order.push("openMain");
+      },
+      fetchToday: async () => {
+        order.push("fetchToday");
+        return makeTodayView([]);
+      },
+      onSelectToday: () => order.push("onSelectToday"),
+      onFocusAlert: (id) => order.push(`focus:${String(id)}`),
+    });
+
+    expect(order).toEqual(["openMain", "fetchToday", "onSelectToday", "focus:null"]);
+    expect(res).toEqual({ focusedAlertId: null, unauthorized: false });
   });
 
   it("keeps TrayPopover isolated from CMD-28..36 and ops event channels", () => {

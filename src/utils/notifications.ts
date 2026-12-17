@@ -58,12 +58,11 @@ export async function resolveOpsToastActivation(
   } catch {
     // Non-fatal in browser dev mode if window handle call fails
   }
-  deps.onSelectToday();
-
   try {
     const today = await deps.fetchToday();
     const exists = today.alerts.some((item) => item.id === deps.alertId);
     const focusedAlertId = exists ? deps.alertId : null;
+    deps.onSelectToday();
     deps.onFocusAlert(focusedAlertId);
     return { focusedAlertId, unauthorized: false };
   } catch (err: unknown) {
@@ -73,6 +72,7 @@ export async function resolveOpsToastActivation(
       deps.onUnauthorized?.();
       return { focusedAlertId: null, unauthorized: true };
     }
+    deps.onSelectToday();
     deps.onFocusAlert(null);
     return { focusedAlertId: null, unauthorized: false };
   }

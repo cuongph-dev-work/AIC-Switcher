@@ -7,6 +7,7 @@ export type OpsValidationResult =
 const TIME_24H_RE = /^(?:[01]\d|2[0-3]):[0-5]\d$/;
 const MAX_SCHEDULE_RULES = 100;
 const MAX_USAGE_RANGE_MS = 31 * 86_400_000;
+const SAFE_RULE_ID_REGEX = /^[a-zA-Z0-9_-]{1,64}$/;
 
 export function generateOpsUuid(): string {
   if (typeof globalThis.crypto?.randomUUID === "function") {
@@ -75,12 +76,12 @@ export function validateScheduleRules(
   const seenOccurrences = new Set<string>();
 
   for (const rule of rules) {
-    if (!rule.id || seenIds.has(rule.id)) {
+    if (!rule.id || !SAFE_RULE_ID_REGEX.test(rule.id) || seenIds.has(rule.id)) {
       return {
         ok: false,
         message: "Mã lịch không hợp lệ hoặc bị trùng.",
         fieldSelector: '[data-testid="schedule-save"]',
-        ruleId: rule.id || undefined,
+        ruleId: undefined,
       };
     }
     seenIds.add(rule.id);

@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   buildUsageRange,
   createStaleRequestGuard,
@@ -22,6 +22,9 @@ import {
 import type { ScheduleRule, WakeupRun } from "../types";
 
 describe("opsFormat", () => {
+  afterEach(() => {
+    vi.useRealTimers();
+  });
   it("distinguishes missing null values from genuine zeros and preserves large decimal integers", () => {
     expect(formatOpsCounter(null)).toBe("—");
     expect(formatOpsCounter(undefined)).toBe("—");
@@ -295,9 +298,65 @@ describe("opsValidation", () => {
       from: "invalid",
       to: "invalid",
     });
-    const nanAge = formatDataAge("2026-12-17T00:00:00Z", Number.NaN);
-    expect(nanAge.label).not.toContain("NaN");
-    expect(nanAge.label).toMatch(/^(vừa xong|\d+ phút trước|\d+ giờ trước)$/);
-    expect(nanAge.stale).toBeTypeOf("boolean");
+
+    // Reject CSS selector injection or delimiter characters in rule.id
+    for (const unsafeId of ['rule"]', "a\\b", "rule id", "rule\nline"]) {
+      expect(
+        validateScheduleRules(
+          [
+            {
+              id: unsafeId,
+              accountId: "default-codex",
+              enabled: false,
+              days: [1],
+              time: "09:00",
+            },
+          ],
+          validSlots,
+        ),
+      ).toMatchObject({
+        ok: false,
+        fieldSelector: '[data-testid="schedule-save"]',
+        ruleId: undefined,
+      });
+    }
+
+    // Deterministic formatDataAge boundary & NaN fallback assertions
+    vi.useFakeTimers();
+    const frozenNow = Date.parse("2026-12-17T10:30:00Z");
+    vi.setSystemTime(frozenNow);
+
+    expect(formatDataAge(null, frozenNow)).toEqual({
+      label: "Chưa có mẫu",
+      stale: true,
+    });
+    expect(formatDataAge("not-a-date", frozenNow)).toEqual({
+      label: "Không rõ",
+      stale: true,
+    });
+    expect(formatDataAge("2026-12-17T10:29:15Z", frozenNow)).toEqual({
+      label: "vừa xong",
+      stale: false,
+    });
+    expect(formatDataAge("2026-12-17T10:21:00Z", frozenNow)).toEqual({
+      label: "9 phút trước",
+      stale: false,
+    });
+    expect(formatDataAge("2026-12-17T10:20:00Z", frozenNow)).toEqual({
+      label: "10 phút trước",
+      stale: true,
+    });
+    expect(formatDataAge("2026-12-17T08:00:00Z", frozenNow)).toEqual({
+      label: "2 giờ trước",
+      stale: true,
+    });
+    expect(formatDataAge("2026-12-17T10:35:00Z", frozenNow)).toEqual({
+      label: "vừa xong",
+      stale: false,
+    });
+    expect(formatDataAge("2026-12-17T08:00:00Z", Number.NaN)).toEqual({
+      label: "2 giờ trước",
+      stale: true,
+    });
   });
 });

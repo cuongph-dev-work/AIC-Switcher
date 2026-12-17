@@ -8,6 +8,8 @@ import {
   executeClearTelemetryFlow,
   mergeObservedModels,
   mergePaginatedSwitches,
+  querySelectorSafe,
+  resolveWindowRole,
 } from "../utils/opsControllers";
 import { formatUtcBucketAxisLabel, isDailyUtcBucketSeries } from "../utils/opsFormat";
 import { UsageScreen } from "./UsageScreen";
@@ -616,5 +618,60 @@ describe("UsageScreen & SwitchDetailModal (UI-WIN-07)", () => {
         initialUsageViewPresent: true,
       }),
     ).toEqual({ action: "fetch", clearSkipKey: true });
+
+    // clearSkipKey stays false when another filter rendered during reloading tick
+    expect(
+      decideUsageAutoFetch({
+        clearingPhase: "reloading",
+        filterKey: "7d||",
+        skipEffectFilterKey: "today||",
+        refreshTick: 3,
+        lastHandledRefreshTick: 2,
+        initialUsageViewPresent: false,
+      }),
+    ).toEqual({ action: "defer_refresh_after_clear", clearSkipKey: false });
+
+    // skip_initial when preloaded view exists at tick 0
+    expect(
+      decideUsageAutoFetch({
+        clearingPhase: "idle",
+        filterKey: "today||",
+        skipEffectFilterKey: null,
+        refreshTick: 0,
+        lastHandledRefreshTick: 0,
+        initialUsageViewPresent: true,
+      }),
+    ).toEqual({ action: "skip_initial" });
+  });
+
+  it("enforces fail-closed window role selection and catches malformed CSS selectors safely", () => {
+    expect(resolveWindowRole(true, "", "main")).toBe("main");
+    expect(resolveWindowRole(true, "", "tray")).toBe("tray");
+    expect(resolveWindowRole(true, "", "overlay")).toBe("unauthorized");
+    expect(resolveWindowRole(true, "", undefined)).toBe("unauthorized");
+    expect(resolveWindowRole(false, "#tray", null)).toBe("tray");
+    expect(resolveWindowRole(false, "", null)).toBe("main");
+
+    const throwingContainer = {
+      querySelector: () => {
+        throw new DOMException("Invalid selector", "SyntaxError");
+      },
+    } as unknown as ParentNode;
+    expect(() =>
+      querySelectorSafe(throwingContainer, '[data-testid="schedule-time-bad"]"'),
+    ).not.toThrow();
+    expect(
+      querySelectorSafe(throwingContainer, '[data-testid="schedule-time-bad"]"'),
+    ).toBeNull();
+  });
+
+  it("renders fail-closed unauthorized banner without loading spinner when opsUnauthorized is true", () => {
+    const html = renderToStaticMarkup(
+      <UsageScreen snapshot={makeSnapshot()} opsUnauthorized={true} />,
+    );
+    expect(html).toContain('data-testid="usage-error-banner"');
+    expect(html).toContain("Cửa sổ này không được phép.");
+    expect(html).not.toContain('aria-busy="true"');
+    expect(html).toContain('data-testid="usage-refresh" disabled=""');
   });
 });

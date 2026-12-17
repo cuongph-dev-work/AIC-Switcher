@@ -422,3 +422,34 @@ export function decideUsageAutoFetch(params: {
   }
   return { action: "fetch", clearSkipKey: true };
 }
+
+export type WindowRole = "tray" | "main" | "unauthorized";
+
+export function resolveWindowRole(
+  isTauri: boolean,
+  hash: string,
+  tauriLabel: unknown,
+): WindowRole {
+  if (!isTauri) {
+    return hash === "#tray" ? "tray" : "main";
+  }
+  if (tauriLabel === "tray") {
+    return "tray";
+  }
+  if (tauriLabel === "main") {
+    return "main";
+  }
+  return "unauthorized";
+}
+
+export function querySelectorSafe(
+  container: ParentNode | null | undefined,
+  selector: string,
+): HTMLElement | null {
+  if (!container) return null;
+  try {
+    return container.querySelector<HTMLElement>(selector);
+  } catch {
+    return null;
+  }
+}

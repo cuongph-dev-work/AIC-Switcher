@@ -38,9 +38,18 @@ const IDENT_CHAR_REGEX = /^[a-zA-Z0-9_]$/;
 const ASCII_ALPHA_REGEX = /^[a-zA-Z]$/;
 const AUTH_SCHEME_TCHAR_REGEX = /^[a-zA-Z0-9._+-]+$/;
 const CAMEL_SECRET_SUFFIX_REGEX =
-  /[a-zA-Z0-9](?:Token|Secret|Password|Passwd|ApiKey|AuthKey|SecretKey|PrivateKey|Authorization)$/;
+  /[a-zA-Z0-9](?:Token|Secret|Password|Passwd|ApiKey|AuthKey|SecretKey|PrivateKey|Authorization|Cookie|SetCookie)$/;
 
 const MAX_CUSTOM_AUTH_SCHEME_LEN = 24;
+const BARE_TOKEN_PREFIX_MIN_SUFFIX: ReadonlyArray<readonly [string, number, boolean]> = [
+  ["github_pat_", 12, false],
+  ["ghp_", 12, false],
+  ["gho_", 12, false],
+  ["ghu_", 12, false],
+  ["ghs_", 12, false],
+  ["sk-", 12, true],
+  ["ya29.", 8, true],
+];
 
 const NON_SECRET_COMPACT = new Set<string>([
   "maxtoken",
@@ -74,6 +83,8 @@ const SECRET_EXACT_COMPACT = new Set<string>([
   "xauthtoken",
   "xaccesstoken",
   "xsecretkey",
+  "cookie",
+  "setcookie",
 ]);
 
 const SECRET_KEY_SUFFIXES = [
@@ -97,6 +108,8 @@ const SECRET_KEY_SUFFIXES = [
   "-private-key",
   "_authorization",
   "-authorization",
+  "_cookie",
+  "-cookie",
 ] as const;
 
 const KNOWN_AUTH_SCHEMES = new Set<string>([
@@ -146,6 +159,54 @@ function skipHorizontalWs(input: string, pos: number): number {
     cursor += 1;
   }
   return cursor;
+}
+
+function skipAllWs(input: string, pos: number): number {
+  let cursor = pos;
+  while (cursor < input.length && ALL_WS_CHARS.has(input[cursor])) {
+    cursor += 1;
+  }
+  return cursor;
+}
+
+function isBase64UrlChar(ch: string | undefined): boolean {
+  if (ch === undefined) return false;
+  const code = ch.charCodeAt(0);
+  return (
+    (code >= 65 && code <= 90) ||
+    (code >= 97 && code <= 122) ||
+    (code >= 48 && code <= 57) ||
+    ch === "-" ||
+    ch === "_"
+  );
+}
+
+function scanCookieUnquotedEnd(input: string, start: number): number {
+  let end = start;
+  while (end < input.length) {
+    const ch = input[end];
+    if (
+      LINE_BREAK_CHARS.has(ch) ||
+      PLAIN_QUOTE_CHARS.has(ch) ||
+      ch === "}" ||
+      ch === "]" ||
+      ch === ")"
+    ) {
+      break;
+    }
+    if (
+      ch === BACKSLASH_CHAR &&
+      end + 1 < input.length &&
+      ESCAPABLE_QUOTE_CHARS.has(input[end + 1])
+    ) {
+      break;
+    }
+    end += 1;
+  }
+  while (end > start && HORIZONTAL_WS.has(input[end - 1])) {
+    end -= 1;
+  }
+  return end;
 }
 
 function classifySensitiveKey(fullKey: string): SensitiveKeyKind {
@@ -396,17 +457,94 @@ function tryRedactProxyKey(input: string, i: number): ScanStepResult | null {
   return { emitted: REDACT_KEY_MARKER, nextIndex: end };
 }
 
-function matchStandaloneAuthSchemeLen(input: string, i: number): number {
-  for (const scheme of STANDALONE_AUTH_SCHEMES) {
-    if (
-      i + scheme.length < input.length &&
-      input.slice(i, i + scheme.length).toLowerCase() === scheme &&
-      HORIZONTAL_WS.has(input[i + scheme.length])
-    ) {
-      return scheme.length;
+function isBareTokenStartBoundary(input: string, i: number): boolean {
+  if (i === 0) return true;
+  const prev = input[i - 1];
+  return !isIdentChar(prev) && prev !== PEM_DASH_CHAR && prev !== ".";
+}
+
+function tryRedactBareToken(input: string, i: number): ScanStepResult | null {
+  if (!isBareTokenStartBoundary(input, i)) {
+    return null;
+  }
+
+  for (const [prefix, minSuffix, allowDotOrDash] of BARE_TOKEN_PREFIX_MIN_SUFFIX) {
+    if (!input.startsWith(prefix, i)) {
+      continue;
+    }
+    let end = i + prefix.length;
+    while (end < input.length) {
+      const ch = input[end];
+      if (isIdentChar(ch) || (allowDotOrDash && (ch === "-" || ch === "."))) {
+        end += 1;
+      } else {
+        break;
+      }
+    }
+    if (end - (i + prefix.length) >= minSuffix) {
+      while (end > i + prefix.length + minSuffix && input[end - 1] === ".") {
+        end -= 1;
+      }
+      return { emitted: REDACT_MARKER, nextIndex: end };
     }
   }
-  return 0;
+
+  if (input.startsWith("eyJ", i)) {
+    let seg1End = i;
+    while (seg1End < input.length && isBase64UrlChar(input[seg1End])) {
+      seg1End += 1;
+    }
+    if (
+      seg1End - i >= 6 &&
+      seg1End < input.length &&
+      input[seg1End] === "."
+    ) {
+      const seg2Start = seg1End + 1;
+      let seg2End = seg2Start;
+      while (seg2End < input.length && isBase64UrlChar(input[seg2End])) {
+        seg2End += 1;
+      }
+      if (seg2End - seg2Start >= 6) {
+        if (seg2End < input.length && input[seg2End] === ".") {
+          const seg3Start = seg2End + 1;
+          let seg3End = seg3Start;
+          while (seg3End < input.length && isBase64UrlChar(input[seg3End])) {
+            seg3End += 1;
+          }
+          if (seg3End - seg3Start >= 4) {
+            return { emitted: REDACT_MARKER, nextIndex: seg3End };
+          }
+        }
+        if (input.startsWith("eyJ", seg2Start)) {
+          return { emitted: REDACT_MARKER, nextIndex: seg2End };
+        }
+      }
+    }
+  }
+
+  return null;
+}
+
+function findStandaloneAuthTokStart(input: string, i: number): number {
+  for (const scheme of STANDALONE_AUTH_SCHEMES) {
+    const after = i + scheme.length;
+    if (
+      after < input.length &&
+      input.slice(i, after).toLowerCase() === scheme
+    ) {
+      if (HORIZONTAL_WS.has(input[after])) {
+        return skipHorizontalWs(input, after);
+      }
+      if (
+        input[after] === ":" &&
+        after + 1 < input.length &&
+        !LINE_BREAK_CHARS.has(input[after + 1])
+      ) {
+        return skipHorizontalWs(input, after + 1);
+      }
+    }
+  }
+  return -1;
 }
 
 function tryRedactStandaloneAuth(
@@ -417,13 +555,8 @@ function tryRedactStandaloneAuth(
     return null;
   }
 
-  const matchedLen = matchStandaloneAuthSchemeLen(input, i);
-  if (matchedLen === 0) {
-    return null;
-  }
-
-  const tokStart = skipHorizontalWs(input, i + matchedLen);
-  if (tokStart >= input.length) {
+  const tokStart = findStandaloneAuthTokStart(input, i);
+  if (tokStart < 0 || tokStart >= input.length) {
     return null;
   }
 
@@ -498,41 +631,51 @@ function tryRedactKeyValue(
   }
 
   let pos = consumeOptionalClosingKeyQuote(input, keyEnd, openQuote);
-  pos = skipHorizontalWs(input, pos);
+  pos = openQuote ? skipAllWs(input, pos) : skipHorizontalWs(input, pos);
   if (pos >= input.length || !KEY_VALUE_SEPARATORS.has(input[pos])) {
     return null;
   }
 
-  pos = skipHorizontalWs(input, pos + 1);
-  const quotedStep = tryRedactQuotedValue(input, pos, i);
+  const inlineWsPos = skipHorizontalWs(input, pos + 1);
+  const anyWsPos = skipAllWs(input, pos + 1);
+  const quotedStep = tryRedactQuotedValue(input, anyWsPos, i);
   if (quotedStep) {
     return quotedStep;
   }
 
-  if (keyKind !== "secret" || pos >= input.length) {
+  if (keyKind !== "secret" || inlineWsPos >= input.length || anyWsPos !== inlineWsPos) {
     return null;
   }
 
-  let valEnd = scanUnquotedTokenEnd(input, pos);
-  if (valEnd <= pos) {
+  const lowerCompact = fullKey.toLowerCase().replace(/[-_]/g, "");
+  const isCookieKey =
+    lowerCompact === "cookie" ||
+    lowerCompact === "setcookie" ||
+    lowerCompact.endsWith("cookie");
+
+  let valEnd = isCookieKey
+    ? scanCookieUnquotedEnd(input, inlineWsPos)
+    : scanUnquotedTokenEnd(input, inlineWsPos);
+  if (valEnd <= inlineWsPos) {
     return null;
   }
 
-  const firstTok = input.slice(pos, valEnd);
+  const firstTok = input.slice(inlineWsPos, valEnd);
   if (PRESERVED_MARKER_SET.has(firstTok)) {
     return {
-      emitted: `${input.slice(i, pos)}${firstTok}`,
+      emitted: `${input.slice(i, inlineWsPos)}${firstTok}`,
       nextIndex: valEnd,
     };
   }
 
   const isAuthHeader = fullKey.toLowerCase().endsWith(AUTHORIZATION_SUFFIX);
-  if (isAuthSchemeWord(firstTok, isAuthHeader)) {
+  const authCandidate = firstTok.endsWith(":") ? firstTok.slice(0, -1) : firstTok;
+  if (!isCookieKey && isAuthSchemeWord(authCandidate, isAuthHeader)) {
     valEnd = extendAuthSchemeValueEnd(input, valEnd);
   }
 
   return {
-    emitted: `${input.slice(i, pos)}${REDACT_MARKER}`,
+    emitted: `${input.slice(i, inlineWsPos)}${REDACT_MARKER}`,
     nextIndex: valEnd,
   };
 }
@@ -547,6 +690,7 @@ function scanAndRedactSecrets(input: string): string {
   while (i < len) {
     const step =
       tryRedactProxyKey(input, i) ??
+      tryRedactBareToken(input, i) ??
       tryRedactStandaloneAuth(input, i) ??
       tryRedactKeyValue(input, i, openQuote);
 

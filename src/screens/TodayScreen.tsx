@@ -47,7 +47,7 @@ interface TodayScreenProps {
   initialTodayView?: TodayView | null;
   focusedAlertId?: string | null;
   hasExternalModal?: boolean;
-  unauthorizedSignal?: number;
+  opsUnauthorized?: boolean;
   onConsumeFocusedAlert?: () => void;
   initialScheduleAccountId?: string | null;
   onConsumeInitialScheduleAccount?: () => void;
@@ -68,7 +68,7 @@ export function TodayScreen({
   initialTodayView = null,
   focusedAlertId = null,
   hasExternalModal = false,
-  unauthorizedSignal = 0,
+  opsUnauthorized = false,
   onConsumeFocusedAlert,
   initialScheduleAccountId = null,
   onConsumeInitialScheduleAccount,
@@ -80,14 +80,26 @@ export function TodayScreen({
   onAlertsCountChange,
   onUnauthorized,
 }: TodayScreenProps) {
-  const [todayView, setTodayView] = useState<TodayView | null>(initialTodayView);
-  const [loading, setLoading] = useState(initialTodayView === null);
+  const [todayView, setTodayView] = useState<TodayView | null>(() =>
+    opsUnauthorized ? null : initialTodayView,
+  );
+  const [loading, setLoading] = useState(
+    () => initialTodayView === null && !opsUnauthorized,
+  );
   const [refreshing, setRefreshing] = useState(false);
-  const [loadError, setLoadError] = useState<string | null>(null);
+  const [localUnauthorized, setLocalUnauthorized] = useState(opsUnauthorized);
+  const [loadError, setLoadError] = useState<string | null>(() =>
+    opsUnauthorized
+      ? mapOpsErrorToMessage({
+          code: "ERR_UNAUTHORIZED",
+          message: "Unauthorized window",
+        })
+      : null,
+  );
   const [actionMessage, setActionMessage] = useState<string | null>(null);
   const [nowMs, setNowMs] = useState(() => Date.now());
   const [scheduleDrawerOpen, setScheduleDrawerOpen] = useState(
-    Boolean(initialScheduleAccountId),
+    () => !opsUnauthorized && Boolean(initialScheduleAccountId),
   );
   const [scheduleFocusAccountId, setScheduleFocusAccountId] = useState<string | null>(
     initialScheduleAccountId,
@@ -123,7 +135,8 @@ export function TodayScreen({
   onConsumeInitialScheduleAccountRef.current = onConsumeInitialScheduleAccount;
   const refreshTickRef = useRef(refreshTick);
   refreshTickRef.current = refreshTick;
-  const lastUnauthorizedSeqRef = useRef(unauthorizedSignal);
+  const unauthorizedRef = useRef(opsUnauthorized);
+  unauthorizedRef.current = opsUnauthorized || localUnauthorized;
   const lastLocalDateRef = useRef<string>(getMachineLocalDateString());
 
   useEffect(() => {
@@ -137,6 +150,8 @@ export function TodayScreen({
 
   const handleLocalUnauthorized = useCallback(
     (message?: string) => {
+      unauthorizedRef.current = true;
+      setLocalUnauthorized(true);
       requestGuardRef.current.invalidate();
       setTodayView(null);
       setConfirmRetryRun(null);
@@ -159,11 +174,10 @@ export function TodayScreen({
   );
 
   useEffect(() => {
-    if (unauthorizedSignal > lastUnauthorizedSeqRef.current) {
-      lastUnauthorizedSeqRef.current = unauthorizedSignal;
+    if (opsUnauthorized) {
       handleLocalUnauthorized();
     }
-  }, [handleLocalUnauthorized, unauthorizedSignal]);
+  }, [handleLocalUnauthorized, opsUnauthorized]);
 
   const slotNamesById = useMemo(
     () => new Map(snapshot.codexAccounts.map((a) => [a.id, a.name])),
@@ -175,13 +189,20 @@ export function TodayScreen({
       isBackground = false,
       forRefreshTick = refreshTickRef.current,
     ) => {
+      if (unauthorizedRef.current || opsUnauthorized) {
+        return null;
+      }
       const seq = requestGuardRef.current.next();
       if (!isBackground) {
         setRefreshing(true);
       }
       try {
         const view = await api.getToday();
-        if (!mountedRef.current || !requestGuardRef.current.isCurrent(seq)) {
+        if (
+          !mountedRef.current ||
+          !requestGuardRef.current.isCurrent(seq) ||
+          unauthorizedRef.current
+        ) {
           return null;
         }
         setTodayView(view);
@@ -200,6 +221,9 @@ export function TodayScreen({
           onUnauthorized?.();
           return null;
         }
+        if (unauthorizedRef.current) {
+          return null;
+        }
         setAppliedRefreshTick((prev) => Math.max(prev, forRefreshTick));
         setLoading(false);
         setLoadError(mapOpsErrorToMessage(payload));
@@ -210,23 +234,26 @@ export function TodayScreen({
         }
       }
     },
-    [handleLocalUnauthorized, onAlertsCountChange, onUnauthorized],
+    [handleLocalUnauthorized, onAlertsCountChange, onUnauthorized, opsUnauthorized],
   );
 
   useEffect(() => {
+    if (unauthorizedRef.current || opsUnauthorized) {
+      return;
+    }
     if (initialTodayView !== null && refreshTick === 0) {
       return;
     }
     void fetchToday(refreshTick > 0, refreshTick);
-  }, [fetchToday, initialTodayView, refreshTick]);
+  }, [fetchToday, initialTodayView, opsUnauthorized, refreshTick]);
 
   useEffect(() => {
-    if (initialScheduleAccountId) {
+    if (initialScheduleAccountId && !unauthorizedRef.current && !opsUnauthorized) {
       setScheduleFocusAccountId(initialScheduleAccountId);
       setScheduleDrawerOpen(true);
       onConsumeInitialScheduleAccountRef.current?.();
     }
-  }, [initialScheduleAccountId]);
+  }, [initialScheduleAccountId, opsUnauthorized]);
 
   useEffect(() => {
     if (!focusedAlertId) {
@@ -273,7 +300,11 @@ export function TodayScreen({
 
   // 60s clock + midnight rollover reload without resetting open ScheduleDrawer
   useEffect(() => {
+    if (opsUnauthorized || localUnauthorized) {
+      return;
+    }
     const timer = window.setInterval(() => {
+      if (unauthorizedRef.current) return;
       const currentNow = Date.now();
       setNowMs(currentNow);
       const nextDate = getMachineLocalDateString(new Date(currentNow));
@@ -283,13 +314,13 @@ export function TodayScreen({
       }
     }, 60_000);
     return () => window.clearInterval(timer);
-  }, [fetchToday]);
+  }, [fetchToday, localUnauthorized, opsUnauthorized]);
 
   const handleAlertClick = async (
     alert: OpsAlert,
     triggerEl: HTMLElement | null,
   ) => {
-    if (alertClickLockRef.current) return;
+    if (alertClickLockRef.current || unauthorizedRef.current) return;
     alertClickLockRef.current = true;
     setBusyAlertId(alert.id);
     setActionMessage(null);
@@ -333,7 +364,7 @@ export function TodayScreen({
   };
 
   const handleRetryConfirm = async () => {
-    if (!confirmRetryRun || retryLockRef.current) return;
+    if (!confirmRetryRun || retryLockRef.current || unauthorizedRef.current) return;
     retryLockRef.current = true;
     const target = confirmRetryRun.run;
     setRetryingRunId(target.id);
@@ -369,7 +400,7 @@ export function TodayScreen({
   };
 
   const handleRefreshSingleQuota = async (accountId: string) => {
-    if (quotaCheckLockRef.current) return;
+    if (quotaCheckLockRef.current || unauthorizedRef.current) return;
     quotaCheckLockRef.current = true;
     setCheckingQuotaSlotId(accountId);
     setActionMessage(null);
@@ -394,7 +425,9 @@ export function TodayScreen({
     }
   };
 
-  if (loading && !todayView) {
+  const isUnauthorized = opsUnauthorized || localUnauthorized;
+
+  if (loading && !todayView && !isUnauthorized) {
     return (
       <div ref={rootRef} tabIndex={-1} className="screen-root" data-testid="today-page">
         <div className="page-header">
@@ -440,6 +473,7 @@ export function TodayScreen({
             type="button"
             className="btn"
             data-testid="today-diagnostics-btn"
+            disabled={isUnauthorized}
             onClick={(e) => onOpenDiagnostics?.(null, e.currentTarget)}
           >
             <Stethoscope size={13} />
@@ -450,7 +484,7 @@ export function TodayScreen({
             type="button"
             className="btn"
             data-testid="today-schedule-open-btn"
-            disabled={!todayView || storageUnavailable}
+            disabled={isUnauthorized || !todayView || storageUnavailable}
             onClick={(e) => {
               setScheduleFocusAccountId(null);
               setScheduleTriggerEl(e.currentTarget);
@@ -466,7 +500,7 @@ export function TodayScreen({
             type="button"
             className="btn btn--primary"
             data-testid="today-refresh"
-            disabled={refreshing}
+            disabled={isUnauthorized || refreshing}
             onClick={() => void fetchToday(false)}
           >
             <RefreshCw size={13} className={refreshing ? "spin" : undefined} />

@@ -45,6 +45,8 @@ interface CodexScreenProps {
   setPrimingAccountId: (id: string | null) => void;
   loginWatch: CodexLoginWatchState | null;
   setLoginWatch: Dispatch<SetStateAction<CodexLoginWatchState | null>>;
+  opsUnauthorized?: boolean;
+  onOpsUnauthorized?: () => void;
   onCommitSnapshot: (snapshot: AppSnapshot) => void;
   onPatchSnapshot: (updater: (prev: AppSnapshot) => AppSnapshot) => void;
   onShowAlert: (message: string, kind: AlertBannerKind, persistent?: boolean) => void;
@@ -83,6 +85,8 @@ export function CodexScreen({
   setPrimingAccountId,
   loginWatch,
   setLoginWatch,
+  opsUnauthorized = false,
+  onOpsUnauthorized,
   onCommitSnapshot,
   onPatchSnapshot,
   onShowAlert,
@@ -619,10 +623,12 @@ export function CodexScreen({
         proxyConfig={snapshot.proxyConfig}
         proxyStatus={snapshot.proxyStatus}
         togglingProxy={togglingProxy}
+        opsUnauthorized={opsUnauthorized}
         onSetFailover={handleSetFailover}
         onToggleProxy={handleToggleProxy}
         onCopyEndpoint={handleCopyEndpoint}
         onCopyKey={handleCopyKey}
+        onOpsUnauthorized={onOpsUnauthorized}
         onOpenRotateKey={(triggerEl) => {
           setModalError(null);
           modalBusyRef.current = false;
@@ -762,6 +768,8 @@ export function CodexScreen({
           submitting={modalBusy}
           serverError={modalError}
           returnFocusElement={activeModal.triggerEl}
+          opsUnauthorized={opsUnauthorized}
+          onOpsUnauthorized={onOpsUnauthorized}
           onSubmit={handleAddSubmit}
           onClose={() => {
             if (!modalBusyRef.current) setActiveModal(null);
@@ -774,6 +782,8 @@ export function CodexScreen({
           watchState={loginWatch}
           busy={loginWatchBusy}
           returnFocusElement={loginWatch.returnFocusElement}
+          opsUnauthorized={opsUnauthorized}
+          onOpsUnauthorized={onOpsUnauthorized}
           onCancelPending={async () => {
             if (loginWatchBusyRef.current) return;
             loginWatchBusyRef.current = true;

@@ -15,6 +15,8 @@ interface AddCodexModalProps {
   submitting: boolean;
   serverError: string | null;
   returnFocusElement?: HTMLElement | null;
+  opsUnauthorized?: boolean;
+  onOpsUnauthorized?: () => void;
   onSubmit: (mode: CodexAddMode, name: string) => Promise<void>;
   onClose: () => void;
 }
@@ -26,6 +28,8 @@ export function AddCodexModal({
   submitting,
   serverError,
   returnFocusElement,
+  opsUnauthorized = false,
+  onOpsUnauthorized,
   onSubmit,
   onClose,
 }: AddCodexModalProps) {
@@ -145,7 +149,12 @@ export function AddCodexModal({
           </div>
         ) : null}
       </form>
-      <AskAiBox kind="import" compact />
+      <AskAiBox
+        kind="import"
+        compact
+        opsUnauthorized={opsUnauthorized}
+        onUnauthorized={onOpsUnauthorized}
+      />
     </Modal>
   );
 }
@@ -164,6 +173,8 @@ interface CodexLoginWatchModalProps {
   watchState: CodexLoginWatchState;
   busy: boolean;
   returnFocusElement?: HTMLElement | null;
+  opsUnauthorized?: boolean;
+  onOpsUnauthorized?: () => void;
   onCancelPending: () => Promise<void>;
   onRetry: () => Promise<void>;
   onCloseError: () => void;
@@ -173,6 +184,8 @@ export function CodexLoginWatchModal({
   watchState,
   busy,
   returnFocusElement,
+  opsUnauthorized = false,
+  onOpsUnauthorized,
   onCancelPending,
   onRetry,
   onCloseError,
@@ -252,6 +265,8 @@ export function CodexLoginWatchModal({
             kind="troubleshoot"
             accountId={watchState.accountId ?? null}
             compact
+            opsUnauthorized={opsUnauthorized}
+            onUnauthorized={onOpsUnauthorized}
           />
         </div>
       )}

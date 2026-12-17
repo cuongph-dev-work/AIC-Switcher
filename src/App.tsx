@@ -103,7 +103,7 @@ export function App() {
   const [focusedOpsAlertId, setFocusedOpsAlertId] = useState<string | null>(null);
   const [todayRefreshTick, setTodayRefreshTick] = useState(0);
   const [usageRefreshTick, setUsageRefreshTick] = useState(0);
-  const [opsUnauthorizedSeq, setOpsUnauthorizedSeq] = useState(0);
+  const [opsUnauthorized, setOpsUnauthorized] = useState(false);
   const [pendingScheduleAccountId, setPendingScheduleAccountId] = useState<string | null>(
     null,
   );
@@ -121,6 +121,7 @@ export function App() {
   const snapshotSeqRef = useRef(0);
   const opsBadgeSeqRef = useRef(0);
   const toastActivationSeqRef = useRef(0);
+  const opsUnauthorizedRef = useRef(false);
   const initialFocusDoneRef = useRef(false);
   const activeTabRef = useRef<AppTab>(activeTab);
   activeTabRef.current = activeTab;
@@ -177,12 +178,15 @@ export function App() {
   );
 
   const handleOpsUnauthorized = useCallback(() => {
+    opsUnauthorizedRef.current = true;
+    toastActivationSeqRef.current += 1;
     opsBadgeSeqRef.current += 1;
+    setOpsUnauthorized(true);
     setOpsAlertCount(0);
     setFocusedOpsAlertId(null);
+    setPendingScheduleAccountId(null);
     setDiagnosticsModal(null);
     setSwitchDetailModal(null);
-    setOpsUnauthorizedSeq((v) => v + 1);
     showAlert(
       mapOpsErrorToMessage({
         code: "ERR_UNAUTHORIZED",
@@ -194,18 +198,20 @@ export function App() {
   }, [showAlert]);
 
   const handleTodayAlertsCountChange = useCallback((count: number) => {
+    if (opsUnauthorizedRef.current) return;
     opsBadgeSeqRef.current += 1;
     setOpsAlertCount(count);
   }, []);
 
   const syncOpsAlertBadge = useCallback(async () => {
+    if (opsUnauthorizedRef.current) return;
     const seq = ++opsBadgeSeqRef.current;
     try {
       const today = await api.getToday();
-      if (opsBadgeSeqRef.current !== seq) return;
+      if (opsBadgeSeqRef.current !== seq || opsUnauthorizedRef.current) return;
       setOpsAlertCount(today.alerts.length);
     } catch (err: unknown) {
-      if (opsBadgeSeqRef.current !== seq) return;
+      if (opsBadgeSeqRef.current !== seq || opsUnauthorizedRef.current) return;
       const payload = extractErrorPayload(err);
       if (payload.code === "ERR_UNAUTHORIZED") {
         handleOpsUnauthorized();
@@ -224,6 +230,7 @@ export function App() {
           if (!mounted) return;
           snapshotSeqRef.current += 1;
           setSnapshot(nextSnap);
+          if (opsUnauthorizedRef.current) return;
           setTodayRefreshTick((v) => v + 1);
           if (activeTabRef.current !== "today") {
             void syncOpsAlertBadge();
@@ -291,13 +298,15 @@ export function App() {
         }),
         listenEvent("navigate-tab", (event) => {
           if (!mounted) return;
+          toastActivationSeqRef.current += 1;
           setActiveTab(event.tab);
           setFocusedAgyAccountId(
             event.tab === "antigravity" ? event.focusAccountId : null,
           );
+          setFocusedOpsAlertId(null);
         }),
         listenEvent("ops-changed", (event) => {
-          if (!mounted) return;
+          if (!mounted || opsUnauthorizedRef.current) return;
           if (event.area === "today") {
             setTodayRefreshTick((v) => v + 1);
             if (activeTabRef.current !== "today") {
@@ -308,14 +317,18 @@ export function App() {
           }
         }),
         listenEvent("ops-toast-activated", (event) => {
-          if (!mounted) return;
+          if (!mounted || opsUnauthorizedRef.current) return;
           const activationSeq = ++toastActivationSeqRef.current;
           void resolveOpsToastActivation({
             alertId: event.alertId,
             openMain: () => api.windowControl({ action: "open_main" }),
             fetchToday: () => api.getToday(),
             onSelectToday: () => {
-              if (!mounted || toastActivationSeqRef.current !== activationSeq) {
+              if (
+                !mounted ||
+                opsUnauthorizedRef.current ||
+                toastActivationSeqRef.current !== activationSeq
+              ) {
                 return;
               }
               setActiveTab("today");
@@ -323,7 +336,11 @@ export function App() {
               setSwitchDetailModal(null);
             },
             onFocusAlert: (id) => {
-              if (!mounted || toastActivationSeqRef.current !== activationSeq) {
+              if (
+                !mounted ||
+                opsUnauthorizedRef.current ||
+                toastActivationSeqRef.current !== activationSeq
+              ) {
                 return;
               }
               setFocusedOpsAlertId(id);
@@ -397,6 +414,7 @@ export function App() {
 
   useEffect(() => {
     const handleFocus = () => {
+      if (opsUnauthorizedRef.current) return;
       if (activeTabRef.current === "today") {
         setTodayRefreshTick((v) => v + 1);
       } else if (activeTabRef.current === "usage") {
@@ -442,6 +460,8 @@ export function App() {
         return;
       }
       setActiveTab("codex");
+      toastActivationSeqRef.current += 1;
+      setFocusedOpsAlertId(null);
       try {
         const started = await api.startCodexLogin({
           mode: "relogin",
@@ -471,6 +491,7 @@ export function App() {
       snapshot={snapshot}
       activeTab={activeTab}
       onSelectTab={(tab) => {
+        toastActivationSeqRef.current += 1;
         setActiveTab(tab);
         if (tab !== "antigravity") {
           setFocusedAgyAccountId(null);
@@ -492,23 +513,31 @@ export function App() {
           refreshTick={todayRefreshTick}
           focusedAlertId={focusedOpsAlertId}
           hasExternalModal={Boolean(diagnosticsModal || switchDetailModal)}
-          unauthorizedSignal={opsUnauthorizedSeq}
+          opsUnauthorized={opsUnauthorized}
           onConsumeFocusedAlert={() => setFocusedOpsAlertId(null)}
           initialScheduleAccountId={pendingScheduleAccountId}
           onConsumeInitialScheduleAccount={() => setPendingScheduleAccountId(null)}
-          onOpenDiagnostics={(accountId, triggerEl) =>
+          onOpenDiagnostics={(accountId, triggerEl) => {
+            if (opsUnauthorizedRef.current) return;
             setDiagnosticsModal({
               accountId: accountId ?? null,
               triggerEl: triggerEl ?? null,
-            })
-          }
-          onOpenSwitchDetail={(switchId, triggerEl) =>
-            setSwitchDetailModal({ switchId, triggerEl: triggerEl ?? null })
-          }
+            });
+          }}
+          onOpenSwitchDetail={(switchId, triggerEl) => {
+            if (opsUnauthorizedRef.current) return;
+            setSwitchDetailModal({ switchId, triggerEl: triggerEl ?? null });
+          }}
           onTriggerCodexRelogin={(accountId, triggerEl) =>
             void handleTriggerCodexRelogin(accountId, triggerEl)
           }
-          onNavigateTab={(tab) => setActiveTab(tab)}
+          onNavigateTab={(tab) => {
+            toastActivationSeqRef.current += 1;
+            if (tab !== "today") {
+              setFocusedOpsAlertId(null);
+            }
+            setActiveTab(tab);
+          }}
           onCommitSnapshot={commitSnapshot}
           onAlertsCountChange={handleTodayAlertsCountChange}
           onUnauthorized={handleOpsUnauthorized}
@@ -517,10 +546,11 @@ export function App() {
         <UsageScreen
           snapshot={snapshot}
           refreshTick={usageRefreshTick}
-          unauthorizedSignal={opsUnauthorizedSeq}
-          onOpenSwitchDetail={(switchId, triggerEl) =>
-            setSwitchDetailModal({ switchId, triggerEl: triggerEl ?? null })
-          }
+          opsUnauthorized={opsUnauthorized}
+          onOpenSwitchDetail={(switchId, triggerEl) => {
+            if (opsUnauthorizedRef.current) return;
+            setSwitchDetailModal({ switchId, triggerEl: triggerEl ?? null });
+          }}
           onUnauthorized={handleOpsUnauthorized}
         />
       ) : activeTab === "codex" ? (
@@ -531,10 +561,14 @@ export function App() {
           setPrimingAccountId={setPrimingAccountId}
           loginWatch={codexLoginWatch}
           setLoginWatch={setCodexLoginWatch}
+          opsUnauthorized={opsUnauthorized}
+          onOpsUnauthorized={handleOpsUnauthorized}
           onCommitSnapshot={commitSnapshot}
           onPatchSnapshot={patchSnapshot}
           onShowAlert={showAlert}
           onOpenSchedule={(account) => {
+            if (opsUnauthorizedRef.current) return;
+            toastActivationSeqRef.current += 1;
             setPendingScheduleAccountId(account.id);
             setActiveTab("today");
           }}
@@ -553,20 +587,24 @@ export function App() {
       ) : (
         <SettingsScreen
           snapshot={snapshot}
+          opsUnauthorized={opsUnauthorized}
+          onOpsUnauthorized={handleOpsUnauthorized}
           onCommitSnapshot={commitSnapshot}
           onPatchSnapshot={patchSnapshot}
           onShowAlert={showAlert}
-          onOpenDiagnostics={(triggerEl) =>
-            setDiagnosticsModal({ accountId: null, triggerEl: triggerEl ?? null })
-          }
+          onOpenDiagnostics={(triggerEl) => {
+            if (opsUnauthorizedRef.current) return;
+            setDiagnosticsModal({ accountId: null, triggerEl: triggerEl ?? null });
+          }}
         />
       )}
 
-      {diagnosticsModal ? (
+      {diagnosticsModal && !opsUnauthorized ? (
         <DiagnosticsScreen
           accounts={snapshot.codexAccounts}
           initialAccountId={diagnosticsModal.accountId}
           returnFocusElement={diagnosticsModal.triggerEl}
+          opsUnauthorized={opsUnauthorized}
           onUnauthorized={handleOpsUnauthorized}
           onClose={() => setDiagnosticsModal(null)}
         />

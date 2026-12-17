@@ -54,7 +54,7 @@ interface UsageScreenProps {
   refreshTick?: number;
   initialUsageView?: UsageView | null;
   initialExportView?: ExportView | null;
-  unauthorizedSignal?: number;
+  opsUnauthorized?: boolean;
   onOpenSwitchDetail?: (switchId: string, triggerEl?: HTMLElement | null) => void;
   onUnauthorized?: () => void;
 }
@@ -287,7 +287,7 @@ export function UsageScreen({
   refreshTick = 0,
   initialUsageView = null,
   initialExportView = null,
-  unauthorizedSignal = 0,
+  opsUnauthorized = false,
   onOpenSwitchDetail,
   onUnauthorized,
 }: UsageScreenProps) {
@@ -298,24 +298,40 @@ export function UsageScreen({
   const [accountFilter, setAccountFilter] = useState<string>("");
   const [modelFilter, setModelFilter] = useState<string>("");
 
-  const [usageView, setUsageView] = useState<UsageView | null>(initialUsageView);
+  const [usageView, setUsageView] = useState<UsageView | null>(() =>
+    opsUnauthorized ? null : initialUsageView,
+  );
   const [querySpanMs, setQuerySpanMs] = useState<number | undefined>(undefined);
   const [observedModels, setObservedModels] = useState<readonly string[]>(() =>
-    initialUsageView
+    !opsUnauthorized && initialUsageView
       ? mergeObservedModels([], initialUsageView.byModel)
       : [],
   );
   const observedModelsRef = useRef<readonly string[]>(observedModels);
   observedModelsRef.current = observedModels;
 
-  const [loading, setLoading] = useState(initialUsageView === null);
+  const [localUnauthorized, setLocalUnauthorized] = useState(opsUnauthorized);
+  const [loading, setLoading] = useState(
+    () => initialUsageView === null && !opsUnauthorized,
+  );
   const [refreshing, setRefreshing] = useState(false);
   const [loadingMore, setLoadingMore] = useState(false);
   const [filterError, setFilterError] = useState<string | null>(null);
-  const [loadError, setLoadError] = useState<string | null>(null);
+  const [loadError, setLoadError] = useState<string | null>(() =>
+    opsUnauthorized
+      ? mapOpsErrorToMessage({
+          code: "ERR_UNAUTHORIZED",
+          message: "Unauthorized window",
+        })
+      : null,
+  );
 
-  const [exportView, setExportView] = useState<ExportView | null>(initialExportView);
-  const [exportModalOpen, setExportModalOpen] = useState(initialExportView !== null);
+  const [exportView, setExportView] = useState<ExportView | null>(() =>
+    opsUnauthorized ? null : initialExportView,
+  );
+  const [exportModalOpen, setExportModalOpen] = useState(
+    () => !opsUnauthorized && initialExportView !== null,
+  );
   const [exporting, setExporting] = useState(false);
   const [exportCopyState, setExportCopyState] = useState<"idle" | "copied" | "failed">("idle");
   const [exportError, setExportError] = useState<string | null>(null);
@@ -344,7 +360,9 @@ export function UsageScreen({
   refreshTickRef.current = refreshTick;
   const lastHandledRefreshTickRef = useRef(refreshTick);
   const skipEffectFilterKeyRef = useRef<string | null>(null);
-  const lastUnauthorizedSeqRef = useRef(unauthorizedSignal);
+  const exportSeqRef = useRef(0);
+  const unauthorizedRef = useRef(opsUnauthorized);
+  unauthorizedRef.current = opsUnauthorized || localUnauthorized;
 
   useEffect(() => {
     mountedRef.current = true;
@@ -356,7 +374,12 @@ export function UsageScreen({
   }, []);
 
   const handleLocalUnauthorized = useCallback((message?: string) => {
+    unauthorizedRef.current = true;
+    setLocalUnauthorized(true);
     staleGuardRef.current.invalidate();
+    exportSeqRef.current += 1;
+    pendingRefreshAfterClearRef.current = false;
+    skipEffectFilterKeyRef.current = null;
     activeQueryRef.current = null;
     observedModelsRef.current = [];
     setUsageView(null);
@@ -381,11 +404,10 @@ export function UsageScreen({
   }, []);
 
   useEffect(() => {
-    if (unauthorizedSignal > lastUnauthorizedSeqRef.current) {
-      lastUnauthorizedSeqRef.current = unauthorizedSignal;
+    if (opsUnauthorized) {
       handleLocalUnauthorized();
     }
-  }, [handleLocalUnauthorized, unauthorizedSignal]);
+  }, [handleLocalUnauthorized, opsUnauthorized]);
 
   const validAccountIds = useMemo(
     () => new Set(snapshot.codexAccounts.map((a) => a.id)),
@@ -480,6 +502,9 @@ export function UsageScreen({
         rangePreset?: UsageRangePreset;
       },
     ) => {
+      if (unauthorizedRef.current || opsUnauthorized) {
+        return;
+      }
       const queryBase =
         append && activeQueryRef.current
           ? activeQueryRef.current
@@ -509,7 +534,11 @@ export function UsageScreen({
           model: queryBase.model,
           offset,
         });
-        if (!mountedRef.current || !staleGuardRef.current.isCurrent(seq)) {
+        if (
+          !mountedRef.current ||
+          !staleGuardRef.current.isCurrent(seq) ||
+          unauthorizedRef.current
+        ) {
           return;
         }
         const spanMs = Date.parse(queryBase.to) - Date.parse(queryBase.from);
@@ -535,6 +564,9 @@ export function UsageScreen({
           onUnauthorized?.();
           return;
         }
+        if (unauthorizedRef.current) {
+          return;
+        }
         setLoading(false);
         setLoadError(mapOpsErrorToMessage(payload));
       } finally {
@@ -544,12 +576,15 @@ export function UsageScreen({
         }
       }
     },
-    [handleLocalUnauthorized, onUnauthorized, resolveValidatedQuery],
+    [handleLocalUnauthorized, onUnauthorized, opsUnauthorized, resolveValidatedQuery],
   );
 
   const filterKey = `${rangePreset}|${customStartDate}|${customEndDate}|${accountFilter}|${modelFilter}`;
 
   useEffect(() => {
+    if (unauthorizedRef.current || opsUnauthorized) {
+      return;
+    }
     const decision = decideUsageAutoFetch({
       clearingPhase: clearingPhaseRef.current,
       filterKey,
@@ -582,21 +617,33 @@ export function UsageScreen({
         void fetchUsage(null, false);
         return;
     }
-  }, [fetchUsage, filterKey, initialUsageView, refreshTick]);
+  }, [fetchUsage, filterKey, initialUsageView, opsUnauthorized, refreshTick]);
 
   useEffect(() => {
+    if (unauthorizedRef.current || opsUnauthorized) {
+      pendingRefreshAfterClearRef.current = false;
+      return;
+    }
     if (!clearing && pendingRefreshAfterClearRef.current) {
       pendingRefreshAfterClearRef.current = false;
       skipEffectFilterKeyRef.current = null;
       void fetchUsage(null, false);
     }
-  }, [clearing, fetchUsage]);
+  }, [clearing, fetchUsage, opsUnauthorized]);
 
   const handleOpenExport = async (triggerEl: HTMLElement | null) => {
-    if (exportingRef.current || clearingPhaseRef.current !== "idle") return;
+    if (
+      exportingRef.current ||
+      clearingPhaseRef.current !== "idle" ||
+      unauthorizedRef.current ||
+      opsUnauthorized
+    ) {
+      return;
+    }
     const validated = resolveValidatedQuery();
     if (!validated) return;
 
+    const exportSeq = ++exportSeqRef.current;
     exportingRef.current = true;
     setExportTriggerEl(triggerEl);
     setExportModalOpen(true);
@@ -612,20 +659,27 @@ export function UsageScreen({
         accountId: validated.accountId,
         model: validated.model,
       });
-      if (!mountedRef.current) return;
+      if (
+        !mountedRef.current ||
+        unauthorizedRef.current ||
+        exportSeqRef.current !== exportSeq
+      ) {
+        return;
+      }
       setExportView(view);
     } catch (err: unknown) {
-      if (!mountedRef.current) return;
+      if (!mountedRef.current || exportSeqRef.current !== exportSeq) return;
       const payload = extractErrorPayload(err);
       if (payload.code === "ERR_UNAUTHORIZED") {
         handleLocalUnauthorized(mapOpsErrorToMessage(payload));
         onUnauthorized?.();
         return;
       }
+      if (unauthorizedRef.current) return;
       setExportError(mapOpsErrorToMessage(payload));
     } finally {
       exportingRef.current = false;
-      if (mountedRef.current) {
+      if (mountedRef.current && exportSeqRef.current === exportSeq) {
         setExporting(false);
       }
     }
@@ -648,6 +702,7 @@ export function UsageScreen({
   };
 
   const handleClearConfirm = async () => {
+    if (unauthorizedRef.current || opsUnauthorized) return;
     const currentRange = buildUsageRange(rangePreset, customStartDate, customEndDate);
     const isCurrentRangeValid = validateUsageRange(
       currentRange.from,
@@ -735,6 +790,7 @@ export function UsageScreen({
     });
   };
 
+  const isUnauthorized = opsUnauthorized || localUnauthorized;
   const storageUnavailable = usageView?.storage === "unavailable";
   const storagePartial = usageView?.storage === "partial";
   const isEmpty =
@@ -742,7 +798,7 @@ export function UsageScreen({
     toBigIntOrNull(usageView.summary.requests) === 0n &&
     usageView.switches.length === 0;
 
-  if (loading && !usageView) {
+  if (loading && !usageView && !isUnauthorized) {
     return (
       <div ref={rootRef} tabIndex={-1} className="screen-root ops-page" data-testid="usage-page">
         <div className="page-header">
@@ -776,7 +832,7 @@ export function UsageScreen({
             type="button"
             className="btn"
             data-testid="usage-export"
-            disabled={!usageView || storageUnavailable || exporting || clearing}
+            disabled={isUnauthorized || !usageView || storageUnavailable || exporting || clearing}
             onClick={(e) => void handleOpenExport(e.currentTarget)}
           >
             <Download size={13} />
@@ -787,7 +843,7 @@ export function UsageScreen({
             type="button"
             className="btn btn--danger"
             data-testid="usage-clear"
-            disabled={!usageView || storageUnavailable || clearing}
+            disabled={isUnauthorized || !usageView || storageUnavailable || clearing}
             onClick={(e) => {
               setClearError(null);
               setClearTriggerEl(e.currentTarget);
@@ -803,7 +859,7 @@ export function UsageScreen({
             type="button"
             className="btn btn--primary"
             data-testid="usage-refresh"
-            disabled={refreshing || clearing}
+            disabled={isUnauthorized || refreshing || clearing}
             onClick={() => void fetchUsage(null, false)}
           >
             <RefreshCw size={13} className={refreshing ? "spin" : undefined} />
@@ -829,6 +885,7 @@ export function UsageScreen({
             className="select-input"
             data-testid="usage-range"
             value={rangePreset}
+            disabled={isUnauthorized}
             onChange={(e) => setRangePreset(e.target.value as UsageRangePreset)}
           >
             <option value="today">Hôm nay đến hiện tại</option>
@@ -847,6 +904,7 @@ export function UsageScreen({
                 className="text-input"
                 data-testid="usage-range-start"
                 value={customStartDate}
+                disabled={isUnauthorized}
                 onChange={(e) => setCustomStartDate(e.target.value)}
               />
             </label>
@@ -857,6 +915,7 @@ export function UsageScreen({
                 className="text-input"
                 data-testid="usage-range-end"
                 value={customEndDate}
+                disabled={isUnauthorized}
                 onChange={(e) => setCustomEndDate(e.target.value)}
               />
             </label>
@@ -869,6 +928,7 @@ export function UsageScreen({
             className="select-input"
             data-testid="usage-slot"
             value={accountFilter}
+            disabled={isUnauthorized}
             onChange={(e) => setAccountFilter(e.target.value)}
           >
             <option value="">Tất cả slot</option>
@@ -886,6 +946,7 @@ export function UsageScreen({
             className="select-input"
             data-testid="usage-model"
             value={modelFilter}
+            disabled={isUnauthorized}
             onChange={(e) => setModelFilter(e.target.value)}
           >
             <option value="">Tất cả model</option>
@@ -1153,7 +1214,7 @@ export function UsageScreen({
                   type="button"
                   className="btn"
                   data-testid="usage-more"
-                  disabled={loadingMore || refreshing}
+                  disabled={isUnauthorized || loadingMore || refreshing}
                   onClick={() => void fetchUsage(usageView.nextOffset, true)}
                 >
                   {loadingMore ? "Đang tải thêm..." : "Xem thêm"}
@@ -1176,6 +1237,8 @@ export function UsageScreen({
           onClose={() => {
             if (!exporting) {
               setExportModalOpen(false);
+              setExportView(null);
+              setExportError(null);
             }
           }}
           footer={
@@ -1185,7 +1248,11 @@ export function UsageScreen({
                 className="btn"
                 data-testid="usage-export-close-btn"
                 disabled={exporting}
-                onClick={() => setExportModalOpen(false)}
+                onClick={() => {
+                  setExportModalOpen(false);
+                  setExportView(null);
+                  setExportError(null);
+                }}
               >
                 Đóng
               </button>
