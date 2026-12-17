@@ -115,7 +115,7 @@ describe("CLI outdated detection & update UI", () => {
     expect(upToDateHtml).not.toContain('data-testid="nav-settings-update-dot"');
   });
 
-  it("renders outdated pill and update buttons with proper disabled states in SettingsScreen", () => {
+  it("renders Codex Update button only when detected and outdated while keeping Antigravity Update button", () => {
     const outdatedHtml = renderToStaticMarkup(
       <SettingsScreen
         snapshot={makeSnapshot()}
@@ -128,8 +128,34 @@ describe("CLI outdated detection & update UI", () => {
     expect(outdatedHtml).toContain("Update v0.178.0");
     expect(outdatedHtml).toContain('data-testid="settings-update-codex-btn"');
     expect(outdatedHtml).toContain('class="btn btn--sm btn--primary" data-testid="settings-update-codex-btn"');
+    expect(outdatedHtml).not.toMatch(/data-testid="settings-update-codex-btn"[^>]*disabled/);
     expect(outdatedHtml).toContain('data-testid="settings-update-agy-btn"');
+    expect(outdatedHtml).not.toMatch(/data-testid="settings-update-agy-btn"[^>]*disabled/);
     expect(outdatedHtml).not.toContain('data-testid="settings-agy-outdated-badge"');
+
+    const codexUpToDateHtml = renderToStaticMarkup(
+      <SettingsScreen
+        snapshot={makeSnapshot({
+          codex: {
+            toolId: "codex",
+            binaryPath: "C:\\tools\\codex.cmd",
+            defaultConfigDir: "C:\\Users\\test\\.codex",
+            detected: true,
+            version: "codex-cli 0.178.0",
+            source: "default",
+            latestVersion: "0.178.0",
+            updateAvailable: false,
+            versionCheckedAt: "2026-12-16T16:00:00Z",
+          },
+        })}
+        onCommitSnapshot={noop}
+        onPatchSnapshot={noop}
+        onShowAlert={noop}
+      />,
+    );
+    expect(codexUpToDateHtml).not.toContain('data-testid="settings-codex-outdated-badge"');
+    expect(codexUpToDateHtml).not.toContain('data-testid="settings-update-codex-btn"');
+    expect(codexUpToDateHtml).toContain('data-testid="settings-update-agy-btn"');
 
     const missingHtml = renderToStaticMarkup(
       <SettingsScreen
@@ -145,6 +171,17 @@ describe("CLI outdated detection & update UI", () => {
             updateAvailable: true,
             versionCheckedAt: null,
           },
+          antigravity: {
+            toolId: "antigravity",
+            binaryPath: null,
+            defaultConfigDir: null,
+            detected: false,
+            version: null,
+            source: "default",
+            latestVersion: null,
+            updateAvailable: false,
+            versionCheckedAt: null,
+          },
         })}
         onCommitSnapshot={noop}
         onPatchSnapshot={noop}
@@ -152,6 +189,8 @@ describe("CLI outdated detection & update UI", () => {
       />,
     );
     expect(missingHtml).not.toContain('data-testid="settings-codex-outdated-badge"');
-    expect(missingHtml).toMatch(/data-testid="settings-update-codex-btn"[^>]*disabled/);
+    expect(missingHtml).not.toContain('data-testid="settings-update-codex-btn"');
+    expect(missingHtml).toContain('data-testid="settings-update-agy-btn"');
+    expect(missingHtml).toMatch(/data-testid="settings-update-agy-btn"[^>]*disabled/);
   });
 });

@@ -251,10 +251,13 @@ export function SettingsScreen({
   };
 
   const handleUpdateCli = async (toolId: ToolId) => {
+    const setup = snapshot.toolSetups[toolId];
     if (
       updatingCliToolsRef.current.has(toolId) ||
       busyCliToolsRef.current.has(toolId) ||
-      redetectingRef.current
+      redetectingRef.current ||
+      !setup.detected ||
+      (toolId === "codex" && !setup.updateAvailable)
     ) {
       return;
     }
@@ -466,6 +469,10 @@ export function SettingsScreen({
   ) => {
     const isUpdating = updatingCliTools.has(toolId);
     const rowBusy = busyCliTools.has(toolId) || isUpdating || redetecting;
+    const showUpdateButton =
+      toolId === "antigravity" ||
+      (setup.detected && setup.updateAvailable) ||
+      isUpdating;
     return (
       <div className="settings-row">
         <div className="settings-row-info">
@@ -491,20 +498,26 @@ export function SettingsScreen({
           </div>
         </div>
         <div className="settings-row-controls">
-          <button
-            type="button"
-            className={`btn btn--sm${setup.updateAvailable ? " btn--primary" : ""}`}
-            data-testid={updateTestId}
-            disabled={!setup.detected || rowBusy}
-            onClick={() => void handleUpdateCli(toolId)}
-          >
-            {isUpdating ? (
-              <RefreshCw size={12} className="spin" />
-            ) : (
-              <ArrowUpCircle size={12} />
-            )}
-            <span>{isUpdating ? "Updating..." : "Update"}</span>
-          </button>
+          {showUpdateButton ? (
+            <button
+              type="button"
+              className={`btn btn--sm${setup.updateAvailable ? " btn--primary" : ""}`}
+              data-testid={updateTestId}
+              disabled={
+                !setup.detected ||
+                (toolId === "codex" && !setup.updateAvailable) ||
+                rowBusy
+              }
+              onClick={() => void handleUpdateCli(toolId)}
+            >
+              {isUpdating ? (
+                <RefreshCw size={12} className="spin" />
+              ) : (
+                <ArrowUpCircle size={12} />
+              )}
+              <span>{isUpdating ? "Updating..." : "Update"}</span>
+            </button>
+          ) : null}
           <button
             type="button"
             className="btn btn--sm"
