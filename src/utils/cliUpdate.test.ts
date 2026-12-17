@@ -1,9 +1,11 @@
 import { describe, expect, it, vi } from "vitest";
-import type { AppSnapshot, CliSetupInfo } from "../types";
+import { mapErrorToMessage } from "./messages";
+import type { AppSnapshot, CliSetupInfo, ToolId } from "../types";
 import {
   canTriggerCliUpdate,
   executeCliToolUpdate,
   getCliUpdateButtonState,
+  type ExecuteCliToolUpdateParams,
 } from "./cliUpdate";
 
 function makeCliSetup(overrides?: Partial<CliSetupInfo>): CliSetupInfo {
@@ -70,31 +72,116 @@ function makeSnapshot(codexSetup?: CliSetupInfo): AppSnapshot {
   };
 }
 
-describe("cliUpdate helpers", () => {
-  it("evaluates eligibility and button visibility/state cleanly for Codex and Antigravity", () => {
-    const outdatedCodex = makeCliSetup({ updateAvailable: true });
-    const upToDateCodex = makeCliSetup({ updateAvailable: false });
-    const missingCodexWithStaleFlag = makeCliSetup({ detected: false, updateAvailable: true });
-    const readyAgy = makeCliSetup({
-      toolId: "antigravity",
-      detected: true,
-      updateAvailable: false,
-      latestVersion: null,
-    });
-    const missingAgy = makeCliSetup({
-      toolId: "antigravity",
-      binaryPath: null,
-      detected: false,
-      version: null,
-      updateAvailable: false,
-      latestVersion: null,
+function createRunnerDeps(overrides?: Partial<ExecuteCliToolUpdateParams>) {
+  const updatingTools = new Set<ToolId>();
+  const busyTools = new Set<ToolId>();
+  const onSetUpdating = vi.fn((toolId: ToolId, updating: boolean) => {
+    if (updating) {
+      updatingTools.add(toolId);
+    } else {
+      updatingTools.delete(toolId);
+    }
+  });
+  const onClearError = vi.fn();
+  const onSetError = vi.fn();
+  const onCommitSnapshot = vi.fn();
+  const onShowAlert = vi.fn();
+  const invokeUpdate = vi.fn();
+
+  const params: ExecuteCliToolUpdateParams = {
+    toolId: "codex",
+    setup: makeCliSetup(),
+    updatingTools,
+    busyTools,
+    redetecting: false,
+    onSetUpdating,
+    onClearError,
+    onSetError,
+    onCommitSnapshot,
+    onShowAlert,
+    isMounted: () => true,
+    invokeUpdate,
+    ...overrides,
+  };
+
+  return {
+    params,
+    updatingTools,
+    busyTools,
+    onSetUpdating,
+    onClearError,
+    onSetError,
+    onCommitSnapshot,
+    onShowAlert,
+    invokeUpdate,
+  };
+}
+
+describe("canTriggerCliUpdate", () => {
+  it("allows outdated detected Codex and any detected Antigravity, blocking missing or up-to-date Codex", () => {
+    expect(canTriggerCliUpdate("codex", makeCliSetup({ detected: true, updateAvailable: true }))).toBe(true);
+    expect(canTriggerCliUpdate("codex", makeCliSetup({ detected: true, updateAvailable: false }))).toBe(false);
+    expect(canTriggerCliUpdate("codex", makeCliSetup({ detected: false, updateAvailable: true }))).toBe(false);
+    expect(
+      canTriggerCliUpdate(
+        "antigravity",
+        makeCliSetup({ toolId: "antigravity", detected: true, updateAvailable: false, latestVersion: null }),
+      ),
+    ).toBe(true);
+    expect(
+      canTriggerCliUpdate(
+        "antigravity",
+        makeCliSetup({ toolId: "antigravity", detected: false, binaryPath: null, updateAvailable: false, latestVersion: null }),
+      ),
+    ).toBe(false);
+  });
+});
+
+describe("getCliUpdateButtonState", () => {
+  const outdatedCodex = makeCliSetup({ detected: true, updateAvailable: true });
+  const upToDateCodex = makeCliSetup({ detected: true, updateAvailable: false });
+  const missingStaleCodex = makeCliSetup({ detected: false, updateAvailable: true });
+  const readyAgy = makeCliSetup({
+    toolId: "antigravity",
+    detected: true,
+    updateAvailable: false,
+    latestVersion: null,
+  });
+  const missingAgy = makeCliSetup({
+    toolId: "antigravity",
+    binaryPath: null,
+    detected: false,
+    version: null,
+    updateAvailable: false,
+    latestVersion: null,
+  });
+
+  it("handles Codex idle, busy, hidden, and mid-flight states accurately", () => {
+    expect(
+      getCliUpdateButtonState({
+        toolId: "codex",
+        setup: outdatedCodex,
+        isUpdating: false,
+        rowBusy: false,
+      }),
+    ).toEqual({
+      visible: true,
+      disabled: false,
+      isPrimary: true,
     });
 
-    expect(canTriggerCliUpdate("codex", outdatedCodex)).toBe(true);
-    expect(canTriggerCliUpdate("codex", upToDateCodex)).toBe(false);
-    expect(canTriggerCliUpdate("codex", missingCodexWithStaleFlag)).toBe(false);
-    expect(canTriggerCliUpdate("antigravity", readyAgy)).toBe(true);
-    expect(canTriggerCliUpdate("antigravity", missingAgy)).toBe(false);
+    expect(
+      getCliUpdateButtonState({
+        toolId: "codex",
+        setup: outdatedCodex,
+        isUpdating: false,
+        rowBusy: true,
+      }),
+    ).toEqual({
+      visible: true,
+      disabled: true,
+      isPrimary: true,
+    });
 
     expect(
       getCliUpdateButtonState({
@@ -107,24 +194,37 @@ describe("cliUpdate helpers", () => {
       visible: false,
       disabled: true,
       isPrimary: false,
-      className: "btn btn--sm",
     });
 
-    // Mid-flight snapshot flip to updateAvailable=false keeps Codex Updating button visible & emphasized.
+    expect(
+      getCliUpdateButtonState({
+        toolId: "codex",
+        setup: missingStaleCodex,
+        isUpdating: false,
+        rowBusy: false,
+      }),
+    ).toEqual({
+      visible: false,
+      disabled: true,
+      isPrimary: false,
+    });
+
+    // Self-locking even if caller passes rowBusy=false while isUpdating=true and updateAvailable flipped mid-flight.
     expect(
       getCliUpdateButtonState({
         toolId: "codex",
         setup: upToDateCodex,
         isUpdating: true,
-        rowBusy: true,
+        rowBusy: false,
       }),
     ).toEqual({
       visible: true,
       disabled: true,
       isPrimary: true,
-      className: "btn btn--sm btn--primary",
     });
+  });
 
+  it("handles Antigravity ready, busy, updating, and missing states without forcing primary style", () => {
     expect(
       getCliUpdateButtonState({
         toolId: "antigravity",
@@ -136,7 +236,19 @@ describe("cliUpdate helpers", () => {
       visible: true,
       disabled: false,
       isPrimary: false,
-      className: "btn btn--sm",
+    });
+
+    expect(
+      getCliUpdateButtonState({
+        toolId: "antigravity",
+        setup: readyAgy,
+        isUpdating: true,
+        rowBusy: false,
+      }),
+    ).toEqual({
+      visible: true,
+      disabled: true,
+      isPrimary: false,
     });
 
     expect(
@@ -150,129 +262,139 @@ describe("cliUpdate helpers", () => {
       visible: true,
       disabled: true,
       isPrimary: false,
-      className: "btn btn--sm",
     });
   });
+});
 
-  it("blocks disallowed Codex updates before IPC and clears updating state if updateAvailable flips mid-flight", async () => {
-    const invokeUpdate = vi.fn();
-    const onSetUpdating = vi.fn();
-    const onClearError = vi.fn();
-    const onSetError = vi.fn();
-    const onCommitSnapshot = vi.fn();
-    const onShowAlert = vi.fn();
-
-    const blockedUpToDate = await executeCliToolUpdate({
-      toolId: "codex",
+describe("executeCliToolUpdate", () => {
+  it("blocks up-to-date and undetected Codex updates before IPC", async () => {
+    const upToDate = createRunnerDeps({
       setup: makeCliSetup({ detected: true, updateAvailable: false }),
-      updatingTools: new Set(),
-      busyTools: new Set(),
-      redetecting: false,
-      onSetUpdating,
-      onClearError,
-      onSetError,
-      onCommitSnapshot,
-      onShowAlert,
-      isMounted: () => true,
-      invokeUpdate,
     });
-    expect(blockedUpToDate).toBe(false);
-    expect(invokeUpdate).not.toHaveBeenCalled();
-    expect(onSetUpdating).not.toHaveBeenCalled();
+    expect(await executeCliToolUpdate(upToDate.params)).toBe(false);
+    expect(upToDate.invokeUpdate).not.toHaveBeenCalled();
+    expect(upToDate.onSetUpdating).not.toHaveBeenCalled();
+    expect(upToDate.onClearError).not.toHaveBeenCalled();
 
-    const blockedUndetected = await executeCliToolUpdate({
-      toolId: "codex",
+    const undetected = createRunnerDeps({
       setup: makeCliSetup({ detected: false, updateAvailable: true }),
-      updatingTools: new Set(),
-      busyTools: new Set(),
-      redetecting: false,
-      onSetUpdating,
-      onClearError,
-      onSetError,
-      onCommitSnapshot,
-      onShowAlert,
-      isMounted: () => true,
-      invokeUpdate,
     });
-    expect(blockedUndetected).toBe(false);
-    expect(invokeUpdate).not.toHaveBeenCalled();
+    expect(await executeCliToolUpdate(undetected.params)).toBe(false);
+    expect(undetected.invokeUpdate).not.toHaveBeenCalled();
+    expect(undetected.onSetUpdating).not.toHaveBeenCalled();
+  });
 
+  it("blocks when busyTools, redetecting, or re-entrant updatingTools is active", async () => {
+    const busyDeps = createRunnerDeps();
+    busyDeps.busyTools.add("codex");
+    expect(await executeCliToolUpdate(busyDeps.params)).toBe(false);
+    expect(busyDeps.invokeUpdate).not.toHaveBeenCalled();
+
+    const redetectDeps = createRunnerDeps({ redetecting: true });
+    expect(await executeCliToolUpdate(redetectDeps.params)).toBe(false);
+    expect(redetectDeps.invokeUpdate).not.toHaveBeenCalled();
+
+    const reentrantDeps = createRunnerDeps();
+    let nestedResult: boolean | undefined;
+    reentrantDeps.invokeUpdate.mockImplementation(async () => {
+      nestedResult = await executeCliToolUpdate(reentrantDeps.params);
+      return {
+        snapshot: makeSnapshot(),
+        toolId: "codex",
+        previousVersion: "0.175.0",
+        currentVersion: "0.178.0",
+        updated: true,
+        message: "Updated Codex CLI (0.178.0).",
+      };
+    });
+
+    expect(await executeCliToolUpdate(reentrantDeps.params)).toBe(true);
+    expect(nestedResult).toBe(false);
+    expect(reentrantDeps.invokeUpdate).toHaveBeenCalledTimes(1);
+    expect(reentrantDeps.onClearError).toHaveBeenCalledTimes(1);
+  });
+
+  it("commits snapshot, clears error, and releases updating state even when updateAvailable flips mid-flight", async () => {
     const updatedCodex = makeCliSetup({
       version: "codex-cli 0.178.0",
       latestVersion: "0.178.0",
       updateAvailable: false,
     });
     const nextSnap = makeSnapshot(updatedCodex);
-    const setupRef = makeCliSetup({ updateAvailable: true });
-    const updatingSet = new Set<"codex" | "antigravity">();
+    const deps = createRunnerDeps();
     const updateCalls: Array<{ toolId: string; updating: boolean }> = [];
 
-    invokeUpdate.mockImplementation(async () => {
-      // Simulate background snapshot-changed flipping updateAvailable -> false before CMD-27 resolves.
-      setupRef.updateAvailable = false;
-      expect(updatingSet.has("codex")).toBe(true);
+    deps.params.onSetUpdating = (id, busy) => {
+      if (busy) {
+        deps.updatingTools.add(id);
+      } else {
+        deps.updatingTools.delete(id);
+      }
+      updateCalls.push({ toolId: id, updating: busy });
+    };
+
+    deps.invokeUpdate.mockImplementation(async (req) => {
+      expect(req).toEqual({ toolId: "codex" });
+      expect(deps.updatingTools.has("codex")).toBe(true);
+      expect(deps.onClearError).toHaveBeenCalledTimes(1);
+      deps.params.setup.updateAvailable = false;
       return {
         snapshot: nextSnap,
+        toolId: "codex",
+        previousVersion: "0.175.0",
+        currentVersion: "0.178.0",
+        updated: true,
         message: "Updated Codex CLI (0.178.0).",
       };
     });
 
-    const ok = await executeCliToolUpdate({
-      toolId: "codex",
-      setup: setupRef,
-      updatingTools: updatingSet,
-      busyTools: new Set(),
-      redetecting: false,
-      onSetUpdating: (id, busy) => {
-        if (busy) {
-          updatingSet.add(id);
-        } else {
-          updatingSet.delete(id);
-        }
-        updateCalls.push({ toolId: id, updating: busy });
-      },
-      onClearError,
-      onSetError,
-      onCommitSnapshot,
-      onShowAlert,
-      isMounted: () => true,
-      invokeUpdate,
-    });
-
-    expect(ok).toBe(true);
+    expect(await executeCliToolUpdate(deps.params)).toBe(true);
     expect(updateCalls).toEqual([
       { toolId: "codex", updating: true },
       { toolId: "codex", updating: false },
     ]);
-    expect(updatingSet.has("codex")).toBe(false);
-    expect(onCommitSnapshot).toHaveBeenCalledWith(nextSnap);
-    expect(onShowAlert).toHaveBeenCalledWith("Updated Codex CLI (0.178.0).", "success", false);
+    expect(deps.updatingTools.has("codex")).toBe(false);
+    expect(deps.onCommitSnapshot).toHaveBeenCalledTimes(1);
+    expect(deps.onCommitSnapshot).toHaveBeenCalledWith(nextSnap);
+    expect(deps.onShowAlert).toHaveBeenCalledWith("Updated Codex CLI (0.178.0).", "success", false);
+    expect(deps.onSetError).not.toHaveBeenCalled();
+  });
 
-    invokeUpdate.mockReset();
-    invokeUpdate.mockRejectedValue(new Error("boom"));
-    const failed = await executeCliToolUpdate({
+  it("reports mapped error to inline state and persistent alert when mounted", async () => {
+    const errPayload = { code: "ERR_CLI_MISSING" as const, message: "CLI missing" };
+    const expectedMsg = mapErrorToMessage("settings_cli_update", errPayload);
+    const deps = createRunnerDeps({
       toolId: "antigravity",
       setup: makeCliSetup({ toolId: "antigravity", detected: true, updateAvailable: false }),
-      updatingTools: updatingSet,
-      busyTools: new Set(),
-      redetecting: false,
-      onSetUpdating: (id, busy) => {
-        if (busy) {
-          updatingSet.add(id);
-        } else {
-          updatingSet.delete(id);
-        }
-      },
-      onClearError,
-      onSetError,
-      onCommitSnapshot,
-      onShowAlert,
-      isMounted: () => false,
-      invokeUpdate,
+      isMounted: () => true,
     });
-    expect(failed).toBe(false);
-    expect(updatingSet.has("antigravity")).toBe(false);
-    expect(onSetError).not.toHaveBeenCalled();
-    expect(onShowAlert).toHaveBeenCalledTimes(2);
+    deps.invokeUpdate.mockRejectedValue(errPayload);
+
+    expect(await executeCliToolUpdate(deps.params)).toBe(false);
+    expect(deps.updatingTools.has("antigravity")).toBe(false);
+    expect(deps.onClearError).toHaveBeenCalledTimes(1);
+    expect(deps.onCommitSnapshot).not.toHaveBeenCalled();
+    expect(deps.onSetError).toHaveBeenCalledTimes(1);
+    expect(deps.onSetError).toHaveBeenCalledWith(expectedMsg);
+    expect(deps.onShowAlert).toHaveBeenCalledTimes(1);
+    expect(deps.onShowAlert).toHaveBeenCalledWith(expectedMsg, "error", true);
+  });
+
+  it("skips inline setError when unmounted while still raising alert and releasing updating lock", async () => {
+    const errPayload = { code: "ERR_UPSTREAM" as const, message: "network timeout" };
+    const expectedMsg = mapErrorToMessage("settings_cli_update", errPayload);
+    const deps = createRunnerDeps({
+      toolId: "antigravity",
+      setup: makeCliSetup({ toolId: "antigravity", detected: true, updateAvailable: false }),
+      isMounted: () => false,
+    });
+    deps.invokeUpdate.mockRejectedValue(errPayload);
+
+    expect(await executeCliToolUpdate(deps.params)).toBe(false);
+    expect(deps.updatingTools.has("antigravity")).toBe(false);
+    expect(deps.onCommitSnapshot).not.toHaveBeenCalled();
+    expect(deps.onSetError).not.toHaveBeenCalled();
+    expect(deps.onShowAlert).toHaveBeenCalledTimes(1);
+    expect(deps.onShowAlert).toHaveBeenCalledWith(expectedMsg, "error", true);
   });
 });

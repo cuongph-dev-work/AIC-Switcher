@@ -68,9 +68,16 @@ function makeSnapshot(overrides?: Partial<AppSnapshot["toolSetups"]>): AppSnapsh
 
 const noop = () => {};
 
+function extractButtonTag(html: string, testId: string): string {
+  const escaped = testId.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const match = html.match(new RegExp(`<button\\b[^>]*data-testid="${escaped}"[^>]*>`));
+  expect(match, `Expected button with data-testid="${testId}" to be rendered`).not.toBeNull();
+  return match![0];
+}
+
 describe("CLI outdated detection & update UI", () => {
-  it("shows settings update dot in AppShell only when an update is available", () => {
-    const outdatedHtml = renderToStaticMarkup(
+  it("shows settings update dot in AppShell only when Codex or Antigravity update is available", () => {
+    const outdatedCodexHtml = renderToStaticMarkup(
       <AppShell
         snapshot={makeSnapshot()}
         activeTab="codex"
@@ -84,7 +91,46 @@ describe("CLI outdated detection & update UI", () => {
         <div />
       </AppShell>,
     );
-    expect(outdatedHtml).toContain('data-testid="nav-settings-update-dot"');
+    expect(outdatedCodexHtml).toContain('data-testid="nav-settings-update-dot"');
+
+    const outdatedAgyHtml = renderToStaticMarkup(
+      <AppShell
+        snapshot={makeSnapshot({
+          codex: {
+            toolId: "codex",
+            binaryPath: "C:\\tools\\codex.cmd",
+            defaultConfigDir: "C:\\Users\\test\\.codex",
+            detected: true,
+            version: "codex-cli 0.178.0",
+            source: "default",
+            latestVersion: "0.178.0",
+            updateAvailable: false,
+            versionCheckedAt: "2026-12-16T16:00:00Z",
+          },
+          antigravity: {
+            toolId: "antigravity",
+            binaryPath: "C:\\tools\\agy.exe",
+            defaultConfigDir: null,
+            detected: true,
+            version: "1.5.30",
+            source: "default",
+            latestVersion: "1.6.0",
+            updateAvailable: true,
+            versionCheckedAt: "2026-12-16T16:00:00Z",
+          },
+        })}
+        activeTab="codex"
+        onSelectTab={noop}
+        onWindowControl={noop}
+        activeAlert={null}
+        onDismissActiveAlert={noop}
+        visibleWarnings={[]}
+        onDismissWarning={noop}
+      >
+        <div />
+      </AppShell>,
+    );
+    expect(outdatedAgyHtml).toContain('data-testid="nav-settings-update-dot"');
 
     const upToDateHtml = renderToStaticMarkup(
       <AppShell
@@ -115,7 +161,7 @@ describe("CLI outdated detection & update UI", () => {
     expect(upToDateHtml).not.toContain('data-testid="nav-settings-update-dot"');
   });
 
-  it("renders Codex Update button only when detected and outdated while keeping Antigravity Update button", () => {
+  it("renders Codex Update button with primary style when detected and outdated while keeping Antigravity Update button", () => {
     const outdatedHtml = renderToStaticMarkup(
       <SettingsScreen
         snapshot={makeSnapshot()}
@@ -126,14 +172,17 @@ describe("CLI outdated detection & update UI", () => {
     );
     expect(outdatedHtml).toContain('data-testid="settings-codex-outdated-badge"');
     expect(outdatedHtml).toContain("Update v0.178.0");
-    expect(outdatedHtml).toContain('data-testid="settings-update-codex-btn"');
-    expect(outdatedHtml).toContain('class="btn btn--sm btn--primary" data-testid="settings-update-codex-btn"');
-    expect(outdatedHtml).not.toMatch(/<button[^>]*data-testid="settings-update-codex-btn"[^>]*disabled/);
-    expect(outdatedHtml).toContain('data-testid="settings-update-agy-btn"');
-    expect(outdatedHtml).toContain('class="btn btn--sm" data-testid="settings-update-agy-btn"');
-    expect(outdatedHtml).not.toMatch(/<button[^>]*data-testid="settings-update-agy-btn"[^>]*disabled/);
-    expect(outdatedHtml).not.toContain('data-testid="settings-agy-outdated-badge"');
+    const codexUpdateTag = extractButtonTag(outdatedHtml, "settings-update-codex-btn");
+    expect(codexUpdateTag).toMatch(/\bbtn--primary\b/);
+    expect(codexUpdateTag).not.toMatch(/\bdisabled\b/);
 
+    const agyUpdateTag = extractButtonTag(outdatedHtml, "settings-update-agy-btn");
+    expect(agyUpdateTag).not.toMatch(/\bbtn--primary\b/);
+    expect(agyUpdateTag).not.toMatch(/\bdisabled\b/);
+    expect(outdatedHtml).not.toContain('data-testid="settings-agy-outdated-badge"');
+  });
+
+  it("hides Codex Update button when already up-to-date while preserving Browse, Auto, and Antigravity Update", () => {
     const codexUpToDateHtml = renderToStaticMarkup(
       <SettingsScreen
         snapshot={makeSnapshot({
@@ -158,8 +207,11 @@ describe("CLI outdated detection & update UI", () => {
     expect(codexUpToDateHtml).not.toContain('data-testid="settings-update-codex-btn"');
     expect(codexUpToDateHtml).toContain('data-testid="settings-browse-codex-btn"');
     expect(codexUpToDateHtml).toContain('data-testid="settings-reset-codex-btn"');
-    expect(codexUpToDateHtml).toContain('data-testid="settings-update-agy-btn"');
+    const agyUpdateTag = extractButtonTag(codexUpToDateHtml, "settings-update-agy-btn");
+    expect(agyUpdateTag).not.toMatch(/\bdisabled\b/);
+  });
 
+  it("hides undetected Codex Update button even with stale updateAvailable and disables undetected Antigravity Update", () => {
     const missingHtml = renderToStaticMarkup(
       <SettingsScreen
         snapshot={makeSnapshot({
@@ -195,8 +247,8 @@ describe("CLI outdated detection & update UI", () => {
     expect(missingHtml).not.toContain('data-testid="settings-update-codex-btn"');
     expect(missingHtml).toContain('data-testid="settings-browse-codex-btn"');
     expect(missingHtml).toContain('data-testid="settings-reset-codex-btn"');
-    expect(missingHtml).toContain('data-testid="settings-update-agy-btn"');
-    expect(missingHtml).toMatch(/<button[^>]*data-testid="settings-update-agy-btn"[^>]*disabled/);
+    const agyUpdateTag = extractButtonTag(missingHtml, "settings-update-agy-btn");
+    expect(agyUpdateTag).toMatch(/\bdisabled\b/);
 
     const codexMissingUpToDateHtml = renderToStaticMarkup(
       <SettingsScreen

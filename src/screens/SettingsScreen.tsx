@@ -11,8 +11,8 @@ import type {
   ToolId,
   UpdateSettingsRequest,
 } from "../types";
-import { browseCliExecutable } from "../utils/mainWindowPlugins";
 import { executeCliToolUpdate, getCliUpdateButtonState } from "../utils/cliUpdate";
+import { browseCliExecutable } from "../utils/mainWindowPlugins";
 import { mapErrorToMessage } from "../utils/messages";
 import { validateProxyMaxBodyMb, validateProxyPort } from "../utils/validation";
 
@@ -493,7 +493,7 @@ export function SettingsScreen({
           {updateBtn.visible ? (
             <button
               type="button"
-              className={updateBtn.className}
+              className={`btn btn--sm${updateBtn.isPrimary ? " btn--primary" : ""}`}
               data-testid={updateTestId}
               disabled={updateBtn.disabled}
               onClick={() => void handleUpdateCli(toolId)}
