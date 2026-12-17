@@ -1001,8 +1001,7 @@ input {
   font-weight: 600;
 }
 
-.quota-pct--empty,
-.quota-pct--locked {
+.quota-pct--empty {
   color: var(--ink-muted);
 }
 
@@ -1050,10 +1049,6 @@ input {
   background: var(--surface-well);
 }
 
-.quota-fill--locked {
-  background: var(--semantic-locked-fill);
-}
-
 .quota-fill--safe {
   background: var(--accent-pine-live);
 }
@@ -1068,16 +1063,6 @@ input {
 
 .quota-fill--critical {
   background: var(--semantic-critical-fill);
-}
-
-.quota-threshold-marker {
-  position: absolute;
-  top: 0;
-  bottom: 0;
-  width: 1.5px;
-  background: var(--ink-secondary);
-  opacity: 0.7;
-  pointer-events: none;
 }
 
 .stacked-quota {
