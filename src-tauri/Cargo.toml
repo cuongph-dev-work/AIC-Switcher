@@ -1,6 +1,6 @@
 [package]
 name = "ai-account-switcher"
-version = "0.14.0"
+version = "0.15.0"
 description = "Desktop account manager for AI coding tools"
 authors = ["Hoang Phan"]
 license = "MIT"
@@ -29,13 +29,17 @@ serde = { version = "1.0", features = ["derive"] }
 serde_json = { version = "1.0", features = ["preserve_order"] }
 sha2 = "0.10"
 subtle = "2.6"
-tauri = { version = "2.11.2", features = ["tray-icon", "image-png"] }
+tauri = { version = "~2.11.2", features = ["tray-icon", "image-png"] }
 tauri-plugin-clipboard-manager = "2.2.2"
 tauri-plugin-dialog = "2.7.1"
 tauri-plugin-notification = "2.3.3"
 tauri-plugin-single-instance = "2.4.2"
 tokio = { version = "1.42", features = ["macros", "net", "rt-multi-thread", "sync", "time"] }
 uuid = { version = "1.11", features = ["v4", "serde"] }
+zstd = "0.13"
+
+[target.'cfg(windows)'.dependencies]
+tauri-winrt-notification = "0.7.2"
 windows-sys = { version = "0.59", features = [
   "Win32_Foundation",
   "Win32_NetworkManagement_IpHelper",
@@ -52,11 +56,20 @@ windows-sys = { version = "0.59", features = [
   "Win32_System_WindowsProgramming",
 ] }
 winreg = "0.55"
-zstd = "0.13"
 
-[target.'cfg(windows)'.dependencies]
-tauri-winrt-notification = "0.7.2"
+[target.'cfg(target_os = "macos")'.dependencies]
+block2 = "0.6"
+libc = "0.2"
+objc2 = "0.6"
+objc2-app-kit = { version = "0.3", features = ["NSWorkspace", "block2"] }
+objc2-foundation = { version = "0.3", features = ["NSNotification", "NSObject", "NSOperation", "NSString", "block2"] }
+security-framework = "3"
+tauri-plugin-autostart = "~2.5.1"
 
 [dev-dependencies]
 chrono-tz = "0.10"
 tokio = { version = "1.42", features = ["test-util"] }
+
+# Keep proc-macro dylib metadata intact on macOS release builds (Cargo defaults strip=debuginfo).
+[profile.release.build-override]
+strip = "none"

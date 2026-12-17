@@ -1,3 +1,4 @@
+use crate::platform::PlatformCapabilities;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -179,6 +180,8 @@ pub enum ErrorCode {
     ErrRateLimited,
     ErrPayloadTooLarge,
     ErrUnsupportedMediaType,
+    #[serde(rename = "UNSUPPORTED_PLATFORM")]
+    UnsupportedPlatform,
 }
 
 impl ErrorCode {
@@ -193,6 +196,7 @@ impl ErrorCode {
             ErrorCode::ErrRateLimited => 429,
             ErrorCode::ErrPayloadTooLarge => 413,
             ErrorCode::ErrUnsupportedMediaType => 415,
+            ErrorCode::UnsupportedPlatform => 501,
         }
     }
 }
@@ -697,6 +701,8 @@ pub struct AppSnapshot {
     pub orphan_summary: OrphanSummary,
     #[serde(default)]
     pub warnings: Vec<String>,
+    #[serde(default)]
+    pub platform_capabilities: PlatformCapabilities,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -1622,6 +1628,10 @@ mod tests {
             "\"ERR_PAYLOAD_TOO_LARGE\""
         );
         assert_eq!(
+            serde_json::to_string(&ErrorCode::UnsupportedPlatform).unwrap(),
+            "\"UNSUPPORTED_PLATFORM\""
+        );
+        assert_eq!(
             serde_json::to_string(&WindowControlAction::HideToTray).unwrap(),
             "\"hide_to_tray\""
         );
@@ -1890,6 +1900,7 @@ mod tests {
             tool_setups: ToolSetupsSnapshot::default(),
             orphan_summary: OrphanSummary::default(),
             warnings: vec![],
+            platform_capabilities: PlatformCapabilities::default(),
         };
         let snap_json = serde_json::to_string(&snapshot).unwrap();
         let snap_roundtrip: AppSnapshot = serde_json::from_str(&snap_json).unwrap();
@@ -2008,6 +2019,7 @@ mod tests {
                 tool_setups: ToolSetupsSnapshot::default(),
                 orphan_summary: OrphanSummary::default(),
                 warnings: vec![],
+                platform_capabilities: Default::default(),
             },
         };
         let rotate_dbg = format!("{rotate:?}");

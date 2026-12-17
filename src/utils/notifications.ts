@@ -6,9 +6,9 @@ import {
 import { extractErrorPayload, isTauriRuntime } from "../tauri";
 import type { TodayView } from "../types";
 
-export async function checkWindowsNotificationPermission(): Promise<
-  "granted" | "denied" | "unsupported"
-> {
+export type NotificationPermissionState = "granted" | "denied" | "unsupported";
+
+export async function checkNotificationPermission(): Promise<NotificationPermissionState> {
   if (!isTauriRuntime()) {
     return "unsupported";
   }
@@ -20,7 +20,22 @@ export async function checkWindowsNotificationPermission(): Promise<
   }
 }
 
-export async function sendWindowsNotification(
+export async function requestNotificationPermission(): Promise<NotificationPermissionState> {
+  if (!isTauriRuntime()) {
+    return "unsupported";
+  }
+  try {
+    if (await isPermissionGranted()) {
+      return "granted";
+    }
+    const permission = await requestPermission();
+    return permission === "granted" ? "granted" : "denied";
+  } catch {
+    return "unsupported";
+  }
+}
+
+export async function sendDesktopNotification(
   title: string,
   body: string,
 ): Promise<void> {
@@ -37,9 +52,28 @@ export async function sendWindowsNotification(
       sendNotification({ title, body });
     }
   } catch {
-    // Notification plugin errors must not disrupt swap UX
+    // Notification plugin errors must not disrupt app flow
   }
 }
+
+export async function sendDesktopNotificationIfGranted(
+  title: string,
+  body: string,
+): Promise<void> {
+  if (!isTauriRuntime()) {
+    return;
+  }
+  try {
+    if (await isPermissionGranted()) {
+      sendNotification({ title, body });
+    }
+  } catch {
+    // Ignore notification errors in background events
+  }
+}
+
+export const checkWindowsNotificationPermission = checkNotificationPermission;
+export const sendWindowsNotification = sendDesktopNotification;
 
 export interface OpsToastActivationDeps {
   alertId: string;

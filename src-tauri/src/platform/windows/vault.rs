@@ -1,15 +1,16 @@
-use crate::models::{
-    ErrorCode, ErrorPayload, DEFAULT_KEY_PREFIX, MSG17_CREDENTIAL_STORE, MSG20_NOT_FOUND,
+use crate::models::{ErrorCode, ErrorPayload, DEFAULT_KEY_PREFIX, MSG20_NOT_FOUND};
+pub use crate::platform::types::{
+    zeroize_bytes, zeroize_string, zeroize_vec, ProxyKeyLoaded, RotatedProxyKey,
+    WinCredentialRecord,
+};
+use crate::platform::types::{
+    cred_err, extract_key_last4, generate_proxy_secret, is_valid_proxy_secret,
+    ANTIGRAVITY_CRED_TARGET,
 };
 use crate::store::{atomic_write_bytes, read_file_bytes_retry, Store};
-use rand::distributions::{Alphanumeric, DistString};
-use rand::rngs::OsRng;
-use serde::{Deserialize, Serialize};
-use std::fmt;
 use std::fs;
 use std::io::ErrorKind;
 use std::ptr;
-use std::sync::atomic::{compiler_fence, Ordering};
 use std::sync::Mutex;
 use windows_sys::Win32::Foundation::{GetLastError, LocalFree, ERROR_NOT_FOUND, FILETIME, HLOCAL};
 use windows_sys::Win32::Security::Credentials::{
@@ -20,135 +21,7 @@ use windows_sys::Win32::Security::Cryptography::{
     CryptProtectData, CryptUnprotectData, CRYPTPROTECT_UI_FORBIDDEN, CRYPT_INTEGER_BLOB,
 };
 
-pub const ANTIGRAVITY_CRED_TARGET: &str = "gemini:antigravity-unified";
-
 static PROXY_KEY_LOCK: Mutex<()> = Mutex::new(());
-
-#[derive(Clone, PartialEq, Eq)]
-pub struct ProxyKeyLoaded {
-    pub secret: String,
-    pub key_prefix: String,
-    pub key_last4: String,
-}
-
-impl ProxyKeyLoaded {
-    pub fn into_secret(mut self) -> String {
-        std::mem::take(&mut self.secret)
-    }
-}
-
-impl Drop for ProxyKeyLoaded {
-    fn drop(&mut self) {
-        zeroize_string(&mut self.secret);
-    }
-}
-
-impl fmt::Debug for ProxyKeyLoaded {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("ProxyKeyLoaded")
-            .field("secret", &"[REDACTED]")
-            .field("key_prefix", &self.key_prefix)
-            .field("key_last4", &self.key_last4)
-            .finish()
-    }
-}
-
-#[derive(Clone, PartialEq, Eq)]
-pub struct RotatedProxyKey {
-    pub secret: String,
-    pub key_prefix: String,
-    pub key_last4: String,
-    pub previous_cipher_bytes: Option<Vec<u8>>,
-}
-
-impl RotatedProxyKey {
-    pub fn into_secret(mut self) -> String {
-        std::mem::take(&mut self.secret)
-    }
-}
-
-impl Drop for RotatedProxyKey {
-    fn drop(&mut self) {
-        zeroize_string(&mut self.secret);
-        if let Some(ref mut prev) = self.previous_cipher_bytes {
-            zeroize_vec(prev);
-        }
-    }
-}
-
-impl fmt::Debug for RotatedProxyKey {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("RotatedProxyKey")
-            .field("secret", &"[REDACTED]")
-            .field("key_prefix", &self.key_prefix)
-            .field("key_last4", &self.key_last4)
-            .field(
-                "previous_cipher_bytes",
-                &self
-                    .previous_cipher_bytes
-                    .as_ref()
-                    .map(|b| format!("<{} bytes>", b.len())),
-            )
-            .finish()
-    }
-}
-
-#[derive(Clone, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub struct WinCredentialRecord {
-    pub cred_type: u32,
-    pub target_name: String,
-    #[serde(default)]
-    pub user_name: Option<String>,
-    pub persist: u32,
-    pub credential_blob: Vec<u8>,
-}
-
-impl WinCredentialRecord {
-    pub fn into_secret(mut self) -> Vec<u8> {
-        std::mem::take(&mut self.credential_blob)
-    }
-}
-
-impl Drop for WinCredentialRecord {
-    fn drop(&mut self) {
-        zeroize_vec(&mut self.credential_blob);
-    }
-}
-
-impl fmt::Debug for WinCredentialRecord {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("WinCredentialRecord")
-            .field("cred_type", &self.cred_type)
-            .field("target_name", &self.target_name)
-            .field("user_name", &self.user_name)
-            .field("persist", &self.persist)
-            .field("credential_blob", &"[REDACTED]")
-            .finish()
-    }
-}
-
-fn zeroize_bytes(buf: &mut [u8]) {
-    for byte in buf.iter_mut() {
-        unsafe {
-            ptr::write_volatile(byte, 0);
-        }
-    }
-    compiler_fence(Ordering::SeqCst);
-}
-
-fn zeroize_vec(buf: &mut Vec<u8>) {
-    zeroize_bytes(buf.as_mut_slice());
-    buf.clear();
-}
-
-pub(crate) fn zeroize_string(s: &mut String) {
-    // SAFETY: Writing NUL (0x00) bytes across the full byte slice leaves valid UTF-8.
-    unsafe {
-        zeroize_bytes(s.as_bytes_mut());
-    }
-    s.clear();
-}
 
 struct LocalFreeGuard {
     ptr: *mut u8,
@@ -204,10 +77,6 @@ unsafe fn wide_ptr_to_string(ptr: *const u16) -> Option<String> {
     }
     let slice = std::slice::from_raw_parts(ptr, len);
     Some(String::from_utf16_lossy(slice))
-}
-
-fn cred_err() -> ErrorPayload {
-    ErrorPayload::new(ErrorCode::ErrCredentialStore, MSG17_CREDENTIAL_STORE)
 }
 
 pub fn dpapi_encrypt(plain: &[u8]) -> Result<Vec<u8>, ErrorPayload> {
@@ -283,27 +152,6 @@ pub fn dpapi_decrypt(cipher: &[u8]) -> Result<Vec<u8>, ErrorPayload> {
         std::slice::from_raw_parts(out_blob.pbData, out_blob.cbData as usize).to_vec()
     };
     Ok(plain)
-}
-
-fn generate_proxy_secret() -> String {
-    let mut random_suffix = Alphanumeric.sample_string(&mut OsRng, 32);
-    let secret = format!("{DEFAULT_KEY_PREFIX}{random_suffix}");
-    zeroize_string(&mut random_suffix);
-    secret
-}
-
-fn extract_key_last4(secret: &str) -> String {
-    let chars: Vec<char> = secret.chars().collect();
-    let start = chars.len().saturating_sub(4);
-    chars[start..].iter().collect()
-}
-
-fn is_valid_proxy_secret(secret: &str) -> bool {
-    secret.starts_with(DEFAULT_KEY_PREFIX)
-        && secret.len() >= DEFAULT_KEY_PREFIX.len() + 4
-        && !secret
-            .chars()
-            .any(|c| c.is_whitespace() || c.is_control())
 }
 
 fn decrypt_proxy_secret_bytes(cipher: &[u8]) -> Result<String, ErrorPayload> {
@@ -436,7 +284,6 @@ fn cred_read_target(target: &str) -> Result<Option<WinCredentialRecord>, ErrorPa
 }
 
 fn cred_write_target(target: &str, record: &WinCredentialRecord) -> Result<(), ErrorPayload> {
-    // Always enforce the caller-supplied target and CRED_TYPE_GENERIC regardless of record metadata.
     let target_w = str_to_wide_null(target);
     let user_w = record.user_name.as_deref().map(str_to_wide_null);
     let blob_size = u32::try_from(record.credential_blob.len()).map_err(|_| cred_err())?;
@@ -591,7 +438,6 @@ mod tests {
         restore_proxy_key_bytes(&store, rotated.previous_cipher_bytes.as_deref()).unwrap();
         assert_eq!(read_proxy_key(&store).unwrap(), init.secret);
 
-        // Corrupt proxy-key.dpapi must still allow rotate_proxy_key to recover.
         fs::write(store.proxy_key_path(), b"corrupt-bytes").unwrap();
         assert_eq!(
             load_or_init_proxy_key(&store).unwrap_err().code,
@@ -617,11 +463,9 @@ mod tests {
         let loaded = load_agy_cred_dpapi(&store, "agy_deadbeef").unwrap();
         assert_eq!(loaded, rec);
 
-        // Path traversal in account_id must be rejected.
         let bad = save_agy_cred_dpapi(&store, "../evil", &rec).unwrap_err();
         assert_eq!(bad.code, ErrorCode::ErrValidation);
 
-        // Win32 Credential Manager roundtrip on isolated test target.
         let test_target = format!("aisw-test:cred-{}", Uuid::new_v4());
         assert!(cred_read_target(&test_target).unwrap().is_none());
         let win_rec = WinCredentialRecord {
@@ -636,7 +480,6 @@ mod tests {
         assert_eq!(read_back, win_rec);
         cred_delete_target(&test_target).unwrap();
         assert!(cred_read_target(&test_target).unwrap().is_none());
-        // Deleting missing target is idempotent.
         cred_delete_target(&test_target).unwrap();
 
         let _ = fs::remove_dir_all(&dir);
@@ -672,9 +515,8 @@ mod tests {
         };
         let cred_dbg = format!("{cred_rec:?}");
         assert!(cred_dbg.contains("[REDACTED]"));
-        assert!(!cred_dbg.contains("115, 117, 112")); // 's','u','p' bytes
+        assert!(!cred_dbg.contains("115, 117, 112"));
 
-        // Forged target_name / cred_type inside record must be ignored by cred_write_target.
         let real_target = format!("aisw-test:enforced-{}", Uuid::new_v4());
         let forged_target = format!("aisw-test:forged-{}", Uuid::new_v4());
         struct CredCleanup(String);
@@ -700,7 +542,6 @@ mod tests {
         assert_eq!(stored.cred_type, CRED_TYPE_GENERIC);
         assert_eq!(stored.credential_blob, b"opaque-payload");
 
-        // Whitespace or control characters inside decrypted proxy secret must be rejected.
         let (dir, store) = temp_store("bad-secret-ws");
         for bad_secret in ["aisw_abcd efgh1234", "aisw_abcd\nefgh1234", "aisw_abcd\x1b[31m"] {
             let cipher = dpapi_encrypt(bad_secret.as_bytes()).unwrap();
@@ -709,7 +550,6 @@ mod tests {
             assert_eq!(err.code, ErrorCode::ErrCredentialStore);
         }
 
-        // rotate_proxy_key must propagate non-NotFound fs::read errors rather than swallowing them.
         let _ = fs::remove_file(store.proxy_key_path());
         fs::create_dir_all(store.proxy_key_path()).unwrap();
         let rot_err = rotate_proxy_key(&store).unwrap_err();

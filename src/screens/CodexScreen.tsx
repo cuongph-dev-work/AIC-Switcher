@@ -782,6 +782,7 @@ export function CodexScreen({
           initialMode={activeModal.mode}
           initialName={activeModal.defaultName}
           hasDefaultAccount={hasDefaultAccount}
+          platformOs={snapshot.platformCapabilities?.os}
           submitting={modalBusy}
           serverError={modalError}
           returnFocusElement={activeModal.triggerEl}
@@ -1040,6 +1041,7 @@ export function CodexScreen({
 
       {activeModal?.kind === "rotate_key" ? (
         <RotateKeyModal
+          platformOs={snapshot.platformCapabilities?.os}
           submitting={modalBusy}
           serverError={modalError}
           returnFocusElement={activeModal.triggerEl}

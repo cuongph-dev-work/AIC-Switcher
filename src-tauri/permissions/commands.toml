@@ -17,5 +17,6 @@ identifier = "ops-commands"
 description = "Operations administration and private telemetry, main webview only."
 commands.allow = [
   "get_today", "save_schedule", "run_diagnostics", "prepare_assistance", "get_usage",
-  "get_switch_detail", "clear_telemetry", "export_usage", "retry_wakeup"
+  "get_switch_detail", "clear_telemetry", "export_usage", "retry_wakeup",
+  "get_antigravity_login_status"
 ]

@@ -26,6 +26,7 @@ import { api, extractErrorPayload } from "../tauri";
 import type {
   AntigravityAccount,
   AntigravityBucketGroup,
+  AntigravityManualStatus,
   AppSnapshot,
 } from "../types";
 import { mapErrorToMessage, redactSensitiveUiText } from "../utils/messages";
@@ -116,6 +117,11 @@ export function AntigravityScreen({
   const [swappingId, setSwappingId] = useState<string | null>(null);
   const [startingLogin, setStartingLogin] = useState(false);
   const [handoffBanner, setHandoffBanner] = useState<string | null>(null);
+  const [manualStatus, setManualStatus] = useState<AntigravityManualStatus | null>(null);
+  const [checkingManualStatus, setCheckingManualStatus] = useState(false);
+
+  const supportsAgySwitch = snapshot.platformCapabilities?.supportsAgySwitch ?? true;
+  const platformOs = snapshot.platformCapabilities?.os ?? "windows";
 
   const [activeModal, setActiveModal] = useState<ActiveModal>(null);
   const [modalBusy, setModalBusy] = useState(false);
@@ -127,6 +133,8 @@ export function AntigravityScreen({
   const refreshSingleInFlightRef = useRef(false);
   const swappingInFlightRef = useRef(false);
   const startingLoginInFlightRef = useRef(false);
+  const checkingManualRef = useRef(false);
+  const prevLoginWatchRef = useRef<AgyLoginWatchState | null>(null);
   const modalBusyRef = useRef(false);
   const modalSeqRef = useRef(0);
   const loginWatchBusyRef = useRef(false);
@@ -174,6 +182,38 @@ export function AntigravityScreen({
     }, 6000);
     return () => window.clearTimeout(timer);
   }, [focusedAccountId, onClearFocusAccount]);
+
+  const handleRefreshManualStatus = async () => {
+    if (checkingManualRef.current) return;
+    checkingManualRef.current = true;
+    setCheckingManualStatus(true);
+    try {
+      const status = await api.getAntigravityLoginStatus();
+      if (mountedRef.current) {
+        setManualStatus(status);
+      }
+    } catch (err: unknown) {
+      onShowAlert(
+        mapErrorToMessage("agy_login", extractErrorPayload(err), { platformOs }),
+        "error",
+        true,
+      );
+    } finally {
+      checkingManualRef.current = false;
+      if (mountedRef.current) {
+        setCheckingManualStatus(false);
+      }
+    }
+  };
+
+  useEffect(() => {
+    const wasPending = prevLoginWatchRef.current?.status === "pending";
+    prevLoginWatchRef.current = loginWatch;
+    if (!supportsAgySwitch && wasPending && loginWatch === null) {
+      void handleRefreshManualStatus();
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [loginWatch, supportsAgySwitch]);
 
   const handleRefreshAll = async () => {
     if (refreshAllInFlightRef.current) return;
@@ -297,6 +337,151 @@ export function AntigravityScreen({
   const claudeBucket = activeAccount
     ? getAgyBucket(activeAccount, "claude_gpt")
     : null;
+
+  if (!supportsAgySwitch) {
+    const agySetup = snapshot.toolSetups.antigravity;
+    const cliInstalled = manualStatus?.installed ?? agySetup.detected;
+    const cliVersion = manualStatus?.version ?? agySetup.version;
+    return (
+      <div className="screen-root" data-testid="agy-screen-root">
+        <div className="page-header">
+          <div>
+            <h1 className="page-title">Antigravity</h1>
+            <p className="page-subtitle">
+              Manual sign-in via official agy CLI
+            </p>
+          </div>
+          <div className="page-actions">
+            <button
+              type="button"
+              className="btn"
+              data-testid="agy-manual-refresh-btn"
+              disabled={checkingManualStatus || isLoading}
+              onClick={() => void handleRefreshManualStatus()}
+            >
+              <RefreshCw
+                size={13}
+                className={checkingManualStatus ? "spin" : undefined}
+              />
+              <span>Refresh status</span>
+            </button>
+            <button
+              type="button"
+              className="btn btn--primary"
+              data-testid="agy-manual-signin-btn"
+              disabled={!agySetup.detected || loginLaunchDisabled}
+              onClick={(e) =>
+                void handleStartLogin("add_new", undefined, e.currentTarget)
+              }
+            >
+              <Plus size={14} />
+              <span>Sign in</span>
+            </button>
+          </div>
+        </div>
+
+        <section
+          className="card agy-active-card"
+          data-testid="agy-manual-mode-card"
+          aria-label="Antigravity manual mode"
+        >
+          <div className="agy-active-top">
+            <div className="agy-identity">
+              <div className="avatar-circle">AG</div>
+              <div className="agy-identity-meta">
+                <div className="agy-title-row">
+                  <span className="agy-name">
+                    {cliInstalled
+                      ? manualStatus?.loggedIn && manualStatus.email
+                        ? manualStatus.email
+                        : "Official agy CLI"
+                      : "agy CLI not detected"}
+                  </span>
+                  <span className="plan-pill">
+                    {cliInstalled
+                      ? cliVersion
+                        ? `v${cliVersion.replace(/^v/i, "")}`
+                        : "Installed"
+                      : "Not found"}
+                  </span>
+                  {manualStatus ? (
+                    <span
+                      className={
+                        manualStatus.loggedIn ? "active-pill" : "plan-pill"
+                      }
+                      data-testid="agy-manual-login-badge"
+                    >
+                      {manualStatus.loggedIn ? "Signed in" : "Not signed in"}
+                    </span>
+                  ) : null}
+                </div>
+                <div className="agy-sub-email mono">
+                  {agySetup.binaryPath ?? "Configure binary path in Settings if installed"}
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <p className="empty-desc">
+            {manualStatus?.message ??
+              "macOS uses official agy CLI sign-in directly. Press Refresh status to run `agy login --status` on demand; Apple Keychain items belonging to Antigravity are never read or copied."}
+          </p>
+
+          <div className="handoff-strip">
+            To switch Google accounts manually, run <code>agy logout</code> and{" "}
+            <code>agy login</code> in Terminal (or click Sign in above), then click{" "}
+            <strong>Refresh status</strong>.
+          </div>
+        </section>
+
+        {loginWatch ? (
+          <AgyLoginWatchModal
+            watchState={loginWatch}
+            activeAntigravityAccountId={null}
+            busy={loginWatchBusy}
+            returnFocusElement={loginWatch.returnFocusElement}
+            onCancelPending={async () => {
+              if (loginWatchBusyRef.current) return;
+              loginWatchBusyRef.current = true;
+              setLoginWatchBusy(true);
+              const pendingId = loginWatch.pendingId;
+              try {
+                const next = await api.cancelAntigravityLogin({ pendingId });
+                onCommitSnapshot(next);
+                setLoginWatch((prev) =>
+                  prev?.pendingId === pendingId ? null : prev,
+                );
+              } catch (err: unknown) {
+                const payload = extractErrorPayload(err);
+                if (payload.code === "ERR_NOT_FOUND") {
+                  setLoginWatch((prev) =>
+                    prev?.pendingId === pendingId ? null : prev,
+                  );
+                } else {
+                  onShowAlert(
+                    mapErrorToMessage("agy_login", payload, { platformOs }),
+                    "error",
+                    true,
+                  );
+                }
+              } finally {
+                loginWatchBusyRef.current = false;
+                if (mountedRef.current) {
+                  setLoginWatchBusy(false);
+                }
+              }
+            }}
+            onRestorePrevious={async () => {}}
+            onCloseError={() => {
+              if (!loginWatchBusyRef.current) {
+                setLoginWatch(null);
+              }
+            }}
+          />
+        ) : null}
+      </div>
+    );
+  }
 
   return (
     <div className="screen-root" data-testid="agy-screen-root">

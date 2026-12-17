@@ -39,7 +39,8 @@ export type ErrorCode =
   | "ERR_UPSTREAM"
   | "ERR_RATE_LIMITED"
   | "ERR_PAYLOAD_TOO_LARGE"
-  | "ERR_UNSUPPORTED_MEDIA_TYPE";
+  | "ERR_UNSUPPORTED_MEDIA_TYPE"
+  | "UNSUPPORTED_PLATFORM";
 
 export type PrimeNowKind = "success" | "info" | "error";
 
@@ -182,6 +183,31 @@ export interface OrphanSummary {
   totalSizeLabel: string;
 }
 
+export interface CliUpdateCapabilities {
+  codex: boolean;
+  agy: boolean;
+}
+
+export interface PlatformCapabilities {
+  os: "windows" | "macos";
+  arch: "arm64" | "x64";
+  supportsCodex: boolean;
+  supportsAgyLogin: boolean;
+  supportsAgySwitch: boolean;
+  supportsLaunchAtLogin: boolean;
+  supportsNotifications: boolean;
+  supportsCliUpdate: CliUpdateCapabilities;
+  usesNativeWindowControls: boolean;
+}
+
+export interface AntigravityManualStatus {
+  installed: boolean;
+  version: string | null;
+  loggedIn: boolean;
+  email: string | null;
+  message: string | null;
+}
+
 export interface AppSnapshot {
   codexAccounts: CodexAccount[];
   antigravityAccounts: AntigravityAccount[];
@@ -194,6 +220,7 @@ export interface AppSnapshot {
   toolSetups: ToolSetupsSnapshot;
   orphanSummary: OrphanSummary;
   warnings: string[];
+  platformCapabilities?: PlatformCapabilities;
 }
 
 export interface FailoverEvent {

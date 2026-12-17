@@ -19,7 +19,7 @@ import {
   redactSensitiveUiText,
   shouldShowProxyStartButton,
 } from "../utils/messages";
-import { sendWindowsNotification } from "../utils/notifications";
+import { sendDesktopNotification } from "../utils/notifications";
 import {
   formatRemainingPct,
   getAgyRowStatus,
@@ -87,8 +87,12 @@ function TrayAgyGlyph({
   return <span className="tray-dot tray-dot--muted" aria-hidden="true" />;
 }
 
-export function TrayPopover() {
-  const [snapshot, setSnapshot] = useState<AppSnapshot | null>(null);
+export function TrayPopover({
+  initialSnapshot = null,
+}: {
+  initialSnapshot?: AppSnapshot | null;
+} = {}) {
+  const [snapshot, setSnapshot] = useState<AppSnapshot | null>(initialSnapshot);
   const [alertText, setAlertText] = useState<string | null>(null);
   const [swappingId, setSwappingId] = useState<string | null>(null);
   const [togglingProxy, setTogglingProxy] = useState(false);
@@ -326,7 +330,7 @@ export function TrayPopover() {
       if (mountedRef.current) {
         snapshotSeqRef.current += 1;
         setSnapshot(res.snapshot);
-        await sendWindowsNotification(
+        await sendDesktopNotification(
           "AI Switcher",
           redactSensitiveUiText(res.handoffReminder),
         );
@@ -350,10 +354,13 @@ export function TrayPopover() {
     ? getProxyStatusMeta(snapshot.proxyStatus, snapshot.proxyConfig.port).trayPillText
     : "Loading";
 
+  const supportsAgySwitch =
+    snapshot?.platformCapabilities?.supportsAgySwitch ?? true;
+
   const bothEmpty =
     snapshot != null &&
     snapshot.codexAccounts.length === 0 &&
-    snapshot.antigravityAccounts.length === 0;
+    (!supportsAgySwitch || snapshot.antigravityAccounts.length === 0);
 
   return (
     <div
@@ -455,50 +462,52 @@ export function TrayPopover() {
             )}
           </section>
 
-          <section className="tray-section" aria-label="Antigravity sessions">
-            <div className="tray-section-head">
-              <span>Antigravity</span>
-              <span>Click to swap</span>
-            </div>
-            {topAgy.length === 0 ? (
-              <div className="tray-empty-line">No Antigravity accounts</div>
-            ) : (
-              <div className="tray-list">
-                {topAgy.map((acc) => {
-                  const rowStatus = getAgyRowStatus(
-                    acc,
-                    snapshot.activeAntigravityAccountId,
-                  );
-                  const isActive = rowStatus === "active";
-                  const isNeedsLogin = rowStatus === "needs-login";
-                  const pctText = formatRemainingPct(
-                    acc.quota?.fiveHour.remainingPct,
-                    Boolean(acc.quota?.error),
-                  );
-                  return (
-                    <button
-                      key={acc.id}
-                      type="button"
-                      className={`tray-agy-row ${
-                        isActive ? "tray-agy-row--active" : ""
-                      }`}
-                      data-testid={`tray-agy-row-${acc.id}`}
-                      disabled={swappingId !== null}
-                      onClick={() => void handleAgyRowClick(acc.id)}
-                    >
-                      <div className="tray-row-left">
-                        <TrayAgyGlyph needsLogin={isNeedsLogin} isActive={isActive} />
-                        <span className="tray-row-name" title={acc.email}>
-                          {acc.name && acc.name !== acc.email ? acc.name : acc.email}
-                        </span>
-                      </div>
-                      <span className="mono tabular">{pctText}</span>
-                    </button>
-                  );
-                })}
+          {supportsAgySwitch ? (
+            <section className="tray-section" aria-label="Antigravity sessions">
+              <div className="tray-section-head">
+                <span>Antigravity</span>
+                <span>Click to swap</span>
               </div>
-            )}
-          </section>
+              {topAgy.length === 0 ? (
+                <div className="tray-empty-line">No Antigravity accounts</div>
+              ) : (
+                <div className="tray-list">
+                  {topAgy.map((acc) => {
+                    const rowStatus = getAgyRowStatus(
+                      acc,
+                      snapshot.activeAntigravityAccountId,
+                    );
+                    const isActive = rowStatus === "active";
+                    const isNeedsLogin = rowStatus === "needs-login";
+                    const pctText = formatRemainingPct(
+                      acc.quota?.fiveHour.remainingPct,
+                      Boolean(acc.quota?.error),
+                    );
+                    return (
+                      <button
+                        key={acc.id}
+                        type="button"
+                        className={`tray-agy-row ${
+                          isActive ? "tray-agy-row--active" : ""
+                        }`}
+                        data-testid={`tray-agy-row-${acc.id}`}
+                        disabled={swappingId !== null}
+                        onClick={() => void handleAgyRowClick(acc.id)}
+                      >
+                        <div className="tray-row-left">
+                          <TrayAgyGlyph needsLogin={isNeedsLogin} isActive={isActive} />
+                          <span className="tray-row-name" title={acc.email}>
+                            {acc.name && acc.name !== acc.email ? acc.name : acc.email}
+                          </span>
+                        </div>
+                        <span className="mono tabular">{pctText}</span>
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+            </section>
+          ) : null}
         </div>
       )}
 

@@ -134,18 +134,23 @@ pub(crate) async fn run_with_clock<T: TimeZone, F: FnMut() -> SchedulerClock>(
                 _=shutdown.changed()=>break,
                 _=active=>true,
                 _=controller.ops.wakeup.notified()=>false,
+                _=crate::platform::system::wait_for_system_event()=>false,
                 _=timer.tick()=>false,
             }
         } else {
             tokio::select! { biased;
                 _=shutdown.changed()=>break,
                 _=controller.ops.wakeup.notified()=>{},
+                _=crate::platform::system::wait_for_system_event()=>{},
                 _=timer.tick()=>{},
             }
             false
         };
         if finished {
             task = crate::runtime::AbortOnDrop(None);
+        }
+        if crate::platform::system::is_sleeping() {
+            continue;
         }
         if !prepared {
             let opening = db.clone();

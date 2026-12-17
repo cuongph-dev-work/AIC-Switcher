@@ -37,6 +37,7 @@ fn main() {
             "clear_telemetry",
             "export_usage",
             "retry_wakeup",
+            "get_antigravity_login_status",
         ]),
     ))
     .expect("Failed to build application permissions");

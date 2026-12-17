@@ -19,7 +19,10 @@ import {
   mapErrorToMessage,
   redactSensitiveUiText,
 } from "./utils/messages";
-import { resolveOpsToastActivation } from "./utils/notifications";
+import {
+  resolveOpsToastActivation,
+  sendDesktopNotificationIfGranted,
+} from "./utils/notifications";
 import { mapOpsErrorToMessage } from "./utils/opsFormat";
 
 const EMPTY_SNAPSHOT: AppSnapshot = {
@@ -238,7 +241,9 @@ export function App() {
         }),
         listenEvent("auto-switched", (event) => {
           if (mounted) {
-            showAlert(formatFailoverToast(event), "info", false);
+            const msg = formatFailoverToast(event);
+            showAlert(msg, "info", false);
+            void sendDesktopNotificationIfGranted("AI Switcher", msg);
           }
         }),
         listenEvent("prime-now-done", (event) => {
@@ -602,6 +607,7 @@ export function App() {
       {diagnosticsModal && !opsUnauthorized ? (
         <DiagnosticsScreen
           accounts={snapshot.codexAccounts}
+          platformOs={snapshot.platformCapabilities?.os}
           initialAccountId={diagnosticsModal.accountId}
           returnFocusElement={diagnosticsModal.triggerEl}
           opsUnauthorized={opsUnauthorized}

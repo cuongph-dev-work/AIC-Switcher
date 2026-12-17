@@ -5,9 +5,9 @@ use crate::models::{
     ProxyServerState, ProxyStatus, StartCodexLoginMode, StoredCodexAccount, ToolId,
     DEFAULT_PROXY_BIND_HOST,
 };
+use crate::platform;
+use crate::platform::vault::zeroize_string;
 use crate::store::{Store, StoredState};
-use crate::win_cli;
-use crate::win_vault::zeroize_string;
 use axum::body::Bytes;
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use futures_util::StreamExt;
@@ -417,7 +417,7 @@ pub fn resolve_codex_config_dir(
                 return Ok(PathBuf::from(custom));
             }
         }
-        win_cli::default_codex_config_dir()
+        platform::cli::default_codex_config_dir()
             .map(PathBuf::from)
             .ok_or_else(|| {
                 ErrorPayload::new(
@@ -438,19 +438,11 @@ pub fn default_codex_config_path(state: &StoredState) -> Option<PathBuf> {
         .as_deref()
         .filter(|s| !s.trim().is_empty())
         .map(PathBuf::from)
-        .or_else(|| win_cli::default_codex_config_dir().map(PathBuf::from))
+        .or_else(|| platform::cli::default_codex_config_dir().map(PathBuf::from))
 }
 
 pub fn paths_refer_to_same_dir(a: &Path, b: &Path) -> bool {
-    let norm_a = a.to_string_lossy().replace('/', "\\").to_ascii_lowercase();
-    let norm_b = b.to_string_lossy().replace('/', "\\").to_ascii_lowercase();
-    if norm_a.trim_end_matches('\\') == norm_b.trim_end_matches('\\') {
-        return true;
-    }
-    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
-        (Ok(ca), Ok(cb)) => ca == cb,
-        _ => false,
-    }
+    platform::filesystem::paths_refer_to_same_dir(a, b)
 }
 
 pub fn eligible_codex_accounts(
@@ -661,6 +653,14 @@ pub fn build_app_snapshot(
         tool_setups: state.tool_setups.clone(),
         orphan_summary,
         warnings,
+        platform_capabilities: platform::capabilities(
+            state
+                .tool_setups
+                .codex
+                .binary_path
+                .as_deref()
+                .map(Path::new),
+        ),
     }
 }
 

@@ -6,7 +6,7 @@ export default defineConfig({
   clearScreen: false,
   server: {
     strictPort: true,
-    port: 5173,
+    port: Number(process.env.VITE_DEV_PORT ?? 5173),
     watch: {
       ignored: ["**/src-tauri/**"],
     },

@@ -21,6 +21,7 @@ import {
 
 interface DiagnosticsScreenProps {
   accounts: readonly CodexAccount[];
+  platformOs?: "windows" | "macos";
   initialAccountId?: string | null;
   initialReport?: DiagnosticReport | null;
   initialAssistancePreview?: AssistancePreview | null;
@@ -138,6 +139,7 @@ export async function executeDiagnosticsRun({
 
 export function DiagnosticsScreen({
   accounts,
+  platformOs = "windows",
   initialAccountId = null,
   initialReport = null,
   initialAssistancePreview = null,
@@ -300,7 +302,7 @@ export function DiagnosticsScreen({
                   </div>
                 </div>
                 <p className="diagnostics-step-desc">
-                  {formatDiagnosticCodeGuidance(step.key, step.status, step.code)}
+                  {formatDiagnosticCodeGuidance(step.key, step.status, step.code, platformOs)}
                 </p>
               </div>
             ))}

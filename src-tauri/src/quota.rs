@@ -14,12 +14,17 @@ use crate::runtime::{
     sync_serving_account, upsert_antigravity_account, AppLocks, CodexForwardHeaders,
     ProxyRuntimeState,
 };
-use crate::store::Store;
-use crate::win_cli::{self, AgyAction, CLI_SLOW_TIMEOUT};
-use crate::win_vault::{
-    cred_delete_antigravity, cred_read_antigravity, cred_write_antigravity, save_agy_cred_dpapi,
-    WinCredentialRecord,
+use crate::platform::{
+    cli::{self, AgyAction},
+    filesystem::ensure_private_dir,
+    process::{kill_process_tree, ProcessHandle},
+    vault::{
+        cred_delete_antigravity, cred_read_antigravity, cred_write_antigravity,
+        save_agy_cred_dpapi, WinCredentialRecord,
+    },
+    CLI_SLOW_TIMEOUT,
 };
+use crate::store::Store;
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -87,7 +92,7 @@ pub struct RealAgyCliBackend;
 
 impl AgyCliBackend for RealAgyCliBackend {
     fn login_status(&self, binary_path: &Path) -> Result<Option<String>, ErrorPayload> {
-        let out = win_cli::run_agy_action(binary_path, AgyAction::LoginStatus, CLI_SLOW_TIMEOUT)?;
+        let out = cli::run_agy_action(binary_path, AgyAction::LoginStatus, CLI_SLOW_TIMEOUT)?;
         if !out.status.success() {
             return Ok(None);
         }
@@ -97,7 +102,7 @@ impl AgyCliBackend for RealAgyCliBackend {
     }
 
     fn usage_json(&self, binary_path: &Path) -> Result<Value, ErrorPayload> {
-        let out = win_cli::run_agy_action(binary_path, AgyAction::UsageJson, CLI_SLOW_TIMEOUT)?;
+        let out = cli::run_agy_action(binary_path, AgyAction::UsageJson, CLI_SLOW_TIMEOUT)?;
         if !out.status.success() {
             let err_txt = String::from_utf8_lossy(&out.stderr);
             return Err(ErrorPayload::new(
@@ -111,7 +116,7 @@ impl AgyCliBackend for RealAgyCliBackend {
     }
 
     fn logout(&self, binary_path: &Path) -> Result<(), ErrorPayload> {
-        let out = win_cli::run_agy_action(binary_path, AgyAction::Logout, CLI_SLOW_TIMEOUT)?;
+        let out = cli::run_agy_action(binary_path, AgyAction::Logout, CLI_SLOW_TIMEOUT)?;
         if !out.status.success() {
             let err_txt = String::from_utf8_lossy(&out.stderr);
             return Err(ErrorPayload::new(
@@ -562,13 +567,27 @@ fn should_check_codex_version(
     }
 }
 
+struct EphemeralCodexHomeGuard(PathBuf);
+
+impl Drop for EphemeralCodexHomeGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
 pub fn discover_codex_models_sync(binary_path: &Path) -> Option<Vec<String>> {
-    let mut child = win_cli::spawn_codex_app_server(binary_path, None).ok()?;
-    let mut job = win_cli::ProcessJob::attach(&child);
+    // Isolate app-server state/SQLite metadata in an ephemeral CODEX_HOME so `~/.codex` is untouched.
+    let temp_home = std::env::temp_dir().join(format!("aisw-codex-disc-{}", uuid::Uuid::new_v4()));
+    ensure_private_dir(&temp_home).ok()?;
+    let _temp_guard = EphemeralCodexHomeGuard(temp_home.clone());
+    cli::prepare_isolated_codex_config(None, &temp_home).ok()?;
+
+    let mut child = cli::spawn_codex_app_server(binary_path, Some(&temp_home)).ok()?;
+    let mut job = ProcessHandle::attach(&child);
 
     let (Some(mut stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
-        win_cli::kill_process_tree(&mut child, job.as_ref());
-        drop(job.take());
+        kill_process_tree(&mut child, job.as_ref());
+        job.take();
         return None;
     };
 
@@ -587,8 +606,8 @@ pub fn discover_codex_models_sync(binary_path: &Path) -> Option<Vec<String>> {
     });
     if writeln!(stdin, "{init_msg}").is_err() || stdin.flush().is_err() {
         drop(stdin);
-        win_cli::kill_process_tree(&mut child, job.as_ref());
-        drop(job.take());
+        kill_process_tree(&mut child, job.as_ref());
+        job.take();
         return None;
     }
 
@@ -659,8 +678,8 @@ pub fn discover_codex_models_sync(binary_path: &Path) -> Option<Vec<String>> {
         }
     }
 
-    win_cli::kill_process_tree(&mut child, job.as_ref());
-    drop(job.take());
+    kill_process_tree(&mut child, job.as_ref());
+    job.take();
     result.filter(|m| !m.is_empty())
 }
 
@@ -1014,7 +1033,16 @@ pub(crate) async fn run_quota_tick_filtered(
     let mut run_codex = false;
     let mut run_agy = false;
 
-    let agy_detected = initial_state.tool_setups.antigravity.detected
+    #[cfg(target_os = "macos")]
+    if payload.tool_id == Some(ToolId::Antigravity) {
+        return Err(ErrorPayload::new(
+            ErrorCode::UnsupportedPlatform,
+            "Antigravity auto quota/session sync is unsupported on macOS.",
+        ));
+    }
+
+    let agy_detected = cfg!(windows)
+        && initial_state.tool_setups.antigravity.detected
         && initial_state.tool_setups.antigravity.binary_path.is_some();
 
     match payload.trigger {
@@ -1648,7 +1676,9 @@ pub(crate) async fn run_quota_tick_filtered(
 mod tests {
     mod ops_tests;
     use super::*;
-    use crate::models::{AntigravityAccount, AppSnapshot, WeeklyLock};
+    #[cfg(windows)]
+    use crate::models::AntigravityAccount;
+    use crate::models::{AppSnapshot, WeeklyLock};
     use crate::store::StoredState;
     use axum::{response::IntoResponse, routing::get, Json, Router};
     use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
@@ -2143,6 +2173,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[cfg(windows)]
     #[tokio::test]
     async fn wrk01_skips_overwriting_active_antigravity_when_auth_epoch_bumps_concurrently() {
         let dir = std::env::temp_dir().join(format!("aisw-wrk01-epoch-{}", Uuid::new_v4()));
@@ -2466,6 +2497,99 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn wrk01_rejects_antigravity_quota_sync_on_macos_without_reading_credentials() {
+        use std::sync::atomic::AtomicBool;
+
+        let dir = std::env::temp_dir().join(format!("aisw-wrk01-mac-agy-{}", Uuid::new_v4()));
+        let store = Store::for_test(dir.clone()).unwrap();
+        let called = Arc::new(AtomicBool::new(false));
+
+        struct NeverCallAgy(Arc<AtomicBool>);
+        impl AgyCliBackend for NeverCallAgy {
+            fn login_status(&self, _binary_path: &Path) -> Result<Option<String>, ErrorPayload> {
+                self.0.store(true, Ordering::SeqCst);
+                Ok(None)
+            }
+            fn usage_json(&self, _binary_path: &Path) -> Result<Value, ErrorPayload> {
+                self.0.store(true, Ordering::SeqCst);
+                Ok(json!({}))
+            }
+            fn logout(&self, _binary_path: &Path) -> Result<(), ErrorPayload> {
+                self.0.store(true, Ordering::SeqCst);
+                Ok(())
+            }
+            fn cred_read(&self) -> Result<Option<WinCredentialRecord>, ErrorPayload> {
+                self.0.store(true, Ordering::SeqCst);
+                Ok(None)
+            }
+            fn cred_write(&self, _record: &WinCredentialRecord) -> Result<(), ErrorPayload> {
+                self.0.store(true, Ordering::SeqCst);
+                Ok(())
+            }
+            fn cred_delete(&self) -> Result<(), ErrorPayload> {
+                self.0.store(true, Ordering::SeqCst);
+                Ok(())
+            }
+        }
+
+        let mut state = StoredState::default();
+        state.tool_setups.antigravity = crate::models::CliSetupInfo {
+            tool_id: ToolId::Antigravity,
+            binary_path: Some("/usr/local/bin/agy".into()),
+            detected: true,
+            ..crate::models::CliSetupInfo::empty(ToolId::Antigravity)
+        };
+        store.save_state(&state).unwrap();
+
+        let runtime = Arc::new(ProxyRuntimeState::from_stored(&state, "aisw_test123456".into()));
+        let locks = Arc::new(AppLocks::default());
+        let sink = Arc::new(TestSink::default());
+        let agy_backend: Arc<dyn AgyCliBackend> = Arc::new(NeverCallAgy(Arc::clone(&called)));
+
+        let err = run_quota_tick(
+            &store,
+            &runtime,
+            &locks,
+            sink.as_ref(),
+            &agy_backend,
+            WorkerQuotaTickPayload {
+                tool_id: Some(ToolId::Antigravity),
+                account_id: None,
+                trigger: QuotaTrigger::Manual,
+                force: true,
+                discover_models: false,
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.code, ErrorCode::UnsupportedPlatform);
+        assert!(!called.load(Ordering::SeqCst));
+
+        // Combined refresh on macOS must still skip Antigravity safely.
+        run_quota_tick(
+            &store,
+            &runtime,
+            &locks,
+            sink.as_ref(),
+            &agy_backend,
+            WorkerQuotaTickPayload {
+                tool_id: None,
+                account_id: None,
+                trigger: QuotaTrigger::Startup,
+                force: false,
+                discover_models: false,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(!called.load(Ordering::SeqCst));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
     #[test]
     fn discover_codex_models_sync_performs_initialize_initialized_and_keeps_stdin_open() {
         let dir = std::env::temp_dir().join(format!("aisw-model-disc-{}", Uuid::new_v4()));
@@ -2503,6 +2627,54 @@ Start-Sleep -Milliseconds 150
         assert_eq!(
             models,
             vec!["gpt-6.3-astra".to_string(), "gpt-6.2-sol".to_string()]
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn discover_codex_models_sync_performs_initialize_initialized_and_keeps_stdin_open() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!("aisw-model-disc-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let fake_codex = dir.join("fake_codex");
+        let isolated_marker = dir.join("codex_home_seen.txt");
+        let script = format!(
+            r#"#!/bin/sh
+printf '%s' "$CODEX_HOME" > "{marker}"
+IFS= read -r l1 || exit 2
+case "$l1" in *'"initialize"'*) ;; *) exit 2 ;; esac
+printf '{{"id":1,"result":{{"userAgent":"test"}}}}\n'
+IFS= read -r l2 || exit 3
+case "$l2" in *'"initialized"'*) ;; *) exit 3 ;; esac
+IFS= read -r l3 || exit 4
+case "$l3" in *'"model/list"'*) ;; *) exit 4 ;; esac
+printf '{{"id":2,"result":{{"data":[{{"id":"gpt-6.3-astra","hidden":false}},{{"model":"gpt-6.2-sol","hidden":false}},{{"id":"secret-hidden","hidden":true}}]}}}}\n'
+sleep 0.15
+"#,
+            marker = isolated_marker.display()
+        );
+        std::fs::write(&fake_codex, script).unwrap();
+        let mut perms = std::fs::metadata(&fake_codex).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&fake_codex, perms).unwrap();
+
+        let models = discover_codex_models_sync(&fake_codex).unwrap();
+        assert_eq!(
+            models,
+            vec!["gpt-6.3-astra".to_string(), "gpt-6.2-sol".to_string()]
+        );
+
+        let seen_home = std::fs::read_to_string(&isolated_marker).unwrap();
+        assert!(
+            seen_home.contains("aisw-codex-disc-"),
+            "Expected ephemeral isolated CODEX_HOME, got: {seen_home}"
+        );
+        assert!(
+            !PathBuf::from(&seen_home).exists(),
+            "Expected ephemeral CODEX_HOME to be cleaned up on Drop"
         );
 
         let _ = std::fs::remove_dir_all(&dir);
