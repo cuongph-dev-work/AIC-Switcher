@@ -12,6 +12,7 @@ pub mod recovery;
 pub mod redact;
 pub mod refresh;
 pub mod runtime;
+pub mod scheduler;
 pub mod store;
 pub mod telemetry;
 pub mod tray;

@@ -55,4 +55,5 @@ winreg = "0.55"
 zstd = "0.13"
 
 [dev-dependencies]
+chrono-tz = "0.10"
 tokio = { version = "1.42", features = ["test-util"] }

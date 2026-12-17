@@ -1,7 +1,9 @@
 mod maintenance;
 mod privacy;
 mod telemetry;
+mod wakeups;
 pub use telemetry::*;
+pub use wakeups::*;
 
 use crate::models::ops::*;
 use crate::models::{ErrorCode, ErrorPayload};
