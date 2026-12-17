@@ -185,6 +185,7 @@ describe("TodayScreen (UI-WIN-05)", () => {
     expect(html).toContain('data-testid="wake-check-quota-run-unconfirmed"');
     expect(html).toContain('aria-label="Đọc quota cho Machine Default"');
     expect(html).toContain('class="ops-slot-identity"');
+    expect(html).toContain('<strong title="Machine Default">Machine Default</strong>');
     expect(html).toContain('data-testid="today-slot-email-default-codex"');
     expect(html).toContain("default.slot@company.vn");
   });

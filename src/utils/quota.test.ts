@@ -227,6 +227,18 @@ describe("getCodexRowStatus 8-level priority order", () => {
       poolDisabled: false,
       trayGlyph: "dot-amber",
     });
+    expect(getCodexRowStatus(lvl3, cfg, runningStatus, Number.NaN)).toMatchObject({
+      level: 3,
+      kind: "cooling-down",
+      label: "Cooling 60s",
+    });
+    expect(
+      getCodexRowStatus(lvl3, cfg, runningStatus, Number.POSITIVE_INFINITY),
+    ).toMatchObject({
+      level: 3,
+      kind: "cooling-down",
+      label: "Cooling 60s",
+    });
 
     // Level 4: errored overrides exhausted, serving
     const lvl4 = makeCodexAccount({
@@ -547,6 +559,8 @@ describe("getCodexRowStatus 8-level priority order", () => {
     expect(formatRelativeTime("2026-12-13T05:00:00Z", now)).toBe("3d ago");
     expect(formatRelativeTime("invalid-date", now)).toBe("Never");
     expect(formatRelativeTime(null, now)).toBe("Never");
+    expect(formatRelativeTime("2026-12-16T04:59:30Z", Number.NaN)).toBe("Never");
+    expect(formatRelativeTime("2026-12-16T04:59:30Z", Number.POSITIVE_INFINITY)).toBe("Never");
 
     const acc = makeAgyAccount({
       quota: {
