@@ -5,7 +5,6 @@ interface QuotaBarProps {
   presentation: QuotaPresentation;
   window: QuotaWindow | null | undefined;
   quotaError?: string | null;
-  markerPct?: number;
   showResetCountdown?: boolean;
 }
 
@@ -13,7 +12,6 @@ export function QuotaBar({
   presentation,
   window,
   quotaError,
-  markerPct,
   showResetCountdown = true,
 }: QuotaBarProps) {
   const tooltip = formatQuotaTooltip(window, quotaError);
@@ -40,13 +38,6 @@ export function QuotaBar({
             backgroundColor: presentation.fillColor,
           }}
         />
-        {markerPct !== undefined && markerPct > 0 ? (
-          <div
-            className="quota-threshold-marker"
-            style={{ left: `${markerPct}%` }}
-            aria-hidden="true"
-          />
-        ) : null}
       </div>
     </div>
   );
