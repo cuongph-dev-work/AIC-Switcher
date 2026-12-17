@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { AlertCircle, CheckCircle2, Copy, Eye } from "lucide-react";
 import { api, extractErrorPayload } from "../tauri";
 import type { AssistanceKind, AssistancePreview } from "../types";
-import { copyTextToClipboard } from "../utils/mainWindowPlugins";
+import { copyPreviewWithFallback } from "../utils/mainWindowPlugins";
 import {
   formatAssistanceKindLabel,
   formatLocalDateTime,
@@ -16,22 +16,6 @@ interface AskAiBoxProps {
   compact?: boolean;
   initialPreview?: AssistancePreview | null;
   onUnauthorized?: () => void;
-}
-
-export async function copyPreviewWithFallback(
-  text: string,
-  copyFn: (value: string) => Promise<void> = copyTextToClipboard,
-): Promise<{ copied: boolean; errorMessage: string | null }> {
-  try {
-    await copyFn(text);
-    return { copied: true, errorMessage: null };
-  } catch {
-    return {
-      copied: false,
-      errorMessage:
-        "Không thể ghi vào clipboard. Bản xem trước vẫn được giữ bên dưới để bạn bôi đen và sao chép thủ công.",
-    };
-  }
 }
 
 export function AskAiBox({
@@ -50,11 +34,25 @@ export function AskAiBox({
     "idle",
   );
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const mountedRef = useRef(true);
+  const loadingRef = useRef(false);
   const previewSeqRef = useRef(0);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
 
   useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      previewSeqRef.current += 1;
+      loadingRef.current = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    previewSeqRef.current += 1;
+    loadingRef.current = false;
     if (initialPreview === null) {
+      setLoading(false);
       setPreview(null);
       setCopyStatus("idle");
       setErrorMessage(null);
@@ -62,7 +60,8 @@ export function AskAiBox({
   }, [kind, accountId, initialPreview]);
 
   const handlePreview = async () => {
-    if (loading) return;
+    if (loadingRef.current) return;
+    loadingRef.current = true;
     const seq = ++previewSeqRef.current;
     setLoading(true);
     setCopyStatus("idle");
@@ -72,10 +71,10 @@ export function AskAiBox({
         kind,
         accountId: accountId ?? null,
       });
-      if (previewSeqRef.current !== seq) return;
+      if (!mountedRef.current || previewSeqRef.current !== seq) return;
       setPreview(next);
     } catch (err: unknown) {
-      if (previewSeqRef.current !== seq) return;
+      if (!mountedRef.current || previewSeqRef.current !== seq) return;
       const payload = extractErrorPayload(err);
       if (payload.code === "ERR_UNAUTHORIZED") {
         setPreview(null);
@@ -83,7 +82,8 @@ export function AskAiBox({
       }
       setErrorMessage(mapOpsErrorToMessage(payload));
     } finally {
-      if (previewSeqRef.current === seq) {
+      if (mountedRef.current && previewSeqRef.current === seq) {
+        loadingRef.current = false;
         setLoading(false);
       }
     }
@@ -93,6 +93,7 @@ export function AskAiBox({
     if (!preview) return;
     setErrorMessage(null);
     const res = await copyPreviewWithFallback(preview.text);
+    if (!mountedRef.current) return;
     if (res.copied) {
       setCopyStatus("copied");
       return;

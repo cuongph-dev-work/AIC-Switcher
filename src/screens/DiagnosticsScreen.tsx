@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { AlertCircle, CheckCircle2, HelpCircle, Play, SkipForward } from "lucide-react";
 import { AskAiBox } from "../components/AskAiBox";
 import { Modal } from "../components/Modal";
@@ -87,17 +87,29 @@ export function DiagnosticsScreen({
   const [running, setRunning] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [assistKind, setAssistKind] = useState<AssistanceKind>("troubleshoot");
+  const runningRef = useRef(false);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   const handleRunDiagnostics = async () => {
-    if (running) return;
+    if (runningRef.current) return;
+    runningRef.current = true;
     setRunning(true);
     setErrorMessage(null);
     try {
       const next = await api.runDiagnostics({
         accountId: selectedAccountId || null,
       });
+      if (!mountedRef.current) return;
       setReport(next);
     } catch (err: unknown) {
+      if (!mountedRef.current) return;
       const payload = extractErrorPayload(err);
       if (payload.code === "ERR_UNAUTHORIZED") {
         onUnauthorized?.();
@@ -111,7 +123,10 @@ export function DiagnosticsScreen({
       }
       setErrorMessage(mapOpsErrorToMessage(payload));
     } finally {
-      setRunning(false);
+      runningRef.current = false;
+      if (mountedRef.current) {
+        setRunning(false);
+      }
     }
   };
 

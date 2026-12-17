@@ -47,6 +47,18 @@ export function validateRevisionCounter(rev: OpsCounter): boolean {
   return /^\d+$/.test(rev);
 }
 
+export function normalizeScheduleRulesForSave(
+  rules: readonly ScheduleRule[],
+): ScheduleRule[] {
+  return rules.map((rule) => ({
+    id: rule.id,
+    accountId: rule.accountId,
+    enabled: rule.enabled,
+    days: [...rule.days],
+    time: rule.time.trim(),
+  }));
+}
+
 export function validateScheduleRules(
   rules: readonly ScheduleRule[],
   validAccountIds: ReadonlySet<string>,
@@ -55,7 +67,7 @@ export function validateScheduleRules(
     return {
       ok: false,
       message: `Tối đa ${MAX_SCHEDULE_RULES} lịch đánh thức.`,
-      fieldSelector: '[data-testid="schedule-add"]',
+      fieldSelector: '[data-testid="schedule-save"]',
     };
   }
 
@@ -88,7 +100,7 @@ export function validateScheduleRules(
       return {
         ok: false,
         message: "Chọn ít nhất một thứ trong tuần (Thứ 2 đến Chủ nhật).",
-        fieldSelector: `[data-testid="schedule-days-${rule.id}"]`,
+        fieldSelector: `[data-testid="schedule-days-${rule.id}"] button`,
       };
     }
 
@@ -107,7 +119,7 @@ export function validateScheduleRules(
         return {
           ok: false,
           message: "Không được chọn trùng thứ trong cùng một lịch.",
-          fieldSelector: `[data-testid="schedule-days-${rule.id}"]`,
+          fieldSelector: `[data-testid="schedule-days-${rule.id}"] button`,
         };
       }
       daysSeenInRule.add(day);

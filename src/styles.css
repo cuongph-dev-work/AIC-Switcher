@@ -631,7 +631,7 @@ input {
   display: flex;
   align-items: center;
   gap: 8px;
-  flex-shrink: 0;
+  flex-wrap: wrap;
 }
 
 .card {
@@ -2238,6 +2238,30 @@ input {
   background: var(--accent-pine-tint);
 }
 
+.schedule-rule-summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.schedule-rule-summary-main {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.schedule-rule-editor {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding-top: 8px;
+  border-top: 1px solid var(--border-divider);
+}
+
 .schedule-rule-top {
   display: flex;
   align-items: flex-end;
@@ -2447,10 +2471,8 @@ input {
 }
 
 .usage-svg-chart {
-  width: 100%;
-  min-width: 280px;
-  height: auto;
-  max-height: 200px;
+  display: block;
+  flex-shrink: 0;
 }
 
 .usage-chart-legend {
@@ -2606,6 +2628,11 @@ input {
     flex-direction: row;
     flex-wrap: wrap;
     gap: 4px;
+  }
+
+  .nav-item {
+    width: auto;
+    flex: 1 1 135px;
   }
 
   .ops-summary-grid,

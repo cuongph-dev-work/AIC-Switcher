@@ -9,7 +9,6 @@ import {
   RefreshCw,
   Trash2,
 } from "lucide-react";
-import { copyPreviewWithFallback } from "../components/AskAiBox";
 import { Modal } from "../components/Modal";
 import { SwitchDetailModal } from "../components/SwitchDetailModal";
 import { api, extractErrorPayload } from "../tauri";
@@ -19,8 +18,10 @@ import type {
   SwitchEvent,
   UsageBucket,
   UsageGroup,
+  UsageQuery,
   UsageView,
 } from "../types";
+import { copyPreviewWithFallback } from "../utils/mainWindowPlugins";
 import {
   buildUsageRange,
   createStaleRequestGuard,
@@ -49,6 +50,52 @@ interface UsageScreenProps {
   onUnauthorized?: () => void;
 }
 
+export function mergeObservedModels(
+  prev: readonly string[],
+  byModel: readonly UsageGroup[],
+): readonly string[] {
+  const nextSet = new Set(prev);
+  let changed = false;
+  for (const grp of byModel) {
+    if (grp.key && grp.key !== "unknown" && !nextSet.has(grp.key)) {
+      nextSet.add(grp.key);
+      changed = true;
+    }
+  }
+  if (!changed) {
+    return prev;
+  }
+  return Array.from(nextSet).sort();
+}
+
+export function mergePaginatedSwitches(
+  prev: readonly SwitchEvent[],
+  next: readonly SwitchEvent[],
+): SwitchEvent[] {
+  const seen = new Set(prev.map((sw) => sw.id));
+  const merged = [...prev];
+  for (const item of next) {
+    if (!seen.has(item.id)) {
+      seen.add(item.id);
+      merged.push(item);
+    }
+  }
+  return merged;
+}
+
+export function computePostClearFilters(
+  currentAccountFilter: string,
+  validAccountIds: ReadonlySet<string>,
+): { modelFilter: ""; accountFilter: string } {
+  return {
+    modelFilter: "",
+    accountFilter:
+      currentAccountFilter && validAccountIds.has(currentAccountFilter)
+        ? currentAccountFilter
+        : "",
+  };
+}
+
 function getBucketNumber(val: number | string | null | undefined): number {
   const parsed = toBigIntOrNull(val);
   if (parsed === null || parsed <= 0n) return 0;
@@ -56,7 +103,7 @@ function getBucketNumber(val: number | string | null | undefined): number {
   return Number.isFinite(asNum) ? asNum : 0;
 }
 
-function BucketUsageChart({
+export function BucketUsageChart({
   buckets,
   switches,
 }: {
@@ -83,6 +130,7 @@ function BucketUsageChart({
   );
 
   const chartHeight = 140;
+  const totalHeight = chartHeight + 28;
   const chartWidth = Math.max(320, buckets.length * 42 + 24);
   const barWidth = 22;
 
@@ -90,9 +138,11 @@ function BucketUsageChart({
     <div className="usage-chart-wrap">
       <svg
         className="usage-svg-chart"
-        viewBox={`0 0 ${chartWidth} ${chartHeight + 28}`}
+        width={chartWidth}
+        height={totalHeight}
+        viewBox={`0 0 ${chartWidth} ${totalHeight}`}
         role="img"
-        aria-label="Biểu đồ token cached, uncached, output và mốc chuyển slot theo khung giờ"
+        aria-label="Biểu đồ token cached, uncached, output và mốc chuyển slot theo khung giờ UTC"
       >
         <line
           x1="8"
@@ -170,7 +220,7 @@ function BucketUsageChart({
                 fontSize="10"
                 fill="var(--ink-muted)"
               >
-                {formatLocalTime(bucket.start)}
+                {formatLocalTime(bucket.start, "UTC")}
               </text>
             </g>
           );
@@ -279,13 +329,14 @@ export function UsageScreen({
   const [modelFilter, setModelFilter] = useState<string>("");
 
   const [usageView, setUsageView] = useState<UsageView | null>(initialUsageView);
-  const [observedModels, setObservedModels] = useState<string[]>(() =>
+  const [observedModels, setObservedModels] = useState<readonly string[]>(() =>
     initialUsageView
-      ? initialUsageView.byModel
-          .map((m) => m.key)
-          .filter((k) => k !== "unknown")
+      ? mergeObservedModels([], initialUsageView.byModel)
       : [],
   );
+  const observedModelsRef = useRef<readonly string[]>(observedModels);
+  observedModelsRef.current = observedModels;
+
   const [loading, setLoading] = useState(initialUsageView === null);
   const [refreshing, setRefreshing] = useState(false);
   const [loadingMore, setLoadingMore] = useState(false);
@@ -302,15 +353,20 @@ export function UsageScreen({
   const [clearConfirmOpen, setClearConfirmOpen] = useState(false);
   const [clearing, setClearing] = useState(false);
   const [clearError, setClearError] = useState<string | null>(null);
-  const [clearTriggerEl, setClearTriggerEl] = useState<HTMLElement | null>(null);
 
   const [internalSwitchId, setInternalSwitchId] = useState<string | null>(null);
   const [internalSwitchTrigger, setInternalSwitchTrigger] = useState<HTMLElement | null>(null);
 
   const rootRef = useRef<HTMLDivElement>(null);
+  const refreshBtnRef = useRef<HTMLButtonElement>(null);
   const exportTextareaRef = useRef<HTMLTextAreaElement>(null);
   const mountedRef = useRef(true);
   const staleGuardRef = useRef(createStaleRequestGuard());
+  const activeQueryRef = useRef<Pick<UsageQuery, "from" | "to" | "accountId" | "model"> | null>(
+    null,
+  );
+  const clearingRef = useRef(false);
+  const exportingRef = useRef(false);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -320,6 +376,11 @@ export function UsageScreen({
       guard.invalidate();
     };
   }, []);
+
+  const validAccountIds = useMemo(
+    () => new Set(snapshot.codexAccounts.map((a) => a.id)),
+    [snapshot.codexAccounts],
+  );
 
   const slotNamesById = useMemo(
     () => new Map(snapshot.codexAccounts.map((a) => [a.id, a.name])),
@@ -348,46 +409,63 @@ export function UsageScreen({
     return options;
   }, [accountFilter, slotNamesById, snapshot.codexAccounts, usageView?.bySlot]);
 
-  const resolveValidatedQuery = useCallback((): {
-    from: string;
-    to: string;
-    accountId: string | null;
-    model: string | null;
-  } | null => {
-    const range = buildUsageRange(rangePreset, customStartDate, customEndDate);
-    const rangeCheck = validateUsageRange(range.from, range.to);
-    if (!rangeCheck.ok) {
-      setFilterError(rangeCheck.message);
-      const target = rootRef.current?.querySelector(
-        rangeCheck.fieldSelector,
-      ) as HTMLElement | null;
-      target?.focus();
-      return null;
-    }
+  const resolveValidatedQuery = useCallback(
+    (overrides?: { accountId?: string | null; model?: string | null }): {
+      from: string;
+      to: string;
+      accountId: string | null;
+      model: string | null;
+    } | null => {
+      const range = buildUsageRange(rangePreset, customStartDate, customEndDate);
+      const rangeCheck = validateUsageRange(range.from, range.to);
+      if (!rangeCheck.ok) {
+        setFilterError(rangeCheck.message);
+        const target = rootRef.current?.querySelector<HTMLElement>(
+          rangeCheck.fieldSelector,
+        );
+        target?.focus();
+        return null;
+      }
 
-    const modelCheck = validateUsageModel(modelFilter, observedModels);
-    if (!modelCheck.ok) {
-      setFilterError(modelCheck.message);
-      const target = rootRef.current?.querySelector(
-        modelCheck.fieldSelector,
-      ) as HTMLElement | null;
-      target?.focus();
-      return null;
-    }
+      const rawModel = overrides !== undefined ? overrides.model : modelFilter;
+      const modelCheck = validateUsageModel(rawModel, observedModelsRef.current);
+      if (!modelCheck.ok) {
+        setFilterError(modelCheck.message);
+        const target = rootRef.current?.querySelector<HTMLElement>(
+          modelCheck.fieldSelector,
+        );
+        target?.focus();
+        return null;
+      }
 
-    setFilterError(null);
-    return {
-      from: range.from,
-      to: range.to,
-      accountId: accountFilter || null,
-      model: modelCheck.value,
-    };
-  }, [accountFilter, customEndDate, customStartDate, modelFilter, observedModels, rangePreset]);
+      setFilterError(null);
+      return {
+        from: range.from,
+        to: range.to,
+        accountId:
+          overrides !== undefined && overrides.accountId !== undefined
+            ? overrides.accountId
+            : accountFilter || null,
+        model: modelCheck.value,
+      };
+    },
+    [accountFilter, customEndDate, customStartDate, modelFilter, rangePreset],
+  );
 
   const fetchUsage = useCallback(
-    async (offset: number | null = null, append = false) => {
-      const validated = resolveValidatedQuery();
-      if (!validated) return;
+    async (
+      offset: number | null = null,
+      append = false,
+      overrides?: { accountId?: string | null; model?: string | null },
+    ) => {
+      const queryBase =
+        append && activeQueryRef.current
+          ? activeQueryRef.current
+          : resolveValidatedQuery(overrides);
+      if (!queryBase) return;
+      if (!append) {
+        activeQueryRef.current = queryBase;
+      }
 
       const seq = staleGuardRef.current.next();
       if (append) {
@@ -398,10 +476,10 @@ export function UsageScreen({
 
       try {
         const res = await api.getUsage({
-          from: validated.from,
-          to: validated.to,
-          accountId: validated.accountId,
-          model: validated.model,
+          from: queryBase.from,
+          to: queryBase.to,
+          accountId: queryBase.accountId,
+          model: queryBase.model,
           offset,
         });
         if (!mountedRef.current || !staleGuardRef.current.isCurrent(seq)) {
@@ -411,19 +489,11 @@ export function UsageScreen({
           append && prev
             ? {
                 ...res,
-                switches: [...prev.switches, ...res.switches],
+                switches: mergePaginatedSwitches(prev.switches, res.switches),
               }
             : res,
         );
-        setObservedModels((prev) => {
-          const nextSet = new Set(prev);
-          for (const g of res.byModel) {
-            if (g.key && g.key !== "unknown") {
-              nextSet.add(g.key);
-            }
-          }
-          return Array.from(nextSet).sort();
-        });
+        setObservedModels((prev) => mergeObservedModels(prev, res.byModel));
         setLoadError(null);
         setLoading(false);
       } catch (err: unknown) {
@@ -444,7 +514,7 @@ export function UsageScreen({
         setLoading(false);
         setLoadError(mapOpsErrorToMessage(payload));
       } finally {
-        if (mountedRef.current) {
+        if (mountedRef.current && staleGuardRef.current.isCurrent(seq)) {
           setRefreshing(false);
           setLoadingMore(false);
         }
@@ -461,8 +531,11 @@ export function UsageScreen({
   }, [fetchUsage, initialUsageView, refreshTick]);
 
   const handleOpenExport = async (triggerEl: HTMLElement | null) => {
+    if (exportingRef.current || clearingRef.current) return;
     const validated = resolveValidatedQuery();
-    if (!validated || exporting) return;
+    if (!validated) return;
+
+    exportingRef.current = true;
     setExportTriggerEl(triggerEl);
     setExportModalOpen(true);
     setExporting(true);
@@ -490,6 +563,7 @@ export function UsageScreen({
       }
       setExportError(mapOpsErrorToMessage(payload));
     } finally {
+      exportingRef.current = false;
       if (mountedRef.current) {
         setExporting(false);
       }
@@ -501,6 +575,7 @@ export function UsageScreen({
     setExportError(null);
     const jsonText = JSON.stringify(exportView, null, 2);
     const res = await copyPreviewWithFallback(jsonText);
+    if (!mountedRef.current) return;
     if (res.copied) {
       setExportCopyState("copied");
       return;
@@ -512,20 +587,32 @@ export function UsageScreen({
   };
 
   const handleClearConfirm = async () => {
-    if (clearing) return;
+    if (clearingRef.current) return;
+    clearingRef.current = true;
     setClearing(true);
     setClearError(null);
     try {
       await api.clearTelemetry({ confirm: true });
       if (!mountedRef.current) return;
+
+      const nextFilters = computePostClearFilters(accountFilter, validAccountIds);
       staleGuardRef.current.invalidate();
+      activeQueryRef.current = null;
+      observedModelsRef.current = [];
+
       setClearConfirmOpen(false);
       setExportModalOpen(false);
       setExportView(null);
       setExportError(null);
       setInternalSwitchId(null);
-      setUsageView(null);
-      await fetchUsage(null, false);
+      setObservedModels([]);
+      setModelFilter(nextFilters.modelFilter);
+      setAccountFilter(nextFilters.accountFilter);
+
+      await fetchUsage(null, false, {
+        accountId: nextFilters.accountFilter || null,
+        model: null,
+      });
     } catch (err: unknown) {
       if (!mountedRef.current) return;
       const payload = extractErrorPayload(err);
@@ -537,6 +624,7 @@ export function UsageScreen({
       }
       setClearError(mapOpsErrorToMessage(payload));
     } finally {
+      clearingRef.current = false;
       if (mountedRef.current) {
         setClearing(false);
       }
@@ -596,9 +684,8 @@ export function UsageScreen({
             className="btn btn--danger"
             data-testid="usage-clear"
             disabled={!usageView || storageUnavailable || clearing}
-            onClick={(e) => {
+            onClick={() => {
               setClearError(null);
-              setClearTriggerEl(e.currentTarget);
               setClearConfirmOpen(true);
             }}
           >
@@ -607,6 +694,7 @@ export function UsageScreen({
           </button>
 
           <button
+            ref={refreshBtnRef}
             type="button"
             className="btn btn--primary"
             data-testid="usage-refresh"
@@ -904,44 +992,49 @@ export function UsageScreen({
               <div className="ops-empty-card">Chưa có sự kiện chuyển slot trong khoảng lọc.</div>
             ) : (
               <div className="ops-switch-list">
-                {usageView.switches.map((sw) => (
-                  <div key={sw.id} className="ops-switch-row">
-                    <div className="ops-switch-main">
-                      <span className="mono tabular">{formatLocalDateTime(sw.at)}</span>
-                      <span
-                        className={`status-pill ${
-                          sw.kind === "session" ? "status-pill--ok" : "status-pill--info"
-                        }`}
+                {usageView.switches.map((sw) => {
+                  const swTime = formatLocalDateTime(sw.at);
+                  const fromLabel = formatSlotLabel(sw.fromSlot, slotNamesById);
+                  const toLabel = formatSlotLabel(sw.toSlot, slotNamesById);
+                  return (
+                    <div key={sw.id} className="ops-switch-row">
+                      <div className="ops-switch-main">
+                        <span className="mono tabular">{swTime}</span>
+                        <span
+                          className={`status-pill ${
+                            sw.kind === "session" ? "status-pill--ok" : "status-pill--info"
+                          }`}
+                        >
+                          {formatSwitchKindLabel(sw.kind)}
+                        </span>
+                        <span>
+                          {fromLabel} → {toLabel}
+                        </span>
+                        <span className="muted-text">
+                          {formatSwitchReasonLabel(sw.reason)}
+                          {sw.model ? ` · ${sw.model}` : ""}
+                        </span>
+                      </div>
+                      <button
+                        type="button"
+                        className="btn btn--sm"
+                        data-testid={`usage-switch-${sw.id}`}
+                        aria-label={`Xem chi tiết chuyển slot lúc ${swTime}: ${fromLabel} sang ${toLabel}`}
+                        onClick={(e) => {
+                          if (onOpenSwitchDetail) {
+                            onOpenSwitchDetail(sw.id, e.currentTarget);
+                          } else {
+                            setInternalSwitchTrigger(e.currentTarget);
+                            setInternalSwitchId(sw.id);
+                          }
+                        }}
                       >
-                        {formatSwitchKindLabel(sw.kind)}
-                      </span>
-                      <span>
-                        {formatSlotLabel(sw.fromSlot, slotNamesById)} →{" "}
-                        {formatSlotLabel(sw.toSlot, slotNamesById)}
-                      </span>
-                      <span className="muted-text">
-                        {formatSwitchReasonLabel(sw.reason)}
-                        {sw.model ? ` · ${sw.model}` : ""}
-                      </span>
+                        <Activity size={12} />
+                        <span>Chi tiết</span>
+                      </button>
                     </div>
-                    <button
-                      type="button"
-                      className="btn btn--sm"
-                      data-testid={`usage-switch-${sw.id}`}
-                      onClick={(e) => {
-                        if (onOpenSwitchDetail) {
-                          onOpenSwitchDetail(sw.id, e.currentTarget);
-                        } else {
-                          setInternalSwitchTrigger(e.currentTarget);
-                          setInternalSwitchId(sw.id);
-                        }
-                      }}
-                    >
-                      <Activity size={12} />
-                      <span>Chi tiết</span>
-                    </button>
-                  </div>
-                ))}
+                  );
+                })}
               </div>
             )}
 
@@ -951,7 +1044,7 @@ export function UsageScreen({
                   type="button"
                   className="btn"
                   data-testid="usage-more"
-                  disabled={loadingMore}
+                  disabled={loadingMore || refreshing}
                   onClick={() => void fetchUsage(usageView.nextOffset, true)}
                 >
                   {loadingMore ? "Đang tải thêm..." : "Xem thêm"}
@@ -1041,7 +1134,7 @@ export function UsageScreen({
           subtitle="Thao tác không thể hoàn tác"
           testId="usage-clear-modal"
           closeDisabled={clearing}
-          returnFocusElement={clearTriggerEl}
+          returnFocusElement={refreshBtnRef.current}
           onClose={() => {
             if (!clearing) setClearConfirmOpen(false);
           }}

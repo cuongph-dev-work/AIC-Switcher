@@ -118,6 +118,7 @@ export function App() {
   const alertTimerRef = useRef<number | null>(null);
   const alertSeqRef = useRef(0);
   const snapshotSeqRef = useRef(0);
+  const opsBadgeSeqRef = useRef(0);
   const initialFocusDoneRef = useRef(false);
   const activeTabRef = useRef<AppTab>(activeTab);
   activeTabRef.current = activeTab;
@@ -189,10 +190,13 @@ export function App() {
   }, [showAlert]);
 
   const syncOpsAlertBadge = useCallback(async () => {
+    const seq = ++opsBadgeSeqRef.current;
     try {
       const today = await api.getToday();
+      if (opsBadgeSeqRef.current !== seq) return;
       setOpsAlertCount(today.alerts.length);
     } catch (err: unknown) {
+      if (opsBadgeSeqRef.current !== seq) return;
       const payload = extractErrorPayload(err);
       if (payload.code === "ERR_UNAUTHORIZED") {
         handleOpsUnauthorized();
@@ -211,6 +215,10 @@ export function App() {
           if (!mounted) return;
           snapshotSeqRef.current += 1;
           setSnapshot(nextSnap);
+          setTodayRefreshTick((v) => v + 1);
+          if (activeTabRef.current !== "today") {
+            void syncOpsAlertBadge();
+          }
         }),
         listenEvent("auto-switched", (event) => {
           if (mounted) {
@@ -303,7 +311,11 @@ export function App() {
                 setTodayRefreshTick((v) => v + 1);
               }
             },
-            onUnauthorized: handleOpsUnauthorized,
+            onUnauthorized: () => {
+              if (mounted) {
+                handleOpsUnauthorized();
+              }
+            },
           });
         }),
       ]);

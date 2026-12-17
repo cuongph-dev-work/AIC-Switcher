@@ -17,6 +17,7 @@ import type {
   TodayView,
   WakeupRun,
 } from "../types";
+import { mapErrorToMessage } from "../utils/messages";
 import {
   createStaleRequestGuard,
   formatAlertCopy,
@@ -54,6 +55,70 @@ interface TodayScreenProps {
 
 const LIVE_RUN_STATUSES = new Set(["queued", "checking", "sending", "verifying"]);
 
+export type AlertActionOutcome =
+  | { type: "expired"; message: string }
+  | { type: "missing_target"; message: string }
+  | { type: "relogin"; accountId: string }
+  | { type: "diagnose"; accountId: string | null }
+  | { type: "pool" }
+  | { type: "confirm_retry"; run: WakeupRun }
+  | { type: "run_detail"; run: WakeupRun };
+
+export async function executeTodayAlertAction(deps: {
+  alertId: string;
+  fetchLatestToday: () => Promise<TodayView | null>;
+  hasCodexAccount: (accountId: string) => boolean;
+}): Promise<AlertActionOutcome | null> {
+  const latest = await deps.fetchLatestToday();
+  if (!latest) return null;
+
+  const currentAlert = latest.alerts.find((item) => item.id === deps.alertId);
+  if (!currentAlert) {
+    return {
+      type: "expired",
+      message: "Cảnh báo này đã được xử lý hoặc hết hiệu lực.",
+    };
+  }
+
+  switch (currentAlert.action) {
+    case "relogin":
+      if (!currentAlert.accountId || !deps.hasCodexAccount(currentAlert.accountId)) {
+        return {
+          type: "missing_target",
+          message: "Tài khoản mục tiêu không còn tồn tại.",
+        };
+      }
+      return { type: "relogin", accountId: currentAlert.accountId };
+    case "diagnose":
+      return { type: "diagnose", accountId: currentAlert.accountId };
+    case "pool":
+      return { type: "pool" };
+    case "retry": {
+      const targetRun = latest.runs.find((r) => r.id === currentAlert.runId);
+      if (!targetRun) {
+        return {
+          type: "missing_target",
+          message: "Lượt đánh thức không còn tồn tại.",
+        };
+      }
+      if (targetRun.retryable && latest.storage !== "unavailable") {
+        return { type: "confirm_retry", run: targetRun };
+      }
+      return { type: "run_detail", run: targetRun };
+    }
+    case "detail": {
+      const targetRun = latest.runs.find((r) => r.id === currentAlert.runId);
+      if (!targetRun) {
+        return {
+          type: "missing_target",
+          message: "Lượt đánh thức không còn tồn tại.",
+        };
+      }
+      return { type: "run_detail", run: targetRun };
+    }
+  }
+}
+
 export function TodayScreen({
   snapshot,
   refreshTick = 0,
@@ -82,6 +147,7 @@ export function TodayScreen({
     initialScheduleAccountId,
   );
   const [scheduleTriggerEl, setScheduleTriggerEl] = useState<HTMLElement | null>(null);
+  const [busyAlertId, setBusyAlertId] = useState<string | null>(null);
   const [confirmRetryRun, setConfirmRetryRun] = useState<{
     run: WakeupRun;
     triggerEl: HTMLElement | null;
@@ -95,6 +161,10 @@ export function TodayScreen({
 
   const mountedRef = useRef(true);
   const requestGuardRef = useRef(createStaleRequestGuard());
+  const alertClickLockRef = useRef(false);
+  const retryLockRef = useRef(false);
+  const quotaCheckLockRef = useRef(false);
+  const alertBtnRefs = useRef<Map<string, HTMLButtonElement>>(new Map());
   const lastLocalDateRef = useRef<string>(getMachineLocalDateString());
 
   useEffect(() => {
@@ -144,7 +214,7 @@ export function TodayScreen({
         setLoadError(mapOpsErrorToMessage(payload));
         return null;
       } finally {
-        if (mountedRef.current) {
+        if (mountedRef.current && requestGuardRef.current.isCurrent(seq)) {
           setRefreshing(false);
         }
       }
@@ -167,6 +237,17 @@ export function TodayScreen({
     }
   }, [initialScheduleAccountId, onConsumeInitialScheduleAccount]);
 
+  useEffect(() => {
+    if (!focusedAlertId || !todayView) return;
+    const exists = todayView.alerts.some((a) => a.id === focusedAlertId);
+    if (!exists) return;
+    const btn = alertBtnRefs.current.get(focusedAlertId);
+    if (btn) {
+      btn.scrollIntoView?.({ block: "nearest" });
+      btn.focus();
+    }
+  }, [focusedAlertId, todayView]);
+
   // 60s clock + midnight rollover reload without resetting open ScheduleDrawer
   useEffect(() => {
     const timer = window.setInterval(() => {
@@ -185,63 +266,52 @@ export function TodayScreen({
     alert: OpsAlert,
     triggerEl: HTMLElement | null,
   ) => {
+    if (alertClickLockRef.current) return;
+    alertClickLockRef.current = true;
+    setBusyAlertId(alert.id);
     setActionMessage(null);
-    const latest = await fetchToday(true);
-    if (!latest) return;
 
-    const currentAlert = latest.alerts.find((item) => item.id === alert.id);
-    if (!currentAlert) {
-      setActionMessage("Cảnh báo này đã được xử lý hoặc hết hiệu lực.");
-      return;
-    }
+    try {
+      const outcome = await executeTodayAlertAction({
+        alertId: alert.id,
+        fetchLatestToday: () => fetchToday(true),
+        hasCodexAccount: (accountId) =>
+          snapshot.codexAccounts.some((a) => a.id === accountId),
+      });
+      if (!mountedRef.current || !outcome) return;
 
-    switch (currentAlert.action) {
-      case "relogin": {
-        if (
-          !currentAlert.accountId ||
-          !snapshot.codexAccounts.some((a) => a.id === currentAlert.accountId)
-        ) {
-          setActionMessage("Tài khoản mục tiêu không còn tồn tại.");
+      switch (outcome.type) {
+        case "expired":
+        case "missing_target":
+          setActionMessage(outcome.message);
           return;
-        }
-        onTriggerCodexRelogin?.(currentAlert.accountId, triggerEl);
-        return;
-      }
-      case "diagnose": {
-        onOpenDiagnostics?.(currentAlert.accountId, triggerEl);
-        return;
-      }
-      case "pool": {
-        onNavigateTab?.("codex");
-        return;
-      }
-      case "retry": {
-        const targetRun = latest.runs.find((r) => r.id === currentAlert.runId);
-        if (!targetRun) {
-          setActionMessage("Lượt đánh thức không còn tồn tại.");
+        case "relogin":
+          onTriggerCodexRelogin?.(outcome.accountId, triggerEl);
           return;
-        }
-        if (targetRun.retryable && latest.storage !== "unavailable") {
-          setConfirmRetryRun({ run: targetRun, triggerEl });
-        } else {
-          setDetailRun({ run: targetRun, triggerEl });
-        }
-        return;
-      }
-      case "detail": {
-        const targetRun = latest.runs.find((r) => r.id === currentAlert.runId);
-        if (!targetRun) {
-          setActionMessage("Lượt đánh thức không còn tồn tại.");
+        case "diagnose":
+          onOpenDiagnostics?.(outcome.accountId, triggerEl);
           return;
-        }
-        setDetailRun({ run: targetRun, triggerEl });
-        return;
+        case "pool":
+          onNavigateTab?.("codex");
+          return;
+        case "confirm_retry":
+          setConfirmRetryRun({ run: outcome.run, triggerEl });
+          return;
+        case "run_detail":
+          setDetailRun({ run: outcome.run, triggerEl });
+          return;
+      }
+    } finally {
+      alertClickLockRef.current = false;
+      if (mountedRef.current) {
+        setBusyAlertId(null);
       }
     }
   };
 
   const handleRetryConfirm = async () => {
-    if (!confirmRetryRun) return;
+    if (!confirmRetryRun || retryLockRef.current) return;
+    retryLockRef.current = true;
     const target = confirmRetryRun.run;
     setRetryingRunId(target.id);
     setActionMessage(null);
@@ -263,6 +333,7 @@ export function TodayScreen({
         await fetchToday(true);
       }
     } finally {
+      retryLockRef.current = false;
       if (mountedRef.current) {
         setRetryingRunId(null);
       }
@@ -270,7 +341,8 @@ export function TodayScreen({
   };
 
   const handleRefreshSingleQuota = async (accountId: string) => {
-    if (checkingQuotaSlotId) return;
+    if (quotaCheckLockRef.current) return;
+    quotaCheckLockRef.current = true;
     setCheckingQuotaSlotId(accountId);
     setActionMessage(null);
     try {
@@ -278,11 +350,16 @@ export function TodayScreen({
         toolId: "codex",
         accountId,
       });
+      if (!mountedRef.current) return;
       onCommitSnapshot?.(nextSnapshot);
       await fetchToday(true);
     } catch (err: unknown) {
-      setActionMessage(mapOpsErrorToMessage(extractErrorPayload(err)));
+      if (!mountedRef.current) return;
+      setActionMessage(
+        mapErrorToMessage("refresh_single", extractErrorPayload(err)),
+      );
     } finally {
+      quotaCheckLockRef.current = false;
       if (mountedRef.current) {
         setCheckingQuotaSlotId(null);
       }
@@ -344,7 +421,7 @@ export function TodayScreen({
           <button
             type="button"
             className="btn"
-            data-testid="schedule-add"
+            data-testid="today-schedule-open-btn"
             disabled={!todayView || storageUnavailable}
             onClick={(e) => {
               setScheduleFocusAccountId(null);
@@ -473,11 +550,12 @@ export function TodayScreen({
               </div>
               <div className="ops-alert-list">
                 {todayView.alerts.map((alert) => {
-                  const copy = formatAlertCopy(
-                    alert.kind,
-                    alert.accountId ? formatSlotLabel(alert.accountId, slotNamesById) : null,
-                  );
+                  const slotLabel = alert.accountId
+                    ? formatSlotLabel(alert.accountId, slotNamesById)
+                    : null;
+                  const copy = formatAlertCopy(alert.kind, slotLabel);
                   const isFocused = focusedAlertId === alert.id;
+                  const isBusy = busyAlertId === alert.id;
                   return (
                     <div
                       key={alert.id}
@@ -489,12 +567,21 @@ export function TodayScreen({
                         <span>{copy.title}</span>
                       </div>
                       <button
+                        ref={(el) => {
+                          if (el) {
+                            alertBtnRefs.current.set(alert.id, el);
+                          } else {
+                            alertBtnRefs.current.delete(alert.id);
+                          }
+                        }}
                         type="button"
                         className="btn btn--sm btn--primary"
                         data-testid={`alert-action-${alert.id}`}
+                        aria-label={`${copy.actionLabel}: ${copy.title}`}
+                        disabled={isBusy}
                         onClick={(e) => void handleAlertClick(alert, e.currentTarget)}
                       >
-                        {copy.actionLabel}
+                        {isBusy ? "Đang kiểm tra..." : copy.actionLabel}
                       </button>
                     </div>
                   );
@@ -515,31 +602,36 @@ export function TodayScreen({
                 <span className="muted-text">Không cộng vào số lượt ngày hôm nay</span>
               </div>
               <div className="ops-run-list">
-                {split.yesterdayRetryableRuns.map((run) => (
-                  <div key={run.id} className="ops-run-row" data-testid={`run-row-${run.id}`}>
-                    <div className="ops-run-main">
-                      <span className="mono tabular">{formatLocalDateTime(run.dueAt, todayView.zone)}</span>
-                      <strong>{formatSlotLabel(run.accountId, slotNamesById)}</strong>
-                      <span className="status-pill status-pill--warn">
-                        {formatRunStatusLabel(run.status)}
-                      </span>
-                      {run.reason ? (
-                        <span className="muted-text">{formatRunReasonLabel(run.reason)}</span>
-                      ) : null}
+                {split.yesterdayRetryableRuns.map((run) => {
+                  const slotLabel = formatSlotLabel(run.accountId, slotNamesById);
+                  const timeLabel = formatLocalDateTime(run.dueAt, todayView.zone);
+                  return (
+                    <div key={run.id} className="ops-run-row" data-testid={`run-row-${run.id}`}>
+                      <div className="ops-run-main">
+                        <span className="mono tabular">{timeLabel}</span>
+                        <strong>{slotLabel}</strong>
+                        <span className="status-pill status-pill--warn">
+                          {formatRunStatusLabel(run.status)}
+                        </span>
+                        {run.reason ? (
+                          <span className="muted-text">{formatRunReasonLabel(run.reason)}</span>
+                        ) : null}
+                      </div>
+                      <button
+                        type="button"
+                        className="btn btn--sm btn--primary"
+                        data-testid={`wake-retry-${run.id}`}
+                        aria-label={`Thử lại lượt ${timeLabel} cho ${slotLabel}`}
+                        disabled={storageUnavailable || retryingRunId === run.id}
+                        onClick={(e) =>
+                          setConfirmRetryRun({ run, triggerEl: e.currentTarget })
+                        }
+                      >
+                        Thử lại
+                      </button>
                     </div>
-                    <button
-                      type="button"
-                      className="btn btn--sm btn--primary"
-                      data-testid={`wake-retry-${run.id}`}
-                      disabled={storageUnavailable || retryingRunId === run.id}
-                      onClick={(e) =>
-                        setConfirmRetryRun({ run, triggerEl: e.currentTarget })
-                      }
-                    >
-                      Thử lại
-                    </button>
-                  </div>
-                ))}
+                  );
+                })}
               </div>
             </section>
           ) : null}
@@ -556,12 +648,13 @@ export function TodayScreen({
             ) : (
               <div className="ops-slot-grid">
                 {todayView.slots.map((slot) => {
+                  const slotLabel = formatSlotLabel(slot.accountId, slotNamesById);
                   const age = formatDataAge(slot.observedAt, nowMs);
                   return (
                     <div key={slot.accountId} className="ops-slot-card">
                       <div className="ops-slot-top">
                         <div>
-                          <strong>{formatSlotLabel(slot.accountId, slotNamesById)}</strong>
+                          <strong>{slotLabel}</strong>
                           <span className="ops-slot-badges">
                             {slot.serving ? (
                               <span className="status-pill status-pill--ok">Serving</span>
@@ -579,6 +672,7 @@ export function TodayScreen({
                           type="button"
                           className="btn btn--sm"
                           data-testid={`today-check-quota-${slot.accountId}`}
+                          aria-label={`Đọc quota cho ${slotLabel}`}
                           disabled={checkingQuotaSlotId === slot.accountId}
                           onClick={() => void handleRefreshSingleQuota(slot.accountId)}
                         >
@@ -636,6 +730,7 @@ export function TodayScreen({
                 <button
                   type="button"
                   className="btn btn--sm btn--primary"
+                  data-testid="today-empty-add-schedule-btn"
                   disabled={storageUnavailable}
                   onClick={(e) => {
                     setScheduleFocusAccountId(null);
@@ -671,45 +766,51 @@ export function TodayScreen({
             )}
 
             {split.todayRuns.length > 0 ? (
-              <div className="ops-run-list" aria-live="polite">
-                {split.todayRuns.map((run) => (
-                  <div key={run.id} className="ops-run-row" data-testid={`run-row-${run.id}`}>
-                    <div className="ops-run-main">
-                      <span className="mono tabular">{formatLocalTime(run.dueAt, todayView.zone)}</span>
-                      <strong>{formatSlotLabel(run.accountId, slotNamesById)}</strong>
-                      <span className="status-pill">{formatRunStatusLabel(run.status)}</span>
-                      {run.reason ? (
-                        <span className="muted-text">{formatRunReasonLabel(run.reason)}</span>
-                      ) : null}
+              <div className="ops-run-list">
+                {split.todayRuns.map((run) => {
+                  const slotLabel = formatSlotLabel(run.accountId, slotNamesById);
+                  const timeLabel = formatLocalTime(run.dueAt, todayView.zone);
+                  return (
+                    <div key={run.id} className="ops-run-row" data-testid={`run-row-${run.id}`}>
+                      <div className="ops-run-main">
+                        <span className="mono tabular">{timeLabel}</span>
+                        <strong>{slotLabel}</strong>
+                        <span className="status-pill">{formatRunStatusLabel(run.status)}</span>
+                        {run.reason ? (
+                          <span className="muted-text">{formatRunReasonLabel(run.reason)}</span>
+                        ) : null}
+                      </div>
+                      <div className="ops-run-actions">
+                        {run.status === "unconfirmed" ? (
+                          <button
+                            type="button"
+                            className="btn btn--sm"
+                            data-testid={`wake-check-quota-${run.id}`}
+                            aria-label={`Kiểm tra quota sau lượt ${timeLabel} cho ${slotLabel}`}
+                            disabled={checkingQuotaSlotId === run.accountId}
+                            onClick={() => void handleRefreshSingleQuota(run.accountId)}
+                          >
+                            Kiểm tra quota
+                          </button>
+                        ) : null}
+                        {run.retryable ? (
+                          <button
+                            type="button"
+                            className="btn btn--sm btn--primary"
+                            data-testid={`wake-retry-${run.id}`}
+                            aria-label={`Thử lại lượt ${timeLabel} cho ${slotLabel}`}
+                            disabled={storageUnavailable || retryingRunId === run.id}
+                            onClick={(e) =>
+                              setConfirmRetryRun({ run, triggerEl: e.currentTarget })
+                            }
+                          >
+                            Thử lại
+                          </button>
+                        ) : null}
+                      </div>
                     </div>
-                    <div className="ops-run-actions">
-                      {run.status === "unconfirmed" ? (
-                        <button
-                          type="button"
-                          className="btn btn--sm"
-                          data-testid={`wake-check-quota-${run.id}`}
-                          disabled={checkingQuotaSlotId === run.accountId}
-                          onClick={() => void handleRefreshSingleQuota(run.accountId)}
-                        >
-                          Kiểm tra quota
-                        </button>
-                      ) : null}
-                      {run.retryable ? (
-                        <button
-                          type="button"
-                          className="btn btn--sm btn--primary"
-                          data-testid={`wake-retry-${run.id}`}
-                          disabled={storageUnavailable || retryingRunId === run.id}
-                          onClick={(e) =>
-                            setConfirmRetryRun({ run, triggerEl: e.currentTarget })
-                          }
-                        >
-                          Thử lại
-                        </button>
-                      ) : null}
-                    </div>
-                  </div>
-                ))}
+                  );
+                })}
               </div>
             ) : null}
           </section>
@@ -731,34 +832,39 @@ export function TodayScreen({
               <div className="ops-empty-card">Chưa có dữ liệu chuyển slot trong hôm nay.</div>
             ) : (
               <div className="ops-switch-list">
-                {todayView.recent.slice(0, 50).map((sw) => (
-                  <div key={sw.id} className="ops-switch-row">
-                    <div className="ops-switch-main">
-                      <span className="mono tabular">{formatLocalTime(sw.at, todayView.zone)}</span>
-                      <span
-                        className={`status-pill ${
-                          sw.kind === "session" ? "status-pill--ok" : "status-pill--info"
-                        }`}
+                {todayView.recent.slice(0, 50).map((sw) => {
+                  const swTime = formatLocalTime(sw.at, todayView.zone);
+                  const fromLabel = formatSlotLabel(sw.fromSlot, slotNamesById);
+                  const toLabel = formatSlotLabel(sw.toSlot, slotNamesById);
+                  return (
+                    <div key={sw.id} className="ops-switch-row">
+                      <div className="ops-switch-main">
+                        <span className="mono tabular">{swTime}</span>
+                        <span
+                          className={`status-pill ${
+                            sw.kind === "session" ? "status-pill--ok" : "status-pill--info"
+                          }`}
+                        >
+                          {formatSwitchKindLabel(sw.kind)}
+                        </span>
+                        <span>
+                          {fromLabel} → {toLabel}
+                        </span>
+                        <span className="muted-text">({formatSwitchReasonLabel(sw.reason)})</span>
+                      </div>
+                      <button
+                        type="button"
+                        className="btn btn--sm"
+                        data-testid={`today-switch-${sw.id}`}
+                        aria-label={`Xem chi tiết chuyển slot lúc ${swTime}: ${fromLabel} sang ${toLabel}`}
+                        onClick={(e) => onOpenSwitchDetail?.(sw.id, e.currentTarget)}
                       >
-                        {formatSwitchKindLabel(sw.kind)}
-                      </span>
-                      <span>
-                        {formatSlotLabel(sw.fromSlot, slotNamesById)} →{" "}
-                        {formatSlotLabel(sw.toSlot, slotNamesById)}
-                      </span>
-                      <span className="muted-text">({formatSwitchReasonLabel(sw.reason)})</span>
+                        <Activity size={12} />
+                        <span>Chi tiết</span>
+                      </button>
                     </div>
-                    <button
-                      type="button"
-                      className="btn btn--sm"
-                      data-testid={`today-switch-${sw.id}`}
-                      onClick={(e) => onOpenSwitchDetail?.(sw.id, e.currentTarget)}
-                    >
-                      <Activity size={12} />
-                      <span>Chi tiết</span>
-                    </button>
-                  </div>
-                ))}
+                  );
+                })}
               </div>
             )}
           </section>

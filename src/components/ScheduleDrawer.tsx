@@ -4,8 +4,10 @@ import { Modal } from "./Modal";
 import { api, extractErrorPayload } from "../tauri";
 import type {
   CodexAccount,
+  ErrorCode,
   OpsCounter,
   ScheduleRule,
+  ScheduleWriteRequest,
   TodayView,
 } from "../types";
 import {
@@ -15,6 +17,7 @@ import {
 } from "../utils/opsFormat";
 import {
   createEmptyScheduleRule,
+  normalizeScheduleRulesForSave,
   validateScheduleRules,
 } from "../utils/opsValidation";
 
@@ -39,6 +42,89 @@ function cloneRules(rules: readonly ScheduleRule[]): ScheduleRule[] {
   return rules.map((r) => ({ ...r, days: [...r.days] }));
 }
 
+export interface SubmitScheduleDraftDeps {
+  baseRevision: OpsCounter;
+  conflictRevision: OpsCounter | null;
+  draftRules: readonly ScheduleRule[];
+  validAccountIds: ReadonlySet<string>;
+  saveSchedule: (req: ScheduleWriteRequest) => Promise<TodayView>;
+  getToday: () => Promise<TodayView>;
+}
+
+export type SubmitScheduleDraftResult =
+  | { status: "saved"; nextToday: TodayView }
+  | {
+      status: "validation_error";
+      message: string;
+      fieldSelector: string;
+      ruleId?: string;
+    }
+  | { status: "conflict"; message: string; freshToday: TodayView | null }
+  | { status: "unauthorized" }
+  | { status: "error"; message: string; code: ErrorCode; freshToday: TodayView | null };
+
+export async function submitScheduleDraft(
+  deps: SubmitScheduleDraftDeps,
+): Promise<SubmitScheduleDraftResult> {
+  const normalizedRules = normalizeScheduleRulesForSave(deps.draftRules);
+  const validation = validateScheduleRules(normalizedRules, deps.validAccountIds);
+  if (!validation.ok) {
+    const matchedRule = normalizedRules.find(
+      (r) =>
+        validation.fieldSelector.includes(r.id),
+    );
+    return {
+      status: "validation_error",
+      message: validation.message,
+      fieldSelector: validation.fieldSelector,
+      ruleId: matchedRule?.id,
+    };
+  }
+
+  const expectedRevision =
+    deps.conflictRevision !== null ? deps.conflictRevision : deps.baseRevision;
+
+  try {
+    const nextToday = await deps.saveSchedule({
+      expectedRevision,
+      rules: normalizedRules,
+    });
+    return { status: "saved", nextToday };
+  } catch (err: unknown) {
+    const payload = extractErrorPayload(err);
+    if (payload.code === "ERR_UNAUTHORIZED") {
+      return { status: "unauthorized" };
+    }
+    if (payload.code === "ERR_CONFLICT") {
+      let freshToday: TodayView | null = null;
+      try {
+        freshToday = await deps.getToday();
+      } catch {
+        // Keep draft intact even if conflict refresh fails
+      }
+      return {
+        status: "conflict",
+        message: mapOpsErrorToMessage(payload),
+        freshToday,
+      };
+    }
+    let freshToday: TodayView | null = null;
+    if (payload.code === "ERR_INVALID_STATE") {
+      try {
+        freshToday = await deps.getToday();
+      } catch {
+        // Non-fatal
+      }
+    }
+    return {
+      status: "error",
+      message: mapOpsErrorToMessage(payload),
+      code: payload.code,
+      freshToday,
+    };
+  }
+}
+
 export function ScheduleDrawer({
   todayView,
   accounts,
@@ -61,15 +147,25 @@ export function ScheduleDrawer({
   const [confirmAction, setConfirmAction] = useState<ConfirmAction>(null);
 
   const drawerRootRef = useRef<HTMLDivElement>(null);
+  const addRuleBtnRef = useRef<HTMLButtonElement>(null);
   const savingRef = useRef(false);
-  const lastRevisionRef = useRef<OpsCounter>(todayView.revision);
+  const mountedRef = useRef(true);
+  // Track the revision our draft was branched from; never overwrite with background refreshes while dirty!
+  const baseRevisionRef = useRef<OpsCounter>(todayView.revision);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   const storageUnavailable = todayView.storage === "unavailable";
 
   useEffect(() => {
-    if (!draftDirty && todayView.revision !== lastRevisionRef.current) {
+    if (!draftDirty && todayView.revision !== baseRevisionRef.current) {
       setDraftRules(cloneRules(todayView.rules));
-      lastRevisionRef.current = todayView.revision;
+      baseRevisionRef.current = todayView.revision;
     }
   }, [draftDirty, todayView.revision, todayView.rules]);
 
@@ -97,7 +193,7 @@ export function ScheduleDrawer({
   };
 
   const handleAddRule = () => {
-    if (storageUnavailable || saving || !defaultAccountId) return;
+    if (storageUnavailable || savingRef.current || !defaultAccountId) return;
     const rule = createEmptyScheduleRule(defaultAccountId);
     setEditingRuleId(rule.id);
     markDirty((prev) => [...prev, rule]);
@@ -132,65 +228,68 @@ export function ScheduleDrawer({
   const handleSave = async () => {
     if (savingRef.current || storageUnavailable) return;
 
-    const validation = validateScheduleRules(draftRules, validAccountIds);
-    if (!validation.ok) {
-      setFormError(validation.message);
-      const target = drawerRootRef.current?.querySelector(
-        validation.fieldSelector,
-      ) as HTMLElement | null;
-      target?.focus();
-      return;
-    }
-
     savingRef.current = true;
     setSaving(true);
     setFormError(null);
-    const expectedRevision = conflictSnapshot
-      ? conflictSnapshot.revision
-      : todayView.revision;
 
     try {
-      const next = await api.saveSchedule({
-        expectedRevision,
-        rules: draftRules,
+      const outcome = await submitScheduleDraft({
+        baseRevision: baseRevisionRef.current,
+        conflictRevision: conflictSnapshot?.revision ?? null,
+        draftRules,
+        validAccountIds,
+        saveSchedule: api.saveSchedule,
+        getToday: api.getToday,
       });
-      setDraftDirty(false);
-      setConflictSnapshot(null);
-      lastRevisionRef.current = next.revision;
-      onSaved(next);
-      onClose();
-    } catch (err: unknown) {
-      const payload = extractErrorPayload(err);
-      if (payload.code === "ERR_UNAUTHORIZED") {
+      if (!mountedRef.current) return;
+
+      if (outcome.status === "validation_error") {
+        setFormError(outcome.message);
+        if (outcome.ruleId) {
+          setEditingRuleId(outcome.ruleId);
+        }
+        requestAnimationFrame(() => {
+          const target = drawerRootRef.current?.querySelector<HTMLElement>(
+            outcome.fieldSelector,
+          );
+          target?.focus();
+        });
+        return;
+      }
+
+      if (outcome.status === "unauthorized") {
         onUnauthorized?.();
         onClose();
         return;
       }
-      if (payload.code === "ERR_CONFLICT") {
-        setFormError(mapOpsErrorToMessage(payload));
-        try {
-          const fresh = await api.getToday();
-          setConflictSnapshot(fresh);
-          onSaved(fresh);
-        } catch {
-          // Keep draft intact even if conflict refresh fails
+
+      if (outcome.status === "saved") {
+        setDraftDirty(false);
+        setConflictSnapshot(null);
+        baseRevisionRef.current = outcome.nextToday.revision;
+        onSaved(outcome.nextToday);
+        onClose();
+        return;
+      }
+
+      if (outcome.status === "conflict") {
+        setFormError(outcome.message);
+        if (outcome.freshToday) {
+          setConflictSnapshot(outcome.freshToday);
+          onSaved(outcome.freshToday);
         }
         return;
       }
-      if (payload.code === "ERR_INVALID_STATE") {
-        setFormError(mapOpsErrorToMessage(payload));
-        try {
-          const fresh = await api.getToday();
-          onSaved(fresh);
-        } catch {
-          // No-op
-        }
-        return;
+
+      setFormError(outcome.message);
+      if (outcome.freshToday) {
+        onSaved(outcome.freshToday);
       }
-      setFormError(mapOpsErrorToMessage(payload));
     } finally {
       savingRef.current = false;
-      setSaving(false);
+      if (mountedRef.current) {
+        setSaving(false);
+      }
     }
   };
 
@@ -275,6 +374,7 @@ export function ScheduleDrawer({
                   disabled={saving}
                   onClick={() => {
                     setDraftRules(cloneRules(conflictSnapshot.rules));
+                    baseRevisionRef.current = conflictSnapshot.revision;
                     setDraftDirty(false);
                     setConflictSnapshot(null);
                     setFormError(null);
@@ -293,10 +393,16 @@ export function ScheduleDrawer({
               {draftDirty ? " · Có thay đổi chưa lưu" : ""}
             </span>
             <button
+              ref={addRuleBtnRef}
               type="button"
               className="btn btn--sm"
               data-testid="schedule-add"
-              disabled={saving || storageUnavailable || accounts.length === 0 || draftRules.length >= 100}
+              disabled={
+                saving ||
+                storageUnavailable ||
+                accounts.length === 0 ||
+                draftRules.length >= 100
+              }
               onClick={handleAddRule}
             >
               <Plus size={13} />
@@ -315,75 +421,29 @@ export function ScheduleDrawer({
                 const isFocusedSlot = focusAccountId === rule.accountId;
                 const isEditing = editingRuleId === rule.id;
                 const slotMissing = !validAccountIds.has(rule.accountId);
+                const slotDisplay = slotMissing
+                  ? `Slot đã xóa (${rule.accountId})`
+                  : (slotNameById.get(rule.accountId) ?? rule.accountId);
+
                 return (
                   <div
                     key={rule.id}
                     className={`schedule-rule-card ${isFocusedSlot ? "schedule-rule-card--highlight" : ""}`}
                     data-testid={`schedule-rule-${rule.id}`}
                   >
-                    <div className="schedule-rule-top">
-                      <label className="schedule-field">
-                        <span className="field-label">Slot Codex</span>
-                        <select
-                          className="select-input"
-                          data-testid={`schedule-slot-${rule.id}`}
-                          aria-label={`Chọn slot cho lịch ${rule.time}`}
-                          value={rule.accountId}
-                          disabled={saving || storageUnavailable}
-                          onChange={(e) => {
-                            const nextId = e.target.value;
-                            markDirty((prev) =>
-                              prev.map((item) =>
-                                item.id === rule.id
-                                  ? { ...item, accountId: nextId }
-                                  : item,
-                              ),
-                            );
-                          }}
-                        >
-                          {slotMissing ? (
-                            <option value={rule.accountId}>
-                              Slot đã xóa ({rule.accountId})
-                            </option>
-                          ) : null}
-                          {accounts.map((acc) => (
-                            <option key={acc.id} value={acc.id}>
-                              {acc.name}
-                            </option>
-                          ))}
-                        </select>
-                      </label>
-
-                      <label className="schedule-field schedule-field--time">
-                        <span className="field-label">Giờ (24h)</span>
-                        <input
-                          type="text"
-                          inputMode="numeric"
-                          placeholder="09:00"
-                          className="text-input mono tabular"
-                          data-testid={`schedule-time-${rule.id}`}
-                          aria-label={`Giờ hẹn 24h cho lịch ${rule.id}`}
-                          value={rule.time}
-                          disabled={saving || storageUnavailable}
-                          onChange={(e) => {
-                            const nextTime = e.target.value;
-                            markDirty((prev) =>
-                              prev.map((item) =>
-                                item.id === rule.id
-                                  ? { ...item, time: nextTime }
-                                  : item,
-                              ),
-                            );
-                          }}
-                        />
-                      </label>
+                    <div className="schedule-rule-summary">
+                      <div className="schedule-rule-summary-main">
+                        <strong>{slotDisplay}</strong>
+                        <span className="mono tabular">{rule.time}</span>
+                        <span className="muted-text">{formatDaysLabel(rule.days)}</span>
+                      </div>
 
                       <div className="schedule-rule-actions">
                         <button
                           type="button"
                           role="switch"
                           aria-checked={rule.enabled}
-                          aria-label={`Bật hoặc tắt lịch ${rule.time}`}
+                          aria-label={`Bật hoặc tắt lịch ${rule.time} cho ${slotDisplay}`}
                           className={`switch ${rule.enabled ? "switch--on" : ""}`}
                           data-testid={`schedule-enable-${rule.id}`}
                           disabled={saving || storageUnavailable}
@@ -406,7 +466,8 @@ export function ScheduleDrawer({
                           type="button"
                           className="btn btn--sm"
                           data-testid={`schedule-edit-${rule.id}`}
-                          aria-pressed={isEditing}
+                          aria-expanded={isEditing}
+                          aria-label={`${isEditing ? "Thu gọn" : "Sửa"} lịch ${rule.time} cho ${slotDisplay}`}
                           disabled={saving || storageUnavailable}
                           onClick={() =>
                             setEditingRuleId((prev) =>
@@ -421,7 +482,7 @@ export function ScheduleDrawer({
                           type="button"
                           className="icon-btn"
                           data-testid={`schedule-remove-${rule.id}`}
-                          aria-label={`Xóa lịch ${rule.time}`}
+                          aria-label={`Xóa lịch ${rule.time} cho ${slotDisplay}`}
                           disabled={saving || storageUnavailable}
                           onClick={(e) =>
                             setConfirmAction({
@@ -436,28 +497,91 @@ export function ScheduleDrawer({
                       </div>
                     </div>
 
-                    <div
-                      className="schedule-days-row"
-                      data-testid={`schedule-days-${rule.id}`}
-                      role="group"
-                      aria-label={`Chọn ngày trong tuần (${formatDaysLabel(rule.days)})`}
-                    >
-                      {ISO_DAYS.map((day) => {
-                        const selected = rule.days.includes(day);
-                        return (
-                          <button
-                            key={day}
-                            type="button"
-                            className={`day-chip ${selected ? "day-chip--active" : ""}`}
-                            aria-pressed={selected}
-                            disabled={saving || storageUnavailable}
-                            onClick={() => handleToggleDay(rule.id, day)}
-                          >
-                            {DAY_SHORT_LABELS[day]}
-                          </button>
-                        );
-                      })}
-                    </div>
+                    {isEditing ? (
+                      <div className="schedule-rule-editor">
+                        <div className="schedule-rule-top">
+                          <label className="schedule-field">
+                            <span className="field-label">Slot Codex</span>
+                            <select
+                              className="select-input"
+                              data-testid={`schedule-slot-${rule.id}`}
+                              aria-label={`Chọn slot cho lịch ${rule.time}`}
+                              value={rule.accountId}
+                              disabled={saving || storageUnavailable}
+                              onChange={(e) => {
+                                const nextId = e.target.value;
+                                markDirty((prev) =>
+                                  prev.map((item) =>
+                                    item.id === rule.id
+                                      ? { ...item, accountId: nextId }
+                                      : item,
+                                  ),
+                                );
+                              }}
+                            >
+                              {slotMissing ? (
+                                <option value={rule.accountId}>
+                                  Slot đã xóa ({rule.accountId})
+                                </option>
+                              ) : null}
+                              {accounts.map((acc) => (
+                                <option key={acc.id} value={acc.id}>
+                                  {acc.name}
+                                </option>
+                              ))}
+                            </select>
+                          </label>
+
+                          <label className="schedule-field schedule-field--time">
+                            <span className="field-label">Giờ (24h)</span>
+                            <input
+                              type="text"
+                              inputMode="numeric"
+                              placeholder="09:00"
+                              className="text-input mono tabular"
+                              data-testid={`schedule-time-${rule.id}`}
+                              aria-label={`Giờ hẹn 24h cho lịch ${rule.id}`}
+                              value={rule.time}
+                              disabled={saving || storageUnavailable}
+                              onChange={(e) => {
+                                const nextTime = e.target.value;
+                                markDirty((prev) =>
+                                  prev.map((item) =>
+                                    item.id === rule.id
+                                      ? { ...item, time: nextTime }
+                                      : item,
+                                  ),
+                                );
+                              }}
+                            />
+                          </label>
+                        </div>
+
+                        <div
+                          className="schedule-days-row"
+                          data-testid={`schedule-days-${rule.id}`}
+                          role="group"
+                          aria-label={`Chọn ngày trong tuần (${formatDaysLabel(rule.days)})`}
+                        >
+                          {ISO_DAYS.map((day) => {
+                            const selected = rule.days.includes(day);
+                            return (
+                              <button
+                                key={day}
+                                type="button"
+                                className={`day-chip ${selected ? "day-chip--active" : ""}`}
+                                aria-pressed={selected}
+                                aria-label={`Chọn thứ ${DAY_SHORT_LABELS[day]} cho lịch ${rule.time}`}
+                                disabled={saving || storageUnavailable}
+                                onClick={() => handleToggleDay(rule.id, day)}
+                              >
+                                {DAY_SHORT_LABELS[day]}
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    ) : null}
                   </div>
                 );
               })}
@@ -517,7 +641,7 @@ export function ScheduleDrawer({
           title="Xác nhận xóa lịch đánh thức"
           subtitle={`${slotNameById.get(confirmAction.rule.accountId) ?? "Slot"} · ${confirmAction.rule.time}`}
           testId="schedule-remove-confirm-modal"
-          returnFocusElement={confirmAction.triggerEl}
+          returnFocusElement={addRuleBtnRef.current ?? confirmAction.triggerEl}
           onClose={() => setConfirmAction(null)}
           footer={
             <>

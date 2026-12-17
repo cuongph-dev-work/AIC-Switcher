@@ -13,6 +13,7 @@ import {
 } from "./opsFormat";
 import {
   createEmptyScheduleRule,
+  normalizeScheduleRulesForSave,
   validateScheduleRules,
   validateUsageModel,
   validateUsageRange,
@@ -62,7 +63,7 @@ describe("opsFormat", () => {
     );
   });
 
-  it("separates yesterday 23:59 retryable runs after midnight without adding them to today's runs", () => {
+  it("separates yesterday 23:59 retryable runs after midnight and drops yesterday expired runs", () => {
     const runs: WakeupRun[] = [
       {
         id: "run-yesterday-retryable",
@@ -74,6 +75,17 @@ describe("opsFormat", () => {
         retryable: true,
         sentAt: null,
         finishedAt: "2026-12-16T23:59:05Z",
+      },
+      {
+        id: "run-yesterday-expired",
+        ruleId: "rule-1",
+        accountId: "cdx_1",
+        dueAt: "2026-12-16T22:00:00Z",
+        status: "failed",
+        reason: "expired",
+        retryable: false,
+        sentAt: null,
+        finishedAt: "2026-12-16T22:05:01Z",
       },
       {
         id: "run-today",
@@ -145,38 +157,109 @@ describe("opsValidation", () => {
     const res = validateScheduleRules([base, dup], validSlots);
     expect(res.ok).toBe(false);
     if (!res.ok) {
-      expect(res.fieldSelector).toBe('[data-testid="schedule-time-8c2f4f0e-4d5a-4b11-9b34-000000000002"]');
+      expect(res.fieldSelector).toBe(
+        '[data-testid="schedule-time-8c2f4f0e-4d5a-4b11-9b34-000000000002"]',
+      );
     }
   });
 
-  it("enforces max 100 schedule rules, valid slots, valid days, and 24h HH:mm", () => {
-    const missingSlot = validateScheduleRules(
+  it("enforces edge boundaries (empty days, duplicate day, day 0/8, duplicate id, whitespace time, max 100)", () => {
+    const emptyDays = validateScheduleRules(
       [
         {
-          id: "id-1",
-          accountId: "cdx_deleted",
+          id: "id-empty",
+          accountId: "default-codex",
           enabled: false,
-          days: [1],
+          days: [],
           time: "09:00",
         },
       ],
       validSlots,
     );
-    expect(missingSlot.ok).toBe(false);
+    expect(emptyDays).toMatchObject({
+      ok: false,
+      fieldSelector: '[data-testid="schedule-days-id-empty"] button',
+    });
 
-    const badTime = validateScheduleRules(
+    const dupDayInRule = validateScheduleRules(
       [
         {
-          id: "id-2",
+          id: "id-dup-day",
           accountId: "default-codex",
           enabled: false,
-          days: [1],
-          time: "24:00",
+          days: [2, 2],
+          time: "09:00",
         },
       ],
       validSlots,
     );
-    expect(badTime.ok).toBe(false);
+    expect(dupDayInRule).toMatchObject({
+      ok: false,
+      fieldSelector: '[data-testid="schedule-days-id-dup-day"] button',
+    });
+
+    for (const badDay of [0, 8]) {
+      expect(
+        validateScheduleRules(
+          [
+            {
+              id: `id-bad-${badDay}`,
+              accountId: "default-codex",
+              enabled: false,
+              days: [badDay],
+              time: "09:00",
+            },
+          ],
+          validSlots,
+        ).ok,
+      ).toBe(false);
+    }
+
+    const dupRuleId = validateScheduleRules(
+      [
+        {
+          id: "same-id",
+          accountId: "default-codex",
+          enabled: false,
+          days: [1],
+          time: "09:00",
+        },
+        {
+          id: "same-id",
+          accountId: "cdx_a1b2c3d4",
+          enabled: false,
+          days: [2],
+          time: "10:00",
+        },
+      ],
+      validSlots,
+    );
+    expect(dupRuleId.ok).toBe(false);
+
+    const paddedTime: ScheduleRule = {
+      id: "id-trimmed",
+      accountId: "default-codex",
+      enabled: false,
+      days: [1],
+      time: " 09:00 ",
+    };
+    expect(validateScheduleRules([paddedTime], validSlots)).toEqual({ ok: true });
+    expect(normalizeScheduleRulesForSave([paddedTime])[0]?.time).toBe("09:00");
+
+    expect(
+      validateScheduleRules(
+        [
+          {
+            id: "id-bad-time",
+            accountId: "default-codex",
+            enabled: false,
+            days: [1],
+            time: "24:00",
+          },
+        ],
+        validSlots,
+      ).ok,
+    ).toBe(false);
 
     const tooMany: ScheduleRule[] = Array.from({ length: 101 }, (_, i) => ({
       id: `rule-${i}`,
@@ -185,7 +268,10 @@ describe("opsValidation", () => {
       days: [1],
       time: `${String(Math.floor(i / 60)).padStart(2, "0")}:${String(i % 60).padStart(2, "0")}`,
     }));
-    expect(validateScheduleRules(tooMany, validSlots).ok).toBe(false);
+    expect(validateScheduleRules(tooMany, validSlots)).toMatchObject({
+      ok: false,
+      fieldSelector: '[data-testid="schedule-save"]',
+    });
   });
 
   it("rejects usage range <= 0 or > 31 days and validates observed models", () => {

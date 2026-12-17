@@ -1,8 +1,15 @@
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
 import { SwitchDetailModal } from "../components/SwitchDetailModal";
-import type { AppSnapshot, ExportView, SwitchDetail, UsageView } from "../types";
-import { UsageScreen } from "./UsageScreen";
+import type { AppSnapshot, ExportView, SwitchDetail, UsageGroup, UsageView } from "../types";
+import { createStaleRequestGuard } from "../utils/opsFormat";
+import {
+  BucketUsageChart,
+  computePostClearFilters,
+  mergeObservedModels,
+  mergePaginatedSwitches,
+  UsageScreen,
+} from "./UsageScreen";
 
 function makeSnapshot(): AppSnapshot {
   return {
@@ -147,9 +154,10 @@ function makePlanSampleUsageView(): UsageView {
 }
 
 describe("UsageScreen & SwitchDetailModal (UI-WIN-07)", () => {
-  it("renders plan 2.5 totals (90/110 hit = 81.8%, 20/110 miss = 18.2%), deleted slots as Slot đã xóa, and proxy scope note", () => {
+  it("renders plan 2.5 totals (90/110 hit = 81.8%, 20/110 miss = 18.2%), deleted slots as Slot đã xóa, and UTC chart ticks", () => {
+    const view = makePlanSampleUsageView();
     const html = renderToStaticMarkup(
-      <UsageScreen snapshot={makeSnapshot()} initialUsageView={makePlanSampleUsageView()} />,
+      <UsageScreen snapshot={makeSnapshot()} initialUsageView={view} />,
     );
     expect(html).toContain('data-testid="usage-page"');
     expect(html).toContain('data-testid="usage-scope-note"');
@@ -160,6 +168,13 @@ describe("UsageScreen & SwitchDetailModal (UI-WIN-07)", () => {
     expect(html).toContain("Slot đã xóa");
     expect(html).toContain('data-testid="usage-more"');
     expect(html).toContain('data-testid="usage-switch-sw-1"');
+
+    const chartHtml = renderToStaticMarkup(
+      <BucketUsageChart buckets={view.buckets} switches={view.switches} />,
+    );
+    expect(chartHtml).toContain('width="320"');
+    expect(chartHtml).toContain('height="168"');
+    expect(chartHtml).toContain(">08:00<");
   });
 
   it("renders missing metrics as em dash while genuine zero remains 0", () => {
@@ -307,7 +322,7 @@ describe("UsageScreen & SwitchDetailModal (UI-WIN-07)", () => {
       to: "2026-12-17T10:00:00Z",
       summary: makePlanSampleUsageView().summary,
       buckets: [],
-      bySlot: [{ key: "slot-1", stats: makePlanSampleUsageView().summary }],
+      bySlot: [{ key: "Slot 1", stats: makePlanSampleUsageView().summary }],
       byModel: [{ key: "gpt-5.3-codex", stats: makePlanSampleUsageView().summary }],
       storage: "ok",
     };
@@ -322,8 +337,46 @@ describe("UsageScreen & SwitchDetailModal (UI-WIN-07)", () => {
       /<textarea[^>]*data-testid="usage-export-json"[^>]*>([\s\S]*?)<\/textarea>/,
     );
     expect(exportHtml).toContain('data-testid="usage-export-modal"');
-    expect(textareaMatch?.[1] ?? "").toContain("slot-1");
+    expect(textareaMatch?.[1] ?? "").toContain("Slot 1");
     expect(textareaMatch?.[1] ?? "").not.toContain("Slot Alpha");
     expect(textareaMatch?.[1] ?? "").not.toContain("cdx_slot_a");
+  });
+
+  it("keeps observedModels referentially stable, deduplicates paginated switches, and resets stale filters after clear", () => {
+    const baseModels = ["gpt-5.3-codex"] as const;
+    const sampleGroups: UsageGroup[] = [
+      { key: "gpt-5.3-codex", stats: makePlanSampleUsageView().summary },
+      { key: "unknown", stats: makePlanSampleUsageView().summary },
+    ];
+    expect(mergeObservedModels(baseModels, sampleGroups)).toBe(baseModels);
+    expect(
+      mergeObservedModels(baseModels, [
+        ...sampleGroups,
+        { key: "o4-mini", stats: makePlanSampleUsageView().summary },
+      ]),
+    ).toEqual(["gpt-5.3-codex", "o4-mini"]);
+
+    const switches = makePlanSampleUsageView().switches;
+    const merged = mergePaginatedSwitches(switches, [
+      ...switches,
+      { ...switches[0]!, id: "sw-2" },
+    ]);
+    expect(merged.map((s) => s.id)).toEqual(["sw-1", "sw-2"]);
+
+    const validSet = new Set(["cdx_slot_a", "cdx_slot_b"]);
+    expect(computePostClearFilters("cdx_deleted_99", validSet)).toEqual({
+      modelFilter: "",
+      accountFilter: "",
+    });
+    expect(computePostClearFilters("cdx_slot_a", validSet)).toEqual({
+      modelFilter: "",
+      accountFilter: "cdx_slot_a",
+    });
+
+    const guard = createStaleRequestGuard();
+    const s1 = guard.next();
+    const s2 = guard.next();
+    expect(guard.isCurrent(s1)).toBe(false);
+    expect(guard.isCurrent(s2)).toBe(true);
   });
 });

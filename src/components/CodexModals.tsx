@@ -375,7 +375,6 @@ export function WeeklyLockModal({
           </div>
         ) : null}
       </form>
-      <AskAiBox kind="import" compact />
     </Modal>
   );
 }
@@ -467,7 +466,6 @@ export function CodexRenameModal({
           </div>
         ) : null}
       </form>
-      <AskAiBox kind="import" compact />
     </Modal>
   );
 }

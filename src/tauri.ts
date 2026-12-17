@@ -275,7 +275,7 @@ const tauriApi = {
         accountId: r.accountId,
         enabled: r.enabled,
         days: [...r.days],
-        time: r.time,
+        time: r.time.trim(),
       })),
     }),
   // CMD-30
@@ -1776,7 +1776,7 @@ function createBrowserDevMock(): { api: ApiClient; listenEvent: ListenEventFn } 
         to: req.to,
         summary: usage.summary,
         buckets: usage.buckets,
-        bySlot: usage.bySlot.map((g, i) => ({ key: `slot-${i + 1}`, stats: g.stats })),
+        bySlot: usage.bySlot.map((g, i) => ({ key: `Slot ${i + 1}`, stats: g.stats })),
         byModel: usage.byModel,
         storage: usage.storage,
       };
@@ -1825,7 +1825,7 @@ function getClient(): ApiClient {
 }
 
 // ---------------------------------------------------------------------------
-// Unified IPC API (26 Commands + 6 Event Channels)
+// Unified IPC API (36 Commands + 8 Event Channels)
 // ---------------------------------------------------------------------------
 
 export const api: ApiClient = {

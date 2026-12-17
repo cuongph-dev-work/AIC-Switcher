@@ -17,6 +17,33 @@ interface ModalProps {
 
 const openModalElements: HTMLElement[] = [];
 
+export function registerModalElement<T>(stack: T[], element: T): void {
+  stack.push(element);
+}
+
+export function unregisterModalElement<T>(stack: T[], element: T): void {
+  const idx = stack.lastIndexOf(element);
+  if (idx >= 0) {
+    stack.splice(idx, 1);
+  }
+}
+
+export function isTopModalElement<T>(stack: readonly T[], element: T): boolean {
+  return stack.length === 0 || stack[stack.length - 1] === element;
+}
+
+export function pickModalRestoreTarget<T>(
+  candidates: ReadonlyArray<T | null | undefined>,
+  isEligible: (candidate: T | null | undefined) => candidate is T,
+): T | null {
+  for (const candidate of candidates) {
+    if (isEligible(candidate)) {
+      return candidate;
+    }
+  }
+  return null;
+}
+
 const FOCUSABLE_SELECTOR = [
   "button:not([disabled])",
   "input:not([disabled])",
@@ -73,9 +100,9 @@ export function Modal({
     const dialog = dialogRef.current;
 
     if (dialog) {
-      openModalElements.push(dialog);
+      registerModalElement(openModalElements, dialog);
       const preferred = initialFocusSelector
-        ? (dialog.querySelector(initialFocusSelector) as HTMLElement | null)
+        ? dialog.querySelector<HTMLElement>(initialFocusSelector)
         : null;
       const focusables = dialog.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR);
       const target = preferred ?? focusables[0] ?? dialog;
@@ -83,7 +110,7 @@ export function Modal({
     }
 
     const handleKeyDown = (event: KeyboardEvent) => {
-      if (dialog && openModalElements[openModalElements.length - 1] !== dialog) {
+      if (dialog && !isTopModalElement(openModalElements, dialog)) {
         return;
       }
       if (event.key === "Escape") {
@@ -127,17 +154,17 @@ export function Modal({
     return () => {
       document.removeEventListener("keydown", handleKeyDown, true);
       if (dialog) {
-        const idx = openModalElements.lastIndexOf(dialog);
-        if (idx >= 0) {
-          openModalElements.splice(idx, 1);
-        }
+        unregisterModalElement(openModalElements, dialog);
       }
-      const restoreTarget = returnFocusRef.current;
-      if (isFocusableElement(restoreTarget)) {
-        restoreTarget.focus();
-      } else if (isFocusableElement(previouslyFocused)) {
-        previouslyFocused.focus();
-      }
+      const parentModal = openModalElements[openModalElements.length - 1] ?? null;
+      const fallbackFocusableInParent = parentModal?.isConnected
+        ? parentModal.querySelector<HTMLElement>(FOCUSABLE_SELECTOR) ?? parentModal
+        : null;
+      const restoreTarget = pickModalRestoreTarget(
+        [returnFocusRef.current, fallbackFocusableInParent, previouslyFocused],
+        isFocusableElement,
+      );
+      restoreTarget?.focus();
     };
   }, [initialFocusSelector]);
 

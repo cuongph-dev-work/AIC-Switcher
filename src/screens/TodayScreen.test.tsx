@@ -1,7 +1,13 @@
 import { renderToStaticMarkup } from "react-dom/server";
-import { describe, expect, it } from "vitest";
-import { ScheduleDrawer } from "../components/ScheduleDrawer";
-import { TodayScreen } from "./TodayScreen";
+import { describe, expect, it, vi } from "vitest";
+import {
+  isTopModalElement,
+  pickModalRestoreTarget,
+  registerModalElement,
+  unregisterModalElement,
+} from "../components/Modal";
+import { ScheduleDrawer, submitScheduleDraft } from "../components/ScheduleDrawer";
+import { executeTodayAlertAction, TodayScreen } from "./TodayScreen";
 import type { AppSnapshot, TodayView } from "../types";
 
 function makeSnapshot(): AppSnapshot {
@@ -121,12 +127,13 @@ describe("TodayScreen (UI-WIN-05)", () => {
     );
     expect(html).toContain('data-testid="today-page"');
     expect(html).toContain('data-testid="today-empty-schedule"');
-    expect(html).toContain('data-testid="schedule-add"');
+    expect(html).toContain('data-testid="today-schedule-open-btn"');
+    expect(html).not.toContain('data-testid="schedule-add"');
     expect(html).toContain("Mốc reset do provider báo");
     expect(html).toContain("Chưa có dữ liệu");
   });
 
-  it("renders yesterday 23:59 retryable run separately without counting it in today runs", () => {
+  it("renders yesterday 23:59 retryable run separately with slot aria-labels without counting it in today runs", () => {
     const view = makeTodayView({
       rules: [
         {
@@ -171,6 +178,7 @@ describe("TodayScreen (UI-WIN-05)", () => {
     expect(html).toContain("1 lượt trong ngày");
     expect(html).toContain("Chưa xác nhận được, kiểm tra quota");
     expect(html).toContain('data-testid="wake-check-quota-run-unconfirmed"');
+    expect(html).toContain('aria-label="Đọc quota cho Machine Default"');
   });
 
   it("disables schedule edits and wakeup retry when storage is unavailable while keeping Diagnostics enabled", () => {
@@ -194,7 +202,7 @@ describe("TodayScreen (UI-WIN-05)", () => {
       <TodayScreen snapshot={makeSnapshot()} initialTodayView={view} />,
     );
     expect(html).toContain('data-testid="today-storage-unavailable"');
-    expect(html).toMatch(/data-testid="schedule-add"[^>]*disabled=""/);
+    expect(html).toMatch(/data-testid="today-schedule-open-btn"[^>]*disabled=""/);
     expect(html).toMatch(/data-testid="wake-retry-run-retry"[^>]*disabled=""/);
     expect(html).not.toMatch(/data-testid="today-diagnostics-btn"[^>]*disabled=""/);
   });
@@ -220,10 +228,113 @@ describe("TodayScreen (UI-WIN-05)", () => {
       />,
     );
     expect(html).toContain('data-testid="schedule-drawer"');
+    expect(html).toContain('data-testid="schedule-add"');
     expect(html).toContain('data-testid="schedule-save"');
     expect(html).toContain('data-testid="schedule-edit-rule-abc"');
     expect(html).toContain('data-testid="schedule-remove-rule-abc"');
     expect(html).toContain('data-testid="schedule-enable-rule-abc"');
     expect(html).toContain("không chạy bù");
+  });
+
+  it("preserves draft base revision across background refreshes and preserves draft on ERR_CONFLICT", async () => {
+    const saveSchedule = vi.fn(async () => {
+      throw { code: "ERR_CONFLICT", message: "stale revision" };
+    });
+    const freshView = makeTodayView({ revision: 5 });
+    const getToday = vi.fn(async () => freshView);
+
+    const res = await submitScheduleDraft({
+      baseRevision: 3,
+      conflictRevision: null,
+      draftRules: [
+        {
+          id: "rule-1",
+          accountId: "default-codex",
+          enabled: false,
+          days: [1, 2],
+          time: " 08:30 ",
+        },
+      ],
+      validAccountIds: new Set(["default-codex"]),
+      saveSchedule,
+      getToday,
+    });
+
+    expect(saveSchedule).toHaveBeenCalledWith({
+      expectedRevision: 3,
+      rules: [
+        {
+          id: "rule-1",
+          accountId: "default-codex",
+          enabled: false,
+          days: [1, 2],
+          time: "08:30",
+        },
+      ],
+    });
+    expect(getToday).toHaveBeenCalledTimes(1);
+    expect(res).toEqual({
+      status: "conflict",
+      message: "Dữ liệu đã thay đổi hoặc tác vụ đang chạy.",
+      freshToday: freshView,
+    });
+  });
+
+  it("re-verifies live alert and run state on click (00:03 retryable vs 00:04 expired)", async () => {
+    const liveView = makeTodayView({
+      alerts: [
+        {
+          id: "a-retry",
+          kind: "wake_failed",
+          accountId: "default-codex",
+          runId: "r-1",
+          action: "retry",
+        },
+      ],
+      runs: [
+        {
+          id: "r-1",
+          ruleId: "rule-1",
+          accountId: "default-codex",
+          dueAt: "2026-12-16T23:59:00Z",
+          status: "failed",
+          reason: "preflight",
+          retryable: false,
+          sentAt: null,
+          finishedAt: "2026-12-17T00:04:01Z",
+        },
+      ],
+    });
+
+    const outcome = await executeTodayAlertAction({
+      alertId: "a-retry",
+      fetchLatestToday: async () => liveView,
+      hasCodexAccount: () => true,
+    });
+    expect(outcome).toMatchObject({ type: "run_detail" });
+
+    const missing = await executeTodayAlertAction({
+      alertId: "a-gone",
+      fetchLatestToday: async () => liveView,
+      hasCodexAccount: () => true,
+    });
+    expect(missing?.type).toBe("expired");
+  });
+
+  it("restricts Escape/Tab handling to topmost stacked modal and falls back focus safely", () => {
+    const stack: string[] = [];
+    registerModalElement(stack, "drawer");
+    registerModalElement(stack, "confirm-dialog");
+    expect(isTopModalElement(stack, "drawer")).toBe(false);
+    expect(isTopModalElement(stack, "confirm-dialog")).toBe(true);
+
+    unregisterModalElement(stack, "confirm-dialog");
+    expect(isTopModalElement(stack, "drawer")).toBe(true);
+
+    const restored = pickModalRestoreTarget(
+      ["removed-trigger", "drawer-add-btn", "body-prev"],
+      (el): el is string => el === "drawer-add-btn" || el === "body-prev",
+    );
+    expect(restored).toBe("drawer-add-btn");
   });
 });

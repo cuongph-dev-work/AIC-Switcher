@@ -115,6 +115,12 @@ export function SwitchDetailModal({
   const [loading, setLoading] = useState(initialDetail === null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const mountedRef = useRef(true);
+  const onNotFoundRef = useRef(onNotFound);
+  onNotFoundRef.current = onNotFound;
+  const onUnauthorizedRef = useRef(onUnauthorized);
+  onUnauthorizedRef.current = onUnauthorized;
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
 
   const slotNamesById = useMemo(
     () => new Map(accounts.map((a) => [a.id, a.name])),
@@ -151,14 +157,14 @@ export function SwitchDetailModal({
         const payload = extractErrorPayload(err);
         setLoading(false);
         if (payload.code === "ERR_UNAUTHORIZED") {
-          onUnauthorized?.();
-          onClose();
+          onUnauthorizedRef.current?.();
+          onCloseRef.current();
           return;
         }
         if (payload.code === "ERR_NOT_FOUND") {
           setErrorMessage(mapOpsErrorToMessage(payload));
-          onNotFound?.();
-          onClose();
+          onNotFoundRef.current?.();
+          onCloseRef.current();
           return;
         }
         setErrorMessage(mapOpsErrorToMessage(payload));
@@ -167,7 +173,7 @@ export function SwitchDetailModal({
     return () => {
       cancelled = true;
     };
-  }, [initialDetail, onClose, onNotFound, onUnauthorized, switchId]);
+  }, [initialDetail, switchId]);
 
   return (
     <Modal

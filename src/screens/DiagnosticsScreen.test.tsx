@@ -1,8 +1,33 @@
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
-import { AskAiBox, copyPreviewWithFallback } from "../components/AskAiBox";
+import { AskAiBox } from "../components/AskAiBox";
+import {
+  AddCodexModal,
+  CodexLoginWatchModal,
+  CodexRenameModal,
+  WeeklyLockModal,
+} from "../components/CodexModals";
+import type { AssistanceKind, CodexAccount, DiagnosticReport } from "../types";
+import { copyPreviewWithFallback } from "../utils/mainWindowPlugins";
+import { createStaleRequestGuard } from "../utils/opsFormat";
 import { DiagnosticsScreen } from "./DiagnosticsScreen";
-import type { AssistanceKind, DiagnosticReport } from "../types";
+
+function makeAccount(): CodexAccount {
+  return {
+    id: "cdx_1",
+    name: "Work Slot",
+    plan: "Plus",
+    isDefault: false,
+    order: 1,
+    state: "idle",
+    runtimeState: "available",
+    cooldownUntil: null,
+    poolEnabled: true,
+    weeklyLock: { enabled: false, remainingThreshold: 20, locked: false },
+    quota: null,
+    lastUsedAt: null,
+  };
+}
 
 function makeSampleReport(): DiagnosticReport {
   return {
@@ -64,7 +89,65 @@ describe("DiagnosticsScreen & AskAiBox (UI-WIN-06)", () => {
     }
   });
 
-  it("preserves selectable preview fallback and surfaces alert when clipboard write fails", async () => {
+  it("places AskAiBox only in allowed modals (AddCodexModal, LoginWatch error) and not in WeeklyLockModal/CodexRenameModal", () => {
+    const acc = makeAccount();
+    const noopAsync = async () => undefined;
+    const noop = () => undefined;
+
+    const addHtml = renderToStaticMarkup(
+      <AddCodexModal
+        initialMode="new_profile"
+        initialName="Test"
+        hasDefaultAccount={false}
+        submitting={false}
+        serverError={null}
+        onSubmit={noopAsync}
+        onClose={noop}
+      />,
+    );
+    expect(addHtml).toContain('data-testid="ask-ai-box"');
+
+    const errorWatchHtml = renderToStaticMarkup(
+      <CodexLoginWatchModal
+        watchState={{
+          status: "error",
+          pendingId: "p1",
+          mode: "relogin",
+          accountId: "cdx_1",
+          errorMessage: "failed",
+        }}
+        busy={false}
+        onCancelPending={noopAsync}
+        onRetry={noopAsync}
+        onCloseError={noop}
+      />,
+    );
+    expect(errorWatchHtml).toContain('data-testid="ask-ai-box"');
+
+    const weeklyHtml = renderToStaticMarkup(
+      <WeeklyLockModal
+        account={acc}
+        submitting={false}
+        serverError={null}
+        onSave={noopAsync}
+        onClose={noop}
+      />,
+    );
+    expect(weeklyHtml).not.toContain('data-testid="ask-ai-box"');
+
+    const renameHtml = renderToStaticMarkup(
+      <CodexRenameModal
+        account={acc}
+        submitting={false}
+        serverError={null}
+        onSave={noopAsync}
+        onClose={noop}
+      />,
+    );
+    expect(renameHtml).not.toContain('data-testid="ask-ai-box"');
+  });
+
+  it("preserves selectable preview fallback and invalidates in-flight Ask AI sequence on kind switch", async () => {
     const failed = await copyPreviewWithFallback("safe preview text", async () => {
       throw new Error("Clipboard permission denied");
     });
@@ -74,5 +157,10 @@ describe("DiagnosticsScreen & AskAiBox (UI-WIN-06)", () => {
 
     const ok = await copyPreviewWithFallback("safe preview text", async () => undefined);
     expect(ok).toEqual({ copied: true, errorMessage: null });
+
+    const seq = createStaleRequestGuard();
+    const inFlightKindA = seq.next();
+    seq.invalidate(); // simulates kind switch cancelling prior request
+    expect(seq.isCurrent(inFlightKindA)).toBe(false);
   });
 });
