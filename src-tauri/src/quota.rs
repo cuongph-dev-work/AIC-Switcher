@@ -29,6 +29,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+pub(crate) mod coordination;
+
 // Note: MSG11 and MSG18 error strings live in ui.md §5; keep constants concise here if not in models.rs.
 const ERR_MSG_CLI_MISSING: &str =
     "Không tìm thấy CLI thực thi hợp lệ. Vui lòng kiểm tra đường dẫn trong Settings.";
@@ -51,6 +53,8 @@ pub enum QuotaTrigger {
     Manual,
     AccountAdded,
     PrimeConfirm,
+    Recovery,
+    ScheduledPrime,
 }
 
 #[derive(Clone, Debug)]
@@ -550,7 +554,7 @@ fn should_check_codex_version(
                 now.signed_duration_since(dt.with_timezone(&Utc))
                     >= ChronoDuration::hours(CODEX_VERSION_CHECK_INTERVAL_HOURS)
             }),
-        QuotaTrigger::Manual | QuotaTrigger::AccountAdded | QuotaTrigger::PrimeConfirm => false,
+        QuotaTrigger::Manual | QuotaTrigger::AccountAdded | QuotaTrigger::PrimeConfirm | QuotaTrigger::Recovery | QuotaTrigger::ScheduledPrime => false,
     }
 }
 
@@ -660,8 +664,15 @@ pub fn discover_codex_models_sync(binary_path: &Path) -> Option<Vec<String>> {
 enum CodexFetchOutcome {
     Ok(Box<QuotaInfo>),
     NeedsLogin,
-    RateLimited { retry_after_secs: u64, message: String },
-    TransientError { message: String, set_cooldown: bool },
+    RateLimited {
+        retry_after_secs: u64,
+        message: String,
+    },
+    TransientError {
+        message: String,
+        set_cooldown: bool,
+        retryable: bool,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -702,8 +713,10 @@ async fn fetch_single_codex_quota(
         sink,
     } = *ctx;
     let now = Utc::now();
-    if matches!(trigger, QuotaTrigger::Startup | QuotaTrigger::Timer)
-        && !account.is_default
+    if matches!(
+        trigger,
+        QuotaTrigger::Startup | QuotaTrigger::Timer | QuotaTrigger::Recovery | QuotaTrigger::ScheduledPrime
+    ) && !account.is_default
         && auto_refresh_enabled
     {
         let dir_pre = config_dir.to_path_buf();
@@ -736,6 +749,7 @@ async fn fetch_single_codex_quota(
                         return CodexFetchOutcome::TransientError {
                             message: "OAuth refresh failed temporarily".to_string(),
                             set_cooldown: true,
+                            retryable: false,
                         };
                     }
                     _ => {}
@@ -772,6 +786,7 @@ async fn fetch_single_codex_quota(
                 return CodexFetchOutcome::TransientError {
                     message: format!("Network error: {e}"),
                     set_cooldown: false,
+                    retryable: e.is_timeout() || e.is_connect(),
                 };
             }
         };
@@ -805,6 +820,7 @@ async fn fetch_single_codex_quota(
                         return CodexFetchOutcome::TransientError {
                             message: "OAuth refresh failed temporarily".to_string(),
                             set_cooldown: true,
+                            retryable: false,
                         };
                     }
                 }
@@ -833,15 +849,22 @@ async fn fetch_single_codex_quota(
             return CodexFetchOutcome::TransientError {
                 message: format!("HTTP {}: {}", status.as_u16(), body_txt),
                 set_cooldown: false,
+                retryable: status.is_server_error(),
             };
         }
 
-        let body_bytes = match read_response_bytes_bounded(resp, MAX_QUOTA_RESPONSE_BYTES).await {
+        let body_bytes = match crate::runtime::read_response_bytes_bounded_retryable(
+            resp,
+            MAX_QUOTA_RESPONSE_BYTES,
+        )
+        .await
+        {
             Ok(b) => b,
             Err(e) => {
                 return CodexFetchOutcome::TransientError {
-                    message: format!("Failed reading usage body: {}", e.message),
+                    message: format!("Failed reading usage body: {}", e.error.message),
                     set_cooldown: false,
+                    retryable: e.retryable,
                 };
             }
         };
@@ -849,6 +872,7 @@ async fn fetch_single_codex_quota(
             return CodexFetchOutcome::TransientError {
                 message: "Invalid Codex usage JSON".to_string(),
                 set_cooldown: false,
+                retryable: false,
             };
         };
 
@@ -858,6 +882,7 @@ async fn fetch_single_codex_quota(
                 return CodexFetchOutcome::TransientError {
                     message: e.message,
                     set_cooldown: false,
+                    retryable: false,
                 };
             }
         };
@@ -883,11 +908,13 @@ async fn fetch_single_codex_quota(
                         {
                             quota.reset_credits_available = Some(avail);
                         } else if let Some(arr) = c_val.get("credits").and_then(Value::as_array) {
-                            let count = arr
-                                .iter()
-                                .filter(|c| c.get("status").and_then(Value::as_str) == Some("available"))
-                                .count()
-                                .min(u32::MAX as usize) as u32;
+                            let count =
+                                arr.iter()
+                                    .filter(|c| {
+                                        c.get("status").and_then(Value::as_str) == Some("available")
+                                    })
+                                    .count()
+                                    .min(u32::MAX as usize) as u32;
                             quota.reset_credits_available = Some(count);
                         }
                     }
@@ -907,6 +934,22 @@ pub async fn run_quota_tick(
     agy_backend: &Arc<dyn AgyCliBackend>,
     payload: WorkerQuotaTickPayload,
 ) -> Result<SingleRefreshStatus, ErrorPayload> {
+    run_quota_tick_filtered(store, runtime, locks, sink, agy_backend, payload, None).await
+}
+
+pub(crate) async fn run_quota_tick_filtered(
+    store: &Store,
+    runtime: &ProxyRuntimeState,
+    locks: &Arc<AppLocks>,
+    sink: &dyn AppEventSink,
+    agy_backend: &Arc<dyn AgyCliBackend>,
+    payload: WorkerQuotaTickPayload,
+    targets: Option<std::collections::HashSet<String>>,
+) -> Result<SingleRefreshStatus, ErrorPayload> {
+    let telemetry_job = runtime
+        .telemetry
+        .get()
+        .and_then(|producer| producer.begin());
     let want_codex = payload.tool_id.is_none() || payload.tool_id == Some(ToolId::Codex);
     let want_agy = payload.tool_id.is_none() || payload.tool_id == Some(ToolId::Antigravity);
 
@@ -930,7 +973,7 @@ pub async fn run_quota_tick(
         && initial_state.tool_setups.antigravity.binary_path.is_some();
 
     match payload.trigger {
-        QuotaTrigger::Startup | QuotaTrigger::Timer => {
+        QuotaTrigger::Startup | QuotaTrigger::Timer | QuotaTrigger::Recovery => {
             if want_codex {
                 _codex_guard = try_acquire_auto_flag(
                     &locks.manual_refresh_in_flight[AppLocks::tool_index(ToolId::Codex)],
@@ -958,10 +1001,7 @@ pub async fn run_quota_tick(
                     ));
                 }
                 if locks.is_agy_auth_busy() {
-                    return Err(ErrorPayload::new(
-                        ErrorCode::ErrConflict,
-                        ERR_MSG_AGY_BUSY,
-                    ));
+                    return Err(ErrorPayload::new(ErrorCode::ErrConflict, ERR_MSG_AGY_BUSY));
                 }
                 _agy_guard = try_acquire_manual_flag(
                     &locks.manual_refresh_in_flight[AppLocks::tool_index(ToolId::Antigravity)],
@@ -1006,17 +1046,25 @@ pub async fn run_quota_tick(
                 }
             }
         }
-        QuotaTrigger::AccountAdded | QuotaTrigger::PrimeConfirm => {
+        QuotaTrigger::AccountAdded | QuotaTrigger::PrimeConfirm | QuotaTrigger::ScheduledPrime => {
             run_codex = want_codex;
             run_agy = want_agy && agy_detected && !locks.is_agy_auth_busy();
         }
     }
 
     // 2. Collect scan targets under short snapshot (NO network I/O under state lock)
+    let read_lease = run_codex.then(|| runtime.quota_reads.begin());
+    let read_id = read_lease.as_ref().map(|lease| lease.id);
     let now = Utc::now();
     let mut codex_targets: Vec<(StoredCodexAccount, PathBuf)> = Vec::new();
     if run_codex {
         for acc in &initial_state.codex_accounts {
+            if targets.as_ref().is_some_and(|ids| !ids.contains(&acc.id)) {
+                continue;
+            }
+            if payload.trigger == QuotaTrigger::Recovery && !acc.pool_enabled {
+                continue;
+            }
             if let Some(ref target_id) = payload.account_id {
                 if &acc.id != target_id {
                     continue;
@@ -1026,7 +1074,11 @@ pub async fn run_quota_tick(
                 continue;
             }
             if !payload.force {
-                if let Some(ref until_str) = acc.quota.as_ref().and_then(|q| q.rate_limited_until.clone()) {
+                if let Some(ref until_str) = acc
+                    .quota
+                    .as_ref()
+                    .and_then(|q| q.rate_limited_until.clone())
+                {
                     if DateTime::parse_from_rfc3339(until_str).is_ok_and(|dt| dt > now) {
                         continue;
                     }
@@ -1038,8 +1090,7 @@ pub async fn run_quota_tick(
         }
     }
 
-    let client =
-        build_no_redirect_http_client(Duration::from_secs(15), Duration::from_secs(20))?;
+    let client = build_no_redirect_http_client(Duration::from_secs(15), Duration::from_secs(20))?;
 
     let pre_epoch = locks.current_agy_auth_epoch();
 
@@ -1085,7 +1136,9 @@ pub async fn run_quota_tick(
     };
 
     let codex_version_fut = async {
-        if run_codex && should_check_codex_version(payload.trigger, &initial_state.tool_setups.codex, now) {
+        if run_codex
+            && should_check_codex_version(payload.trigger, &initial_state.tool_setups.codex, now)
+        {
             if let Ok(ver_client) =
                 build_no_redirect_http_client(Duration::from_secs(5), Duration::from_secs(8))
             {
@@ -1170,176 +1223,199 @@ pub async fn run_quota_tick(
     } else {
         None
     };
-    let (updated_state, failover_reason, single_codex_status) = tokio::task::spawn_blocking(move || {
+    let reads_merge = runtime.quota_reads.clone();
+    let merged = tokio::task::spawn_blocking(move || {
+        let _merge_guard = reads_merge.merge.lock().unwrap_or_else(|e| e.into_inner());
+        let mut applied = std::collections::HashSet::new();
         let mut failover_reason: Option<FailoverReason> = None;
         let mut clear_errored: Vec<String> = Vec::new();
         let mut set_cooldown: Vec<(String, u64)> = Vec::new();
 
-        let st_res = store_merge.update_state(|state| {
-            // Apply Codex quota outcomes only to accounts that STILL exist (prevent resurrection!)
-            for acc in &mut state.codex_accounts {
-                let Some(outcome) = codex_results.get(&acc.id) else {
-                    continue;
-                };
-                match outcome {
-                    CodexFetchOutcome::Ok(quota) => {
-                        let quota = quota.as_ref();
-                        clear_errored.push(acc.id.clone());
-                        acc.plan = quota.plan.clone().or_else(|| acc.plan.clone());
-                        acc.quota = Some(quota.clone());
-                        let exhausted = quota
-                            .five_hour
-                            .remaining_pct
-                            .is_some_and(|p| p <= 0.0)
-                            || quota.weekly.remaining_pct.is_some_and(|p| p <= 0.0);
-                        acc.state = if exhausted {
-                            AccountState::Exhausted
-                        } else {
-                            AccountState::Idle
-                        };
-                        if let Some(ref mut wl) = acc.weekly_lock {
-                            if wl.enabled {
-                                if let Some(w_pct) = quota.weekly.remaining_pct {
-                                    wl.locked = w_pct <= f64::from(wl.remaining_threshold);
-                                    if wl.locked
-                                        && prev_serving.as_deref() == Some(acc.id.as_str())
-                                    {
-                                        failover_reason = Some(FailoverReason::WeeklyLock);
+        let st_res = store_merge
+            .update_state(|state| {
+                // Apply Codex quota outcomes only to accounts that STILL exist (prevent resurrection!)
+                for acc in &mut state.codex_accounts {
+                    let Some(outcome) = codex_results.get(&acc.id) else {
+                        continue;
+                    };
+                    if read_id.is_some_and(|id| !reads_merge.can_commit(id, &acc.id)) {
+                        continue;
+                    }
+                    applied.insert(acc.id.clone());
+                    match outcome {
+                        CodexFetchOutcome::Ok(quota) => {
+                            let quota = quota.as_ref();
+                            clear_errored.push(acc.id.clone());
+                            acc.plan = quota.plan.clone().or_else(|| acc.plan.clone());
+                            acc.quota = Some(quota.clone());
+                            let exhausted = quota.five_hour.remaining_pct.is_some_and(|p| p <= 0.0)
+                                || quota.weekly.remaining_pct.is_some_and(|p| p <= 0.0);
+                            acc.state = if exhausted {
+                                AccountState::Exhausted
+                            } else {
+                                AccountState::Idle
+                            };
+                            if let Some(ref mut wl) = acc.weekly_lock {
+                                if wl.enabled {
+                                    if let Some(w_pct) = quota.weekly.remaining_pct {
+                                        wl.locked = w_pct <= f64::from(wl.remaining_threshold);
+                                        if wl.locked
+                                            && prev_serving.as_deref() == Some(acc.id.as_str())
+                                        {
+                                            failover_reason = Some(FailoverReason::WeeklyLock);
+                                        }
                                     }
                                 }
                             }
                         }
-                    }
-                    CodexFetchOutcome::NeedsLogin => {
-                        acc.state = AccountState::NeedsLogin;
-                        if prev_serving.as_deref() == Some(acc.id.as_str()) {
-                            failover_reason = Some(FailoverReason::Auth401);
+                        CodexFetchOutcome::NeedsLogin => {
+                            acc.state = AccountState::NeedsLogin;
+                            if prev_serving.as_deref() == Some(acc.id.as_str()) {
+                                failover_reason = Some(FailoverReason::Auth401);
+                            }
                         }
-                    }
-                    CodexFetchOutcome::RateLimited {
-                        retry_after_secs,
-                        message,
-                    } => {
-                        let until = (merge_now + ChronoDuration::seconds(*retry_after_secs as i64))
+                        CodexFetchOutcome::RateLimited {
+                            retry_after_secs,
+                            message,
+                        } => {
+                            let until = (merge_now
+                                + ChronoDuration::seconds(*retry_after_secs as i64))
                             .to_rfc3339();
-                        set_cooldown.push((acc.id.clone(), *retry_after_secs));
-                        let preserved = preserve_quota_on_error(
-                            acc.quota.as_ref(),
+                            set_cooldown.push((acc.id.clone(), *retry_after_secs));
+                            let preserved = preserve_quota_on_error(
+                                acc.quota.as_ref(),
+                                message,
+                                Some(until),
+                                merge_now,
+                                false,
+                            );
+                            let no_zero_left =
+                                !preserved.five_hour.remaining_pct.is_some_and(|p| p <= 0.0)
+                                    && !preserved.weekly.remaining_pct.is_some_and(|p| p <= 0.0);
+                            if acc.state == AccountState::Exhausted && no_zero_left {
+                                acc.state = AccountState::Idle;
+                            }
+                            acc.quota = Some(preserved);
+                            if prev_serving.as_deref() == Some(acc.id.as_str()) {
+                                failover_reason = Some(FailoverReason::RateLimit429);
+                            }
+                        }
+                        CodexFetchOutcome::TransientError {
                             message,
-                            Some(until),
-                            merge_now,
-                            false,
-                        );
-                        let no_zero_left = !preserved
-                            .five_hour
-                            .remaining_pct
-                            .is_some_and(|p| p <= 0.0)
-                            && !preserved.weekly.remaining_pct.is_some_and(|p| p <= 0.0);
-                        if acc.state == AccountState::Exhausted && no_zero_left {
-                            acc.state = AccountState::Idle;
-                        }
-                        acc.quota = Some(preserved);
-                        if prev_serving.as_deref() == Some(acc.id.as_str()) {
-                            failover_reason = Some(FailoverReason::RateLimit429);
-                        }
-                    }
-                    CodexFetchOutcome::TransientError {
-                        message,
-                        set_cooldown: do_cool,
-                    } => {
-                        if *do_cool {
-                            set_cooldown.push((acc.id.clone(), 60));
-                        }
-                        let preserved = preserve_quota_on_error(
-                            acc.quota.as_ref(),
-                            message,
-                            None,
-                            merge_now,
-                            false,
-                        );
-                        let no_zero_left = !preserved
-                            .five_hour
-                            .remaining_pct
-                            .is_some_and(|p| p <= 0.0)
-                            && !preserved.weekly.remaining_pct.is_some_and(|p| p <= 0.0);
-                        if acc.state == AccountState::Exhausted && no_zero_left {
-                            acc.state = AccountState::Idle;
-                        }
-                        acc.quota = Some(preserved);
-                        if *do_cool && prev_serving.as_deref() == Some(acc.id.as_str()) {
-                            failover_reason = Some(FailoverReason::NetworkError);
+                            set_cooldown: do_cool,
+                            ..
+                        } => {
+                            if *do_cool {
+                                set_cooldown.push((acc.id.clone(), 60));
+                            }
+                            let preserved = preserve_quota_on_error(
+                                acc.quota.as_ref(),
+                                message,
+                                None,
+                                merge_now,
+                                false,
+                            );
+                            let no_zero_left =
+                                !preserved.five_hour.remaining_pct.is_some_and(|p| p <= 0.0)
+                                    && !preserved.weekly.remaining_pct.is_some_and(|p| p <= 0.0);
+                            if acc.state == AccountState::Exhausted && no_zero_left {
+                                acc.state = AccountState::Idle;
+                            }
+                            acc.quota = Some(preserved);
+                            if *do_cool && prev_serving.as_deref() == Some(acc.id.as_str()) {
+                                failover_reason = Some(FailoverReason::NetworkError);
+                            }
                         }
                     }
                 }
-            }
 
-            if let Some(ref models) = models_merge {
-                state.model_registry.tool_id = ToolId::Codex;
-                state.model_registry.models = models.clone();
-                state.model_registry.updated_at = Some(merge_now.to_rfc3339());
-            }
+                if let Some(ref models) = models_merge {
+                    state.model_registry.tool_id = ToolId::Codex;
+                    state.model_registry.models = models.clone();
+                    state.model_registry.updated_at = Some(merge_now.to_rfc3339());
+                }
 
-            if let Some(ref latest_ver) = codex_latest_version {
-                state.tool_setups.codex.latest_version = Some(latest_ver.clone());
-                state.tool_setups.codex.version_checked_at = Some(merge_now.to_rfc3339());
-                state.tool_setups.codex.update_available = is_version_outdated(
-                    state.tool_setups.codex.version.as_deref(),
-                    Some(latest_ver.as_str()),
-                );
-            }
+                if let Some(ref latest_ver) = codex_latest_version {
+                    state.tool_setups.codex.latest_version = Some(latest_ver.clone());
+                    state.tool_setups.codex.version_checked_at = Some(merge_now.to_rfc3339());
+                    state.tool_setups.codex.update_available = is_version_outdated(
+                        state.tool_setups.codex.version.as_deref(),
+                        Some(latest_ver.as_str()),
+                    );
+                }
 
-            if let Some(ref agy_res) = agy_outcome_merge {
-                // Only mutate AGY state if no concurrent CMD-19/20 swap/login ran or is busy.
-                if !locks_merge.is_agy_auth_busy()
-                    && locks_merge.current_agy_auth_epoch() == pre_epoch
-                {
-                    match agy_res {
-                        AgyFetchOutcome::NotSignedIn => {
-                            state.active_antigravity_account_id = None;
-                        }
-                        AgyFetchOutcome::SignedIn(signed) => {
-                            let AgySignedInOutcome {
-                                email,
-                                captured_cred,
-                                cred_failed_or_empty,
-                                quota,
-                            } = signed.as_ref();
-                            let target_id = upsert_antigravity_account(
-                                state,
-                                email,
-                                &merge_now.to_rfc3339(),
-                            );
-
-                            let mut dpapi_save_failed = false;
-                            if let Some(ref rec) = captured_cred {
-                                if save_agy_cred_dpapi(&store_merge, &target_id, rec).is_err() {
-                                    dpapi_save_failed = true;
-                                }
+                if let Some(ref agy_res) = agy_outcome_merge {
+                    // Only mutate AGY state if no concurrent CMD-19/20 swap/login ran or is busy.
+                    if !locks_merge.is_agy_auth_busy()
+                        && locks_merge.current_agy_auth_epoch() == pre_epoch
+                    {
+                        match agy_res {
+                            AgyFetchOutcome::NotSignedIn => {
+                                state.active_antigravity_account_id = None;
                             }
+                            AgyFetchOutcome::SignedIn(signed) => {
+                                let AgySignedInOutcome {
+                                    email,
+                                    captured_cred,
+                                    cred_failed_or_empty,
+                                    quota,
+                                } = signed.as_ref();
+                                let target_id = upsert_antigravity_account(
+                                    state,
+                                    email,
+                                    &merge_now.to_rfc3339(),
+                                );
 
-                            let cred_exists = store_merge
-                                .antigravity_cred_path(&target_id)
-                                .map(|p| p.is_file())
-                                .unwrap_or(false);
-
-                            if let Some(acc) = state
-                                .antigravity_accounts
-                                .iter_mut()
-                                .find(|a| a.id == target_id)
-                            {
-                                if *cred_failed_or_empty || dpapi_save_failed || !cred_exists {
-                                    acc.state = AccountState::NeedsLogin;
-                                } else if acc.state == AccountState::NeedsLogin
-                                    && captured_cred.is_some()
-                                {
-                                    acc.state = AccountState::Idle;
-                                }
-                                match quota {
-                                    Ok(q) => {
-                                        acc.plan = q.plan.clone().or_else(|| acc.plan.clone());
-                                        acc.quota = Some(q.clone());
+                                let mut dpapi_save_failed = false;
+                                if let Some(ref rec) = captured_cred {
+                                    if save_agy_cred_dpapi(&store_merge, &target_id, rec).is_err() {
+                                        dpapi_save_failed = true;
                                     }
-                                    Err(err) => {
+                                }
+
+                                let cred_exists = store_merge
+                                    .antigravity_cred_path(&target_id)
+                                    .map(|p| p.is_file())
+                                    .unwrap_or(false);
+
+                                if let Some(acc) = state
+                                    .antigravity_accounts
+                                    .iter_mut()
+                                    .find(|a| a.id == target_id)
+                                {
+                                    if *cred_failed_or_empty || dpapi_save_failed || !cred_exists {
+                                        acc.state = AccountState::NeedsLogin;
+                                    } else if acc.state == AccountState::NeedsLogin
+                                        && captured_cred.is_some()
+                                    {
+                                        acc.state = AccountState::Idle;
+                                    }
+                                    match quota {
+                                        Ok(q) => {
+                                            acc.plan = q.plan.clone().or_else(|| acc.plan.clone());
+                                            acc.quota = Some(q.clone());
+                                        }
+                                        Err(err) => {
+                                            let preserved = preserve_quota_on_error(
+                                                acc.quota.as_ref(),
+                                                &err.message,
+                                                None,
+                                                merge_now,
+                                                true,
+                                            );
+                                            acc.quota = Some(preserved);
+                                        }
+                                    }
+                                }
+                                state.active_antigravity_account_id = Some(target_id);
+                            }
+                            AgyFetchOutcome::CliError(err) => {
+                                if let Some(ref active_id) = state.active_antigravity_account_id {
+                                    if let Some(acc) = state
+                                        .antigravity_accounts
+                                        .iter_mut()
+                                        .find(|a| &a.id == active_id)
+                                    {
                                         let preserved = preserve_quota_on_error(
                                             acc.quota.as_ref(),
                                             &err.message,
@@ -1351,34 +1427,65 @@ pub async fn run_quota_tick(
                                     }
                                 }
                             }
-                            state.active_antigravity_account_id = Some(target_id);
-                        }
-                        AgyFetchOutcome::CliError(err) => {
-                            if let Some(ref active_id) = state.active_antigravity_account_id {
-                                if let Some(acc) = state
-                                    .antigravity_accounts
-                                    .iter_mut()
-                                    .find(|a| &a.id == active_id)
-                                {
-                                    let preserved = preserve_quota_on_error(
-                                        acc.quota.as_ref(),
-                                        &err.message,
-                                        None,
-                                        merge_now,
-                                        true,
-                                    );
-                                    acc.quota = Some(preserved);
-                                }
-                            }
                         }
                     }
                 }
+
+                Ok(state.clone())
+            })
+            .map_err(|e| ErrorPayload::new(ErrorCode::ErrUpstream, e.to_string()))?;
+
+        if let Some(id) = read_id {
+            reads_merge.committed(
+                id,
+                &applied,
+                &st_res.codex_accounts.iter().map(|a| a.id.clone()).collect(),
+            );
+        }
+
+        let quota_samples: Vec<_> = st_res
+            .codex_accounts
+            .iter()
+            .filter_map(|account| {
+                if !applied.contains(&account.id) {
+                    return None;
+                }
+                let CodexFetchOutcome::Ok(quota) = codex_results.get(&account.id)? else {
+                    return None;
+                };
+                if quota.error.is_some() {
+                    return None;
+                }
+                let observed = DateTime::parse_from_rfc3339(quota.updated_at.as_deref()?)
+                    .ok()?
+                    .with_timezone(&Utc);
+                Some(crate::ops_store::QuotaSample {
+                    account_id: account.id.clone(),
+                    observed_at: observed,
+                    five_hour: quota.five_hour.clone(),
+                    weekly: quota.weekly.clone(),
+                })
+            })
+            .collect();
+        let mut successful = std::collections::HashSet::new();
+        let mut retryable = std::collections::HashSet::new();
+        let mut terminal = std::collections::HashSet::new();
+        for account in &applied {
+            match codex_results.get(account) {
+                Some(CodexFetchOutcome::Ok(_)) => {
+                    successful.insert(account.clone());
+                }
+                Some(CodexFetchOutcome::TransientError {
+                    retryable: true, ..
+                }) => {
+                    retryable.insert(account.clone());
+                }
+                Some(_) => {
+                    terminal.insert(account.clone());
+                }
+                None => {}
             }
-
-            Ok(state.clone())
-        })
-        .map_err(|e| ErrorPayload::new(ErrorCode::ErrUpstream, e.to_string()))?;
-
+        }
         let single_codex_status = single_codex_id.as_deref().and_then(|single_id| {
             codex_results.get(single_id).map(|outcome| match outcome {
                 CodexFetchOutcome::Ok(_) => SingleRefreshStatus::Success,
@@ -1406,21 +1513,37 @@ pub async fn run_quota_tick(
             clear_errored,
             set_cooldown,
             single_codex_status,
+            quota_samples,
+            (successful, retryable, terminal),
         ))
     })
     .await
     .map_err(|e| ErrorPayload::new(ErrorCode::ErrUpstream, e.to_string()))?
-    .map(|(st, fr, ce, sc, single_codex_status)| {
-        actions_clear_errored = ce;
-        actions_set_cooldown = sc;
-        (st, fr, single_codex_status)
-    })?;
+    .map(
+        |(st, fr, ce, sc, single_codex_status, quota_samples, report)| {
+            actions_clear_errored = ce;
+            actions_set_cooldown = sc;
+            (st, fr, single_codex_status, quota_samples, report)
+        },
+    )?;
+
+    let (
+        updated_state,
+        failover_reason,
+        single_codex_status,
+        quota_samples,
+        (successful, retryable, terminal),
+    ) = merged;
 
     for acc_id in actions_clear_errored {
-        runtime_merge.clear_errored_and_cooldown(&acc_id);
+        if read_id.is_none_or(|id| runtime.quota_reads.can_commit(id, &acc_id)) {
+            runtime_merge.clear_errored_and_cooldown(&acc_id);
+        }
     }
     for (acc_id, secs) in actions_set_cooldown {
-        runtime_merge.set_cooldown(&acc_id, secs);
+        if read_id.is_none_or(|id| runtime.quota_reads.can_commit(id, &acc_id)) {
+            runtime_merge.set_cooldown(&acc_id, secs);
+        }
     }
     if let Some(models) = discovered_models {
         *runtime_merge
@@ -1430,9 +1553,28 @@ pub async fn run_quota_tick(
     }
 
     let reason = failover_reason.unwrap_or(FailoverReason::QuotaThreshold);
-    sync_serving_account(&updated_state, runtime, sink, reason, None, false);
+    if let Some(job) = &telemetry_job {
+        for sample in quota_samples {
+            job.submit(crate::ops_store::TelemetryRecord::Quota {
+                epoch: job.epoch(),
+                sample,
+            });
+        }
+    }
+    sync_serving_account(
+        &updated_state,
+        runtime,
+        sink,
+        reason,
+        None,
+        false,
+        telemetry_job.as_ref(),
+    );
 
     emit_snapshot_and_tray(&updated_state, runtime, sink);
+    if let Some(lease) = &read_lease {
+        lease.publish(successful, retryable, terminal);
+    }
 
     // Determine single-account outcome for CMD-04 contract
     if let Some(status) = single_codex_status {
@@ -1456,6 +1598,7 @@ pub async fn run_quota_tick(
 
 #[cfg(test)]
 mod tests {
+    mod ops_tests;
     use super::*;
     use crate::models::{AntigravityAccount, AppSnapshot, WeeklyLock};
     use crate::store::StoredState;
@@ -2210,6 +2353,7 @@ mod tests {
             CodexFetchOutcome::TransientError {
                 message,
                 set_cooldown,
+                ..
             } => {
                 assert!(!set_cooldown);
                 assert!(
@@ -2227,6 +2371,7 @@ mod tests {
             CodexFetchOutcome::TransientError {
                 message,
                 set_cooldown,
+                ..
             } => {
                 assert!(!set_cooldown);
                 assert!(
@@ -2249,6 +2394,7 @@ mod tests {
             CodexFetchOutcome::TransientError {
                 message,
                 set_cooldown,
+                ..
             } => {
                 assert!(!set_cooldown);
                 assert!(

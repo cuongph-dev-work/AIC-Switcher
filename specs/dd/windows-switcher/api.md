@@ -1,6 +1,6 @@
 # Đặc tả API, Tauri IPC & Local Codex Proxy — AI Switcher (Windows)
 
-Tài liệu đặc tả hợp đồng dữ liệu dùng chung, toàn bộ lệnh Tauri IPC (`CMD-01..CMD-27`), máy chủ HTTP Local Proxy tương thích OpenAI cho Synara Codex (`API-PROXY-01..API-PROXY-07`), cùng mô hình lưu trữ cục bộ DPAPI / Windows Credential Manager / Windows Registry.
+Tài liệu đặc tả hợp đồng dữ liệu dùng chung, các lệnh Tauri IPC (`CMD-01..CMD-36`), máy chủ HTTP Local Proxy tương thích OpenAI cho Synara Codex (`API-PROXY-01..API-PROXY-07`), cùng mô hình lưu trữ cục bộ DPAPI / Windows Credential Manager / Windows Registry và SQLite Ops.
 
 ---
 
@@ -11,6 +11,7 @@ Tài liệu đặc tả hợp đồng dữ liệu dùng chung, toàn bộ lệnh
 | Thành phần | Actor được phép | Cơ chế Xác thực & Phạm vi Dữ liệu |
 |---|---|---|
 | **Tauri IPC (`CMD-01..CMD-27`)** | `Local Desktop User` (tiến trình WebView nội bộ của cửa sổ `main` hoặc `tray`) | Chạy trong phiên Windows của chính người dùng hiện tại (Local AppData / DPAPI `CRYPTPROTECT_UI_FORBIDDEN` gắn user hiện tại / `HKCU`). Không tiếp nhận kết nối mạng ngoài; không áp dụng mô hình đa tenant. |
+| **Ops IPC (`CMD-28..CMD-36`)** | `Local Desktop User`, chỉ webview nội bộ `main` | Kiểm tra caller thật trước đọc DTO/dữ liệu và capability main-only; từ chối `tray`, webview từ xa và client HTTP bằng `ERR_UNAUTHORIZED`. |
 | **Local Codex Proxy (`API-PROXY-01..07`)** | `Local Synara Client` | Chỉ bind chính xác địa chỉ IPv4 loopback **`127.0.0.1:{port}`** (chặn tuyệt đối `0.0.0.0`, `*:port`, hay host ngoài loopback). Mọi request kiểm tra `Host` header thuộc `127.0.0.1:{port}` hoặc `localhost:{port}` và tắt toàn bộ CORS (`Access-Control-Allow-Origin`) để chống DNS rebinding. Riêng `API-PROXY-02..07` kiểm tra `Authorization: Bearer {secret}` trước: nếu header `Authorization` có mặt mà sai cú pháp hoặc sai khóa thì từ chối ngay **`401 ERR_UNAUTHORIZED`** (tuyệt đối không fallback sang `x-api-key`); chỉ đọc `x-api-key: {secret}` khi header `Authorization` hoàn toàn vắng mặt. Mọi phép so sánh khóa thực hiện hằng thời gian (*constant-time*) với bí mật giải mã từ `proxy-key.dpapi`. |
 
 ### 0.2. Danh mục Canonical Schemas (`CamelCase` JSON qua IPC)
@@ -296,7 +297,7 @@ sequenceDiagram
    - `{appData}/proxy-key.dpapi`: API key `aisw_...` mã hóa DPAPI (`CryptProtectData`, cờ `CRYPTPROTECT_UI_FORBIDDEN`).
    - `{appData}/accounts/codex/{accountId}/auth.json`: OAuth Codex cô lập (`!isDefault`), có NTFS Directory Junction `{sessions, skills, rules}` + bản sao `config.toml`.
    - `{appData}/accounts/antigravity/{accountId}/cred.dpapi`: Blob DPAPI của `gemini:antigravity-unified`.
-   - `{appData}/api_usage.json`: Tệp log thống kê token chạy ngầm (`ApiUsageReport`, ghi nguyên tử qua `MoveFileExW` dưới khóa `API_USAGE_LOCK`, áp dụng `default-on-missing` & `ignore-unknown`; nếu JSON hỏng cú pháp/sai kiểu thì sao lưu sang `api_usage.corrupt.{epoch}.json` và khởi tạo lại rỗng không chặn ứng dụng; giới hạn tối đa `500` dòng cộng dồn theo `(accountId, model)` — khi loại bỏ dòng `lastUsedAt` cũ nhất thì tính lại `totalRequests` và `total` theo các dòng còn lại, ghi nhận chính xác `cacheReadTokens` từ `input_tokens_details.cached_tokens`). Tuyệt đối không ghi secret/token/prompt/`prompt_cache_key`/email và không mở giao diện tab Usage trong ứng dụng.
+   - `{appData}/api_usage.json`: Tệp log thống kê token chạy ngầm (`ApiUsageReport`, ghi nguyên tử qua `MoveFileExW` dưới khóa `API_USAGE_LOCK`, áp dụng `default-on-missing` & `ignore-unknown`; nếu JSON hỏng cú pháp/sai kiểu thì sao lưu sang `api_usage.corrupt.{epoch}.json` và khởi tạo lại rỗng không chặn ứng dụng; giới hạn tối đa `500` dòng cộng dồn theo `(accountId, model)` — khi loại bỏ dòng `lastUsedAt` cũ nhất thì tính lại `totalRequests` và `total` theo các dòng còn lại, ghi nhận chính xác `cacheReadTokens` từ `input_tokens_details.cached_tokens`). Tuyệt đối không ghi secret/token/prompt/`prompt_cache_key`/email. Dữ liệu legacy không phải nguồn của tab Usage mới (Mục 4); không nhập ngược hay cộng vào `ops.db`.
    - `{appData}/auto-prime.log`: Log chạy `WRK-03`, chỉ ghi `timestamp`, `accountId`, `stage D1..D4`, kết quả (không ghi token/email/payload). Khi vượt `64 KB`, xoay vòng nguyên tử sang `auto-prime.log.1` (giữ tối đa 1 bản cũ).
 2. **Ghi Tệp Nguyên Tử (`MoveFileExW`) & Bind IPv4 Loopback Tuyệt Đối:** Luôn giữ mutex nội bộ, ghi tệp tạm cùng thư mục mang hậu tố UUID, flush buffer và gọi Win32 `MoveFileExW` với cờ `MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH` (retry tối đa 3 lần cách 25ms nếu dính `ERROR_SHARING_VIOLATION`). Local Proxy luôn parse và bind chính xác `SocketAddrV4(127.0.0.1, port)` trực tiếp trên Tokio runtime (không bind wildcard `0.0.0.0` / `*:{port}`).
 3. **Thực thi CLI `.exe` / `.cmd` / `.bat` an toàn trên Windows:**
@@ -305,3 +306,83 @@ sequenceDiagram
    - Với `.cmd`/`.bat` shim (như `codex.CMD`, `npm.cmd`): ưu tiên phân giải script JS đích để gọi trực tiếp `node.exe` + JS file (riêng `npm.cmd` trỏ thẳng tới `node_modules\npm\bin\npm-cli.js` cùng thư mục); chỉ khi là batch shim đặc biệt không phân giải trực tiếp được mới chạy qua `%SystemRoot%\System32\cmd.exe /d /s /c` với tập động tác tĩnh cho phép (`codex`: `--version`, `login`, `app-server --stdio`; `npm`: `install -g @openai/codex@latest`; `agy`: `--version`, `login`, `login --status`, `logout`, `usage --json`, `update`), truyền `CODEX_HOME` qua biến môi trường, tuyệt đối không nội suy chuỗi từ người dùng vào shell.
    - Gắn cờ **`CREATE_NO_WINDOW` (`0x08000000`)** cho mọi tiến trình kiểm tra/lấy quota nền; riêng luồng interactive OAuth (`codex login`, `agy login`) chạy ở chế độ hiển thị console/browser chuẩn.
 4. **Junction & Startup Registry:** Trước mọi lệnh xóa đệ quy (`CMD-07`, `CMD-13`, `CMD-25`), bắt buộc quét gỡ Reparse Point / NTFS Junction con để không xóa xuyên sang `{userProfile}/.codex`. Khóa `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\AISwitcher` luôn ghi dạng bọc ngoặc kép `"{exe_path}" --minimized`.
+
+---
+
+## 4. Vận hành Codex: CMD-28..36 và telemetry
+
+Bổ sung ngày 17/12/2026 theo yêu cầu triển khai plan Switcher Ops. Các giới hạn và chính sách dưới đây là mặc định triển khai; phần này bổ sung hợp đồng cũ, giữ nguyên Fill-first, API HTTP và cơ chế cô lập profile.
+
+### 4.1. Phạm vi và quyền
+
+CMD-28..36 dùng Tauri invoke, không thêm HTTP hay đổi API-PROXY-01..07. Chỉ webview nội bộ main của người dùng Windows hiện tại, kiểm tra ở backend theo caller thật và capability. Tray chỉ mở main qua CMD-26. Từ chối caller khác trước đọc dữ liệu. Không nhận URL, lệnh shell, đường dẫn, nội dung lỗi tự do hoặc khóa từ UI. DTO Rust serde camelCase là chuẩn, TypeScript phản chiếu. Từ chối trường dư. Thời gian UTC RFC3339, khoảng nửa mở [from,to), độ trễ ms không âm, ID mới UUID v4, accountId theo CMD-04 và phải tồn tại trừ bộ lọc lịch sử. Dấu ? cho phép null, query tùy chọn có thể bỏ. Số đếm nguyên không âm, truyền số lớn ngoài miền an toàn JS bằng chuỗi thập phân.
+
+### 4.2. Request và response
+
+| ID và invoke | Request schema | Kết quả và tác động |
+|---|---|---|
+| CMD-28 get_today | TodayQuery {} | TodayView {localDate,zone,revision,rules:Rule[],runs:Run[],upcoming:Occurrence[],slots:SlotHealth[],recovery,lastSuccessAt?,recent:Switch[],alerts:Alert[],storage} của ngày hệ thống. Trả 50 lần chuyển mới nhất trong ngày, gồm đổi serving và đổi thực tế được phân loại riêng. |
+| CMD-29 save_schedule | ScheduleWrite {expectedRevision,rules:Rule[]} | TodayView sau thay toàn bộ lịch bằng CAS. [] xóa mọi lịch, giữ lượt đã chạy. |
+| CMD-30 run_diagnostics | DiagnosticQuery {accountId?} | DiagnosticReport {checkedAt,steps:Step[]}. Kiểm tra theo worker, lỗi từng bước là dữ liệu. |
+| CMD-31 prepare_assistance | AssistanceQuery {kind,accountId?} | AssistancePreview {text,generatedAt}. kind thuộc install, import, provider, synara, troubleshoot, report. Render mẫu cố định từ trạng thái hiện tại và kết quả CMD-30 gần nhất trong RAM cùng slot còn dưới 5 phút, thiếu thì ghi rõ. |
+| CMD-32 get_usage | UsageQuery {from,to,accountId?,model?,offset?} | UsageView {summary:Stats,buckets:Bucket[],bySlot:Group[],byModel:Group[],switches:Switch[],nextOffset?,storage}. offset mặc định 0, phân trang 50 switch mới nhất theo at rồi id giảm dần, aggregate toàn khoảng. |
+| CMD-33 get_switch_detail | SwitchQuery {switchId} | SwitchDetail {event:Switch,before:Sample?,after:Sample?,deltaUncached?,deltaHitPp?,reason?}. Tra cặp theo toàn bộ dữ liệu còn giữ, kể cả ngoài bộ lọc. |
+| CMD-34 clear_telemetry | ClearQuery {confirm:true} | ClearResult {clearedAt,epoch}. Chỉ xóa lịch sử telemetry mới. |
+| CMD-35 export_usage | ExportQuery giống UsageQuery bỏ offset | ExportView {version:1,from,to,summary,buckets,bySlot,byModel,storage}. Trả JSON cùng phép tính CMD-32, thay slot bằng bí danh đánh số theo lần xuất, bỏ ID, tên và dấu phiên. |
+| CMD-36 retry_wakeup | RetryQuery {runId} | Run ở trạng thái queued sau CAS, chỉ một lần thử thủ công trước khi từng gửi, theo WRK-05. |
+
+Rule {id,accountId,enabled,days,time} cho một slot Codex, days là tập 1..7 ISO không rỗng, time HH:mm 24h, giờ địa phương của máy theo ngày chạy. Tối đa 100 rule, ID duy nhất, không trùng slot × thứ × phút kể cả khi tắt. revision nguyên bắt đầu 0. Occurrence {ruleId,accountId,dueAt}. Run {id,ruleId,accountId,dueAt,status,reason?,retryable,sentAt?,finishedAt?} theo WRK-05. SlotHealth {accountId,serving,eligible,reason?,observedAt?,fiveHour,weekly} dùng QuotaWindow hiện có, observedAt là lần đọc thành công. recovery thuộc idle, checking, restored, degraded. storage thuộc ok, partial, unavailable. lastSuccessAt là lần hoàn tất thành công gần nhất của request người dùng được ghi nhận, null khi chưa biết.
+
+Step {key,status,code?,at} theo WRK-06. Alert {id,kind,accountId?,runId?,action} theo bảng UI, chỉ giữ sự cố đang mở trong RAM. Event ops-changed → OpsChanged {area:today|usage|diagnostics} chỉ gửi main, gộp tối đa một lần/giây mỗi area sau khi commit hoặc đổi trạng thái RAM. UI đọc lại khi focus. Giữ nguyên các event cũ. Nếu kho hỏng CMD-28 vẫn trả snapshot với storage unavailable, danh sách phụ rỗng và revision 0, chặn ghi. CMD-30/31 vẫn dùng được.
+
+Mọi lệnh trả Result với ErrorPayload cũ. ERR_UNAUTHORIZED cho sai caller, ERR_VALIDATION cho sai DTO/phạm vi, ERR_NOT_FOUND cho đối tượng đã mất, ERR_CONFLICT cho revision cũ, CAS thua hoặc đang chạy, ERR_INVALID_STATE cho kho không dùng được hoặc lượt không thể chạy lại. Không trả lỗi I/O thô. Query tối đa 31 ngày, from trước to, model phải thuộc mã đã quan sát hoặc unknown, offset nguyên không âm. Bộ lọc lịch sử không khớp trả kết quả rỗng.
+
+Thông báo do main đăng ký, callback click của từng toast giữ Alert.id trong closure nội bộ main. Callback gọi CMD-26 open_main không initialTab rồi đọc CMD-28, chuyển tab today trong React và focus alert khớp id. Không còn id thì chỉ mở Today. Khi app đã thoát, toast cũ hết hiệu lực. Không dùng ops-changed để mang lệnh điều hướng.
+
+Ngoại lệ phạm vi ngày của CMD-28 để bảo toàn cửa sổ CMD-36. runs kèm lượt hôm trước còn retryable tại thời điểm đọc. Không đưa các lượt này vào số lượt của ngày mới. Khi hết quyền retry, lượt hôm trước biến mất ở lần đọc tiếp theo.
+
+### 4.3. Dữ liệu cục bộ
+
+SQLite ops.db trong app data riêng cho user, ACL giới hạn cả WAL và backup, migration v1 trong transaction khi mở. Một writer, read snapshot nhất quán. Không đụng api_usage.json, không nhập ngược lịch sử thiếu chi tiết. Không gửi telemetry đi. Chỉ ghi trường liệt kê dưới đây. Cấm payload, prompt, output, đường dẫn, IP, header, token bí mật, lỗi thô, tên người dùng. Model chỉ lấy mã trong registry tin cậy, còn lại unknown.
+
+| Bảng | Khóa và dữ liệu |
+|---|---|
+| meta, rules | singleton revision, epoch, clearedAt?, partialSince?, appRunning boolean (đặt true khi mở, false sau flush thành công khi quit). Rule theo id kèm effectiveFrom UTC do backend ghi cùng transaction lưu lịch theo WRK-05, index accountId. |
+| runs | Run cộng localDate, minute gốc theo lịch, ruleVersion (bản Rule kèm effectiveFrom lúc tạo), retryCount, claimAt?. UNIQUE(accountId,localDate,minute), index dueAt. |
+| requests | id, epoch, startedAt, endedAt, sessionTag?, model, status (success/error/cancelled), finalSlot?, ttftMs?, durationMs, attemptCount. Index (sessionTag,model,startedAt), endedAt. |
+| attempts | PK (requestId,ordinal) FK cascade requests. accountId, startedAt, endedAt, HTTP status?, outcome (success/network/http/aborted), input?, cached?, output?, complete. Index (accountId,endedAt). |
+| switches | Switch {id,at,kind:serving hoặc session,fromSlot?,toSlot?,reason,model?,beforeId?,afterId?}. ID request tham chiếu có thể null khi hết hạn. Index at. |
+| quota_samples | PK (accountId,observedAt), fiveHour, weekly từ WRK-01 thành công, index observedAt. |
+
+Giữ 30 ngày cho runs và telemetry, dọn mỗi ngày và khi mở. Không dọn rule hay run chưa kết thúc. CMD-34 tăng epoch, xóa requests, attempts, switches, quota_samples và reset partialSince cùng transaction. Xóa cả cache hiển thị và mốc ghép phiên trong RAM, bỏ mọi ghi epoch cũ kể cả request đang bay. Giữ lịch, runs, quota vận hành, api_usage.json và bản xuất của user. Khi CMD-13 xóa slot, chặn lịch bằng tra cứu state mới nhất, loại rule và tăng revision trong transaction riêng, đối soát lúc mở và trước mỗi lượt nếu crash giữa hai kho. Không tái sử dụng ID đã xóa. Lịch sử hiển thị “Slot đã xóa”. Không giữ khóa DB qua mạng.
+
+### 4.4. Phép đo
+
+Chỉ request sinh nội dung Codex đã qua xác thực và validation. Một request logic có 0..N lần gửi upstream, gồm retry cùng slot. Loại Prime, wakeup, health, quota, login và discovery. Stats {requests,successes,errors,cancelled,attempts,retries,failovers,input,output,cached,uncached,hitPct,missPct,requestsWithHitPct,p50Input,p95Input,p50TtftMs,p95DurationMs,coverage}. Bucket {start,end,stats} theo giờ UTC nếu khoảng tối đa 24h, dài hơn theo ngày UTC, cắt hai đầu theo query. Group {key,stats}. Chọn request theo endedAt. Slot filter chọn request có attempt trên slot, chỉ cộng attempt tương ứng. Đếm request distinct trong từng nhóm, tổng toàn cục không cộng các nhóm slot. retries là lần gửi tiếp theo cùng slot liền trước, failovers là lần đổi slot liền trước, tính vào slot đích. Switch lọc theo at, một trong hai đầu slot và model nếu chọn.
+
+- Tổng token theo mọi attempt có số liệu cuối hợp lệ kể cả retry. Cộng riêng từng trường đã biết. Chỉ lấy cặp input I và cached C với 0 ≤ C ≤ I để tính cached, uncached = Σ(I−C), hitPct = 100 × ΣC / ΣI, missPct = 100 − hitPct. Mẫu rỗng hay mẫu số 0 trả null. Không làm tròn trước khi tính.
+- Phân vị prompt và requestsWithHitPct dùng attempt thành công cuối của mỗi request thành công. Prompt size = I, gồm lịch sử và tool context. Tỷ lệ request có hit là % cặp hợp lệ I dương mà C dương. Phân vị nearest rank ceil(p × n), chỉ tính giá trị có thật. TTFT từ khi nhận đến delta nội dung đầu tiên quan sát được, duration đến kết thúc, dùng đồng hồ đơn điệu. Phân vị latency tính trên request thành công. coverage {inputN,outputN,pairedN,hitRequestDenom,promptN,ttftN,durationN} theo đúng mẫu trên. Không có mẫu trả null cho metric tương ứng.
+- Serving là sự kiện auto-switched toàn app, giữ reason gốc, không suy ra đổi phiên. Session là hai request thành công liên tiếp cùng sessionTag đáng tin, cùng model xác định, khác slot cuối, không chồng lấn và cách nhau tối đa 30 phút. reason lấy từ lần failover liên quan nếu có, còn lại observed. Không ghép qua khoảng mất dữ liệu hoặc khởi động lại. Không ghép bằng hash prompt hay prompt_cache_key đơn lẻ.
+- Sample {at,accountId,input?,cached?,uncached?,hitPct?,ttftMs?,durationMs,fiveHour?,weekly?,observedAt?} dùng attempt cuối và lần đọc quota cùng slot gần nhất trước hoặc tại endedAt trong 5 phút. Delta = sau trừ trước, hit theo điểm phần trăm. Thiếu trường thì delta liên quan null, reason missing_usage, missing_sample hoặc serving_only. Không quy quota giảm hay toàn bộ uncached cho việc đổi slot.
+
+Khi lọc theo slot hoặc nhóm slot, phân vị và tỷ lệ cấp request thành công chỉ thuộc finalSlot. Ví dụ A lỗi rồi B trả thành công, A có attempt lỗi, B nhận mẫu prompt và latency. Trạng thái request vẫn tính theo kết quả toàn request.
+
+### 4.5. Đọc chi tiết
+
+```mermaid
+sequenceDiagram
+  participant UI
+  participant IPC
+  participant DB
+  UI->>IPC: CMD-33 SwitchQuery
+  alt Caller hoặc DTO sai
+    IPC-->>UI: ErrorPayload
+  else Hợp lệ
+    IPC->>DB: Đọc switch và mẫu trong một snapshot
+    alt Mất switch hoặc kho lỗi
+      IPC-->>UI: ERR_NOT_FOUND hoặc ERR_INVALID_STATE
+    else Còn switch
+      IPC-->>UI: SwitchDetail kèm reason nếu thiếu
+    end
+  end
+```

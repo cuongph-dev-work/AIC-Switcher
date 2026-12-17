@@ -1,4 +1,6 @@
 pub use crate::runtime::ProxyRuntimeState;
+mod ops_trace;
+use ops_trace::{AttemptObserver, FailoverTelemetry, TraceAdmission};
 
 use crate::models::{
     sanitize_slot_name_header, AccountState, ApiUsageTokens, AppEventSink, ErrorCode, ErrorPayload,
@@ -10,10 +12,9 @@ use crate::refresh::{
     RefreshReason, TOKEN_PRE_EXPIRY_SKEW_SECS,
 };
 use crate::runtime::{
-    apply_codex_upstream_headers, build_app_snapshot, build_no_redirect_http_client,
-    eligible_codex_accounts, emit_snapshot_and_tray, parse_retry_after_secs,
-    persist_codex_needs_login, read_response_bytes_bounded, resolve_codex_config_dir, AppLocks,
-    CodexForwardHeaders,
+    apply_codex_upstream_headers, build_no_redirect_http_client, eligible_codex_accounts,
+    emit_snapshot_and_tray, parse_retry_after_secs, persist_codex_needs_login,
+    read_response_bytes_bounded, resolve_codex_config_dir, AppLocks, CodexForwardHeaders,
 };
 use crate::store::{Store, StoredState};
 use axum::body::{Body, Bytes};
@@ -59,6 +60,8 @@ pub struct ProxyRouterState {
     pub client: reqwest::Client,
     pub wham_client: reqwest::Client,
     pub stream_cancel_tx: watch::Sender<bool>,
+    pub decompress_semaphore: Arc<tokio::sync::Semaphore>,
+    pub health_semaphore: Arc<tokio::sync::Semaphore>,
 }
 
 impl ProxyRouterState {
@@ -85,17 +88,25 @@ impl ProxyRouterState {
             client,
             wham_client,
             stream_cancel_tx,
+            decompress_semaphore: Arc::new(tokio::sync::Semaphore::new(4)),
+            health_semaphore: Arc::new(tokio::sync::Semaphore::new(16)),
         })
     }
 }
 
 pub struct ProxyServerHandle {
+    address: Option<SocketAddr>,
     stream_cancel_tx: Option<watch::Sender<bool>>,
     shutdown_tx: Option<oneshot::Sender<()>>,
     join_handle: Option<tokio::task::JoinHandle<()>>,
 }
 
 impl ProxyServerHandle {
+    pub(crate) fn owns_loopback(&self, port: u16) -> bool {
+        self.address.is_some_and(|address| {
+            address.ip() == std::net::IpAddr::V4(Ipv4Addr::LOCALHOST) && address.port() == port
+        }) && self.join_handle.as_ref().is_some_and(|handle| !handle.is_finished())
+    }
     pub async fn bind_loopback(port: u16) -> Result<TcpListener, ErrorPayload> {
         let addr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port));
         TcpListener::bind(addr).await.map_err(|_| {
@@ -107,6 +118,7 @@ impl ProxyServerHandle {
     }
 
     pub fn spawn_with_listener(listener: TcpListener, state: ProxyRouterState) -> Self {
+        let address = listener.local_addr().ok();
         let stream_cancel_tx = state.stream_cancel_tx.clone();
         let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
         let router = build_router(state);
@@ -118,6 +130,7 @@ impl ProxyServerHandle {
                 .await;
         });
         Self {
+            address,
             stream_cancel_tx: Some(stream_cancel_tx),
             shutdown_tx: Some(shutdown_tx),
             join_handle: Some(join_handle),
@@ -342,9 +355,20 @@ fn decompress_bounded(
             read_bounded_decoder(GzDecoder::new(compressed), limit, "Invalid gzip request body")
         }
         BodyEncoding::Zstd => {
-            let decoder = ZstdDecoder::new(compressed).map_err(|_| {
+            let mut decoder = ZstdDecoder::new(compressed).map_err(|_| {
                 ErrorPayload::new(ErrorCode::ErrValidation, "Invalid zstd request body")
             })?;
+            let window_log = limit
+                .max(2 * 1024 * 1024)
+                .checked_next_power_of_two()
+                .map_or(28, usize::trailing_zeros)
+                .clamp(21, 28);
+            if decoder.window_log_max(window_log).is_err() {
+                return Err(ErrorPayload::new(
+                    ErrorCode::ErrValidation,
+                    "Invalid zstd window size",
+                ));
+            }
             read_bounded_decoder(decoder, limit, "Invalid zstd request body")
         }
         BodyEncoding::Identity => Ok(compressed.to_vec()),
@@ -353,6 +377,7 @@ fn decompress_bounded(
 
 async fn read_and_decode_json_body(
     runtime: &ProxyRuntimeState,
+    decompress_semaphore: &tokio::sync::Semaphore,
     headers: &HeaderMap,
     body: Body,
 ) -> Result<(Value, Vec<u8>), ErrorPayload> {
@@ -400,6 +425,13 @@ async fn read_and_decode_json_body(
     let raw_bytes = match encoding {
         BodyEncoding::Identity => compressed,
         BodyEncoding::Gzip | BodyEncoding::Zstd => {
+            let _permit = tokio::time::timeout(
+                Duration::from_secs(5),
+                decompress_semaphore.acquire(),
+            )
+            .await
+            .map_err(|_| ErrorPayload::new(ErrorCode::ErrRateLimited, "Decompression queue busy"))?
+            .map_err(|_| ErrorPayload::new(ErrorCode::ErrUpstream, "Decompression queue closed"))?;
             tokio::task::spawn_blocking(move || {
                 decompress_bounded(&compressed, encoding, limit)
             })
@@ -436,17 +468,25 @@ async fn read_and_decode_json_body(
 }
 
 async fn health_handler(State(state): State<ProxyRouterState>) -> Response {
-    let st_clone = state.store.clone();
-    let Ok(Ok(outcome)) = tokio::task::spawn_blocking(move || st_clone.load_state_resilient()).await else {
-        return openai_error_response(ErrorCode::ErrUpstream, "Failed to load state");
+    let Ok(_permit) = state.health_semaphore.try_acquire() else {
+        return openai_error_response(ErrorCode::ErrRateLimited, "Health check busy");
     };
-    let snapshot = build_app_snapshot(&outcome.state, &state.runtime, Vec::new());
+    let proxy_state = *state
+        .runtime
+        .status_state
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let running = proxy_state == ProxyServerState::Running;
     Json(ProxyHealthResponse {
-        ok: snapshot.proxy_status.state == ProxyServerState::Running,
-        state: snapshot.proxy_status.state,
-        serving_account_id: snapshot.proxy_status.serving_account_id,
-        enabled_pool_count: snapshot.enabled_pool_count,
-        failover_remaining_pct: snapshot.proxy_config.failover_remaining_pct,
+        ok: running,
+        state: proxy_state,
+        serving_account_id: if running {
+            state.runtime.serving_id()
+        } else {
+            None
+        },
+        enabled_pool_count: state.runtime.enabled_pool_count.load(Ordering::Acquire),
+        failover_remaining_pct: state.runtime.failover_remaining_pct.load(Ordering::Acquire),
     })
     .into_response()
 }
@@ -833,6 +873,7 @@ fn emit_proxy_failover(
     from_slot: &StoredCodexAccount,
     tried: &HashSet<String>,
     reason: FailoverReason,
+    telemetry: FailoverTelemetry<'_>,
 ) {
     let now = Utc::now();
     let eligible = eligible_codex_accounts(stored, &state.runtime, tried, now);
@@ -847,14 +888,16 @@ fn emit_proxy_failover(
             .set_serving_id(next_slot.map(|a| a.id.clone()));
     }
 
-    state.sink.emit_auto_switched(&FailoverEvent {
+    let event = FailoverEvent {
         from_account_id: from_slot.id.clone(),
         from_account_name: from_slot.name.clone(),
         to_account_id: next_slot.map(|a| a.id.clone()),
         to_account_name: next_slot.map(|a| a.name.clone()),
         reason,
         timestamp: now.to_rfc3339(),
-    });
+    };
+    telemetry.publish(&event);
+    state.sink.emit_auto_switched(&event);
     emit_snapshot_and_tray(stored, &state.runtime, state.sink.as_ref());
 }
 
@@ -864,6 +907,7 @@ async fn emit_proxy_failover_fresh(
     from_slot: &StoredCodexAccount,
     tried: &HashSet<String>,
     reason: FailoverReason,
+    telemetry: FailoverTelemetry<'_>,
 ) {
     let st_clone = state.store.clone();
     let latest = tokio::task::spawn_blocking(move || st_clone.load_state_resilient())
@@ -872,7 +916,7 @@ async fn emit_proxy_failover_fresh(
         .and_then(Result::ok)
         .map(|o| o.state)
         .unwrap_or_else(|| fallback_stored.clone());
-    emit_proxy_failover(state, &latest, from_slot, tried, reason);
+    emit_proxy_failover(state, &latest, from_slot, tried, reason, telemetry);
 }
 
 fn extract_usage_tokens_from_obj(usage: &Value) -> ApiUsageTokens {
@@ -1455,6 +1499,7 @@ async fn maybe_pre_expiry_refresh(
     config_dir: &std::path::Path,
     tried: &HashSet<String>,
     mode: PreExpiryMode,
+    telemetry: FailoverTelemetry<'_>,
 ) -> PreExpiryOutcome {
     if slot.is_default || !stored_state.settings.auto_refresh_codex_oauth {
         return PreExpiryOutcome::Proceed;
@@ -1497,6 +1542,7 @@ async fn maybe_pre_expiry_refresh(
                     slot,
                     tried,
                     FailoverReason::Auth401,
+                    telemetry,
                 )
                 .await;
             }
@@ -1511,6 +1557,7 @@ async fn maybe_pre_expiry_refresh(
                     slot,
                     tried,
                     FailoverReason::NetworkError,
+                    telemetry,
                 )
                 .await;
             }
@@ -1518,6 +1565,18 @@ async fn maybe_pre_expiry_refresh(
         }
         _ => PreExpiryOutcome::Proceed,
     }
+}
+
+async fn read_inference_error_body(
+    response: reqwest::Response,
+    observer: &mut AttemptObserver,
+) -> Result<Bytes, ErrorPayload> {
+    let result = read_response_bytes_bounded(response, MAX_SSE_BUFFER_BYTES).await;
+    match &result {
+        Ok(body) => observer.body_complete(body),
+        Err(_) => observer.network_error(),
+    }
+    result
 }
 
 async fn handle_codex_inference(
@@ -1529,7 +1588,15 @@ async fn handle_codex_inference(
     if let Err(err) = verify_proxy_auth(&state.runtime, &headers) {
         return openai_error_response(err.code, err.message);
     }
-    let (raw_body, raw_bytes) = match read_and_decode_json_body(&state.runtime, &headers, body).await {
+    let admission = TraceAdmission::begin(&state.runtime);
+    let (raw_body, raw_bytes) = match read_and_decode_json_body(
+        &state.runtime,
+        &state.decompress_semaphore,
+        &headers,
+        body,
+    )
+    .await
+    {
         Ok(res) => res,
         Err(err) => return openai_error_response(err.code, err.message),
     };
@@ -1544,6 +1611,9 @@ async fn handle_codex_inference(
         .get("stream")
         .and_then(Value::as_bool)
         .unwrap_or(false);
+    let mut trace = admission.map(|admission| {
+        admission.accept_with_session(&state.runtime, &model, &headers, &raw_body)
+    });
     let session_id = extract_session_id(&headers, &raw_body, &raw_bytes);
 
     let mut upstream_body = match protocol {
@@ -1564,6 +1634,9 @@ async fn handle_codex_inference(
     let Ok(Ok(initial_outcome)) =
         tokio::task::spawn_blocking(move || st_init.load_state_resilient()).await
     else {
+        if let Some(trace) = &trace {
+            trace.error();
+        }
         return openai_error_response(ErrorCode::ErrUpstream, "Failed to read account state");
     };
     let initial_eligible = eligible_codex_accounts(
@@ -1573,6 +1646,9 @@ async fn handle_codex_inference(
         Utc::now(),
     );
     if initial_eligible.is_empty() {
+        if let Some(trace) = &trace {
+            trace.error();
+        }
         return openai_error_response(
             ErrorCode::ErrRateLimited,
             "No eligible Codex account available in pool",
@@ -1612,7 +1688,8 @@ async fn handle_codex_inference(
 
         tried.insert(selected.id.clone());
 
-        let Ok(config_dir) = resolve_codex_config_dir(&state.store, &stored_state, &selected) else {
+        let Ok(config_dir) = resolve_codex_config_dir(&state.store, &stored_state, &selected)
+        else {
             continue;
         };
 
@@ -1624,6 +1701,7 @@ async fn handle_codex_inference(
             &config_dir,
             &tried,
             PreExpiryMode::Inference,
+            FailoverTelemetry::from_trace(trace.as_ref()),
         )
         .await
             == PreExpiryOutcome::SkipSlot
@@ -1639,32 +1717,48 @@ async fn handle_codex_inference(
                 .ok()
                 .flatten()
             else {
-                persist_codex_needs_login(&state.store, &state.runtime, state.sink.as_ref(), &selected.id).await;
+                persist_codex_needs_login(
+                    &state.store,
+                    &state.runtime,
+                    state.sink.as_ref(),
+                    &selected.id,
+                )
+                .await;
                 emit_proxy_failover_fresh(
                     &state,
                     &stored_state,
                     &selected,
                     &tried,
                     FailoverReason::Auth401,
+                    FailoverTelemetry::from_trace(trace.as_ref()),
                 )
                 .await;
                 break;
             };
             let Some(access_token) = auth.access_token.clone() else {
-                persist_codex_needs_login(&state.store, &state.runtime, state.sink.as_ref(), &selected.id).await;
+                persist_codex_needs_login(
+                    &state.store,
+                    &state.runtime,
+                    state.sink.as_ref(),
+                    &selected.id,
+                )
+                .await;
                 emit_proxy_failover_fresh(
                     &state,
                     &stored_state,
                     &selected,
                     &tried,
                     FailoverReason::Auth401,
+                    FailoverTelemetry::from_trace(trace.as_ref()),
                 )
                 .await;
                 break;
             };
 
             let req_builder = apply_codex_upstream_headers(
-                state.client.post(&state.runtime.endpoints.codex_responses_url),
+                state
+                    .client
+                    .post(&state.runtime.endpoints.codex_responses_url),
                 &access_token,
                 "text/event-stream",
                 auth.account_id.as_deref(),
@@ -1685,9 +1779,11 @@ async fn handle_codex_inference(
                 );
             }
 
+            let mut observer = AttemptObserver::new(trace.as_ref(), &selected.id);
             let resp = tokio::select! {
                 biased;
                 _ = cancel_rx.changed() => {
+                    observer.cancelled();
                     return openai_error_response(
                         ErrorCode::ErrUpstream,
                         "Proxy stopped while awaiting upstream response",
@@ -1696,14 +1792,14 @@ async fn handle_codex_inference(
                 res = req_builder.json(&upstream_body).send() => match res {
                     Ok(r) => r,
                     Err(_) => {
+                        observer.network_error();
                         state.runtime.set_cooldown(&selected.id, 60);
                         emit_proxy_failover_fresh(
                             &state,
                             &stored_state,
                             &selected,
                             &tried,
-                            FailoverReason::NetworkError,
-                        )
+                            FailoverReason::NetworkError, FailoverTelemetry::from_trace(trace.as_ref()),)
                         .await;
                         break;
                     }
@@ -1711,15 +1807,17 @@ async fn handle_codex_inference(
             };
 
             let req_status = resp.status();
+            observer.http_status(req_status.as_u16());
             let axum_status =
                 StatusCode::from_u16(req_status.as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
             let resp_headers = copy_safe_upstream_headers(resp.headers());
 
             if matches!(req_status.as_u16(), 400 | 404 | 422) {
-                let err_body = match read_response_bytes_bounded(resp, MAX_SSE_BUFFER_BYTES).await {
+                let err_body = match read_inference_error_body(resp, &mut observer).await {
                     Ok(b) => b,
                     Err(e) => return openai_error_response(e.code, e.message),
                 };
+                observer.end_response();
                 return (axum_status, resp_headers, err_body).into_response();
             }
 
@@ -1752,7 +1850,7 @@ async fn handle_codex_inference(
                         }
                         IsolatedRefreshStatus::TransientError => {
                             if let Ok(err_body) =
-                                read_response_bytes_bounded(resp, MAX_SSE_BUFFER_BYTES).await
+                                read_inference_error_body(resp, &mut observer).await
                             {
                                 last_upstream_error = Some((axum_status, resp_headers, err_body));
                             }
@@ -1763,13 +1861,15 @@ async fn handle_codex_inference(
                                 &selected,
                                 &tried,
                                 FailoverReason::NetworkError,
+                                FailoverTelemetry::from_trace(trace.as_ref()),
                             )
                             .await;
                             break;
                         }
-                        IsolatedRefreshStatus::NeedsLogin | IsolatedRefreshStatus::SkippedDefault => {
+                        IsolatedRefreshStatus::NeedsLogin
+                        | IsolatedRefreshStatus::SkippedDefault => {
                             if let Ok(err_body) =
-                                read_response_bytes_bounded(resp, MAX_SSE_BUFFER_BYTES).await
+                                read_inference_error_body(resp, &mut observer).await
                             {
                                 last_upstream_error = Some((axum_status, resp_headers, err_body));
                             }
@@ -1790,6 +1890,7 @@ async fn handle_codex_inference(
                                 &selected,
                                 &tried,
                                 FailoverReason::Auth401,
+                                FailoverTelemetry::from_trace(trace.as_ref()),
                             )
                             .await;
                             break;
@@ -1797,22 +1898,30 @@ async fn handle_codex_inference(
                     }
                 }
 
-                if let Ok(err_body) = read_response_bytes_bounded(resp, MAX_SSE_BUFFER_BYTES).await {
+                if let Ok(err_body) = read_inference_error_body(resp, &mut observer).await {
                     last_upstream_error = Some((axum_status, resp_headers, err_body));
                 }
-                persist_codex_needs_login(&state.store, &state.runtime, state.sink.as_ref(), &selected.id).await;
+                persist_codex_needs_login(
+                    &state.store,
+                    &state.runtime,
+                    state.sink.as_ref(),
+                    &selected.id,
+                )
+                .await;
                 emit_proxy_failover_fresh(
                     &state,
                     &stored_state,
                     &selected,
                     &tried,
                     FailoverReason::Auth401,
+                    FailoverTelemetry::from_trace(trace.as_ref()),
                 )
                 .await;
                 break;
             }
 
-            if req_status == reqwest::StatusCode::TOO_MANY_REQUESTS || req_status.is_server_error() {
+            if req_status == reqwest::StatusCode::TOO_MANY_REQUESTS || req_status.is_server_error()
+            {
                 let secs = if req_status == reqwest::StatusCode::TOO_MANY_REQUESTS {
                     parse_retry_after_secs(resp.headers())
                 } else {
@@ -1823,28 +1932,35 @@ async fn handle_codex_inference(
                 } else {
                     FailoverReason::Upstream5xx
                 };
-                if let Ok(err_body) = read_response_bytes_bounded(resp, MAX_SSE_BUFFER_BYTES).await {
+                if let Ok(err_body) = read_inference_error_body(resp, &mut observer).await {
                     last_upstream_error = Some((axum_status, resp_headers, err_body));
                 }
                 state.runtime.set_cooldown(&selected.id, secs);
-                emit_proxy_failover_fresh(&state, &stored_state, &selected, &tried, reason).await;
+                emit_proxy_failover_fresh(
+                    &state,
+                    &stored_state,
+                    &selected,
+                    &tried,
+                    reason,
+                    FailoverTelemetry::from_trace(trace.as_ref()),
+                )
+                .await;
                 break;
             }
 
             if !req_status.is_success() {
-                let err_body = match read_response_bytes_bounded(resp, MAX_SSE_BUFFER_BYTES).await {
+                let err_body = match read_inference_error_body(resp, &mut observer).await {
                     Ok(b) => b,
                     Err(e) => return openai_error_response(e.code, e.message),
                 };
+                observer.end_response();
                 return (axum_status, resp_headers, err_body).into_response();
             }
 
             // 200 OK
             state.runtime.clear_errored_and_cooldown(&selected.id);
             let prev_serving = state.runtime.serving_id();
-            state
-                .runtime
-                .set_serving_id(Some(selected.id.clone()));
+            state.runtime.set_serving_id(Some(selected.id.clone()));
             state
                 .runtime
                 .record_last_used_ram(&selected.id, Utc::now().to_rfc3339());
@@ -1881,14 +1997,14 @@ async fn handle_codex_inference(
                                 Some(Ok(c)) if c.is_empty() => continue,
                                 Some(Ok(c)) => break Some(c),
                                 Some(Err(_)) => {
+                                    observer.network_error();
                                     state.runtime.set_cooldown(&selected.id, 60);
                                     emit_proxy_failover_fresh(
                                         &state,
                                         &stored_state,
                                         &selected,
                                         &tried,
-                                        FailoverReason::NetworkError,
-                                    )
+                                        FailoverReason::NetworkError, FailoverTelemetry::from_trace(trace.as_ref()),)
                                     .await;
                                     return openai_error_response(
                                         ErrorCode::ErrUpstream,
@@ -1911,6 +2027,9 @@ async fn handle_codex_inference(
                 if first.is_some() {
                     recorder.arm();
                 }
+                if let Some(first) = first.as_ref() {
+                    observer.chunk(first);
+                }
                 let sniffer = StreamSniffer::new(protocol, model.clone(), recorder);
 
                 let state_for_stream = state.clone();
@@ -1918,23 +2037,45 @@ async fn handle_codex_inference(
                 let slot_for_stream = selected.clone();
                 let tried_for_stream = tried.clone();
                 let stream = futures_util::stream::unfold(
-                    (upstream_stream, sniffer, first, false, cancel_rx),
-                    move |(mut upstream, mut sniffer, mut pending, finished, mut cancel_rx)| {
+                    (
+                        upstream_stream,
+                        sniffer,
+                        first,
+                        false,
+                        cancel_rx,
+                        observer,
+                        trace.take(),
+                    ),
+                    move |(
+                        mut upstream,
+                        mut sniffer,
+                        mut pending,
+                        finished,
+                        mut cancel_rx,
+                        mut observer,
+                        trace,
+                    )| {
                         let st = state_for_stream.clone();
                         let stored_st = stored_for_stream.clone();
                         let slot = slot_for_stream.clone();
                         let tried_set = tried_for_stream.clone();
                         async move {
                             loop {
-                                if finished || *cancel_rx.borrow() {
+                                if finished {
                                     return None;
                                 }
+                                if *cancel_rx.borrow() {
+                                    observer.cancelled();
+                                    return None;
+                                }
+                                let was_pending = pending.is_some();
                                 let next_item = if let Some(chunk) = pending.take() {
                                     Some(Ok(chunk))
                                 } else {
                                     tokio::select! {
                                         biased;
                                         _ = cancel_rx.changed() => {
+                                            observer.cancelled();
                                             return None;
                                         }
                                         item = upstream.next() => item,
@@ -1942,6 +2083,9 @@ async fn handle_codex_inference(
                                 };
                                 match next_item {
                                     Some(Ok(chunk)) => {
+                                        if !was_pending {
+                                            observer.chunk(&chunk);
+                                        }
                                         match sniffer.process_chunk(&chunk) {
                                             Ok(out) => {
                                                 if out.is_empty() {
@@ -1949,10 +2093,14 @@ async fn handle_codex_inference(
                                                 }
                                                 return Some((
                                                     Ok::<Bytes, std::io::Error>(out),
-                                                    (upstream, sniffer, None, false, cancel_rx),
+                                                    (
+                                                        upstream, sniffer, None, false, cancel_rx,
+                                                        observer, trace,
+                                                    ),
                                                 ));
                                             }
                                             Err(err) => {
+                                                observer.network_error();
                                                 st.runtime.set_cooldown(&slot.id, 60);
                                                 emit_proxy_failover_fresh(
                                                     &st,
@@ -1960,16 +2108,21 @@ async fn handle_codex_inference(
                                                     &slot,
                                                     &tried_set,
                                                     FailoverReason::NetworkError,
+                                                    FailoverTelemetry::from_trace(trace.as_ref()),
                                                 )
                                                 .await;
                                                 return Some((
                                                     Err(std::io::Error::other(err.message)),
-                                                    (upstream, sniffer, None, true, cancel_rx),
+                                                    (
+                                                        upstream, sniffer, None, true, cancel_rx,
+                                                        observer, trace,
+                                                    ),
                                                 ));
                                             }
                                         }
                                     }
                                     Some(Err(_)) => {
+                                        observer.network_error();
                                         st.runtime.set_cooldown(&slot.id, 60);
                                         emit_proxy_failover_fresh(
                                             &st,
@@ -1977,18 +2130,23 @@ async fn handle_codex_inference(
                                             &slot,
                                             &tried_set,
                                             FailoverReason::NetworkError,
+                                            FailoverTelemetry::from_trace(trace.as_ref()),
                                         )
                                         .await;
                                         return None;
                                     }
                                     None => {
+                                        observer.eof();
                                         let tail = sniffer.flush_trailing();
                                         if tail.is_empty() {
                                             return None;
                                         }
                                         return Some((
                                             Ok::<Bytes, std::io::Error>(tail),
-                                            (upstream, sniffer, None, true, cancel_rx),
+                                            (
+                                                upstream, sniffer, None, true, cancel_rx, observer,
+                                                trace,
+                                            ),
                                         ));
                                     }
                                 }
@@ -2022,6 +2180,7 @@ async fn handle_codex_inference(
                 let chunk_opt = tokio::select! {
                     biased;
                     _ = cancel_rx.changed() => {
+                        observer.cancelled();
                         return openai_error_response(
                             ErrorCode::ErrUpstream,
                             "Proxy stopped while reading upstream response",
@@ -2036,11 +2195,13 @@ async fn handle_codex_inference(
                     Ok(chunk) => {
                         if collected.len().saturating_add(chunk.len()) > MAX_NON_STREAM_BUFFER_BYTES
                         {
+                            observer.network_error();
                             return openai_error_response(
                                 ErrorCode::ErrUpstream,
                                 "Upstream response exceeded 64 MB limit",
                             );
                         }
+                        observer.chunk(&chunk);
                         collected.extend_from_slice(&chunk);
                     }
                     Err(_) => {
@@ -2051,6 +2212,7 @@ async fn handle_codex_inference(
             }
 
             if stream_cut {
+                observer.network_error();
                 state.runtime.set_cooldown(&selected.id, 60);
                 emit_proxy_failover_fresh(
                     &state,
@@ -2058,6 +2220,7 @@ async fn handle_codex_inference(
                     &selected,
                     &tried,
                     FailoverReason::NetworkError,
+                    FailoverTelemetry::from_trace(trace.as_ref()),
                 )
                 .await;
                 break;
@@ -2068,12 +2231,16 @@ async fn handle_codex_inference(
             let looks_like_sse = content_type.contains("text/event-stream")
                 || head_trimmed.starts_with("event:")
                 || head_trimmed.starts_with("data:");
+            if looks_like_sse {
+                observer.eof();
+            }
 
             let final_json = if looks_like_sse {
                 match aggregate_sse_responses_json(&collected) {
                     Some(v) => v,
                     None => {
                         // Premature SSE termination before completion -> cooldown & failover
+                        observer.network_error();
                         state.runtime.set_cooldown(&selected.id, 60);
                         emit_proxy_failover_fresh(
                             &state,
@@ -2081,6 +2248,7 @@ async fn handle_codex_inference(
                             &selected,
                             &tried,
                             FailoverReason::NetworkError,
+                            FailoverTelemetry::from_trace(trace.as_ref()),
                         )
                         .await;
                         break;
@@ -2090,6 +2258,7 @@ async fn handle_codex_inference(
                 match serde_json::from_slice::<Value>(&collected) {
                     Ok(v) => v,
                     Err(_) => {
+                        observer.network_error();
                         state.runtime.set_cooldown(&selected.id, 60);
                         emit_proxy_failover_fresh(
                             &state,
@@ -2097,12 +2266,20 @@ async fn handle_codex_inference(
                             &selected,
                             &tried,
                             FailoverReason::NetworkError,
+                            FailoverTelemetry::from_trace(trace.as_ref()),
                         )
                         .await;
                         break;
                     }
                 }
             };
+
+            if looks_like_sse {
+                observer.success();
+            } else {
+                observer.json(&final_json);
+            }
+            observer.end_response();
 
             let mut recorder = UsageRecorder::new(
                 state.store.clone(),
@@ -2122,6 +2299,9 @@ async fn handle_codex_inference(
         }
     }
 
+    if let Some(trace) = &trace {
+        trace.error();
+    }
     if let Some((status, resp_headers, err_body)) = last_upstream_error {
         return (status, resp_headers, err_body).into_response();
     }
@@ -2154,7 +2334,10 @@ async fn wham_accounts_check_handler(
     handle_wham_metadata(state, headers, WhamEndpoint::AccountsCheck).await
 }
 
-fn wham_candidate_slots(state: &StoredState, runtime: &ProxyRuntimeState) -> Vec<StoredCodexAccount> {
+fn wham_candidate_slots(
+    state: &StoredState,
+    runtime: &ProxyRuntimeState,
+) -> Vec<StoredCodexAccount> {
     let mut candidates = Vec::new();
     let mut seen = HashSet::new();
 
@@ -2200,9 +2383,13 @@ async fn handle_wham_metadata(
         return openai_error_response(err.code, err.message);
     }
 
+    let telemetry_job = state
+        .runtime
+        .telemetry
+        .get()
+        .and_then(|producer| producer.begin());
     let st_init = state.store.clone();
-    let Ok(Ok(outcome)) =
-        tokio::task::spawn_blocking(move || st_init.load_state_resilient()).await
+    let Ok(Ok(outcome)) = tokio::task::spawn_blocking(move || st_init.load_state_resilient()).await
     else {
         return openai_error_response(ErrorCode::ErrUpstream, "Failed to load state");
     };
@@ -2245,6 +2432,7 @@ async fn handle_wham_metadata(
             &config_dir,
             &tried,
             PreExpiryMode::WhamMetadata,
+            FailoverTelemetry::from_job(telemetry_job.as_ref()),
         )
         .await
             == PreExpiryOutcome::SkipSlot
@@ -2260,7 +2448,13 @@ async fn handle_wham_metadata(
                 .ok()
                 .flatten()
             else {
-                persist_codex_needs_login(&state.store, &state.runtime, state.sink.as_ref(), &slot.id).await;
+                persist_codex_needs_login(
+                    &state.store,
+                    &state.runtime,
+                    state.sink.as_ref(),
+                    &slot.id,
+                )
+                .await;
                 if state.runtime.serving_id().as_deref() == Some(slot.id.as_str()) {
                     emit_proxy_failover_fresh(
                         &state,
@@ -2268,13 +2462,20 @@ async fn handle_wham_metadata(
                         &slot,
                         &tried,
                         FailoverReason::Auth401,
+                        FailoverTelemetry::from_job(telemetry_job.as_ref()),
                     )
                     .await;
                 }
                 break;
             };
             let Some(access_token) = auth.access_token.clone() else {
-                persist_codex_needs_login(&state.store, &state.runtime, state.sink.as_ref(), &slot.id).await;
+                persist_codex_needs_login(
+                    &state.store,
+                    &state.runtime,
+                    state.sink.as_ref(),
+                    &slot.id,
+                )
+                .await;
                 if state.runtime.serving_id().as_deref() == Some(slot.id.as_str()) {
                     emit_proxy_failover_fresh(
                         &state,
@@ -2282,6 +2483,7 @@ async fn handle_wham_metadata(
                         &slot,
                         &tried,
                         FailoverReason::Auth401,
+                        FailoverTelemetry::from_job(telemetry_job.as_ref()),
                     )
                     .await;
                 }
@@ -2317,7 +2519,8 @@ async fn handle_wham_metadata(
                 StatusCode::from_u16(req_status.as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
             let mut resp_headers = copy_safe_upstream_headers(resp.headers());
 
-            if req_status == reqwest::StatusCode::TOO_MANY_REQUESTS || req_status.is_server_error() {
+            if req_status == reqwest::StatusCode::TOO_MANY_REQUESTS || req_status.is_server_error()
+            {
                 // Immediately passthrough without cooldown or auto-switched!
                 let body = match read_response_bytes_bounded(resp, MAX_SSE_BUFFER_BYTES).await {
                     Ok(b) => b,
@@ -2361,7 +2564,8 @@ async fn handle_wham_metadata(
                             }
                             break;
                         }
-                        IsolatedRefreshStatus::NeedsLogin | IsolatedRefreshStatus::SkippedDefault => {
+                        IsolatedRefreshStatus::NeedsLogin
+                        | IsolatedRefreshStatus::SkippedDefault => {
                             if let Ok(body) =
                                 read_response_bytes_bounded(resp, MAX_SSE_BUFFER_BYTES).await
                             {
@@ -2385,6 +2589,7 @@ async fn handle_wham_metadata(
                                     &slot,
                                     &tried,
                                     FailoverReason::Auth401,
+                                    FailoverTelemetry::from_job(telemetry_job.as_ref()),
                                 )
                                 .await;
                             }
@@ -2396,7 +2601,13 @@ async fn handle_wham_metadata(
                 if let Ok(body) = read_response_bytes_bounded(resp, MAX_SSE_BUFFER_BYTES).await {
                     last_upstream_error = Some((axum_status, resp_headers, body));
                 }
-                persist_codex_needs_login(&state.store, &state.runtime, state.sink.as_ref(), &slot.id).await;
+                persist_codex_needs_login(
+                    &state.store,
+                    &state.runtime,
+                    state.sink.as_ref(),
+                    &slot.id,
+                )
+                .await;
                 if state.runtime.serving_id().as_deref() == Some(slot.id.as_str()) {
                     emit_proxy_failover_fresh(
                         &state,
@@ -2404,6 +2615,7 @@ async fn handle_wham_metadata(
                         &slot,
                         &tried,
                         FailoverReason::Auth401,
+                        FailoverTelemetry::from_job(telemetry_job.as_ref()),
                     )
                     .await;
                 }
@@ -2439,6 +2651,7 @@ async fn handle_wham_metadata(
 
 #[cfg(test)]
 mod tests {
+    mod ops_tests;
     use super::*;
     use crate::models::{AppSettings, AppSnapshot, QuotaInfo, QuotaWindow, ToolId};
     use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
@@ -3482,10 +3695,19 @@ mod tests {
     async fn stream_sniffer_incremental_framing_and_non_stream_cancel_on_stop() {
         let dir = std::env::temp_dir().join(format!("aisw-sniffer-{}", Uuid::new_v4()));
         let store = Store::for_test(dir.clone()).unwrap();
-        let runtime = Arc::new(ProxyRuntimeState::from_stored(&StoredState::default(), "aisw_test".into()));
+        let runtime = Arc::new(ProxyRuntimeState::from_stored(
+            &StoredState::default(),
+            "aisw_test".into(),
+        ));
 
         // Incremental split across \r\n\r\n, \r\n\r + \n, and multiple events in single chunk
-        let rec = UsageRecorder::new(store.clone(), Arc::clone(&runtime), "cdx_1".into(), "gpt-5.4".into(), false);
+        let rec = UsageRecorder::new(
+            store.clone(),
+            Arc::clone(&runtime),
+            "cdx_1".into(),
+            "gpt-5.4".into(),
+            false,
+        );
         let mut sniffer = StreamSniffer::new(ClientProtocol::OpenAiChat, "gpt-5.4".into(), rec);
         let part1 = b"data: {\"type\":\"response.output_text.delta\",\"delta\":\"Hi\"}\r\n\r";
         assert!(sniffer.process_chunk(part1).unwrap().is_empty());
@@ -3497,28 +3719,34 @@ mod tests {
 
         // Non-stream cancellation when ProxyServerHandle::stop() fires mid-upstream-body
         let valid_jwt = make_jwt(Utc::now().timestamp() + 3600);
+        let body_ready = Arc::new(tokio::sync::Notify::new());
+        let handler_ready = body_ready.clone();
         let mock_app = Router::new().route(
-            "/backend-api/codex/responses",
-            post(|| async {
-                let slow_stream = futures_util::stream::unfold(0u8, |step| async move {
-                    if step == 0 {
-                        Some((
-                            Ok::<Bytes, std::io::Error>(Bytes::from_static(b"data: {\"type\":\"response.output_text.delta\",\"delta\":\"a\"}\n\n")),
-                            1,
-                        ))
-                    } else {
-                        tokio::time::sleep(Duration::from_secs(30)).await;
-                        None
+                "/backend-api/codex/responses",
+                post(move || {
+                    let ready = handler_ready.clone();
+                    async move {
+                    let slow_stream = futures_util::stream::unfold((0u8, ready), |(step, ready)| async move {
+                        if step == 0 {
+                            ready.notify_one();
+                            Some((
+                                Ok::<Bytes, std::io::Error>(Bytes::from_static(b"data: {\"type\":\"response.output_text.delta\",\"delta\":\"a\"}\n\n")),
+                                (1, ready),
+                            ))
+                        } else {
+                            tokio::time::sleep(Duration::from_secs(30)).await;
+                            None
+                        }
+                    });
+                    (
+                        StatusCode::OK,
+                        [(header::CONTENT_TYPE, "text/event-stream")],
+                        Body::from_stream(slow_stream),
+                    )
+                        .into_response()
                     }
-                });
-                (
-                    StatusCode::OK,
-                    [(header::CONTENT_TYPE, "text/event-stream")],
-                    Body::from_stream(slow_stream),
-                )
-                    .into_response()
-            }),
-        );
+                }),
+            );
         let mock_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let mock_port = mock_listener.local_addr().unwrap().port();
         let mock_srv = tokio::spawn(async move {
@@ -3533,7 +3761,12 @@ mod tests {
         let slots = vec![make_slot("cdx_1", "Slot 1", 1, 90.0)];
         let (pdir, pstore, _rt, _sink, port, mut handle) =
             spawn_proxy_with_endpoints("cancel-nonstream", slots, secret, endpoints).await;
-        write_auth(&pstore.account_dir(&ToolId::Codex, "cdx_1").unwrap(), &valid_jwt, "rt_1", "2026-12-16T00:00:00Z");
+        write_auth(
+            &pstore.account_dir(&ToolId::Codex, "cdx_1").unwrap(),
+            &valid_jwt,
+            "rt_1",
+            "2026-12-16T00:00:00Z",
+        );
 
         let client = reqwest::Client::new();
         let req_task = tokio::spawn(async move {
@@ -3545,7 +3778,9 @@ mod tests {
                 .await
         });
 
-        tokio::time::sleep(Duration::from_millis(80)).await;
+        tokio::time::timeout(Duration::from_secs(5), body_ready.notified())
+            .await
+            .unwrap();
         let stop_started = std::time::Instant::now();
         handle.stop().await;
         assert!(stop_started.elapsed() < Duration::from_secs(2));
@@ -3796,6 +4031,44 @@ mod tests {
 
         handle.stop().await;
         mock_srv.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn zstd_decompress_bounded_enforces_window_log_max_and_reads_ram_health() {
+        let small = serde_json::json!({"model":"gpt-5.4","input":"hello"}).to_string();
+        let compressed_small = zstd::stream::encode_all(small.as_bytes(), 3).unwrap();
+        let limit = 2 * 1024 * 1024;
+        let decoded = decompress_bounded(&compressed_small, BodyEncoding::Zstd, limit).unwrap();
+        assert_eq!(decoded, small.as_bytes());
+
+        // Frame requesting a 16 MiB window (windowLog = 24) must be rejected under a 2 MiB limit (windowLog <= 21).
+        let mut encoder = zstd::stream::write::Encoder::new(Vec::new(), 3).unwrap();
+        encoder.window_log(24).unwrap();
+        std::io::Write::write_all(&mut encoder, small.as_bytes()).unwrap();
+        let huge_window_frame = encoder.finish().unwrap();
+        let err = decompress_bounded(&huge_window_frame, BodyEncoding::Zstd, limit).unwrap_err();
+        assert_eq!(err.code, ErrorCode::ErrValidation);
+
+        let slots = vec![make_slot("cdx_1", "Slot 1", 1, 90.0)];
+        let (dir, _store, runtime, _sink, port, mut handle) =
+            spawn_proxy("ram-health", slots, "aisw_HealthRamSecret123456", limit as u64).await;
+        // Corrupt on-disk state.json to prove GET /health reads cached RAM without disk I/O.
+        std::fs::write(dir.join("state.json"), b"{not-json").unwrap();
+        runtime.enabled_pool_count.store(3, Ordering::Release);
+        let client = reqwest::Client::new();
+        let health: ProxyHealthResponse = client
+            .get(format!("http://127.0.0.1:{port}/health"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(health.ok);
+        assert_eq!(health.enabled_pool_count, 3);
+        assert_eq!(health.serving_account_id.as_deref(), Some("cdx_1"));
+        handle.stop().await;
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

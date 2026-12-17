@@ -3,7 +3,10 @@
   "identifier": "default",
   "description": "Default desktop permissions for main window",
   "windows": ["main"],
+  "local": true,
   "permissions": [
+    "legacy-commands",
+    "ops-commands",
     "core:default",
     "core:window:allow-start-dragging",
     "clipboard-manager:allow-write-text",

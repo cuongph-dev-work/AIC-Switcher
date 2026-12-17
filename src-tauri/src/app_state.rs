@@ -228,10 +228,16 @@ fn sync_runtime_config_from_state(
 
 pub struct AppController {
     pub store: Store,
+    pub ops: Arc<crate::ops::OpsRuntime>,
+    pub recovery: crate::recovery::Recovery,
+    pub ops_account_lock: tokio::sync::Mutex<()>,
+    pub diagnostics: crate::diagnostics::Diagnostics,
+    pub diagnostic_backend: Option<Arc<dyn crate::diagnostics::DiagnosticBackend>>,
     pub runtime: Arc<ProxyRuntimeState>,
     pub locks: Arc<AppLocks>,
     pub sink: Arc<dyn AppEventSink>,
-    pub proxy_handle: tokio::sync::Mutex<Option<ProxyServerHandle>>,
+    pub proxy_handle: Arc<tokio::sync::RwLock<Option<ProxyServerHandle>>>,
+    pub(crate) proxy_control_lock: tokio::sync::Mutex<()>,
     pub rotate_key_lock: tokio::sync::Mutex<()>,
     pub startup_warnings: std::sync::Mutex<Vec<String>>,
     pub agy_backend: Arc<dyn AgyCliBackend>,
@@ -240,21 +246,35 @@ pub struct AppController {
     pub vault_backend: Arc<dyn ProxyKeyVaultBackend>,
     pub cli_detect_backend: Arc<dyn CliDetectBackend>,
     pub cli_update_backend: Arc<dyn CliUpdateBackend>,
+    background_workers: std::sync::Mutex<Vec<tauri::async_runtime::JoinHandle<()>>>,
+    telemetry_worker: std::sync::Mutex<Option<tauri::async_runtime::JoinHandle<()>>>,
+    shutdown_lock: tokio::sync::Mutex<bool>,
 }
 
 impl AppController {
     pub fn new(store: Store, sink: Arc<dyn AppEventSink>) -> Self {
-        let (state, initial_warnings) = match store.load_state_resilient() {
-            Ok(outcome) => (outcome.state, outcome.warnings),
-            Err(_) => (StoredState::default(), Vec::new()),
+        let (state, initial_warnings, state_loaded) = match store.load_state_resilient() {
+            Ok(outcome) => (outcome.state, outcome.warnings, true),
+            Err(_) => (StoredState::default(), Vec::new(), false),
         };
+        let ops = Arc::new(crate::ops::OpsRuntime::new(
+            &store,
+            state_loaded.then_some(&state),
+        ));
         let runtime = Arc::new(ProxyRuntimeState::from_stored(&state, String::new()));
+        let proxy_handle = Arc::new(tokio::sync::RwLock::new(None));
         Self {
             store,
+            ops,
+            recovery: crate::recovery::Recovery::default(),
+            ops_account_lock: tokio::sync::Mutex::new(()),
+            diagnostics: crate::diagnostics::Diagnostics::default(),
+            diagnostic_backend: None,
             runtime,
             locks: Arc::new(AppLocks::default()),
             sink,
-            proxy_handle: tokio::sync::Mutex::new(None),
+            proxy_handle,
+            proxy_control_lock: tokio::sync::Mutex::new(()),
             rotate_key_lock: tokio::sync::Mutex::new(()),
             startup_warnings: std::sync::Mutex::new(initial_warnings),
             agy_backend: Arc::new(RealAgyCliBackend),
@@ -263,7 +283,45 @@ impl AppController {
             vault_backend: Arc::new(RealProxyKeyVaultBackend),
             cli_detect_backend: Arc::new(RealCliDetectBackend),
             cli_update_backend: Arc::new(RealCliUpdateBackend),
+            background_workers: std::sync::Mutex::new(Vec::new()),
+            telemetry_worker: std::sync::Mutex::new(None),
+            shutdown_lock: tokio::sync::Mutex::new(false),
         }
+    }
+
+    pub fn register_telemetry_worker(&self, handle: tauri::async_runtime::JoinHandle<()>) {
+        if *self.runtime.subscribe_shutdown().borrow() {
+            handle.abort();
+            return;
+        }
+        let mut slot = self
+            .telemetry_worker
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if *self.runtime.subscribe_shutdown().borrow() {
+            handle.abort();
+            return;
+        }
+        if let Some(previous) = slot.replace(handle) {
+            previous.abort();
+        }
+    }
+
+    pub fn register_background_worker(&self, handle: tauri::async_runtime::JoinHandle<()>) {
+        if *self.runtime.subscribe_shutdown().borrow() {
+            handle.abort();
+            return;
+        }
+        let mut workers = self
+            .background_workers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        workers.retain(|worker| !worker.inner().is_finished());
+        if *self.runtime.subscribe_shutdown().borrow() {
+            handle.abort();
+            return;
+        }
+        workers.push(handle);
     }
 
     pub fn should_minimize_to_tray_on_close(&self) -> bool {
@@ -672,23 +730,28 @@ impl AppController {
         let locks_bg = Arc::clone(&self.locks);
         let sink_bg = Arc::clone(&self.sink);
         let agy_bg = Arc::clone(&self.agy_backend);
-        tokio::spawn(async move {
-            let _ = run_quota_tick(
-                &store_bg,
-                &runtime_bg,
-                &locks_bg,
-                sink_bg.as_ref(),
-                &agy_bg,
-                WorkerQuotaTickPayload {
-                    tool_id: Some(ToolId::Codex),
-                    account_id: Some("default-codex".to_string()),
-                    trigger: QuotaTrigger::AccountAdded,
-                    force: true,
-                    discover_models: true,
-                },
-            )
-            .await;
-        });
+        let mut shutdown_rx = runtime_bg.subscribe_shutdown();
+        self.register_background_worker(tauri::async_runtime::spawn(async move {
+            tokio::select! {
+                biased;
+                _ = shutdown_rx.changed() => {}
+                _ = run_quota_tick(
+                    &store_bg,
+                    &runtime_bg,
+                    &locks_bg,
+                    sink_bg.as_ref(),
+                    &agy_bg,
+                    WorkerQuotaTickPayload {
+                        tool_id: Some(ToolId::Codex),
+                        account_id: Some("default-codex".to_string()),
+                        trigger: QuotaTrigger::AccountAdded,
+                        force: true,
+                        discover_models: true,
+                    },
+                ) => {}
+            }
+        }));
+        crate::alerts::refresh(self).await;
 
         Ok(snap)
     }
@@ -866,6 +929,7 @@ impl AppController {
         &self,
         ordered_ids: Vec<String>,
     ) -> Result<AppSnapshot, ErrorPayload> {
+        let telemetry = self.runtime.telemetry.get().and_then(|producer| producer.begin());
         let mut seen = HashSet::new();
         for id in &ordered_ids {
             validate_account_id(id)?;
@@ -922,6 +986,7 @@ impl AppController {
             FailoverReason::QueueReordered,
             None,
             true,
+            telemetry.as_ref(),
         );
 
         let snap = build_app_snapshot(&updated, &self.runtime, Vec::new());
@@ -934,6 +999,7 @@ impl AppController {
         &self,
         req: SetPoolEnabledRequest,
     ) -> Result<AppSnapshot, ErrorPayload> {
+        let telemetry = self.runtime.telemetry.get().and_then(|producer| producer.begin());
         validate_account_id(&req.account_id)?;
 
         let updated = self
@@ -975,7 +1041,9 @@ impl AppController {
             FailoverReason::PoolDisabled,
             None,
             false,
+            telemetry.as_ref(),
         );
+        crate::alerts::refresh(self).await;
         let snap = build_app_snapshot(&updated, &self.runtime, Vec::new());
         emit_snapshot_and_tray(&updated, &self.runtime, self.sink.as_ref());
         Ok(snap)
@@ -986,6 +1054,7 @@ impl AppController {
         &self,
         req: SetWeeklyLockRequest,
     ) -> Result<AppSnapshot, ErrorPayload> {
+        let telemetry = self.runtime.telemetry.get().and_then(|producer| producer.begin());
         validate_account_id(&req.account_id)?;
         validate_weekly_threshold(req.remaining_threshold)?;
 
@@ -1030,7 +1099,9 @@ impl AppController {
             FailoverReason::WeeklyLock,
             None,
             false,
+            telemetry.as_ref(),
         );
+        crate::alerts::refresh(self).await;
         let snap = build_app_snapshot(&updated, &self.runtime, Vec::new());
         emit_snapshot_and_tray(&updated, &self.runtime, self.sink.as_ref());
         Ok(snap)
@@ -1072,18 +1143,26 @@ impl AppController {
             auto_refresh_codex_oauth: state.settings.auto_refresh_codex_oauth,
         };
 
-        tokio::spawn(run_prime_now_job(
-            guard,
-            PrimeJobDeps {
-                store: self.store.clone(),
-                runtime: Arc::clone(&self.runtime),
-                locks: Arc::clone(&self.locks),
-                sink: Arc::clone(&self.sink),
-                agy_backend: Arc::clone(&self.agy_backend),
-            },
-            job,
-            PrimeTimingConfig::default(),
-        ));
+        let mut shutdown_rx = self.runtime.subscribe_shutdown();
+        let deps = PrimeJobDeps {
+            store: self.store.clone(),
+            runtime: Arc::clone(&self.runtime),
+            locks: Arc::clone(&self.locks),
+            sink: Arc::clone(&self.sink),
+            agy_backend: Arc::clone(&self.agy_backend),
+        };
+        self.register_background_worker(tauri::async_runtime::spawn(async move {
+            tokio::select! {
+                biased;
+                _ = shutdown_rx.changed() => {}
+                _ = run_prime_now_job(
+                    guard,
+                    deps,
+                    job,
+                    PrimeTimingConfig::default(),
+                ) => {}
+            }
+        }));
 
         Ok(PrimeNowAcceptedResponse {
             kind: "pending".to_string(),
@@ -1143,7 +1222,9 @@ impl AppController {
         &self,
         req: DeleteAccountRequest,
     ) -> Result<AppSnapshot, ErrorPayload> {
+        let telemetry = self.runtime.telemetry.get().and_then(|producer| producer.begin());
         validate_account_id(&req.account_id)?;
+        let _ops_guard = self.ops_account_lock.lock().await;
 
         match req.tool_id {
             ToolId::Codex => {
@@ -1190,7 +1271,9 @@ impl AppController {
                     FailoverReason::AccountRemoved,
                     Some((&req.account_id, &removed_name)),
                     false,
+                    telemetry.as_ref(),
                 );
+                self.reconcile_ops_accounts(updated.clone()).await;
 
                 if req.delete_profile_data && !was_default {
                     let dir = self.store.account_dir(&ToolId::Codex, &req.account_id)?;
@@ -1256,8 +1339,16 @@ impl AppController {
     }
 
     async fn start_proxy_internal(&self, state: &StoredState) -> Result<(), ErrorPayload> {
-        let mut handle_guard = self.proxy_handle.lock().await;
-        if self.runtime.is_running() && handle_guard.is_some() {
+        let _control = self.proxy_control_lock.lock().await;
+        if !self.runtime.proxy_desired.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let mut handle_guard = self.proxy_handle.write().await;
+        if self.runtime.is_running()
+            && handle_guard
+                .as_ref()
+                .is_some_and(|handle| handle.owns_loopback(state.proxy_config.port))
+        {
             return Ok(());
         }
 
@@ -1265,9 +1356,10 @@ impl AppController {
             let _rot_guard = self.rotate_key_lock.lock().await;
             let store = self.store.clone();
             let vault_backend = Arc::clone(&self.vault_backend);
-            let key_loaded = tokio::task::spawn_blocking(move || vault_backend.load_or_init(&store))
-                .await
-                .map_err(|e| ErrorPayload::new(ErrorCode::ErrCredentialStore, e.to_string()))?;
+            let key_loaded =
+                tokio::task::spawn_blocking(move || vault_backend.load_or_init(&store))
+                    .await
+                    .map_err(|e| ErrorPayload::new(ErrorCode::ErrCredentialStore, e.to_string()))?;
 
             match key_loaded {
                 Ok(loaded) => {
@@ -1283,9 +1375,10 @@ impl AppController {
 
         let port = state.proxy_config.port;
         self.runtime.port.store(port, Ordering::Release);
-        self.runtime
-            .max_body_bytes
-            .store(state.proxy_config.max_body_bytes as usize, Ordering::Release);
+        self.runtime.max_body_bytes.store(
+            state.proxy_config.max_body_bytes as usize,
+            Ordering::Release,
+        );
         self.runtime
             .failover_remaining_pct
             .store(state.proxy_config.failover_remaining_pct, Ordering::Release);
@@ -1304,6 +1397,9 @@ impl AppController {
             }
         };
 
+        if !self.runtime.proxy_desired.load(Ordering::Acquire) {
+            return Ok(());
+        }
         let listener = match ProxyServerHandle::bind_loopback(port).await {
             Ok(l) => l,
             Err(e) => {
@@ -1325,15 +1421,17 @@ impl AppController {
         );
         self.runtime
             .set_serving_id(eligible.first().map(|a| a.id.clone()));
+        self.runtime.enabled_pool_count.store(
+            crate::models::compute_stored_enabled_pool_count(&state.codex_accounts),
+            Ordering::Release,
+        );
 
         Ok(())
     }
 
     /// CMD-14: start_codex_proxy
     pub async fn start_codex_proxy(&self) -> Result<AppSnapshot, ErrorPayload> {
-        if self.runtime.is_running() {
-            return self.get_snapshot().await;
-        }
+        self.runtime.proxy_desired.store(true, Ordering::Release);
         let state = self.load_state_async().await?;
 
         let res = self.start_proxy_internal(&state).await;
@@ -1345,7 +1443,12 @@ impl AppController {
 
     /// CMD-15: stop_codex_proxy
     pub async fn stop_codex_proxy(&self) -> Result<AppSnapshot, ErrorPayload> {
-        let mut handle_guard = self.proxy_handle.lock().await;
+        self.runtime.proxy_desired.store(false, Ordering::Release);
+        let _control = self.proxy_control_lock.lock().await;
+        if self.runtime.proxy_desired.load(Ordering::Acquire) {
+            return self.get_snapshot().await;
+        }
+        let mut handle_guard = self.proxy_handle.write().await;
         if let Some(mut handle) = handle_guard.take() {
             handle.stop().await;
         }
@@ -1359,11 +1462,16 @@ impl AppController {
         Ok(snap)
     }
 
+    pub(crate) async fn recover_proxy_listener(&self) -> Result<(), ErrorPayload> {
+        let state = self.load_state_async().await?;
+        self.start_proxy_internal(&state).await
+    }
     /// CMD-16: set_proxy_failover_threshold
     pub async fn set_proxy_failover_threshold(
         &self,
         req: SetFailoverRequest,
     ) -> Result<AppSnapshot, ErrorPayload> {
+        let telemetry = self.runtime.telemetry.get().and_then(|producer| producer.begin());
         validate_failover_pct(req.failover_remaining_pct)?;
 
         let pct = req.failover_remaining_pct;
@@ -1386,6 +1494,7 @@ impl AppController {
             FailoverReason::QuotaThreshold,
             None,
             false,
+            telemetry.as_ref(),
         );
 
         let snap = build_app_snapshot(&updated, &self.runtime, Vec::new());
@@ -1896,10 +2005,20 @@ impl AppController {
         let new_port = req.proxy_port.unwrap_or(old_port);
         let port_changed = new_port != old_port;
 
-        // 2. If port changed while proxy is running, bind newListener & build router FIRST before mutating Registry or state.json!
-        let mut handle_guard = self.proxy_handle.lock().await;
-        let is_running = self.runtime.is_running() && handle_guard.is_some();
-        let pending_server_parts = if port_changed && is_running {
+        // 2. If port changed while proxy is running and still desired, bind new listener first under proxy_control_lock.
+        let _control = if port_changed {
+            Some(self.proxy_control_lock.lock().await)
+        } else {
+            None
+        };
+        let should_rebind = port_changed
+            && self.runtime.proxy_desired.load(Ordering::Acquire)
+            && !*self.runtime.subscribe_shutdown().borrow()
+            && {
+                let guard = self.proxy_handle.read().await;
+                self.runtime.is_running() && guard.is_some()
+            };
+        let pending_server_parts = if should_rebind {
             let listener = ProxyServerHandle::bind_loopback(new_port).await?;
             let router_state = ProxyRouterState::new(
                 self.store.clone(),
@@ -1989,14 +2108,29 @@ impl AppController {
         );
 
         if let Some((new_listener, router_state)) = pending_server_parts {
-            let old_handle = handle_guard.take();
-            let new_handle = ProxyServerHandle::spawn_with_listener(new_listener, router_state);
-            *handle_guard = Some(new_handle);
+            let old_handle = if self.runtime.proxy_desired.load(Ordering::Acquire)
+                && !*self.runtime.subscribe_shutdown().borrow()
+            {
+                let mut handle_guard = self.proxy_handle.write().await;
+                if self.runtime.is_running() && handle_guard.is_some() {
+                    let old_handle = handle_guard.take();
+                    let new_handle =
+                        ProxyServerHandle::spawn_with_listener(new_listener, router_state);
+                    *handle_guard = Some(new_handle);
+                    old_handle
+                } else {
+                    drop(new_listener);
+                    None
+                }
+            } else {
+                drop(new_listener);
+                None
+            };
             if let Some(mut old) = old_handle {
                 old.stop().await;
             }
         }
-        drop(handle_guard);
+        drop(_control);
 
         let snap = build_app_snapshot(&updated_state, &self.runtime, Vec::new());
         emit_snapshot_and_tray(&updated_state, &self.runtime, self.sink.as_ref());
@@ -2078,6 +2212,10 @@ impl AppController {
     }
 
     pub async fn shutdown_gracefully(&self) {
+        let mut done = self.shutdown_lock.lock().await;
+        if *done {
+            return;
+        }
         self.runtime.signal_shutdown();
 
         let mut codex_notify = None;
@@ -2136,6 +2274,49 @@ impl AppController {
         }
 
         let _ = self.stop_codex_proxy().await;
+        let mut workers = {
+            let mut guard = self
+                .background_workers
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            std::mem::take(&mut *guard)
+        };
+        let _ = tokio::time::timeout(
+            Duration::from_millis(2500),
+            futures_util::future::join_all(workers.iter_mut()),
+        )
+        .await;
+        let mut aborted = Vec::new();
+        for worker in workers {
+            if !worker.inner().is_finished() {
+                worker.abort();
+                aborted.push(worker);
+            }
+        }
+        if !aborted.is_empty() {
+            let _ = tokio::time::timeout(
+                Duration::from_millis(500),
+                futures_util::future::join_all(aborted),
+            )
+            .await;
+        }
+        if let Some(telemetry) = self.runtime.telemetry.get() {
+            let _ = telemetry.shutdown().await;
+        }
+        let telemetry_writer = self
+            .telemetry_worker
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        if let Some(mut writer) = telemetry_writer {
+            if tokio::time::timeout(Duration::from_millis(500), &mut writer)
+                .await
+                .is_err()
+            {
+                writer.abort();
+                let _ = writer.await;
+            }
+        }
         let store = self.store.clone();
         let runtime = Arc::clone(&self.runtime);
         let _ = tokio::task::spawn_blocking(move || {
@@ -2145,6 +2326,7 @@ impl AppController {
         self.runtime
             .wait_pending_usage_writes(Duration::from_secs(3))
             .await;
+        *done = true;
     }
 
     /// CMD-26: window_control (non-Tauri helper + full Tauri window dispatch in lib.rs/tray.rs)
@@ -3539,6 +3721,86 @@ mod tests {
         assert_eq!(missing_err.code, ErrorCode::ErrCliMissing);
 
         srv.abort();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn app_state_hide_to_tray_keeps_workers_running_and_quit_stops_all_background_workers() {
+        let dir = std::env::temp_dir().join(format!("aisw-workers-quit-{}", Uuid::new_v4()));
+        let store = Store::for_test(dir.clone()).unwrap();
+        let ctrl = Arc::new(AppController::new(store, Arc::new(TestSink::default())));
+        let mut shutdown_rx = ctrl.runtime.subscribe_shutdown();
+
+        let alerts_handle = tauri::async_runtime::JoinHandle::Tokio(tokio::spawn(
+            crate::alerts::run(Arc::clone(&ctrl)),
+        ));
+        let scheduler_handle = tauri::async_runtime::JoinHandle::Tokio(tokio::spawn(
+            crate::scheduler::run(Arc::clone(&ctrl)),
+        ));
+        ctrl.register_background_worker(alerts_handle);
+        ctrl.register_background_worker(scheduler_handle);
+
+        ctrl.handle_window_control_headless(WindowControlRequest {
+            action: WindowControlAction::HideToTray,
+            initial_tab: None,
+            focus_account_id: None,
+        })
+        .await
+        .unwrap();
+        assert!(!*shutdown_rx.borrow());
+        assert_eq!(ctrl.background_workers.lock().unwrap().len(), 2);
+
+        tokio::join!(ctrl.shutdown_gracefully(), ctrl.shutdown_gracefully());
+        assert!(*shutdown_rx.borrow_and_update());
+        assert!(ctrl.background_workers.lock().unwrap().is_empty());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn shutdown_gracefully_drains_workers_concurrently_without_starvation_and_aborts_children() {
+        let dir = std::env::temp_dir().join(format!("aisw-workers-concurrent-{}", Uuid::new_v4()));
+        let store = Store::for_test(dir.clone()).unwrap();
+        let ctrl = Arc::new(AppController::new(store, Arc::new(TestSink::default())));
+
+        let fast_finished = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let fast_flag = Arc::clone(&fast_finished);
+        let mut fast_shutdown = ctrl.runtime.subscribe_shutdown();
+        let fast_worker = tauri::async_runtime::JoinHandle::Tokio(tokio::spawn(async move {
+            let _ = fast_shutdown.changed().await;
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            fast_flag.store(true, Ordering::Release);
+        }));
+
+        // Stuck first worker must not starve the second worker from finishing concurrently.
+        let slow_worker = tauri::async_runtime::JoinHandle::Tokio(tokio::spawn(async move {
+            futures_util::future::pending::<()>().await;
+        }));
+        ctrl.register_background_worker(slow_worker);
+        ctrl.register_background_worker(fast_worker);
+
+        let (child_aborted_tx, child_aborted_rx) = tokio::sync::oneshot::channel::<()>();
+        struct DropSignal(Option<tokio::sync::oneshot::Sender<()>>);
+        impl Drop for DropSignal {
+            fn drop(&mut self) {
+                if let Some(tx) = self.0.take() {
+                    let _ = tx.send(());
+                }
+            }
+        }
+        let signal = DropSignal(Some(child_aborted_tx));
+        let child_guard = crate::runtime::AbortOnDrop(Some(tokio::spawn(async move {
+            let _keep = signal;
+            futures_util::future::pending::<()>().await;
+        })));
+        drop(child_guard);
+        assert!(tokio::time::timeout(Duration::from_secs(1), child_aborted_rx)
+            .await
+            .is_ok());
+
+        ctrl.shutdown_gracefully().await;
+        assert!(fast_finished.load(Ordering::Acquire));
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

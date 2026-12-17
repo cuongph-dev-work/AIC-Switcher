@@ -1,8 +1,9 @@
 use crate::models::{
-    compute_initials, compute_enabled_pool_count, derive_snapshot_agy_state, AccountState,
-    AntigravityAccount, AppEventSink, AppSnapshot, CodexAccount, ErrorCode, ErrorPayload,
-    FailoverEvent, FailoverReason, OrphanSummary, ProxyServerState, ProxyStatus,
-    StartCodexLoginMode, StoredCodexAccount, ToolId, DEFAULT_PROXY_BIND_HOST,
+    compute_enabled_pool_count, compute_initials, compute_stored_enabled_pool_count,
+    derive_snapshot_agy_state, AccountState, AntigravityAccount, AppEventSink, AppSnapshot,
+    CodexAccount, ErrorCode, ErrorPayload, FailoverEvent, FailoverReason, OrphanSummary,
+    ProxyServerState, ProxyStatus, StartCodexLoginMode, StoredCodexAccount, ToolId,
+    DEFAULT_PROXY_BIND_HOST,
 };
 use crate::store::{Store, StoredState};
 use crate::win_cli;
@@ -13,7 +14,7 @@ use futures_util::StreamExt;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, AtomicU8, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::Duration;
 use tokio::sync::{watch, Notify};
 use uuid::Uuid;
@@ -54,10 +55,14 @@ impl Default for EndpointConfig {
 }
 
 pub struct ProxyRuntimeState {
+    pub(crate) quota_reads: Arc<crate::quota::coordination::QuotaReads>,
+    pub(crate) proxy_desired: AtomicBool,
+    pub telemetry: OnceLock<Arc<crate::telemetry::Telemetry>>,
     pub port: AtomicU16,
     pub max_body_bytes: AtomicUsize,
     pub api_key_secret: RwLock<String>,
     pub failover_remaining_pct: AtomicU8,
+    pub enabled_pool_count: AtomicUsize,
     pub minimize_to_tray_on_close: AtomicBool,
     pub status_state: Mutex<ProxyServerState>,
     pub status_error: Mutex<Option<String>>,
@@ -79,10 +84,16 @@ impl ProxyRuntimeState {
     pub fn from_stored(state: &StoredState, secret: String) -> Self {
         let (shutdown_tx, _) = watch::channel(false);
         Self {
+            quota_reads: Arc::new(crate::quota::coordination::QuotaReads::default()),
+            proxy_desired: AtomicBool::new(state.settings.auto_start_proxy),
+            telemetry: OnceLock::new(),
             port: AtomicU16::new(state.proxy_config.port),
             max_body_bytes: AtomicUsize::new(state.proxy_config.max_body_bytes as usize),
             api_key_secret: RwLock::new(secret),
             failover_remaining_pct: AtomicU8::new(state.proxy_config.failover_remaining_pct),
+            enabled_pool_count: AtomicUsize::new(compute_stored_enabled_pool_count(
+                &state.codex_accounts,
+            )),
             minimize_to_tray_on_close: AtomicBool::new(state.settings.minimize_to_tray_on_close),
             status_state: Mutex::new(ProxyServerState::Stopped),
             status_error: Mutex::new(None),
@@ -102,7 +113,7 @@ impl ProxyRuntimeState {
     }
 
     pub fn signal_shutdown(&self) {
-        let _ = self.shutdown_tx.send(true);
+        let _ = self.shutdown_tx.send_replace(true);
     }
 
     pub fn subscribe_shutdown(&self) -> watch::Receiver<bool> {
@@ -597,6 +608,9 @@ pub fn build_app_snapshot(
         .collect();
 
     let enabled_pool_count = compute_enabled_pool_count(&codex_accounts);
+    runtime
+        .enabled_pool_count
+        .store(enabled_pool_count, Ordering::Release);
     let total_codex_count = codex_accounts.len();
 
     let serving_account_name = serving_id.as_ref().and_then(|sid| {
@@ -659,7 +673,12 @@ pub fn sync_serving_account(
     reason: FailoverReason,
     removed_account: Option<(&str, &str)>,
     force_best_on_reorder: bool,
+    telemetry: Option<&crate::telemetry::TelemetryJob>,
 ) {
+    runtime.enabled_pool_count.store(
+        compute_stored_enabled_pool_count(&state.codex_accounts),
+        Ordering::Release,
+    );
     if !runtime.is_running() {
         return;
     }
@@ -702,14 +721,53 @@ pub fn sync_serving_account(
     runtime.remove_affinity_for_account(&curr_id);
     runtime.set_serving_id(next_slot.map(|a| a.id.clone()));
 
-    sink.emit_auto_switched(&FailoverEvent {
+    let event = FailoverEvent {
         from_account_id: curr_id,
         from_account_name: from_name,
         to_account_id: next_slot.map(|a| a.id.clone()),
         to_account_name: next_slot.map(|a| a.name.clone()),
         reason,
         timestamp: now.to_rfc3339(),
-    });
+    };
+    if let Some(job) = telemetry {
+        job.publish_serving(&event);
+    }
+    sink.emit_auto_switched(&event);
+}
+
+pub(crate) struct AbortOnDrop(pub(crate) Option<tokio::task::JoinHandle<()>>);
+
+impl AbortOnDrop {
+    pub fn is_finished(&self) -> bool {
+        self.0.as_ref().is_some_and(|handle| handle.is_finished())
+    }
+
+    pub fn take(&mut self) -> Option<tokio::task::JoinHandle<()>> {
+        self.0.take()
+    }
+
+    /// Awaits the inner handle up to `timeout` without disarming `Drop` first,
+    /// so external cancellation of the caller immediately aborts the child task.
+    pub async fn shutdown(mut self, timeout: Duration) {
+        if let Some(handle) = self.0.as_mut() {
+            if tokio::time::timeout(timeout, handle).await.is_ok() {
+                self.0 = None;
+                return;
+            }
+        }
+        if let Some(handle) = self.0.take() {
+            handle.abort();
+            let _ = handle.await;
+        }
+    }
+}
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        if let Some(handle) = self.0.take() {
+            handle.abort();
+        }
+    }
 }
 
 pub fn build_no_redirect_http_client(
@@ -723,6 +781,16 @@ pub fn build_no_redirect_http_client(
         .pool_idle_timeout(Duration::from_secs(90))
         .build()
         .map_err(|e| ErrorPayload::new(ErrorCode::ErrUpstream, format!("Failed building HTTP client: {e}")))
+}
+
+pub fn build_no_proxy_loopback_client(timeout: Duration) -> Result<reqwest::Client, ErrorPayload> {
+    reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(timeout)
+        .pool_idle_timeout(Duration::from_secs(30))
+        .build()
+        .map_err(|e| ErrorPayload::new(ErrorCode::ErrUpstream, format!("Failed building loopback client: {e}")))
 }
 
 pub fn emit_snapshot_and_tray(
@@ -839,35 +907,56 @@ pub fn apply_codex_upstream_headers(
     req
 }
 
+pub(crate) struct BoundedReadError {
+    pub error: ErrorPayload,
+    pub retryable: bool,
+}
+
+pub(crate) async fn read_response_bytes_bounded_retryable(
+    resp: reqwest::Response,
+    max_bytes: usize,
+) -> Result<Bytes, BoundedReadError> {
+    Ok(stream_response_bounded(resp, max_bytes, true)
+        .await?
+        .unwrap_or_default())
+}
+
 async fn stream_response_bounded(
     resp: reqwest::Response,
     max_bytes: usize,
     retain_bytes: bool,
-) -> Result<Option<Bytes>, ErrorPayload> {
+) -> Result<Option<Bytes>, BoundedReadError> {
     if let Some(cl) = resp.content_length() {
         if cl > max_bytes as u64 {
-            return Err(ErrorPayload::new(
-                ErrorCode::ErrUpstream,
-                format!("Upstream response exceeded {max_bytes} bytes limit"),
-            ));
+            return Err(BoundedReadError {
+                error: ErrorPayload::new(
+                    ErrorCode::ErrUpstream,
+                    format!("Upstream response exceeded {max_bytes} bytes limit"),
+                ),
+                retryable: false,
+            });
         }
     }
     let mut stream = resp.bytes_stream();
     let mut total = 0usize;
     let mut buf = Vec::new();
     while let Some(chunk_res) = stream.next().await {
-        let chunk = chunk_res.map_err(|e| {
-            ErrorPayload::new(
+        let chunk = chunk_res.map_err(|e| BoundedReadError {
+            error: ErrorPayload::new(
                 ErrorCode::ErrUpstream,
                 format!("Failed reading upstream response body: {e}"),
-            )
+            ),
+            retryable: e.is_timeout() || e.is_body() || e.is_connect(),
         })?;
         total = total.saturating_add(chunk.len());
         if total > max_bytes {
-            return Err(ErrorPayload::new(
-                ErrorCode::ErrUpstream,
-                format!("Upstream response exceeded {max_bytes} bytes limit"),
-            ));
+            return Err(BoundedReadError {
+                error: ErrorPayload::new(
+                    ErrorCode::ErrUpstream,
+                    format!("Upstream response exceeded {max_bytes} bytes limit"),
+                ),
+                retryable: false,
+            });
         }
         if retain_bytes {
             buf.extend_from_slice(&chunk);
@@ -881,7 +970,8 @@ pub async fn read_response_bytes_bounded(
     max_bytes: usize,
 ) -> Result<Bytes, ErrorPayload> {
     Ok(stream_response_bounded(resp, max_bytes, true)
-        .await?
+        .await
+        .map_err(|failure| failure.error)?
         .unwrap_or_default())
 }
 
@@ -889,6 +979,8 @@ pub async fn drain_response_bounded(
     resp: reqwest::Response,
     max_bytes: usize,
 ) -> Result<(), ErrorPayload> {
-    stream_response_bounded(resp, max_bytes, false).await?;
+    stream_response_bounded(resp, max_bytes, false)
+        .await
+        .map_err(|failure| failure.error)?;
     Ok(())
 }

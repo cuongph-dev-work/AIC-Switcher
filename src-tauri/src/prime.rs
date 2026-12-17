@@ -26,6 +26,8 @@ const CODEX_FIVE_HOUR_SECS: i64 = 18_000;
 const CODEX_ROLLING_TOLERANCE_SECS: i64 = 90;
 const MAX_PRIME_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 
+pub(crate) mod scheduled;
+
 #[derive(Clone, Copy, Debug)]
 pub struct PrimeTimingConfig {
     pub poll_delay: Duration,

@@ -14,6 +14,22 @@ export async function copyTextToClipboard(text: string): Promise<void> {
   throw new Error("Clipboard API unavailable");
 }
 
+export async function copyPreviewWithFallback(
+  text: string,
+  copyFn: (value: string) => Promise<void> = copyTextToClipboard,
+): Promise<{ copied: boolean; errorMessage: string | null }> {
+  try {
+    await copyFn(text);
+    return { copied: true, errorMessage: null };
+  } catch {
+    return {
+      copied: false,
+      errorMessage:
+        "Không thể ghi vào clipboard. Bản xem trước vẫn được giữ bên dưới để bạn bôi đen và sao chép thủ công.",
+    };
+  }
+}
+
 export async function browseCliExecutable(
   title: string,
   defaultPath?: string | null,

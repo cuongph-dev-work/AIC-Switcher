@@ -45,9 +45,12 @@ interface CodexScreenProps {
   setPrimingAccountId: (id: string | null) => void;
   loginWatch: CodexLoginWatchState | null;
   setLoginWatch: Dispatch<SetStateAction<CodexLoginWatchState | null>>;
+  opsUnauthorized?: boolean;
+  onOpsUnauthorized?: () => void;
   onCommitSnapshot: (snapshot: AppSnapshot) => void;
   onPatchSnapshot: (updater: (prev: AppSnapshot) => AppSnapshot) => void;
   onShowAlert: (message: string, kind: AlertBannerKind, persistent?: boolean) => void;
+  onOpenSchedule?: (account: CodexAccount) => void;
 }
 
 type ActiveModal =
@@ -82,9 +85,12 @@ export function CodexScreen({
   setPrimingAccountId,
   loginWatch,
   setLoginWatch,
+  opsUnauthorized = false,
+  onOpsUnauthorized,
   onCommitSnapshot,
   onPatchSnapshot,
   onShowAlert,
+  onOpenSchedule,
 }: CodexScreenProps) {
   const [refreshingAll, setRefreshingAll] = useState(false);
   const [togglingProxy, setTogglingProxy] = useState(false);
@@ -617,10 +623,12 @@ export function CodexScreen({
         proxyConfig={snapshot.proxyConfig}
         proxyStatus={snapshot.proxyStatus}
         togglingProxy={togglingProxy}
+        opsUnauthorized={opsUnauthorized}
         onSetFailover={handleSetFailover}
         onToggleProxy={handleToggleProxy}
         onCopyEndpoint={handleCopyEndpoint}
         onCopyKey={handleCopyKey}
+        onOpsUnauthorized={onOpsUnauthorized}
         onOpenRotateKey={(triggerEl) => {
           setModalError(null);
           modalBusyRef.current = false;
@@ -736,6 +744,14 @@ export function CodexScreen({
               onPoolToggle={(account) => void handlePoolToggle(account)}
               onToggleMenu={toggleMenu}
               onOpenWeeklyLock={(account) => openAccountModal("weekly_lock", account)}
+              onOpenSchedule={
+                onOpenSchedule
+                  ? (account) => {
+                      closeMenu();
+                      onOpenSchedule(account);
+                    }
+                  : undefined
+              }
               onOpenRename={(account) => openAccountModal("rename", account)}
               onRefreshSingle={(account) => void handleRefreshSingle(account)}
               onOpenDelete={(account) => openAccountModal("delete", account)}
@@ -752,6 +768,8 @@ export function CodexScreen({
           submitting={modalBusy}
           serverError={modalError}
           returnFocusElement={activeModal.triggerEl}
+          opsUnauthorized={opsUnauthorized}
+          onOpsUnauthorized={onOpsUnauthorized}
           onSubmit={handleAddSubmit}
           onClose={() => {
             if (!modalBusyRef.current) setActiveModal(null);
@@ -764,6 +782,8 @@ export function CodexScreen({
           watchState={loginWatch}
           busy={loginWatchBusy}
           returnFocusElement={loginWatch.returnFocusElement}
+          opsUnauthorized={opsUnauthorized}
+          onOpsUnauthorized={onOpsUnauthorized}
           onCancelPending={async () => {
             if (loginWatchBusyRef.current) return;
             loginWatchBusyRef.current = true;

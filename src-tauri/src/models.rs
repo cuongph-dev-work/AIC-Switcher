@@ -3,6 +3,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::fmt;
 
+pub mod ops;
+pub use ops::*;
+
 pub const DEFAULT_PROXY_BIND_HOST: &str = "127.0.0.1";
 pub const DEFAULT_PROXY_PORT: u16 = 8783;
 pub const MIN_PROXY_PORT: u16 = 1024;
@@ -1313,6 +1316,17 @@ pub fn compute_enabled_pool_count(accounts: &[CodexAccount]) -> usize {
         .count()
 }
 
+pub fn compute_stored_enabled_pool_count(accounts: &[StoredCodexAccount]) -> usize {
+    accounts
+        .iter()
+        .filter(|acc| {
+            acc.pool_enabled
+                && acc.state != AccountState::NeedsLogin
+                && !acc.weekly_lock.as_ref().is_some_and(|w| w.enabled && w.locked)
+        })
+        .count()
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum PreIdent {
     Num(u64),
@@ -1455,6 +1469,8 @@ pub fn is_version_outdated(installed: Option<&str>, latest: Option<&str>) -> boo
 }
 
 pub trait AppEventSink: Send + Sync {
+    fn notify_ops_alert(&self, _id: &str, _kind: AlertKind) {}
+    fn emit_ops_changed(&self, _event: &OpsChanged) {}
     fn emit_snapshot_changed(&self, snapshot: &AppSnapshot);
     fn emit_auto_switched(&self, event: &FailoverEvent);
     fn emit_prime_now_done(&self, event: &PrimeNowDoneEvent);

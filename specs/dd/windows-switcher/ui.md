@@ -1,13 +1,13 @@
 # Đặc tả Giao diện Người dùng — AI Switcher (Windows Streamlined Fork)
 
-Tài liệu đặc tả 4 màn hình chính của ứng dụng desktop **AI Switcher (Windows)** theo thiết kế đã duyệt trên trang Canvas `v2 · Titanium Light`. Toàn bộ chỉ số quota trên giao diện áp dụng thống nhất quy ước **% quota còn lại (`remainingPct`, từ `0%` đến `100%`)** như đồng hồ pin/nhiên liệu.
+Tài liệu đặc tả 7 màn hình và panel của ứng dụng desktop **AI Switcher (Windows)**, kế thừa thiết kế trên trang Canvas `v2 · Titanium Light` và bổ sung Switcher Ops. Toàn bộ chỉ số quota trên giao diện áp dụng thống nhất quy ước **% quota còn lại (`remainingPct`, từ `0%` đến `100%`)** như đồng hồ pin/nhiên liệu.
 
 | Trường | Giá trị |
 |---|---|
-| Bộ màn hình | `UI-WIN-01` (`Codex Proxy & Pool`), `UI-WIN-02` (`Antigravity Saved Sessions`), `UI-WIN-03` (`Settings — CLI & Windows`), `UI-WIN-04` (`Windows System Tray Popover`) |
-| Nền tảng / Kích thước | Windows Desktop (Tauri WebView2) · Cửa sổ chính không viền `900×620` (`minWidth: 820`, `minHeight: 560`; không áp dụng mobile breakpoint `375px`) · Tray Popover `316×412` |
+| Bộ màn hình | `UI-WIN-01` (`Codex Proxy & Pool`), `UI-WIN-02` (`Antigravity Saved Sessions`), `UI-WIN-03` (`Settings — CLI & Windows`), `UI-WIN-04` (`Windows System Tray Popover`), `UI-WIN-05` (`Today`), `UI-WIN-06` (`Diagnostics`), `UI-WIN-07` (`Usage`) |
+| Nền tảng / Kích thước | Windows Desktop (Tauri WebView2) · Cửa sổ chính không viền `900×620` (`minWidth: 820`, `minHeight: 560`) · Tray Popover `316×412`. UI-WIN-05..07 thu về một cột khi vùng nội dung còn `375px`; không đổi giới hạn cửa sổ desktop. |
 | Quyền truy cập | `Local Desktop User` (ứng dụng cục bộ 1 người dùng trên phiên Windows hiện hành; không có đa tenant hay phân quyền RBAC từ xa) |
-| IPC / API liên quan | Tauri IPC `CMD-01`..`CMD-27` và Local HTTP Proxy `API-PROXY-01`..`API-PROXY-07` |
+| IPC / API liên quan | Tauri IPC `CMD-01`..`CMD-36` và Local HTTP Proxy `API-PROXY-01`..`API-PROXY-07` |
 
 ---
 
@@ -324,4 +324,90 @@ sequenceDiagram
         end
         Lock->>Lock: Giải phóng AgyAuthLock
     end
+```
+
+---
+
+## 7. Vận hành Codex: UI-WIN-05..07
+
+Bổ sung ngày 17/12/2026 theo yêu cầu triển khai plan Switcher Ops. Các giới hạn và chính sách dưới đây là mặc định triển khai; phần này bổ sung hợp đồng cũ, giữ nguyên Fill-first, API HTTP và cơ chế cô lập profile.
+
+Chỉ cửa sổ `main` có quyền gọi [CMD-28..36](api.md#4-vận-hành-codex-cmd-2836-và-telemetry). Tray và thông báo chỉ mở main; không yêu cầu thêm quyền quản trị. [WRK-05..07](worker.md#5-vận-hành-codex-wrk-0507) là nguồn quy tắc chạy nền. Ask AI chỉ xem trước và sao chép, không tự thực thi prompt hay gửi AI.
+
+### 7.1. Bố cục và trạng thái
+
+- UI-WIN-05 tab today, root data-testid today-page. Trên cùng là proxy, slot serving, số slot sẵn sàng, lần request thành công gần nhất và recovery. Dưới là cảnh báo cần xử lý, timeline theo giờ máy gồm lượt đã chạy, sắp chạy và mốc reset 5h/tuần có dữ liệu. Hiện tuổi dữ liệu, đánh dấu cache cũ, phân biệt reset do provider báo với lịch do người dùng đặt. Khi chưa có lịch vẫn hiện quota và nút thêm lịch. Từ Codex mở lịch theo slot.
+- UI-WIN-06 drawer diagnostics, root diagnostics-panel. Mở từ Today hoặc Settings. Hiện các bước CLI, profile, proxy, models và client cùng thời điểm, kết quả và cách xử lý. Client cần người dùng kiểm tra, không tự nhận đã kết nối. Hộp Ask AI dùng chung tại CLI, Add Codex, Patchbay, lỗi và drawer.
+- UI-WIN-07 tab usage, root usage-page. Mặc định hôm nay đến hiện tại, có 24 giờ, 7 ngày, tùy chọn. Bộ lọc model/slot. Thẻ tổng, bảng theo slot/model, biểu đồ input, cached, uncached, output, hit/miss và độ trễ. Hiện số mẫu hợp lệ, P50/P95 prompt, tỷ lệ request có cache, số request/lần thử/lỗi. Mốc switch trên biểu đồ và danh sách chi tiết. Phân biệt serving với chuyển thực tế cùng phiên. Note phần dữ liệu chỉ qua proxy từ ngày bắt đầu thu, không bao gồm wakeup. Không cộng cached vào input lần nữa.
+- Ban đầu dùng skeleton, lỗi cục bộ giữ bản đọc cuối có nhãn cũ và nút tải lại. Không có mẫu hiển thị “Chưa có dữ liệu”, giá trị thiếu là —, 0 thật vẫn là 0. partial hiện cảnh báo thiếu mẫu, unavailable tắt sửa lịch, retry, xuất và xóa, vẫn cho kiểm tra. Lọc mới hủy hiển thị kết quả cũ đến muộn.
+
+### 7.2. Logic giao diện
+
+#### I. Thành phần và IPC
+
+| data-testid | Thao tác | Hợp đồng |
+|---|---|---|
+| today-refresh, today-switches | Đọc lại, xem 50 lần chuyển hôm nay và lý do | CMD-28 TodayQuery → TodayView |
+| schedule-add, schedule-edit, schedule-remove, schedule-enable, schedule-save | Sửa danh sách trong drawer, xác nhận xóa hoặc bật, nhắc có thể tốn quota | CMD-29 ScheduleWrite → TodayView |
+| wake-retry | Thử lại có xác nhận khi retryable | CMD-36 RetryQuery → Run |
+| diagnostics-run | Kiểm tra, không phát sinh request sinh nội dung | CMD-30 DiagnosticQuery → DiagnosticReport |
+| ask-preview, ask-copy | Xem trước mẫu và copy đúng văn bản đang thấy | CMD-31 AssistanceQuery → AssistancePreview |
+| usage-range, usage-slot, usage-model, usage-refresh, usage-more | Đổi bộ lọc, tải lại, phân trang | CMD-32 UsageQuery → UsageView |
+| usage-switch | Xem trước/sau | CMD-33 SwitchQuery → SwitchDetail |
+| usage-clear | Xác nhận riêng phạm vi xóa | CMD-34 ClearQuery → ClearResult |
+| usage-export | Xem trước rồi copy JSON tổng hợp đã ẩn danh | CMD-35 ExportQuery → ExportView |
+
+Các hàng lặp thêm hậu tố ID nội bộ. alert-action gắn id cảnh báo. Khi focus, ops-changed hoặc snapshot-changed, tải lại vùng đang xem bị ảnh hưởng, không mất form đang sửa. Mỗi phút cập nhật ngày và lịch. Không tự gọi CMD-30, CMD-31 hay ghi clipboard khi nhận event.
+
+#### II. Validate và lỗi
+
+Cả UI và backend áp dụng giới hạn Mục 4.2 của API. Chọn một slot Codex hiện có mỗi rule, thứ ISO 1..7 ít nhất một, HH:mm, tối đa 100 rule, cấm trùng slot/thứ/phút. Cho biết lịch theo múi giờ máy và chỉ từ phút tiếp theo, không chạy bù. Khởi tạo tắt. Không cho lưu khi lỗi. Khoảng Usage dương tối đa 31 ngày, chọn ngày cuối bao gồm cả ngày theo giờ máy rồi chuyển sang khoảng UTC nửa mở. Model chỉ từ danh sách. Mọi nút gửi khóa khi pending.
+
+| Mã | Thông báo và xử lý |
+|---|---|
+| ERR_VALIDATION | Kiểm tra dữ liệu đã chọn. Focus trường sai đầu tiên. |
+| ERR_UNAUTHORIZED | Cửa sổ này không được phép. Đóng nội dung riêng tư. |
+| ERR_NOT_FOUND | Mục không còn tồn tại. Đóng chi tiết và tải lại. |
+| ERR_CONFLICT | Dữ liệu đã thay đổi hoặc tác vụ đang chạy. Giữ nháp, tải bản mới để người dùng đối chiếu, không tự ghi đè. |
+| ERR_INVALID_STATE | Thao tác không khả dụng. Đọc lại trạng thái và hiện nguyên nhân. |
+
+#### III. Sự kiện và hành động
+
+- Run queued/checking/sending/verifying hiển thị tiến trình. confirmed ghi “Đã xác nhận cửa sổ mới”, skipped và failed hiện lý do theo WRK-05, unconfirmed ghi “Chưa xác nhận được, kiểm tra quota”. Cho đọc quota qua CMD-04. Không tự gửi thêm.
+- Alert.kind → action theo thứ tự ưu tiên cho cùng nguyên nhân. login → relogin mở CMD-06 ở form đăng nhập lại. recovery → diagnose mở UI-WIN-06. wake_failed → retry mở xác nhận CMD-36 nếu retryable, ngược lại detail mở lượt. wake_unknown → detail. pool_empty → pool mở Codex. Chỉ tạo pool_empty khi có slot bật nhưng không slot sẵn sàng, ưu tiên login hoặc recovery nếu cùng nguyên nhân. Tạo wake_failed với failed, wake_unknown với unconfirmed, recovery khi degraded, login khi needs-login. Đóng cảnh báo lượt khi thử lại hoặc hết ngày. Kiểm tra lại ID/trạng thái khi bấm, mục mất thì tải lại. Toast Windows chỉ ghi loại lỗi chung, click mở đúng cảnh báo trong main, nếu Windows chặn toast vẫn có Today. Không thực thi hành động nhạy cảm từ toast.
+- install hướng dẫn phát hiện/cài CLI rồi kiểm tra version. import hướng dẫn chọn profile, kiểm tra trùng và import cô lập giữ nguyên nguồn. provider và synara hướng dẫn endpoint loopback, model, auth bằng placeholder, backup và rollback. troubleshoot kèm báo cáo các bước, report chỉ có báo cáo. Mẫu cố định chỉ điền Windows, version đã kiểm tra định dạng, loopback nội bộ, mã model đã xác thực, trạng thái và mã lỗi theo allowlist. Cấm chép khóa, tên slot, path, session, biến môi trường thực và lỗi thô. Không tự chạy prompt hay gửi AI. Copy lỗi thì giữ preview cho chọn thủ công.
+- SwitchDetail hiện hai cột cùng model, giờ, slot, quota kèm tuổi mẫu, input, cached, uncached, hit, TTFT, duration. Ví dụ cùng input 10.000, cache từ 8.000 còn 2.000 thì uncached tăng 6.000 và hit giảm 60 điểm phần trăm. Ghi “Chênh lệch quan sát được”, không suy diễn nguyên nhân. Nếu serving_only giải thích chưa có cặp request. Không tự so sánh hai phiên khác nhau.
+- Trước xóa nêu rõ giữ lịch, lượt wakeup, cache quota và lịch sử legacy. Sau xóa hủy preview xuất, bộ nhớ giao diện và query cũ, đọc lại.
+
+Callback click toast trong main giữ Alert.id và mở Today theo API Mục 4.2. Không ghi ID hay dữ liệu tài khoản vào văn bản toast.
+
+Khi qua nửa đêm, cảnh báo cũ đóng nhưng Today vẫn giữ hàng “Hôm qua · còn thời gian thử lại” riêng nếu CMD-28 trả lượt còn retryable. Ví dụ lượt 23:59 còn thử lại trước 00:04, CMD-36 kiểm tra lại hạn khi bấm. Không cộng vào lịch hôm nay. Ghi chú Usage là văn bản phạm vi thu thập, không hiển thị ngày bắt đầu giả định.
+
+#### IV. A11y
+
+| Phím hoặc trạng thái | Hành vi |
+|---|---|
+| Tab, Shift+Tab | Theo thứ tự trực quan, giữ focus trong drawer/modal đang mở |
+| Esc | Đóng lớp trên cùng, trả focus về nút mở |
+| Enter, Space | Kích hoạt nút, có nhãn đọc màn hình cho từng slot |
+| Lỗi và biểu đồ | role=alert cho lỗi, aria-live polite cho tiến trình, kèm bảng và nhãn chữ, thu thành một cột ở 375px |
+
+### 7.3. Luồng tương tác
+
+```mermaid
+sequenceDiagram
+  actor User
+  participant Main
+  participant Backend
+  User->>Main: Bật lịch và xác nhận
+  Main->>Backend: CMD-29 ScheduleWrite
+  alt Thành công
+    Backend-->>Main: TodayView
+    Backend-->>Main: ops-changed khi Run đổi
+    Main->>Backend: CMD-28
+    Backend-->>Main: TodayView
+  else Lỗi
+    Backend-->>Main: ErrorPayload
+    Main-->>User: Hiện lỗi và giữ form nếu còn quyền
+  end
 ```

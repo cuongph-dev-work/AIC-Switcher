@@ -1,0 +1,257 @@
+{
+  "get_today": {
+    "request": {},
+    "response": {
+      "localDate": "2026-12-17",
+      "zone": "UTC",
+      "revision": 0,
+      "rules": [],
+      "runs": [],
+      "upcoming": [],
+      "slots": [],
+      "recovery": "idle",
+      "lastSuccessAt": null,
+      "recent": [],
+      "alerts": [],
+      "storage": "ok"
+    }
+  },
+  "save_schedule": {
+    "request": {
+      "expectedRevision": 0,
+      "rules": [
+        {
+          "id": "9f7f3e96-489c-4c9e-b12f-f7184b321a18",
+          "accountId": "cdx_test",
+          "enabled": false,
+          "days": [
+            1,
+            7
+          ],
+          "time": "23:59"
+        }
+      ]
+    },
+    "response": {
+      "localDate": "2026-12-17",
+      "zone": "UTC",
+      "revision": 1,
+      "rules": [
+        {
+          "id": "9f7f3e96-489c-4c9e-b12f-f7184b321a18",
+          "accountId": "cdx_test",
+          "enabled": false,
+          "days": [
+            1,
+            7
+          ],
+          "time": "23:59"
+        }
+      ],
+      "runs": [],
+      "upcoming": [],
+      "slots": [],
+      "recovery": "idle",
+      "lastSuccessAt": null,
+      "recent": [],
+      "alerts": [],
+      "storage": "ok"
+    }
+  },
+  "run_diagnostics": {
+    "request": {
+      "accountId": null
+    },
+    "response": {
+      "checkedAt": "2026-12-17T00:00:00Z",
+      "steps": [
+        {
+          "key": "cli",
+          "status": "fail",
+          "code": "missing",
+          "at": "2026-12-17T00:00:00Z"
+        },
+        {
+          "key": "profile",
+          "status": "skipped",
+          "code": "missing",
+          "at": "2026-12-17T00:00:00Z"
+        },
+        {
+          "key": "proxy",
+          "status": "fail",
+          "code": "stopped",
+          "at": "2026-12-17T00:00:00Z"
+        },
+        {
+          "key": "models",
+          "status": "skipped",
+          "code": "stopped",
+          "at": "2026-12-17T00:00:00Z"
+        },
+        {
+          "key": "client",
+          "status": "manual",
+          "code": null,
+          "at": "2026-12-17T00:00:00Z"
+        }
+      ]
+    }
+  },
+  "prepare_assistance": {
+    "request": {
+      "kind": "provider",
+      "accountId": null
+    },
+    "response": {
+      "text": "Configure the local provider with <API_KEY> and <MODEL>. Review and back up the configuration before changing it.",
+      "generatedAt": "2026-12-17T00:00:00Z"
+    }
+  },
+  "get_usage": {
+    "request": {
+      "from": "2026-12-17T00:00:00Z",
+      "to": "2026-12-17T01:00:00Z",
+      "accountId": null,
+      "model": null,
+      "offset": null
+    },
+    "response": {
+      "summary": {
+        "requests": 0,
+        "successes": 0,
+        "errors": 0,
+        "cancelled": 0,
+        "attempts": 0,
+        "retries": 0,
+        "failovers": 0,
+        "input": null,
+        "output": null,
+        "cached": null,
+        "uncached": null,
+        "hitPct": null,
+        "missPct": null,
+        "requestsWithHitPct": null,
+        "p50Input": null,
+        "p95Input": null,
+        "p50TtftMs": null,
+        "p95DurationMs": null,
+        "coverage": {
+          "inputN": 0,
+          "outputN": 0,
+          "pairedN": 0,
+          "hitRequestDenom": 0,
+          "promptN": 0,
+          "ttftN": 0,
+          "durationN": 0
+        }
+      },
+      "buckets": [],
+      "bySlot": [],
+      "byModel": [],
+      "switches": [],
+      "nextOffset": null,
+      "storage": "ok"
+    }
+  },
+  "get_switch_detail": {
+    "request": {
+      "switchId": "9f7f3e96-489c-4c9e-b12f-f7184b321a18"
+    },
+    "response": {
+      "event": {
+        "id": "9f7f3e96-489c-4c9e-b12f-f7184b321a18",
+        "at": "2026-12-17T00:00:00Z",
+        "kind": "serving",
+        "fromSlot": "cdx_a",
+        "toSlot": "cdx_test",
+        "reason": "rate_limit_429",
+        "model": null,
+        "beforeId": null,
+        "afterId": null
+      },
+      "before": null,
+      "after": null,
+      "deltaUncached": null,
+      "deltaHitPp": null,
+      "reason": "serving_only"
+    }
+  },
+  "clear_telemetry": {
+    "request": {
+      "confirm": true
+    },
+    "response": {
+      "clearedAt": "2026-12-17T00:00:00Z",
+      "epoch": 1
+    }
+  },
+  "export_usage": {
+    "request": {
+      "from": "2026-12-17T00:00:00Z",
+      "to": "2026-12-17T01:00:00Z",
+      "accountId": null,
+      "model": null
+    },
+    "response": {
+      "version": 1,
+      "from": "2026-12-17T00:00:00Z",
+      "to": "2026-12-17T01:00:00Z",
+      "summary": {
+        "requests": 0,
+        "successes": 0,
+        "errors": 0,
+        "cancelled": 0,
+        "attempts": 0,
+        "retries": 0,
+        "failovers": 0,
+        "input": null,
+        "output": null,
+        "cached": null,
+        "uncached": null,
+        "hitPct": null,
+        "missPct": null,
+        "requestsWithHitPct": null,
+        "p50Input": null,
+        "p95Input": null,
+        "p50TtftMs": null,
+        "p95DurationMs": null,
+        "coverage": {
+          "inputN": 0,
+          "outputN": 0,
+          "pairedN": 0,
+          "hitRequestDenom": 0,
+          "promptN": 0,
+          "ttftN": 0,
+          "durationN": 0
+        }
+      },
+      "buckets": [],
+      "bySlot": [],
+      "byModel": [],
+      "storage": "ok"
+    }
+  },
+  "retry_wakeup": {
+    "request": {
+      "runId": "9f7f3e96-489c-4c9e-b12f-f7184b321a18"
+    },
+    "response": {
+      "id": "9f7f3e96-489c-4c9e-b12f-f7184b321a18",
+      "ruleId": "9f7f3e96-489c-4c9e-b12f-f7184b321a18",
+      "accountId": "cdx_test",
+      "dueAt": "2026-12-17T00:00:00Z",
+      "status": "queued",
+      "reason": null,
+      "retryable": false,
+      "sentAt": null,
+      "finishedAt": null
+    }
+  },
+  "ops_changed": {
+    "area": "today"
+  },
+  "ops_toast_activated": {
+    "alertId": "9f7f3e96-489c-4c9e-b12f-f7184b321a18"
+  }
+}

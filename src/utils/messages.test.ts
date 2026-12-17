@@ -394,6 +394,81 @@ describe("message catalog, error mapping, and edge helpers", () => {
     expect(
       getAgyRowStatus({ id: "agy_1", state: "needs-login" }, "agy_1"),
     ).toBe("needs-login");
+
+    // Step 2.2 security redaction hardening checks:
+    const multilineJson = '{\n  "access_token":\n  "ya29.super-secret-value",\n  "user":"ok"\n}';
+    expect(redactSensitiveUiText(multilineJson)).toBe(
+      '{\n  "access_token":\n  "[REDACTED]",\n  "user":"ok"\n}',
+    );
+    expect(redactSensitiveUiText('{\n  "access_token"\n  :\n  "sec-val"\n}')).toBe(
+      '{\n  "access_token"\n  :\n  "[REDACTED]"\n}',
+    );
+    expect(redactSensitiveUiText("Bearer: secret-tok and Basic: dXNlcjpwYXNz and Bearer:nospace")).toBe(
+      "Bearer: [REDACTED] and Basic: [REDACTED] and Bearer:[REDACTED]",
+    );
+    expect(redactSensitiveUiText("Cookie: sid=abc; tok=xyz\nSet-Cookie: session=secret; Path=/; HttpOnly")).toBe(
+      "Cookie: [REDACTED]\nSet-Cookie: [REDACTED]",
+    );
+    const bareJwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTYifQ.signature1234";
+    const twoPartJwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTYifQ";
+    const bareOpenAi = "sk-proj-1234567890abcdef";
+    const bareGoogle = "ya29.abcdef12345678";
+    const bareLeakLog = `Upstream failed with ${bareOpenAi}, ${bareGoogle}, ${bareJwt}, and ${twoPartJwt}.`;
+    const bareRedacted = redactSensitiveUiText(bareLeakLog);
+    expect(bareRedacted).toBe("Upstream failed with [REDACTED], [REDACTED], [REDACTED], and [REDACTED].");
+    expect(bareRedacted).not.toContain("sk-proj-");
+    expect(bareRedacted).not.toContain("ya29.");
+    expect(bareRedacted).not.toContain("eyJhbGci");
+
+    // RFC 6265 quoted cookie headers & JSON-embedded cookies
+    expect(
+      redactSensitiveUiText('Set-Cookie: sid="top_secret_123"; Path=/; HttpOnly'),
+    ).toBe("Set-Cookie: [REDACTED]");
+    expect(
+      redactSensitiveUiText('Cookie: session="secret_val"; other=xyz'),
+    ).toBe("Cookie: [REDACTED]");
+    expect(
+      redactSensitiveUiText('Cookie: "sid"=secret_val; b=2'),
+    ).toBe("Cookie: [REDACTED]");
+    expect(
+      redactSensitiveUiText('Cookie: "sid=abc"; auth=xyz'),
+    ).toBe("Cookie: [REDACTED]");
+    expect(
+      redactSensitiveUiText('{"error":"Cookie: sid=\\"secret_val\\"; auth=xyz"}'),
+    ).toBe('{"error":"Cookie: [REDACTED]"}');
+    expect(
+      redactSensitiveUiText('{"error":"failed: Cookie: sid=abc"}'),
+    ).toBe('{"error":"failed: Cookie: [REDACTED]"}');
+    expect(
+      redactSensitiveUiText('{"Cookie": "sid=\\"secret\\"; auth=xyz", "user": "bob"}'),
+    ).toBe('{"Cookie": "[REDACTED]", "user": "bob"}');
+
+    // Structured JSON array/object secret & cookie headers + truncation + idempotency
+    expect(
+      redactSensitiveUiText('{"set-cookie": ["session=secret_val; Path=/", "csrf=tok"]}'),
+    ).toBe('{"set-cookie": [REDACTED]}');
+    expect(
+      redactSensitiveUiText('{"access_token": ["raw-secret-123"]}'),
+    ).toBe('{"access_token": [REDACTED]}');
+    expect(
+      redactSensitiveUiText('{\n  "access_token":\n  {"value": "raw-secret [keep-depth]"}\n}'),
+    ).toBe('{\n  "access_token":\n  [REDACTED]\n}');
+    expect(redactSensitiveUiText('{"set-cookie": ["secret_trunc')).toBe(
+      '{"set-cookie": [REDACTED]',
+    );
+    expect(redactSensitiveUiText('{"set-cookie": [REDACTED]}')).toBe(
+      '{"set-cookie": [REDACTED]}',
+    );
+
+    // 5-part JWE & linear O(n) stress check for structured/cookie inputs
+    const jwe = "eyJhbGciOiJSU0EtT0FFUCJ9.eyJrZXkiOiIxIn0.aXYxMjM0.Y2lwaGVydGV4dA.dGFnMTIz";
+    expect(redactSensitiveUiText(`token=${jwe} and bare ${jwe}`)).toBe(
+      "token=[REDACTED] and bare [REDACTED]",
+    );
+    const cookieStressStart = performance.now();
+    const unclosedNested = `access_token: ${"[".repeat(20_000)}`;
+    expect(redactSensitiveUiText(unclosedNested)).toBe("access_token: [REDACTED]");
+    expect(performance.now() - cookieStressStart).toBeLessThan(250);
   });
 
   it("distinguishes conflict reasons for refresh, delete, orphan, and login contexts", () => {
@@ -452,5 +527,237 @@ describe("message catalog, error mapping, and edge helpers", () => {
         message: "npm install exited with status 1",
       }),
     ).toBe("Không thể cập nhật CLI (npm install exited with status 1).");
+  });
+
+  it("isolates nested JSON strings, handles RFC 6265 cookies, dir-mode JWE, and stays linear under adversarial inputs", () => {
+    // Finding 1: Cookies embedded in JSON ending with =, ;, :, base64 padding, or empty
+    expect(
+      redactSensitiveUiText('{"error":"Cookie: sid=","token":"my_secret"}'),
+    ).toBe('{"error":"Cookie: [REDACTED]","token":"[REDACTED]"}');
+    expect(
+      redactSensitiveUiText('{"error":"Set-Cookie: sid=;","api_key":"my_secret"}'),
+    ).toBe('{"error":"Set-Cookie: [REDACTED]","api_key":"[REDACTED]"}');
+    expect(
+      redactSensitiveUiText('{"error":"Cookie: ","password":"my_secret"}'),
+    ).toBe('{"error":"Cookie: ","password":"[REDACTED]"}');
+    expect(
+      redactSensitiveUiText('{"error":"Cookie: sid=YWJj=","access_token":"SECRET_TOKEN_VALUE"}'),
+    ).toBe('{"error":"Cookie: [REDACTED]","access_token":"[REDACTED]"}');
+
+    // Finding 2 & Suggestion: Double-escaped JSON with quoted cookie or Bearer token
+    expect(
+      redactSensitiveUiText(
+        '{"outer":"{\\"error\\":\\"Cookie: sid=\\\\\\"secret_val\\\\\\"; auth=xyz\\"}"}',
+      ),
+    ).toBe('{"outer":"{\\"error\\":\\"Cookie: [REDACTED]\\"}"}');
+    expect(
+      redactSensitiveUiText(
+        '{"outer":"{\\"msg\\":\\"Bearer \\\\\\"my_secret_tok\\\\\\"\\"}"}',
+      ),
+    ).toBe('{"outer":"{\\"msg\\":\\"Bearer \\\\\\"[REDACTED]\\\\\\"\\"}"}');
+
+    // Finding 2b: Preserved [REDACTED] / PEM prefix in unquoted cookie header does not leak later cookies
+    expect(
+      redactSensitiveUiText("Set-Cookie: [REDACTED]; session=secret123; HttpOnly"),
+    ).toBe("Set-Cookie: [REDACTED]");
+    expect(
+      redactSensitiveUiText(
+        "Cookie: -----BEGIN PRIVATE KEY-----\nSEC\n-----END PRIVATE KEY-----; sid=real_secret",
+      ),
+    ).toBe("Cookie: [REDACTED]");
+    expect(redactSensitiveUiText("Cookie: [REDACTED]\nAuthorization: Bearer tok")).toBe(
+      "Cookie: [REDACTED]\nAuthorization: [REDACTED]",
+    );
+
+    // Finding 4: RFC 6265 cookie values containing }, ], ), JSON objects/arrays, or bracketed names
+    expect(
+      redactSensitiveUiText("Set-Cookie: data={a:1}; session=top_secret_123; HttpOnly"),
+    ).toBe("Set-Cookie: [REDACTED]");
+    expect(
+      redactSensitiveUiText('Set-Cookie: prefs={"theme":"dark"}; session=SECRET_VAL'),
+    ).toBe("Set-Cookie: [REDACTED]");
+    expect(
+      redactSensitiveUiText("Cookie: prefs=[a,b]; session=top_secret_123"),
+    ).toBe("Cookie: [REDACTED]");
+    expect(
+      redactSensitiveUiText("Cookie: ua=(win); session=top_secret_123"),
+    ).toBe("Cookie: [REDACTED]");
+    expect(
+      redactSensitiveUiText("Cookie: [a]=1; session=top_secret_123"),
+    ).toBe("Cookie: [REDACTED]");
+    expect(
+      redactSensitiveUiText("Set-Cookie: {id}=secret_session_value; Path=/"),
+    ).toBe("Set-Cookie: [REDACTED]");
+
+    // Multiline folded unquoted cookie with quoted value
+    expect(redactSensitiveUiText('Cookie:\n  "sid=secret"')).toBe(
+      'Cookie:\n  "[REDACTED]"',
+    );
+
+    // Finding 3 & should_fix: Matched bracket stack, trailing raw secret suffix, JSON isolation
+    expect(
+      redactSensitiveUiText(
+        '{"error": "upstream body: access_token=[sec", "refresh_token": "a]SECRET"}',
+      ),
+    ).toBe('{"error": "upstream body: access_token=[REDACTED]", "refresh_token": "[REDACTED]"}');
+    expect(
+      redactSensitiveUiText("access_token: [tag]my_raw_secret_123 and safe"),
+    ).toBe("access_token: [REDACTED] and safe");
+    expect(
+      redactSensitiveUiText("password: {tag}my_raw_secret_123\nok"),
+    ).toBe("password: [REDACTED]\nok");
+    expect(
+      redactSensitiveUiText('{"access_token": [1, }, "raw_leak"]}'),
+    ).toBe('{"access_token": [REDACTED]}');
+
+    // RFC 7516 JWE alg="dir" 5-part compact token with empty encrypted key (..)
+    const jweDir =
+      "eyJhbGciOiJkaXIiLCJlbmMiOiJBMjU2R0NNIn0..aXYxMjM0NTY3ODkwMTI.Y2lwaGVydGV4dF9zZWNyZXQ.dGFnMTIzNDU2Nzg5MDEyMzQ1Ng";
+    expect(redactSensitiveUiText(`token=${jweDir} and bare ${jweDir}`)).toBe(
+      "token=[REDACTED] and bare [REDACTED]",
+    );
+    expect(
+      redactSensitiveUiText("leak eyJhbGciOiJkaXIifQ..iv1234.ciphertext.tag done"),
+    ).toBe("leak [REDACTED] done");
+
+    // Stray quote before JSON secret field must not break key redaction
+    expect(
+      redactSensitiveUiText('upstream failed with " before JSON: {"access_token": "SECRET_VAL"}'),
+    ).toBe('upstream failed with " before JSON: {"access_token": "[REDACTED]"}');
+
+    // Depth-bounded deep JSON (6 & 10 nested layers) + unclosed-quote stress check stay fast O(n)
+    for (const depthCount of [6, 10]) {
+      let nested = JSON.stringify({ token: "deep_secret_value", cookie: "sid=deep_cookie" });
+      for (let d = 0; d < depthCount; d += 1) {
+        nested = JSON.stringify({ wrapped: nested });
+      }
+      const deepStart = performance.now();
+      const redactedDeep = redactSensitiveUiText(nested);
+      expect(redactedDeep).not.toContain("deep_secret_value");
+      expect(redactedDeep).not.toContain("deep_cookie");
+      expect(performance.now() - deepStart).toBeLessThan(250);
+    }
+
+    const quoteStressStart = performance.now();
+    const unclosedQuotes = `${'"'.repeat(5_000)}${"x".repeat(20_000)} Bearer tail_sec`;
+    expect(redactSensitiveUiText(unclosedQuotes)).toContain("Bearer [REDACTED]");
+    expect(redactSensitiveUiText(unclosedQuotes)).not.toContain("tail_sec");
+    expect(performance.now() - quoteStressStart).toBeLessThan(250);
+
+    // HTTP obs-fold Cookie / Set-Cookie continuations & preservation boundaries
+    expect(redactSensitiveUiText("Cookie:\n  sid=secret")).toBe("Cookie:\n  [REDACTED]");
+    expect(redactSensitiveUiText("Set-Cookie:\r\n  session=secret; HttpOnly")).toBe(
+      "Set-Cookie:\r\n  [REDACTED]",
+    );
+    expect(redactSensitiveUiText("Cookie: a=1;\r\n  sid=secret")).toBe(
+      "Cookie: [REDACTED]",
+    );
+    expect(redactSensitiveUiText('Cookie:\n  "sid=secret"; auth=xyz')).toBe(
+      "Cookie:\n  [REDACTED]",
+    );
+    expect(redactSensitiveUiText("Cookie: [REDACTED]\n  sid=secret")).toBe(
+      "Cookie: [REDACTED]",
+    );
+    expect(
+      redactSensitiveUiText("  Cookie: [REDACTED]\n  X-Request-Id: req-123"),
+    ).toBe("  Cookie: [REDACTED]\n  X-Request-Id: req-123");
+    expect(redactSensitiveUiText("Cookie:\n\n  safe text")).toBe(
+      "Cookie:\n\n  safe text",
+    );
+
+    // Multiline structured set-cookie alongside single-line RFC 6265 bracket cookie names
+    expect(
+      redactSensitiveUiText('set-cookie: [\n  "session=secret_val",\n  "csrf=tok"\n]'),
+    ).toBe("set-cookie: [REDACTED]");
+    expect(
+      redactSensitiveUiText(
+        'set-cookie:\n  [\n    "session=secret_val",\n    "csrf=tok"\n  ]\nX-Safe: ok',
+      ),
+    ).toBe("set-cookie:\n  [REDACTED]\nX-Safe: ok");
+
+    // Truncated / malformed multi-backslash escaped JSON secrets + long backslash stress test
+    const truncatedDoubleEscaped =
+      '{"outer":"{\\"msg\\":\\"Bearer \\\\\\"my_secret_tok\\\\\\"';
+    const truncatedRedacted = redactSensitiveUiText(truncatedDoubleEscaped);
+    expect(truncatedRedacted).toContain("[REDACTED]");
+    expect(truncatedRedacted).not.toContain("my_secret_tok");
+
+    const malformedNewlineBearer =
+      '{"outer":"line1\n{\\"msg\\":\\"Bearer \\\\\\"my_secret_tok\\\\\\"\\"}"}';
+    const malformedBearerRedacted = redactSensitiveUiText(malformedNewlineBearer);
+    expect(malformedBearerRedacted).toContain("[REDACTED]");
+    expect(malformedBearerRedacted).not.toContain("my_secret_tok");
+
+    const malformedNewlineKey =
+      '{"outer":"line1\n{\\\\\\"access_token\\\\\\":\\\\\\"SECRET\\\\\\"}"}';
+    const malformedKeyRedacted = redactSensitiveUiText(malformedNewlineKey);
+    expect(malformedKeyRedacted).toContain("[REDACTED]");
+    expect(malformedKeyRedacted).not.toContain("SECRET");
+
+    const bsStressStart = performance.now();
+    const longBackslashes = `Bearer ${"\\".repeat(50_000)}x`;
+    expect(redactSensitiveUiText(longBackslashes)).toBe("Bearer [REDACTED]");
+    expect(performance.now() - bsStressStart).toBeLessThan(250);
+
+    // R6: O(n) backslash stress inside structured values (< 250ms instead of O(n^2))
+    const structBsStart = performance.now();
+    expect(redactSensitiveUiText(`access_token: [${"\\".repeat(50_000)}]`)).toBe(
+      "access_token: [REDACTED]",
+    );
+    expect(redactSensitiveUiText(`set-cookie: {${"\\".repeat(50_000)}}`)).toBe(
+      "set-cookie: [REDACTED]",
+    );
+    expect(performance.now() - structBsStart).toBeLessThan(250);
+
+    // R6: Column-0 & post-blank-line multiline cookies + non-cookie boundary preservation
+    expect(
+      redactSensitiveUiText('set-cookie:\n[\n  "session=secret_val",\n  "csrf=tok"\n]'),
+    ).toBe("set-cookie:\n[REDACTED]");
+    expect(
+      redactSensitiveUiText('cookie:\n{\n  "sid": "secret_val"\n}'),
+    ).toBe("cookie:\n[REDACTED]");
+    expect(
+      redactSensitiveUiText('set-cookie:\n"session=secret_val; HttpOnly"'),
+    ).toBe('set-cookie:\n"[REDACTED]"');
+    expect(
+      redactSensitiveUiText('set-cookie:\n\n"session=secret_val"'),
+    ).toBe('set-cookie:\n\n"[REDACTED]"');
+    expect(redactSensitiveUiText('Cookie:\n"sid=secret"; session=top_secret')).toBe(
+      "Cookie:\n[REDACTED]",
+    );
+    expect(redactSensitiveUiText("Cookie:\n[a]=1; session=top_secret")).toBe(
+      "Cookie:\n[REDACTED]",
+    );
+    expect(redactSensitiveUiText("Cookie:\nAuthorization: Bearer tok")).toBe(
+      "Cookie:\nAuthorization: [REDACTED]",
+    );
+    expect(redactSensitiveUiText("Cookie:\n[REDACTED]\nAuthorization: Bearer tok")).toBe(
+      "Cookie:\n[REDACTED]\nAuthorization: [REDACTED]",
+    );
+    expect(redactSensitiveUiText("Cookie:\n[REDACTED]; session=top_secret")).toBe(
+      "Cookie:\n[REDACTED]",
+    );
+
+    // R6: Even-backslash-prefixed quoted secrets (plain, key=value, Authorization, valid JSON, quoted key)
+    const evenBearer = redactSensitiveUiText('Bearer \\\\"secret\\\\"');
+    expect(evenBearer).toContain("[REDACTED]");
+    expect(evenBearer).not.toContain("secret");
+
+    expect(redactSensitiveUiText('access_token=\\\\"secret\\\\", next=ok')).toBe(
+      'access_token=\\\\"[REDACTED]", next=ok',
+    );
+    const evenAuth = redactSensitiveUiText('Authorization: Bearer \\\\"secret\\\\"');
+    expect(evenAuth).toBe("Authorization: [REDACTED]");
+    expect(evenAuth).not.toContain("secret");
+
+    const jsonEvenBearer = redactSensitiveUiText(
+      JSON.stringify({ error: 'Bearer \\\\"my_secret_tok\\\\"' }),
+    );
+    expect(jsonEvenBearer).toContain("[REDACTED]");
+    expect(jsonEvenBearer).not.toContain("my_secret_tok");
+
+    const evenQuotedKey = redactSensitiveUiText('\\\\"access_token\\\\": \\\\"secret\\\\"');
+    expect(evenQuotedKey).toContain("[REDACTED]");
+    expect(evenQuotedKey).not.toContain("secret");
   });
 });

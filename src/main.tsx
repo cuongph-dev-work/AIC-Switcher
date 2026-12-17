@@ -10,6 +10,7 @@ import "@fontsource/geist-mono/600.css";
 import "./styles.css";
 
 import { isTauriRuntime } from "./tauri";
+import { resolveWindowRole } from "./utils/opsControllers";
 
 const App = lazy(() =>
   import("./App").then((m) => ({ default: m.App })),
@@ -18,23 +19,35 @@ const TrayPopover = lazy(() =>
   import("./screens/TrayPopover").then((m) => ({ default: m.TrayPopover })),
 );
 
-function isTrayWindow(): boolean {
-  if (!isTauriRuntime()) {
-    return window.location.hash === "#tray";
+function getWindowRole() {
+  const tauri = isTauriRuntime();
+  let tauriLabel: unknown = null;
+  if (tauri) {
+    try {
+      tauriLabel = window.__TAURI_INTERNALS__?.metadata?.currentWindow?.label;
+    } catch {
+      return "unauthorized" as const;
+    }
   }
-  try {
-    return window.__TAURI_INTERNALS__?.metadata?.currentWindow?.label === "tray";
-  } catch {
-    return false;
-  }
+  return resolveWindowRole(tauri, window.location.hash, tauriLabel);
 }
 
-const trayMode = isTrayWindow();
+const windowRole = getWindowRole();
 
 ReactDOM.createRoot(document.getElementById("root") as HTMLElement).render(
   <React.StrictMode>
     <Suspense fallback={null}>
-      {trayMode ? <TrayPopover /> : <App />}
+      {windowRole === "tray" ? (
+        <TrayPopover />
+      ) : windowRole === "main" ? (
+        <App />
+      ) : (
+        <main className="screen-root" data-testid="unauthorized-window-page">
+          <div className="inline-alert" role="alert">
+            <span>Cửa sổ này không được phép.</span>
+          </div>
+        </main>
+      )}
     </Suspense>
   </React.StrictMode>,
 );

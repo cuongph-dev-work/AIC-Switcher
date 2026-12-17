@@ -21,8 +21,10 @@ chrono = { version = "0.4", features = ["serde"] }
 directories = "5.0"
 flate2 = "1.1"
 futures-util = "0.3"
+hmac = "0.12"
 rand = "0.8"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
+rusqlite = { version = "0.44", features = ["bundled"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = { version = "1.0", features = ["preserve_order"] }
 sha2 = "0.10"
@@ -36,14 +38,25 @@ tokio = { version = "1.42", features = ["macros", "net", "rt-multi-thread", "syn
 uuid = { version = "1.11", features = ["v4", "serde"] }
 windows-sys = { version = "0.59", features = [
   "Win32_Foundation",
+  "Win32_NetworkManagement_IpHelper",
+  "Win32_Networking_WinSock",
   "Win32_Security_Cryptography",
   "Win32_Security_Credentials",
+  "Win32_Security_Authorization",
   "Win32_Storage_FileSystem",
   "Win32_System_IO",
   "Win32_System_Ioctl",
   "Win32_System_JobObjects",
   "Win32_System_SystemInformation",
   "Win32_System_Threading",
+  "Win32_System_WindowsProgramming",
 ] }
 winreg = "0.55"
 zstd = "0.13"
+
+[target.'cfg(windows)'.dependencies]
+tauri-winrt-notification = "0.7.2"
+
+[dev-dependencies]
+chrono-tz = "0.10"
+tokio = { version = "1.42", features = ["test-util"] }

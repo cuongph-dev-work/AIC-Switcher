@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState, type KeyboardEvent } from "react";
-import { AlertCircle, ArrowUpCircle, FolderOpen, RefreshCw, RotateCcw, Trash2 } from "lucide-react";
+import { AlertCircle, ArrowUpCircle, FolderOpen, RefreshCw, RotateCcw, Stethoscope, Trash2 } from "lucide-react";
 import type { AlertBannerKind } from "../components/AppShell";
+import { AskAiBox } from "../components/AskAiBox";
 import { OrphanModal } from "../components/OrphanModal";
 import { api, extractErrorPayload } from "../tauri";
 import type {
@@ -16,9 +17,12 @@ import { validateProxyMaxBodyMb, validateProxyPort } from "../utils/validation";
 
 interface SettingsScreenProps {
   snapshot: AppSnapshot;
+  opsUnauthorized?: boolean;
+  onOpsUnauthorized?: () => void;
   onCommitSnapshot: (snapshot: AppSnapshot) => void;
   onPatchSnapshot: (updater: (prev: AppSnapshot) => AppSnapshot) => void;
   onShowAlert: (message: string, kind: AlertBannerKind, persistent?: boolean) => void;
+  onOpenDiagnostics?: (triggerEl?: HTMLElement | null) => void;
 }
 
 type BooleanSettingKey =
@@ -29,9 +33,12 @@ type BooleanSettingKey =
 
 export function SettingsScreen({
   snapshot,
+  opsUnauthorized = false,
+  onOpsUnauthorized,
   onCommitSnapshot,
   onPatchSnapshot,
   onShowAlert,
+  onOpenDiagnostics,
 }: SettingsScreenProps) {
   const savedMaxBodyMb = Math.round(snapshot.proxyConfig.maxBodyBytes / 1_048_576);
 
@@ -532,6 +539,20 @@ export function SettingsScreen({
             CLI paths, Local Codex Proxy, and Windows integration
           </p>
         </div>
+        {onOpenDiagnostics ? (
+          <div className="page-actions">
+            <button
+              type="button"
+              className="btn"
+              data-testid="settings-diagnostics-btn"
+              disabled={opsUnauthorized}
+              onClick={(e) => onOpenDiagnostics(e.currentTarget)}
+            >
+              <Stethoscope size={13} />
+              <span>Chẩn đoán</span>
+            </button>
+          </div>
+        ) : null}
       </div>
 
       {/* Group 1: CLI executables */}
@@ -576,6 +597,13 @@ export function SettingsScreen({
             <span>{cliError}</span>
           </div>
         ) : null}
+
+        <AskAiBox
+          kind="install"
+          compact
+          opsUnauthorized={opsUnauthorized}
+          onUnauthorized={onOpsUnauthorized}
+        />
       </section>
 
       {/* Group 2: Codex Local Proxy */}

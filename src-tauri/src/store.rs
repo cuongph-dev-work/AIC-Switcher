@@ -113,6 +113,10 @@ impl Store {
         self.root.join("api_usage.json")
     }
 
+    pub fn ops_db_path(&self) -> PathBuf {
+        self.root.join("ops.db")
+    }
+
     pub fn auto_prime_log_path(&self) -> PathBuf {
         self.root.join("auto-prime.log")
     }
@@ -147,6 +151,12 @@ impl Store {
     pub fn load_state_resilient(&self) -> Result<StateLoadOutcome> {
         let _guard = STATE_IO_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         self.load_state_resilient_unlocked()
+    }
+
+    pub(crate) fn inspect_state<R>(&self, inspect: impl FnOnce(&StoredState) -> R) -> Result<R> {
+        let _guard = STATE_IO_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let outcome = self.load_state_resilient_unlocked()?;
+        Ok(inspect(&outcome.state))
     }
 
     pub fn save_state(&self, state: &StoredState) -> Result<()> {

@@ -1,14 +1,23 @@
 pub mod app_state;
+pub mod alerts;
+pub mod diagnostics;
 pub mod login_watch;
 pub mod models;
+pub mod ops;
+pub mod ops_ipc;
+pub mod ops_store;
 pub mod prime;
 pub mod proxy;
 pub mod quota;
+pub mod recovery;
 pub mod redact;
 pub mod refresh;
 pub mod runtime;
+pub mod scheduler;
 pub mod store;
+pub mod telemetry;
 pub mod tray;
+pub mod usage;
 pub mod win_cli;
 pub mod win_junction;
 pub mod win_registry;
@@ -39,6 +48,12 @@ struct TauriEventSink {
 }
 
 impl AppEventSink for TauriEventSink {
+    fn notify_ops_alert(&self, id: &str, kind: models::AlertKind) {
+        tray::show_ops_toast(&self.app, id, kind);
+    }
+    fn emit_ops_changed(&self, event: &models::OpsChanged) {
+        let _ = self.app.emit_to("main", "ops-changed", event);
+    }
     fn emit_snapshot_changed(&self, snapshot: &AppSnapshot) {
         let _ = self.app.emit("snapshot-changed", snapshot);
     }
@@ -414,6 +429,8 @@ pub fn run() {
             let store = controller.store.clone();
             let sink = Arc::clone(&controller.sink);
 
+            telemetry::start_app_worker(&controller);
+
             tray::create(app.handle())?;
             tray::rebuild(app.handle());
 
@@ -424,9 +441,19 @@ pub fn run() {
             }
 
             // Background WRK-01 poller (500ms warm-up, then 300s periodic)
+            let recovery_controller = Arc::clone(&controller);
+            controller.register_background_worker(tauri::async_runtime::spawn(
+                crate::recovery::run(recovery_controller),
+            ));
+            controller.register_background_worker(tauri::async_runtime::spawn(
+                crate::scheduler::run(Arc::clone(&controller)),
+            ));
+            controller.register_background_worker(tauri::async_runtime::spawn(crate::alerts::run(
+                Arc::clone(&controller),
+            )));
             let ctrl_poller = Arc::clone(&controller);
             let sink_poller = Arc::clone(&sink);
-            tauri::async_runtime::spawn(async move {
+            controller.register_background_worker(tauri::async_runtime::spawn(async move {
                 let mut shutdown_rx = ctrl_poller.runtime.subscribe_shutdown();
                 tokio::select! {
                     biased;
@@ -437,21 +464,24 @@ pub fn run() {
                     return;
                 }
                 let agy_backend: Arc<dyn quota::AgyCliBackend> = Arc::new(RealAgyCliBackend);
-                let _ = run_quota_tick(
-                    &ctrl_poller.store,
-                    &ctrl_poller.runtime,
-                    &ctrl_poller.locks,
-                    sink_poller.as_ref(),
-                    &agy_backend,
-                    WorkerQuotaTickPayload {
-                        tool_id: None,
-                        account_id: None,
-                        trigger: QuotaTrigger::Startup,
-                        force: false,
-                        discover_models: true,
-                    },
-                )
-                .await;
+                tokio::select! {
+                    biased;
+                    _ = shutdown_rx.changed() => return,
+                    _ = run_quota_tick(
+                        &ctrl_poller.store,
+                        &ctrl_poller.runtime,
+                        &ctrl_poller.locks,
+                        sink_poller.as_ref(),
+                        &agy_backend,
+                        WorkerQuotaTickPayload {
+                            tool_id: None,
+                            account_id: None,
+                            trigger: QuotaTrigger::Startup,
+                            force: false,
+                            discover_models: true,
+                        },
+                    ) => {}
+                }
 
                 loop {
                     tokio::select! {
@@ -462,27 +492,30 @@ pub fn run() {
                     if *shutdown_rx.borrow() {
                         break;
                     }
-                    let _ = run_quota_tick(
-                        &ctrl_poller.store,
-                        &ctrl_poller.runtime,
-                        &ctrl_poller.locks,
-                        sink_poller.as_ref(),
-                        &agy_backend,
-                        WorkerQuotaTickPayload {
-                            tool_id: None,
-                            account_id: None,
-                            trigger: QuotaTrigger::Timer,
-                            force: false,
-                            discover_models: false,
-                        },
-                    )
-                    .await;
+                    tokio::select! {
+                        biased;
+                        _ = shutdown_rx.changed() => break,
+                        _ = run_quota_tick(
+                            &ctrl_poller.store,
+                            &ctrl_poller.runtime,
+                            &ctrl_poller.locks,
+                            sink_poller.as_ref(),
+                            &agy_backend,
+                            WorkerQuotaTickPayload {
+                                tool_id: None,
+                                account_id: None,
+                                trigger: QuotaTrigger::Timer,
+                                force: false,
+                                discover_models: false,
+                            },
+                        ) => {}
+                    }
                 }
-            });
+            }));
 
             // Background 60s lastUsedAt flush task
             let runtime_flush = Arc::clone(&controller.runtime);
-            tauri::async_runtime::spawn(async move {
+            controller.register_background_worker(tauri::async_runtime::spawn(async move {
                 let mut shutdown_rx = runtime_flush.subscribe_shutdown();
                 loop {
                     tokio::select! {
@@ -500,7 +533,7 @@ pub fn run() {
                     })
                     .await;
                 }
-            });
+            }));
 
             Ok(())
         })
@@ -529,6 +562,15 @@ pub fn run() {
             }
         })
         .invoke_handler(tauri::generate_handler![
+            ops_ipc::get_today,
+            ops_ipc::save_schedule,
+            ops_ipc::run_diagnostics,
+            ops_ipc::prepare_assistance,
+            ops_ipc::get_usage,
+            ops_ipc::get_switch_detail,
+            ops_ipc::clear_telemetry,
+            ops_ipc::export_usage,
+            ops_ipc::retry_wakeup,
             load_snapshot,
             get_snapshot,
             refresh_all_quotas,

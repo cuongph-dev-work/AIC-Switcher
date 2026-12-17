@@ -2,9 +2,13 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { AppShell, type AlertBannerKind, type AlertBannerState } from "./components/AppShell";
 import type { AgyLoginWatchState } from "./components/AgyModals";
 import type { CodexLoginWatchState } from "./components/CodexModals";
+import { SwitchDetailModal } from "./components/SwitchDetailModal";
 import { AntigravityScreen } from "./screens/AntigravityScreen";
 import { CodexScreen } from "./screens/CodexScreen";
+import { DiagnosticsScreen } from "./screens/DiagnosticsScreen";
 import { SettingsScreen } from "./screens/SettingsScreen";
+import { TodayScreen } from "./screens/TodayScreen";
+import { UsageScreen } from "./screens/UsageScreen";
 import { api, extractErrorPayload, listenEvent } from "./tauri";
 import type { AppSnapshot, AppTab, WindowControlAction } from "./types";
 import {
@@ -15,6 +19,8 @@ import {
   mapErrorToMessage,
   redactSensitiveUiText,
 } from "./utils/messages";
+import { resolveOpsToastActivation } from "./utils/notifications";
+import { mapOpsErrorToMessage } from "./utils/opsFormat";
 
 const EMPTY_SNAPSHOT: AppSnapshot = {
   codexAccounts: [],
@@ -93,10 +99,32 @@ export function App() {
     () => new Set(),
   );
   const [activeAlert, setActiveAlert] = useState<AlertBannerState | null>(null);
+  const [opsAlertCount, setOpsAlertCount] = useState(0);
+  const [focusedOpsAlertId, setFocusedOpsAlertId] = useState<string | null>(null);
+  const [todayRefreshTick, setTodayRefreshTick] = useState(0);
+  const [usageRefreshTick, setUsageRefreshTick] = useState(0);
+  const [opsUnauthorized, setOpsUnauthorized] = useState(false);
+  const [pendingScheduleAccountId, setPendingScheduleAccountId] = useState<string | null>(
+    null,
+  );
+  const [diagnosticsModal, setDiagnosticsModal] = useState<{
+    accountId: string | null;
+    triggerEl: HTMLElement | null;
+  } | null>(null);
+  const [switchDetailModal, setSwitchDetailModal] = useState<{
+    switchId: string;
+    triggerEl: HTMLElement | null;
+  } | null>(null);
+
   const alertTimerRef = useRef<number | null>(null);
   const alertSeqRef = useRef(0);
   const snapshotSeqRef = useRef(0);
+  const opsBadgeSeqRef = useRef(0);
+  const toastActivationSeqRef = useRef(0);
+  const opsUnauthorizedRef = useRef(false);
   const initialFocusDoneRef = useRef(false);
+  const activeTabRef = useRef<AppTab>(activeTab);
+  activeTabRef.current = activeTab;
 
   const clearAlertTimer = useCallback(() => {
     if (alertTimerRef.current !== null) {
@@ -149,6 +177,48 @@ export function App() {
     [],
   );
 
+  const handleOpsUnauthorized = useCallback(() => {
+    opsUnauthorizedRef.current = true;
+    toastActivationSeqRef.current += 1;
+    opsBadgeSeqRef.current += 1;
+    setOpsUnauthorized(true);
+    setOpsAlertCount(0);
+    setFocusedOpsAlertId(null);
+    setPendingScheduleAccountId(null);
+    setDiagnosticsModal(null);
+    setSwitchDetailModal(null);
+    showAlert(
+      mapOpsErrorToMessage({
+        code: "ERR_UNAUTHORIZED",
+        message: "Unauthorized window",
+      }),
+      "error",
+      true,
+    );
+  }, [showAlert]);
+
+  const handleTodayAlertsCountChange = useCallback((count: number) => {
+    if (opsUnauthorizedRef.current) return;
+    opsBadgeSeqRef.current += 1;
+    setOpsAlertCount(count);
+  }, []);
+
+  const syncOpsAlertBadge = useCallback(async () => {
+    if (opsUnauthorizedRef.current) return;
+    const seq = ++opsBadgeSeqRef.current;
+    try {
+      const today = await api.getToday();
+      if (opsBadgeSeqRef.current !== seq || opsUnauthorizedRef.current) return;
+      setOpsAlertCount(today.alerts.length);
+    } catch (err: unknown) {
+      if (opsBadgeSeqRef.current !== seq || opsUnauthorizedRef.current) return;
+      const payload = extractErrorPayload(err);
+      if (payload.code === "ERR_UNAUTHORIZED") {
+        handleOpsUnauthorized();
+      }
+    }
+  }, [handleOpsUnauthorized]);
+
   useEffect(() => {
     let mounted = true;
     const unlisteners: Array<() => void> = [];
@@ -160,6 +230,11 @@ export function App() {
           if (!mounted) return;
           snapshotSeqRef.current += 1;
           setSnapshot(nextSnap);
+          if (opsUnauthorizedRef.current) return;
+          setTodayRefreshTick((v) => v + 1);
+          if (activeTabRef.current !== "today") {
+            void syncOpsAlertBadge();
+          }
         }),
         listenEvent("auto-switched", (event) => {
           if (mounted) {
@@ -223,10 +298,61 @@ export function App() {
         }),
         listenEvent("navigate-tab", (event) => {
           if (!mounted) return;
+          toastActivationSeqRef.current += 1;
           setActiveTab(event.tab);
           setFocusedAgyAccountId(
             event.tab === "antigravity" ? event.focusAccountId : null,
           );
+          setFocusedOpsAlertId(null);
+        }),
+        listenEvent("ops-changed", (event) => {
+          if (!mounted || opsUnauthorizedRef.current) return;
+          if (event.area === "today") {
+            setTodayRefreshTick((v) => v + 1);
+            if (activeTabRef.current !== "today") {
+              void syncOpsAlertBadge();
+            }
+          } else if (event.area === "usage") {
+            setUsageRefreshTick((v) => v + 1);
+          }
+        }),
+        listenEvent("ops-toast-activated", (event) => {
+          if (!mounted || opsUnauthorizedRef.current) return;
+          const activationSeq = ++toastActivationSeqRef.current;
+          void resolveOpsToastActivation({
+            alertId: event.alertId,
+            openMain: () => api.windowControl({ action: "open_main" }),
+            fetchToday: () => api.getToday(),
+            onSelectToday: () => {
+              if (
+                !mounted ||
+                opsUnauthorizedRef.current ||
+                toastActivationSeqRef.current !== activationSeq
+              ) {
+                return;
+              }
+              setActiveTab("today");
+              setDiagnosticsModal(null);
+              setSwitchDetailModal(null);
+            },
+            onFocusAlert: (id) => {
+              if (
+                !mounted ||
+                opsUnauthorizedRef.current ||
+                toastActivationSeqRef.current !== activationSeq
+              ) {
+                return;
+              }
+              setFocusedOpsAlertId(id);
+              setTodayRefreshTick((v) => v + 1);
+            },
+            onUnauthorized: () => {
+              if (!mounted || toastActivationSeqRef.current !== activationSeq) {
+                return;
+              }
+              handleOpsUnauthorized();
+            },
+          });
         }),
       ]);
 
@@ -260,6 +386,7 @@ export function App() {
         if (mounted && snapshotSeqRef.current === seqBeforeStart) {
           snapshotSeqRef.current += 1;
           setSnapshot(initial);
+          void syncOpsAlertBadge();
         }
       } catch (err: unknown) {
         if (mounted) {
@@ -283,7 +410,22 @@ export function App() {
       clearAlertTimer();
       unlisteners.forEach((fn) => fn());
     };
-  }, [clearAlertTimer, showAlert]);
+  }, [clearAlertTimer, handleOpsUnauthorized, showAlert, syncOpsAlertBadge]);
+
+  useEffect(() => {
+    const handleFocus = () => {
+      if (opsUnauthorizedRef.current) return;
+      if (activeTabRef.current === "today") {
+        setTodayRefreshTick((v) => v + 1);
+      } else if (activeTabRef.current === "usage") {
+        setUsageRefreshTick((v) => v + 1);
+      } else {
+        void syncOpsAlertBadge();
+      }
+    };
+    window.addEventListener("focus", handleFocus);
+    return () => window.removeEventListener("focus", handleFocus);
+  }, [syncOpsAlertBadge]);
 
   useEffect(() => {
     if (!isLoading && !initialFocusDoneRef.current) {
@@ -310,14 +452,52 @@ export function App() {
     [snapshot.warnings, dismissedWarnings],
   );
 
+  const handleTriggerCodexRelogin = useCallback(
+    async (accountId: string, triggerEl?: HTMLElement | null) => {
+      const target = snapshot.codexAccounts.find((a) => a.id === accountId);
+      if (!target) {
+        showAlert("Tài khoản mục tiêu không còn tồn tại.", "warning", false);
+        return;
+      }
+      setActiveTab("codex");
+      toastActivationSeqRef.current += 1;
+      setFocusedOpsAlertId(null);
+      try {
+        const started = await api.startCodexLogin({
+          mode: "relogin",
+          accountId: target.id,
+        });
+        setCodexLoginWatch({
+          status: "pending",
+          pendingId: started.pendingId,
+          mode: "relogin",
+          name: target.name,
+          accountId: target.id,
+          returnFocusElement: triggerEl ?? null,
+        });
+      } catch (err: unknown) {
+        showAlert(
+          mapErrorToMessage("codex_login", extractErrorPayload(err)),
+          "error",
+          true,
+        );
+      }
+    },
+    [showAlert, snapshot.codexAccounts],
+  );
+
   return (
     <AppShell
       snapshot={snapshot}
       activeTab={activeTab}
       onSelectTab={(tab) => {
+        toastActivationSeqRef.current += 1;
         setActiveTab(tab);
         if (tab !== "antigravity") {
           setFocusedAgyAccountId(null);
+        }
+        if (tab !== "today") {
+          setFocusedOpsAlertId(null);
         }
       }}
       onWindowControl={handleWindowControl}
@@ -325,8 +505,55 @@ export function App() {
       onDismissActiveAlert={dismissActiveAlert}
       visibleWarnings={visibleWarnings}
       onDismissWarning={dismissWarning}
+      opsAlertCount={opsAlertCount}
     >
-      {activeTab === "codex" ? (
+      {activeTab === "today" ? (
+        <TodayScreen
+          snapshot={snapshot}
+          refreshTick={todayRefreshTick}
+          focusedAlertId={focusedOpsAlertId}
+          hasExternalModal={Boolean(diagnosticsModal || switchDetailModal)}
+          opsUnauthorized={opsUnauthorized}
+          onConsumeFocusedAlert={() => setFocusedOpsAlertId(null)}
+          initialScheduleAccountId={pendingScheduleAccountId}
+          onConsumeInitialScheduleAccount={() => setPendingScheduleAccountId(null)}
+          onOpenDiagnostics={(accountId, triggerEl) => {
+            if (opsUnauthorizedRef.current) return;
+            setDiagnosticsModal({
+              accountId: accountId ?? null,
+              triggerEl: triggerEl ?? null,
+            });
+          }}
+          onOpenSwitchDetail={(switchId, triggerEl) => {
+            if (opsUnauthorizedRef.current) return;
+            setSwitchDetailModal({ switchId, triggerEl: triggerEl ?? null });
+          }}
+          onTriggerCodexRelogin={(accountId, triggerEl) =>
+            void handleTriggerCodexRelogin(accountId, triggerEl)
+          }
+          onNavigateTab={(tab) => {
+            toastActivationSeqRef.current += 1;
+            if (tab !== "today") {
+              setFocusedOpsAlertId(null);
+            }
+            setActiveTab(tab);
+          }}
+          onCommitSnapshot={commitSnapshot}
+          onAlertsCountChange={handleTodayAlertsCountChange}
+          onUnauthorized={handleOpsUnauthorized}
+        />
+      ) : activeTab === "usage" ? (
+        <UsageScreen
+          snapshot={snapshot}
+          refreshTick={usageRefreshTick}
+          opsUnauthorized={opsUnauthorized}
+          onOpenSwitchDetail={(switchId, triggerEl) => {
+            if (opsUnauthorizedRef.current) return;
+            setSwitchDetailModal({ switchId, triggerEl: triggerEl ?? null });
+          }}
+          onUnauthorized={handleOpsUnauthorized}
+        />
+      ) : activeTab === "codex" ? (
         <CodexScreen
           snapshot={snapshot}
           isLoading={isLoading}
@@ -334,9 +561,17 @@ export function App() {
           setPrimingAccountId={setPrimingAccountId}
           loginWatch={codexLoginWatch}
           setLoginWatch={setCodexLoginWatch}
+          opsUnauthorized={opsUnauthorized}
+          onOpsUnauthorized={handleOpsUnauthorized}
           onCommitSnapshot={commitSnapshot}
           onPatchSnapshot={patchSnapshot}
           onShowAlert={showAlert}
+          onOpenSchedule={(account) => {
+            if (opsUnauthorizedRef.current) return;
+            toastActivationSeqRef.current += 1;
+            setPendingScheduleAccountId(account.id);
+            setActiveTab("today");
+          }}
         />
       ) : activeTab === "antigravity" ? (
         <AntigravityScreen
@@ -352,11 +587,42 @@ export function App() {
       ) : (
         <SettingsScreen
           snapshot={snapshot}
+          opsUnauthorized={opsUnauthorized}
+          onOpsUnauthorized={handleOpsUnauthorized}
           onCommitSnapshot={commitSnapshot}
           onPatchSnapshot={patchSnapshot}
           onShowAlert={showAlert}
+          onOpenDiagnostics={(triggerEl) => {
+            if (opsUnauthorizedRef.current) return;
+            setDiagnosticsModal({ accountId: null, triggerEl: triggerEl ?? null });
+          }}
         />
       )}
+
+      {diagnosticsModal && !opsUnauthorized ? (
+        <DiagnosticsScreen
+          accounts={snapshot.codexAccounts}
+          initialAccountId={diagnosticsModal.accountId}
+          returnFocusElement={diagnosticsModal.triggerEl}
+          opsUnauthorized={opsUnauthorized}
+          onUnauthorized={handleOpsUnauthorized}
+          onClose={() => setDiagnosticsModal(null)}
+        />
+      ) : null}
+
+      {switchDetailModal && !opsUnauthorized ? (
+        <SwitchDetailModal
+          switchId={switchDetailModal.switchId}
+          accounts={snapshot.codexAccounts}
+          returnFocusElement={switchDetailModal.triggerEl}
+          onNotFound={() => {
+            setTodayRefreshTick((v) => v + 1);
+            setUsageRefreshTick((v) => v + 1);
+          }}
+          onUnauthorized={handleOpsUnauthorized}
+          onClose={() => setSwitchDetailModal(null)}
+        />
+      ) : null}
     </AppShell>
   );
 }

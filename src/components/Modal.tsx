@@ -1,18 +1,30 @@
 import { useEffect, useId, useRef, type ReactNode } from "react";
 import { X } from "lucide-react";
+import {
+  isFocusableCandidate,
+  isTopModalElement,
+  pickModalRestoreTarget,
+  registerModalElement,
+  unregisterModalElement,
+} from "../utils/opsControllers";
 
 interface ModalProps {
   title: string;
   subtitle?: string;
   testId: string;
+  variant?: "dialog" | "drawer";
   onClose: () => void;
   closeDisabled?: boolean;
   closeOnBackdrop?: boolean;
   initialFocusSelector?: string;
   returnFocusElement?: HTMLElement | null;
+  fallbackFocusTarget?: HTMLElement | null;
+  fallbackFocusTargets?: ReadonlyArray<HTMLElement | null | undefined>;
   children: ReactNode;
   footer?: ReactNode;
 }
+
+const openModalElements: HTMLElement[] = [];
 
 const FOCUSABLE_SELECTOR = [
   "button:not([disabled])",
@@ -26,29 +38,26 @@ const FOCUSABLE_SELECTOR = [
 function isFocusableElement(
   el: HTMLElement | null | undefined,
 ): el is HTMLElement {
-  if (
-    !el ||
-    !el.isConnected ||
-    el === document.body ||
-    el === document.documentElement
-  ) {
-    return false;
-  }
-  if ("disabled" in el && Boolean((el as HTMLButtonElement).disabled)) {
-    return false;
-  }
-  return true;
+  if (!el) return false;
+  return isFocusableCandidate({
+    isConnected: el.isConnected,
+    disabled: "disabled" in el && Boolean((el as HTMLButtonElement).disabled),
+    isBodyOrRoot: el === document.body || el === document.documentElement,
+  });
 }
 
 export function Modal({
   title,
   subtitle,
   testId,
+  variant = "dialog",
   onClose,
   closeDisabled = false,
   closeOnBackdrop = true,
   initialFocusSelector,
   returnFocusElement,
+  fallbackFocusTarget,
+  fallbackFocusTargets,
   children,
   footer,
 }: ModalProps) {
@@ -60,6 +69,9 @@ export function Modal({
   closeDisabledRef.current = closeDisabled;
   const returnFocusRef = useRef<HTMLElement | null>(returnFocusElement ?? null);
   returnFocusRef.current = returnFocusElement ?? returnFocusRef.current;
+  const fallbackFocusTargetsRef = useRef<ReadonlyArray<HTMLElement | null | undefined>>([]);
+  fallbackFocusTargetsRef.current =
+    fallbackFocusTargets ?? (fallbackFocusTarget ? [fallbackFocusTarget] : []);
 
   useEffect(() => {
     const previouslyFocused = document.activeElement as HTMLElement | null;
@@ -69,8 +81,9 @@ export function Modal({
     const dialog = dialogRef.current;
 
     if (dialog) {
+      registerModalElement(openModalElements, dialog);
       const preferred = initialFocusSelector
-        ? (dialog.querySelector(initialFocusSelector) as HTMLElement | null)
+        ? dialog.querySelector<HTMLElement>(initialFocusSelector)
         : null;
       const focusables = dialog.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR);
       const target = preferred ?? focusables[0] ?? dialog;
@@ -78,6 +91,9 @@ export function Modal({
     }
 
     const handleKeyDown = (event: KeyboardEvent) => {
+      if (dialog && !isTopModalElement(openModalElements, dialog)) {
+        return;
+      }
       if (event.key === "Escape") {
         event.preventDefault();
         event.stopPropagation();
@@ -118,18 +134,31 @@ export function Modal({
     document.addEventListener("keydown", handleKeyDown, true);
     return () => {
       document.removeEventListener("keydown", handleKeyDown, true);
-      const restoreTarget = returnFocusRef.current;
-      if (isFocusableElement(restoreTarget)) {
-        restoreTarget.focus();
-      } else if (isFocusableElement(previouslyFocused)) {
-        previouslyFocused.focus();
+      if (dialog) {
+        unregisterModalElement(openModalElements, dialog);
       }
+      const parentModal = openModalElements[openModalElements.length - 1] ?? null;
+      const fallbackFocusableInParent = parentModal?.isConnected
+        ? parentModal.querySelector<HTMLElement>(FOCUSABLE_SELECTOR) ?? parentModal
+        : null;
+      const restoreTarget = pickModalRestoreTarget(
+        [
+          returnFocusRef.current,
+          ...fallbackFocusTargetsRef.current,
+          fallbackFocusableInParent,
+          previouslyFocused,
+        ],
+        isFocusableElement,
+      );
+      restoreTarget?.focus();
     };
   }, [initialFocusSelector]);
 
+  const isDrawer = variant === "drawer";
+
   return (
     <div
-      className="modal-backdrop"
+      className={`modal-backdrop ${isDrawer ? "modal-backdrop--drawer" : ""}`}
       onMouseDown={(e) => {
         if (closeOnBackdrop && !closeDisabled && e.target === e.currentTarget) {
           onClose();
@@ -138,7 +167,7 @@ export function Modal({
     >
       <div
         ref={dialogRef}
-        className="modal-dialog"
+        className={`modal-dialog ${isDrawer ? "modal-dialog--drawer" : ""}`}
         role="dialog"
         aria-modal="true"
         aria-labelledby={titleId}

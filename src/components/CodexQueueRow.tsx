@@ -36,6 +36,7 @@ interface CodexQueueRowProps {
   onPoolToggle: (account: CodexAccount) => void;
   onToggleMenu: (accountId: string) => void;
   onOpenWeeklyLock: (account: CodexAccount) => void;
+  onOpenSchedule?: (account: CodexAccount, triggerEl: HTMLElement) => void;
   onOpenRename: (account: CodexAccount) => void;
   onRefreshSingle: (account: CodexAccount) => void;
   onOpenDelete: (account: CodexAccount) => void;
@@ -68,6 +69,7 @@ export function CodexQueueRow({
   onPoolToggle,
   onToggleMenu,
   onOpenWeeklyLock,
+  onOpenSchedule,
   onOpenRename,
   onRefreshSingle,
   onOpenDelete,
@@ -243,6 +245,17 @@ export function CodexQueueRow({
             >
               Weekly lock
             </button>
+            {onOpenSchedule ? (
+              <button
+                type="button"
+                role="menuitem"
+                className="dropdown-item"
+                data-testid="codex-row-menu-schedule"
+                onClick={(e) => onOpenSchedule(account, e.currentTarget)}
+              >
+                Lịch đánh thức
+              </button>
+            ) : null}
             <button
               type="button"
               role="menuitem"
