@@ -48,6 +48,7 @@ interface CodexScreenProps {
   onCommitSnapshot: (snapshot: AppSnapshot) => void;
   onPatchSnapshot: (updater: (prev: AppSnapshot) => AppSnapshot) => void;
   onShowAlert: (message: string, kind: AlertBannerKind, persistent?: boolean) => void;
+  onOpenSchedule?: (account: CodexAccount) => void;
 }
 
 type ActiveModal =
@@ -85,6 +86,7 @@ export function CodexScreen({
   onCommitSnapshot,
   onPatchSnapshot,
   onShowAlert,
+  onOpenSchedule,
 }: CodexScreenProps) {
   const [refreshingAll, setRefreshingAll] = useState(false);
   const [togglingProxy, setTogglingProxy] = useState(false);
@@ -736,6 +738,14 @@ export function CodexScreen({
               onPoolToggle={(account) => void handlePoolToggle(account)}
               onToggleMenu={toggleMenu}
               onOpenWeeklyLock={(account) => openAccountModal("weekly_lock", account)}
+              onOpenSchedule={
+                onOpenSchedule
+                  ? (account) => {
+                      closeMenu();
+                      onOpenSchedule(account);
+                    }
+                  : undefined
+              }
               onOpenRename={(account) => openAccountModal("rename", account)}
               onRefreshSingle={(account) => void handleRefreshSingle(account)}
               onOpenDelete={(account) => openAccountModal("delete", account)}

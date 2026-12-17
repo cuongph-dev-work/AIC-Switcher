@@ -3,6 +3,7 @@ import { AlertCircle, Loader2 } from "lucide-react";
 import type { CodexAccount } from "../types";
 import { getDefaultUpstreamError, redactSensitiveUiText } from "../utils/messages";
 import { validateAccountName, validateWeeklyThreshold } from "../utils/validation";
+import { AskAiBox } from "./AskAiBox";
 import { Modal } from "./Modal";
 
 export type CodexAddMode = "import_default" | "new_profile";
@@ -144,6 +145,7 @@ export function AddCodexModal({
           </div>
         ) : null}
       </form>
+      <AskAiBox kind="import" compact />
     </Modal>
   );
 }
@@ -236,14 +238,21 @@ export function CodexLoginWatchModal({
           <span>Waiting for Codex OAuth confirmation (up to 180s)...</span>
         </div>
       ) : (
-        <div className="inline-alert" role="alert">
-          <AlertCircle size={15} />
-          <span>
-            {watchState.errorMessage
-              ? redactSensitiveUiText(watchState.errorMessage).trim() ||
-                getDefaultUpstreamError()
-              : getDefaultUpstreamError()}
-          </span>
+        <div className="field-group">
+          <div className="inline-alert" role="alert">
+            <AlertCircle size={15} />
+            <span>
+              {watchState.errorMessage
+                ? redactSensitiveUiText(watchState.errorMessage).trim() ||
+                  getDefaultUpstreamError()
+                : getDefaultUpstreamError()}
+            </span>
+          </div>
+          <AskAiBox
+            kind="troubleshoot"
+            accountId={watchState.accountId ?? null}
+            compact
+          />
         </div>
       )}
     </Modal>
@@ -366,6 +375,7 @@ export function WeeklyLockModal({
           </div>
         ) : null}
       </form>
+      <AskAiBox kind="import" compact />
     </Modal>
   );
 }
@@ -457,6 +467,7 @@ export function CodexRenameModal({
           </div>
         ) : null}
       </form>
+      <AskAiBox kind="import" compact />
     </Modal>
   );
 }

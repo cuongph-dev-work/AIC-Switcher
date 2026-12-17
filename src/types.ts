@@ -45,7 +45,9 @@ export type PrimeNowKind = "success" | "info" | "error";
 
 export type LoginStatus = "success" | "cancelled" | "error";
 
-export type AppTab = "codex" | "antigravity" | "settings";
+export type WindowControlTab = "codex" | "antigravity" | "settings";
+
+export type AppTab = "today" | "codex" | "usage" | "antigravity" | "settings";
 
 export type StartCodexLoginMode = "new_profile" | "relogin";
 
@@ -220,7 +222,7 @@ export interface LoginDoneEvent {
 }
 
 export interface NavigateTabEvent {
-  tab: AppTab;
+  tab: WindowControlTab;
   focusAccountId: string | null;
 }
 
@@ -351,7 +353,7 @@ export interface DeleteOrphanRequest {
 
 export interface WindowControlRequest {
   action: WindowControlAction;
-  initialTab?: AppTab;
+  initialTab?: WindowControlTab;
   focusAccountId?: string;
 }
 
@@ -366,4 +368,326 @@ export interface UpdateCliResponse {
   currentVersion: string | null;
   updated: boolean;
   message: string;
+}
+
+// ---------------------------------------------------------------------------
+// CMD-28..CMD-36 Switcher Ops Types (mirrored from src-tauri/src/models/ops.rs)
+// ---------------------------------------------------------------------------
+
+export type OpsCounter = number | string;
+export type OpsSignedCounter = number | string;
+
+export type StorageState = "ok" | "partial" | "unavailable";
+
+export type RecoveryState = "idle" | "checking" | "restored" | "degraded";
+
+export type RunStatus =
+  | "queued"
+  | "checking"
+  | "sending"
+  | "verifying"
+  | "confirmed"
+  | "skipped"
+  | "failed"
+  | "unconfirmed";
+
+export type RunReason =
+  | "recovery"
+  | "serving"
+  | "paused"
+  | "login"
+  | "locked"
+  | "cooldown"
+  | "removed"
+  | "changed"
+  | "exhausted"
+  | "active"
+  | "unknown"
+  | "busy"
+  | "missed"
+  | "expired"
+  | "interrupted"
+  | "preflight"
+  | "http";
+
+export type AssistanceKind =
+  | "install"
+  | "import"
+  | "provider"
+  | "synara"
+  | "troubleshoot"
+  | "report";
+
+export type DiagnosticKey = "cli" | "profile" | "proxy" | "models" | "client";
+
+export type DiagnosticStatus = "pass" | "fail" | "skipped" | "manual";
+
+export type DiagnosticCode =
+  | "missing"
+  | "invalid"
+  | "stopped"
+  | "occupied"
+  | "unauthorized"
+  | "timeout"
+  | "unreachable";
+
+export type AlertKind =
+  | "login"
+  | "recovery"
+  | "wake_failed"
+  | "wake_unknown"
+  | "pool_empty";
+
+export type AlertAction = "relogin" | "diagnose" | "retry" | "detail" | "pool";
+
+export type OpsArea = "today" | "usage" | "diagnostics";
+
+export type SwitchKind = "serving" | "session";
+
+export type SwitchReason =
+  | "quota_threshold"
+  | "rate_limit_429"
+  | "upstream_5xx"
+  | "auth_401"
+  | "weekly_lock"
+  | "network_error"
+  | "queue_reordered"
+  | "pool_disabled"
+  | "account_removed"
+  | "observed";
+
+export type MissingSampleReason =
+  | "missing_usage"
+  | "missing_sample"
+  | "serving_only";
+
+export type TodayQuery = Record<string, never>;
+
+export interface ScheduleRule {
+  id: string;
+  accountId: string;
+  enabled: boolean;
+  days: number[];
+  time: string;
+}
+
+export interface ScheduleWriteRequest {
+  expectedRevision: OpsCounter;
+  rules: ScheduleRule[];
+}
+
+export interface UpcomingOccurrence {
+  ruleId: string;
+  accountId: string;
+  dueAt: string;
+}
+
+export interface WakeupRun {
+  id: string;
+  ruleId: string;
+  accountId: string;
+  dueAt: string;
+  status: RunStatus;
+  reason: RunReason | null;
+  retryable: boolean;
+  sentAt: string | null;
+  finishedAt: string | null;
+}
+
+export interface SlotHealth {
+  accountId: string;
+  serving: boolean;
+  eligible: boolean;
+  reason: RunReason | null;
+  observedAt: string | null;
+  fiveHour: QuotaWindow;
+  weekly: QuotaWindow;
+}
+
+export interface SwitchEvent {
+  id: string;
+  at: string;
+  kind: SwitchKind;
+  fromSlot: string | null;
+  toSlot: string | null;
+  reason: SwitchReason;
+  model: string | null;
+  beforeId: string | null;
+  afterId: string | null;
+}
+
+export interface OpsAlert {
+  id: string;
+  kind: AlertKind;
+  accountId: string | null;
+  runId: string | null;
+  action: AlertAction;
+}
+
+export interface TodayView {
+  localDate: string;
+  zone: string;
+  revision: OpsCounter;
+  rules: ScheduleRule[];
+  runs: WakeupRun[];
+  upcoming: UpcomingOccurrence[];
+  slots: SlotHealth[];
+  recovery: RecoveryState;
+  lastSuccessAt: string | null;
+  recent: SwitchEvent[];
+  alerts: OpsAlert[];
+  storage: StorageState;
+}
+
+export interface DiagnosticQuery {
+  accountId?: string | null;
+}
+
+export interface DiagnosticStep {
+  key: DiagnosticKey;
+  status: DiagnosticStatus;
+  code: DiagnosticCode | null;
+  at: string;
+}
+
+export interface DiagnosticReport {
+  checkedAt: string;
+  steps: DiagnosticStep[];
+}
+
+export interface AssistanceQuery {
+  kind: AssistanceKind;
+  accountId?: string | null;
+}
+
+export interface AssistancePreview {
+  text: string;
+  generatedAt: string;
+}
+
+export interface UsageQuery {
+  from: string;
+  to: string;
+  accountId?: string | null;
+  model?: string | null;
+  offset?: number | null;
+}
+
+export interface ExportUsageQuery {
+  from: string;
+  to: string;
+  accountId?: string | null;
+  model?: string | null;
+}
+
+export interface UsageCoverage {
+  inputN: OpsCounter;
+  outputN: OpsCounter;
+  pairedN: OpsCounter;
+  hitRequestDenom: OpsCounter;
+  promptN: OpsCounter;
+  ttftN: OpsCounter;
+  durationN: OpsCounter;
+}
+
+export interface UsageStats {
+  requests: OpsCounter;
+  successes: OpsCounter;
+  errors: OpsCounter;
+  cancelled: OpsCounter;
+  attempts: OpsCounter;
+  retries: OpsCounter;
+  failovers: OpsCounter;
+  input: OpsCounter | null;
+  output: OpsCounter | null;
+  cached: OpsCounter | null;
+  uncached: OpsCounter | null;
+  hitPct: number | null;
+  missPct: number | null;
+  requestsWithHitPct: number | null;
+  p50Input: OpsCounter | null;
+  p95Input: OpsCounter | null;
+  p50TtftMs: OpsCounter | null;
+  p95DurationMs: OpsCounter | null;
+  coverage: UsageCoverage;
+}
+
+export interface UsageBucket {
+  start: string;
+  end: string;
+  stats: UsageStats;
+}
+
+export interface UsageGroup {
+  key: string;
+  stats: UsageStats;
+}
+
+export interface UsageView {
+  summary: UsageStats;
+  buckets: UsageBucket[];
+  bySlot: UsageGroup[];
+  byModel: UsageGroup[];
+  switches: SwitchEvent[];
+  nextOffset: number | null;
+  storage: StorageState;
+}
+
+export interface SwitchQuery {
+  switchId: string;
+}
+
+export interface SwitchSample {
+  at: string;
+  accountId: string;
+  input: OpsCounter | null;
+  cached: OpsCounter | null;
+  uncached: OpsCounter | null;
+  hitPct: number | null;
+  ttftMs: OpsCounter | null;
+  durationMs: OpsCounter;
+  fiveHour: QuotaWindow | null;
+  weekly: QuotaWindow | null;
+  observedAt: string | null;
+}
+
+export interface SwitchDetail {
+  event: SwitchEvent;
+  before: SwitchSample | null;
+  after: SwitchSample | null;
+  deltaUncached: OpsSignedCounter | null;
+  deltaHitPp: number | null;
+  reason: MissingSampleReason | null;
+}
+
+export interface ClearTelemetryQuery {
+  confirm: boolean;
+}
+
+export interface ClearResult {
+  clearedAt: string;
+  epoch: OpsCounter;
+}
+
+export interface ExportView {
+  version: number;
+  from: string;
+  to: string;
+  summary: UsageStats;
+  buckets: UsageBucket[];
+  bySlot: UsageGroup[];
+  byModel: UsageGroup[];
+  storage: StorageState;
+}
+
+export interface RetryWakeupQuery {
+  runId: string;
+}
+
+export interface OpsChangedEvent {
+  area: OpsArea;
+}
+
+export interface AlertActivation {
+  alertId: string;
 }

@@ -1,5 +1,5 @@
 import type { ReactNode } from "react";
-import { ArrowDownToLine, Cpu, Layers, Minus, Settings, Square, X, AlertCircle, CheckCircle2, Info, AlertTriangle } from "lucide-react";
+import { ArrowDownToLine, BarChart3, CalendarClock, Cpu, Layers, Minus, Settings, Square, X, AlertCircle, CheckCircle2, Info, AlertTriangle } from "lucide-react";
 import appIconUrl from "../assets/app-icon.svg";
 import type { AppSnapshot, AppTab, WindowControlAction } from "../types";
 import { getProxyStatusMeta } from "../utils/messages";
@@ -22,6 +22,7 @@ interface AppShellProps {
   onDismissActiveAlert: () => void;
   visibleWarnings: string[];
   onDismissWarning: (warningText: string) => void;
+  opsAlertCount?: number;
   children: ReactNode;
 }
 
@@ -64,6 +65,7 @@ export function AppShell({
   onDismissActiveAlert,
   visibleWarnings,
   onDismissWarning,
+  opsAlertCount = 0,
   children,
 }: AppShellProps) {
   const { proxyConfig, proxyStatus } = snapshot;
@@ -139,6 +141,54 @@ export function AppShell({
 
       <div className="shell-body">
         <aside className="nav-rail" aria-label="Primary navigation">
+          <div className="nav-section-label">OPERATIONS</div>
+          <nav className="nav-list" aria-label="Operations navigation">
+            <button
+              type="button"
+              className={`nav-item ${activeTab === "today" ? "nav-item--active" : ""}`}
+              data-testid="nav-today-btn"
+              aria-current={activeTab === "today" ? "page" : undefined}
+              onClick={() => onSelectTab("today")}
+            >
+              <span className="nav-item-icon">
+                <CalendarClock size={16} />
+              </span>
+              <span className="nav-item-text">
+                <span className="nav-item-title-row">
+                  <span className="nav-item-title">Today</span>
+                  {opsAlertCount > 0 ? (
+                    <span
+                      className="nav-alert-badge tabular"
+                      data-testid="nav-today-alert-badge"
+                      aria-label={`${opsAlertCount} cảnh báo vận hành`}
+                    >
+                      {opsAlertCount}
+                    </span>
+                  ) : null}
+                </span>
+                <span className="nav-item-subtitle">Lịch &amp; sức khỏe</span>
+              </span>
+            </button>
+
+            <button
+              type="button"
+              className={`nav-item ${activeTab === "usage" ? "nav-item--active" : ""}`}
+              data-testid="nav-usage-btn"
+              aria-current={activeTab === "usage" ? "page" : undefined}
+              onClick={() => onSelectTab("usage")}
+            >
+              <span className="nav-item-icon">
+                <BarChart3 size={16} />
+              </span>
+              <span className="nav-item-text">
+                <span className="nav-item-title-row">
+                  <span className="nav-item-title">Usage</span>
+                </span>
+                <span className="nav-item-subtitle">Proxy telemetry</span>
+              </span>
+            </button>
+          </nav>
+
           <div className="nav-section-label">PROVIDERS</div>
           <nav className="nav-list">
             <button

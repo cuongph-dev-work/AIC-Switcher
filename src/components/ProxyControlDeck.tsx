@@ -1,5 +1,7 @@
+import { useState } from "react";
 import { AlertCircle, Copy, RotateCw } from "lucide-react";
-import type { FailoverThreshold, ProxyConfig, ProxyStatus } from "../types";
+import { AskAiBox } from "./AskAiBox";
+import type { AssistanceKind, FailoverThreshold, ProxyConfig, ProxyStatus } from "../types";
 import {
   getProxyStatusMeta,
   redactSensitiveUiText,
@@ -29,6 +31,7 @@ export function ProxyControlDeck({
   onCopyKey,
   onOpenRotateKey,
 }: ProxyControlDeckProps) {
+  const [askKind, setAskKind] = useState<Extract<AssistanceKind, "provider" | "synara">>("provider");
   const proxyStartMode = shouldShowProxyStartButton(proxyStatus);
   const proxyMeta = getProxyStatusMeta(proxyStatus, proxyConfig.port);
   const maskedKey = `${proxyConfig.keyPrefix}••••${proxyConfig.keyLast4}`;
@@ -129,6 +132,33 @@ export function ProxyControlDeck({
           </button>
         </div>
       </div>
+
+      <details className="patchbay-ask-ai" data-testid="patchbay-ask-ai">
+        <summary className="patchbay-ask-summary">
+          Hướng dẫn cấu hình Provider / Synara (Ask AI)
+        </summary>
+        <div className="patchbay-ask-content">
+          <div className="segmented" role="group" aria-label="Chọn mẫu cấu hình">
+            <button
+              type="button"
+              className={`segmented-btn ${askKind === "provider" ? "segmented-btn--active" : ""}`}
+              aria-pressed={askKind === "provider"}
+              onClick={() => setAskKind("provider")}
+            >
+              Provider Local
+            </button>
+            <button
+              type="button"
+              className={`segmented-btn ${askKind === "synara" ? "segmented-btn--active" : ""}`}
+              aria-pressed={askKind === "synara"}
+              onClick={() => setAskKind("synara")}
+            >
+              Synara Client
+            </button>
+          </div>
+          <AskAiBox kind={askKind} compact />
+        </div>
+      </details>
     </section>
   );
 }

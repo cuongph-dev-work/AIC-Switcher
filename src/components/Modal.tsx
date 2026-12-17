@@ -5,6 +5,7 @@ interface ModalProps {
   title: string;
   subtitle?: string;
   testId: string;
+  variant?: "dialog" | "drawer";
   onClose: () => void;
   closeDisabled?: boolean;
   closeOnBackdrop?: boolean;
@@ -13,6 +14,8 @@ interface ModalProps {
   children: ReactNode;
   footer?: ReactNode;
 }
+
+const openModalElements: HTMLElement[] = [];
 
 const FOCUSABLE_SELECTOR = [
   "button:not([disabled])",
@@ -44,6 +47,7 @@ export function Modal({
   title,
   subtitle,
   testId,
+  variant = "dialog",
   onClose,
   closeDisabled = false,
   closeOnBackdrop = true,
@@ -69,6 +73,7 @@ export function Modal({
     const dialog = dialogRef.current;
 
     if (dialog) {
+      openModalElements.push(dialog);
       const preferred = initialFocusSelector
         ? (dialog.querySelector(initialFocusSelector) as HTMLElement | null)
         : null;
@@ -78,6 +83,9 @@ export function Modal({
     }
 
     const handleKeyDown = (event: KeyboardEvent) => {
+      if (dialog && openModalElements[openModalElements.length - 1] !== dialog) {
+        return;
+      }
       if (event.key === "Escape") {
         event.preventDefault();
         event.stopPropagation();
@@ -118,6 +126,12 @@ export function Modal({
     document.addEventListener("keydown", handleKeyDown, true);
     return () => {
       document.removeEventListener("keydown", handleKeyDown, true);
+      if (dialog) {
+        const idx = openModalElements.lastIndexOf(dialog);
+        if (idx >= 0) {
+          openModalElements.splice(idx, 1);
+        }
+      }
       const restoreTarget = returnFocusRef.current;
       if (isFocusableElement(restoreTarget)) {
         restoreTarget.focus();
@@ -127,9 +141,11 @@ export function Modal({
     };
   }, [initialFocusSelector]);
 
+  const isDrawer = variant === "drawer";
+
   return (
     <div
-      className="modal-backdrop"
+      className={`modal-backdrop ${isDrawer ? "modal-backdrop--drawer" : ""}`}
       onMouseDown={(e) => {
         if (closeOnBackdrop && !closeDisabled && e.target === e.currentTarget) {
           onClose();
@@ -138,7 +154,7 @@ export function Modal({
     >
       <div
         ref={dialogRef}
-        className="modal-dialog"
+        className={`modal-dialog ${isDrawer ? "modal-dialog--drawer" : ""}`}
         role="dialog"
         aria-modal="true"
         aria-labelledby={titleId}

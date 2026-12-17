@@ -1,20 +1,31 @@
 import { invoke as tauriInvoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import type {
+  AlertActivation,
   AntigravityAccount,
   AppSnapshot,
+  AssistancePreview,
+  AssistanceQuery,
   CancelLoginRequest,
+  ClearResult,
+  ClearTelemetryQuery,
   CodexAccount,
   DeleteAccountRequest,
   DeleteOrphanRequest,
+  DiagnosticQuery,
+  DiagnosticReport,
   EmptyResponse,
   ErrorCode,
   ErrorPayload,
+  ExportUsageQuery,
+  ExportView,
   FailoverEvent,
   ImportDefaultCodexRequest,
   LoginDoneEvent,
   LoginStartedResponse,
   NavigateTabEvent,
+  OpsAlert,
+  OpsChangedEvent,
   OrphanAccountDir,
   OrphanScanResponse,
   PrimeNowAcceptedResponse,
@@ -24,8 +35,11 @@ import type {
   RefreshAllRequest,
   RenameAccountRequest,
   ReorderCodexRequest,
+  RetryWakeupQuery,
   RevealProxyKeyResponse,
   RotateProxyKeyResponse,
+  ScheduleRule,
+  ScheduleWriteRequest,
   SetFailoverRequest,
   SetPoolEnabledRequest,
   SetWeeklyLockRequest,
@@ -33,12 +47,22 @@ import type {
   StartCodexLoginRequest,
   SwapAntigravityRequest,
   SwapAntigravityResponse,
+  SwitchDetail,
+  SwitchEvent,
+  SwitchQuery,
+  TodayView,
   UpdateCliRequest,
   UpdateCliResponse,
   UpdateSettingsRequest,
+  UsageQuery,
+  UsageStats,
+  UsageView,
+  WakeupRun,
   WindowControlRequest,
 } from "./types";
 import { MESSAGES, formatMsg } from "./utils/messages";
+import { getMachineLocalDateString } from "./utils/opsFormat";
+import { validateScheduleRules, validateUsageRange } from "./utils/opsValidation";
 import { validateAccountName, validateFailoverPct, validateProxyMaxBodyMb, validateProxyPort, validateWeeklyThreshold } from "./utils/validation";
 
 export const isTauriRuntime = (): boolean =>
@@ -153,6 +177,8 @@ type AppEventMap = {
   "codex-login-done": LoginDoneEvent;
   "agy-login-done": LoginDoneEvent;
   "navigate-tab": NavigateTabEvent;
+  "ops-changed": OpsChangedEvent;
+  "ops-toast-activated": AlertActivation;
 };
 
 type EventListeners = {
@@ -238,6 +264,63 @@ const tauriApi = {
   // CMD-27
   updateCliTool: (req: UpdateCliRequest): Promise<UpdateCliResponse> =>
     invokeTauri<UpdateCliResponse>("update_cli_tool", { ...req }),
+  // CMD-28
+  getToday: (): Promise<TodayView> => invokeTauri<TodayView>("get_today", {}),
+  // CMD-29
+  saveSchedule: (req: ScheduleWriteRequest): Promise<TodayView> =>
+    invokeTauri<TodayView>("save_schedule", {
+      expectedRevision: req.expectedRevision,
+      rules: req.rules.map((r) => ({
+        id: r.id,
+        accountId: r.accountId,
+        enabled: r.enabled,
+        days: [...r.days],
+        time: r.time,
+      })),
+    }),
+  // CMD-30
+  runDiagnostics: (req: DiagnosticQuery = {}): Promise<DiagnosticReport> =>
+    invokeTauri<DiagnosticReport>("run_diagnostics", {
+      accountId: req.accountId ?? null,
+    }),
+  // CMD-31
+  prepareAssistance: (req: AssistanceQuery): Promise<AssistancePreview> =>
+    invokeTauri<AssistancePreview>("prepare_assistance", {
+      kind: req.kind,
+      accountId: req.accountId ?? null,
+    }),
+  // CMD-32
+  getUsage: (req: UsageQuery): Promise<UsageView> =>
+    invokeTauri<UsageView>("get_usage", {
+      from: req.from,
+      to: req.to,
+      accountId: req.accountId ?? null,
+      model: req.model ?? null,
+      offset: req.offset ?? null,
+    }),
+  // CMD-33
+  getSwitchDetail: (req: SwitchQuery): Promise<SwitchDetail> =>
+    invokeTauri<SwitchDetail>("get_switch_detail", {
+      switchId: req.switchId,
+    }),
+  // CMD-34
+  clearTelemetry: (req: ClearTelemetryQuery): Promise<ClearResult> =>
+    invokeTauri<ClearResult>("clear_telemetry", {
+      confirm: req.confirm,
+    }),
+  // CMD-35
+  exportUsage: (req: ExportUsageQuery): Promise<ExportView> =>
+    invokeTauri<ExportView>("export_usage", {
+      from: req.from,
+      to: req.to,
+      accountId: req.accountId ?? null,
+      model: req.model ?? null,
+    }),
+  // CMD-36
+  retryWakeup: (req: RetryWakeupQuery): Promise<WakeupRun> =>
+    invokeTauri<WakeupRun>("retry_wakeup", {
+      runId: req.runId,
+    }),
 };
 
 type ApiClient = typeof tauriApi;
@@ -254,6 +337,8 @@ function createBrowserDevMock(): { api: ApiClient; listenEvent: ListenEventFn } 
     "codex-login-done": new Set(),
     "agy-login-done": new Set(),
     "navigate-tab": new Set(),
+    "ops-changed": new Set(),
+    "ops-toast-activated": new Set(),
   };
 
   function emitMock<K extends keyof AppEventMap>(eventName: K, payload: AppEventMap[K]): void {
@@ -635,6 +720,158 @@ function createBrowserDevMock(): { api: ApiClient; listenEvent: ListenEventFn } 
   }
 
   let mockLoginTimer: number | null = null;
+  let mockOpsRevision = 1;
+  let mockCleared = false;
+  let mockClearEpoch = 1;
+  let mockLastDiagnosticAt: string | null = null;
+  let mockLastDiagnosticAccountId: string | null = null;
+  let mockOpsRules: ScheduleRule[] = [
+    {
+      id: "8c2f4f0e-4d5a-4b11-9b34-000000000001",
+      accountId: "cdx_a1b2c3d4",
+      enabled: true,
+      days: [1, 2, 3, 4, 5],
+      time: "08:30",
+    },
+  ];
+  const mockOpsRuns: WakeupRun[] = [
+    {
+      id: "8c2f4f0e-4d5a-4b11-9b34-000000000010",
+      ruleId: "8c2f4f0e-4d5a-4b11-9b34-000000000001",
+      accountId: "cdx_a1b2c3d4",
+      dueAt: new Date(Date.now() - 2 * 3600_000).toISOString(),
+      status: "confirmed",
+      reason: null,
+      retryable: false,
+      sentAt: new Date(Date.now() - 2 * 3600_000).toISOString(),
+      finishedAt: new Date(Date.now() - 2 * 3600_000 + 2500).toISOString(),
+    },
+    {
+      id: "8c2f4f0e-4d5a-4b11-9b34-000000000011",
+      ruleId: "8c2f4f0e-4d5a-4b11-9b34-000000000001",
+      accountId: "cdx_a1b2c3d4",
+      dueAt: new Date(Date.now() - 120_000).toISOString(),
+      status: "failed",
+      reason: "preflight",
+      retryable: true,
+      sentAt: null,
+      finishedAt: new Date(Date.now() - 115_000).toISOString(),
+    },
+  ];
+  const mockSwitches: SwitchEvent[] = [
+    {
+      id: "8c2f4f0e-4d5a-4b11-9b34-000000000021",
+      at: new Date(Date.now() - 18 * 60_000).toISOString(),
+      kind: "session",
+      fromSlot: "default-codex",
+      toSlot: "cdx_a1b2c3d4",
+      reason: "quota_threshold",
+      model: "gpt-5.3-codex",
+      beforeId: "req-before-1",
+      afterId: "req-after-1",
+    },
+    {
+      id: "8c2f4f0e-4d5a-4b11-9b34-000000000022",
+      at: new Date(Date.now() - 55 * 60_000).toISOString(),
+      kind: "serving",
+      fromSlot: "cdx_a1b2c3d4",
+      toSlot: "default-codex",
+      reason: "rate_limit_429",
+      model: null,
+      beforeId: null,
+      afterId: null,
+    },
+  ];
+  const mockOpsAlerts: OpsAlert[] = [
+    {
+      id: "8c2f4f0e-4d5a-4b11-9b34-000000000031",
+      kind: "wake_failed",
+      accountId: "cdx_a1b2c3d4",
+      runId: "8c2f4f0e-4d5a-4b11-9b34-000000000011",
+      action: "retry",
+    },
+  ];
+
+  function buildMockUsageMetrics(
+    fromIso: string,
+    toIso: string,
+    accountId: string | null,
+    model: string | null,
+  ) {
+    const emptyCheck =
+      (accountId && accountId !== "default-codex" && accountId !== "cdx_a1b2c3d4") ||
+      (model && model !== "gpt-5.3-codex");
+    const sampleStats: UsageStats = emptyCheck
+      ? {
+          requests: 0,
+          successes: 0,
+          errors: 0,
+          cancelled: 0,
+          attempts: 0,
+          retries: 0,
+          failovers: 0,
+          input: null,
+          output: null,
+          cached: null,
+          uncached: null,
+          hitPct: null,
+          missPct: null,
+          requestsWithHitPct: null,
+          p50Input: null,
+          p95Input: null,
+          p50TtftMs: null,
+          p95DurationMs: null,
+          coverage: {
+            inputN: 0,
+            outputN: 0,
+            pairedN: 0,
+            hitRequestDenom: 0,
+            promptN: 0,
+            ttftN: 0,
+            durationN: 0,
+          },
+        }
+      : {
+          requests: 2,
+          successes: 2,
+          errors: 0,
+          cancelled: 0,
+          attempts: 2,
+          retries: 0,
+          failovers: 1,
+          input: 110,
+          output: 40,
+          cached: 90,
+          uncached: 20,
+          hitPct: (90 / 110) * 100,
+          missPct: (20 / 110) * 100,
+          requestsWithHitPct: 50,
+          p50Input: 10,
+          p95Input: 100,
+          p50TtftMs: 240,
+          p95DurationMs: 1450,
+          coverage: {
+            inputN: 2,
+            outputN: 2,
+            pairedN: 2,
+            hitRequestDenom: 2,
+            promptN: 2,
+            ttftN: 2,
+            durationN: 2,
+          },
+        };
+    return {
+      summary: sampleStats,
+      buckets: emptyCheck ? [] : [{ start: fromIso, end: toIso, stats: sampleStats }],
+      bySlot: emptyCheck
+        ? []
+        : [
+            { key: "default-codex", stats: sampleStats },
+            { key: "cdx_a1b2c3d4", stats: sampleStats },
+          ],
+      byModel: emptyCheck ? [] : [{ key: "gpt-5.3-codex", stats: sampleStats }],
+    };
+  }
 
   const mockApi: ApiClient = {
     async loadSnapshot(): Promise<AppSnapshot> {
@@ -1266,6 +1503,299 @@ function createBrowserDevMock(): { api: ApiClient; listenEvent: ListenEventFn } 
           : `Antigravity CLI đã ở phiên bản mới nhất (${nextVer}).`,
       };
     },
+
+    async getToday(): Promise<TodayView> {
+      const localDate = getMachineLocalDateString();
+      const zone = Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC";
+      const now = Date.now();
+      const slots = mockState.codexAccounts.map((acc) => ({
+        accountId: acc.id,
+        serving: mockState.proxyStatus.servingAccountId === acc.id,
+        eligible:
+          acc.poolEnabled &&
+          acc.state !== "needs-login" &&
+          !(acc.weeklyLock?.enabled && acc.weeklyLock.locked) &&
+          (acc.quota?.fiveHour.remainingPct ?? 0) > mockState.proxyConfig.failoverRemainingPct,
+        reason: acc.state === "needs-login" ? ("login" as const) : null,
+        observedAt: acc.quota?.updatedAt ?? null,
+        fiveHour: acc.quota?.fiveHour ?? {
+          label: "5-hour left",
+          remainingPct: null,
+          resetAt: null,
+        },
+        weekly: acc.quota?.weekly ?? {
+          label: "Weekly left",
+          remainingPct: null,
+          resetAt: null,
+        },
+      }));
+      return {
+        localDate,
+        zone,
+        revision: mockOpsRevision,
+        rules: mockOpsRules.map((r) => ({ ...r, days: [...r.days] })),
+        runs: mockOpsRuns.map((r) => ({ ...r })),
+        upcoming: mockOpsRules
+          .filter((r) => r.enabled)
+          .slice(0, 5)
+          .map((r) => ({
+            ruleId: r.id,
+            accountId: r.accountId,
+            dueAt: new Date(now + 45 * 60_000).toISOString(),
+          })),
+        slots,
+        recovery: "idle",
+        lastSuccessAt: mockCleared ? null : new Date(now - 90_000).toISOString(),
+        recent: mockCleared ? [] : mockSwitches.slice(0, 50),
+        alerts: mockOpsAlerts,
+        storage: "ok",
+      };
+    },
+
+    async saveSchedule(req: ScheduleWriteRequest): Promise<TodayView> {
+      const validIds = new Set(mockState.codexAccounts.map((a) => a.id));
+      const check = validateScheduleRules(req.rules, validIds);
+      if (!check.ok) {
+        throwMockErr("ERR_VALIDATION", check.message);
+      }
+      if (Number(req.expectedRevision) !== mockOpsRevision) {
+        throwMockErr("ERR_CONFLICT", "Schedule revision changed");
+      }
+      mockOpsRevision += 1;
+      mockOpsRules = req.rules.map((r) => ({ ...r, days: [...r.days] }));
+      emitMock("ops-changed", { area: "today" });
+      return mockApi.getToday();
+    },
+
+    async runDiagnostics(req: DiagnosticQuery = {}): Promise<DiagnosticReport> {
+      const checkedAt = new Date().toISOString();
+      const targetAcc = req.accountId
+        ? mockState.codexAccounts.find((a) => a.id === req.accountId)
+        : mockState.codexAccounts[0];
+      if (req.accountId && !targetAcc) {
+        throwMockErr("ERR_NOT_FOUND", "Account not found");
+      }
+      const cliOk = mockState.toolSetups.codex.detected;
+      const profileOk = Boolean(targetAcc && targetAcc.state !== "needs-login");
+      const proxyOk = mockState.proxyStatus.state === "running";
+      mockLastDiagnosticAt = checkedAt;
+      mockLastDiagnosticAccountId = req.accountId ?? null;
+      return {
+        checkedAt,
+        steps: [
+          {
+            key: "cli",
+            status: cliOk ? "pass" : "fail",
+            code: cliOk ? null : "missing",
+            at: checkedAt,
+          },
+          {
+            key: "profile",
+            status: !cliOk ? "skipped" : profileOk ? "pass" : "fail",
+            code: !cliOk ? "missing" : profileOk ? null : "invalid",
+            at: checkedAt,
+          },
+          {
+            key: "proxy",
+            status: proxyOk ? "pass" : "fail",
+            code: proxyOk ? null : "stopped",
+            at: checkedAt,
+          },
+          {
+            key: "models",
+            status: proxyOk ? "pass" : "skipped",
+            code: proxyOk ? null : "stopped",
+            at: checkedAt,
+          },
+          {
+            key: "client",
+            status: "manual",
+            code: null,
+            at: checkedAt,
+          },
+        ],
+      };
+    },
+
+    async prepareAssistance(req: AssistanceQuery): Promise<AssistancePreview> {
+      const generatedAt = new Date().toISOString();
+      const diagFresh =
+        mockLastDiagnosticAt !== null &&
+        Date.now() - Date.parse(mockLastDiagnosticAt) < 5 * 60_000 &&
+        (req.accountId ?? null) === mockLastDiagnosticAccountId;
+      const diagNote = diagFresh
+        ? `Recent diagnostics (${mockLastDiagnosticAt}): proxy=${mockState.proxyStatus.state}, cli=detected.`
+        : "No diagnostics snapshot in the last 5 minutes for this slot.";
+      const port = mockState.proxyConfig.port;
+      const textByKind: Record<AssistanceQuery["kind"], string> = {
+        install: `Windows Codex CLI check:\n1. Run codex --version in PowerShell.\n2. Expected CLI version format verified in Settings.\n3. ${diagNote}`,
+        import: "Isolated ~/.codex import:\n- Copy credentials into an isolated AI Switcher profile directory.\n- Never modify or overwrite existing ~/.codex defaults.",
+        provider: `Local Codex Proxy setup:\n- base_url: http://127.0.0.1:${port}/v1\n- model: <MODEL>\n- auth: Bearer <PROXY_API_KEY>\n- Back up config.toml before editing and roll back if needed.`,
+        synara: `Synara client configuration:\n- Endpoint: http://127.0.0.1:${port}/v1\n- Key placeholder: <PROXY_API_KEY>\n- Model placeholder: <MODEL>\n- Back up client settings before switching providers.`,
+        troubleshoot: `Switcher Ops troubleshooting:\n- Host: Windows\n- Proxy port: ${port}\n- ${diagNote}`,
+        report: `Diagnostic summary report:\n- Host: Windows\n- Loopback: 127.0.0.1:${port}\n- ${diagNote}`,
+      };
+      return { text: textByKind[req.kind], generatedAt };
+    },
+
+    async getUsage(req: UsageQuery): Promise<UsageView> {
+      const rangeCheck = validateUsageRange(req.from, req.to);
+      if (!rangeCheck.ok) {
+        throwMockErr("ERR_VALIDATION", rangeCheck.message);
+      }
+      if (mockCleared) {
+        const emptyStats: UsageStats = {
+          requests: 0,
+          successes: 0,
+          errors: 0,
+          cancelled: 0,
+          attempts: 0,
+          retries: 0,
+          failovers: 0,
+          input: null,
+          output: null,
+          cached: null,
+          uncached: null,
+          hitPct: null,
+          missPct: null,
+          requestsWithHitPct: null,
+          p50Input: null,
+          p95Input: null,
+          p50TtftMs: null,
+          p95DurationMs: null,
+          coverage: {
+            inputN: 0,
+            outputN: 0,
+            pairedN: 0,
+            hitRequestDenom: 0,
+            promptN: 0,
+            ttftN: 0,
+            durationN: 0,
+          },
+        };
+        return {
+          summary: emptyStats,
+          buckets: [],
+          bySlot: [],
+          byModel: [],
+          switches: [],
+          nextOffset: null,
+          storage: "ok",
+        };
+      }
+      const { summary, bySlot, byModel, buckets } = buildMockUsageMetrics(req.from, req.to, req.accountId ?? null, req.model ?? null);
+      const filteredSwitches = mockSwitches.filter(
+        (sw) =>
+          (!req.accountId || sw.fromSlot === req.accountId || sw.toSlot === req.accountId) &&
+          (!req.model || sw.model === req.model),
+      );
+      const offset = req.offset ?? 0;
+      const page = filteredSwitches.slice(offset, offset + 50);
+      return {
+        summary,
+        buckets,
+        bySlot,
+        byModel,
+        switches: page,
+        nextOffset: offset + 50 < filteredSwitches.length ? offset + 50 : null,
+        storage: "ok",
+      };
+    },
+
+    async getSwitchDetail(req: SwitchQuery): Promise<SwitchDetail> {
+      if (mockCleared) {
+        throwMockErr("ERR_NOT_FOUND", "Switch not found");
+      }
+      const sw = mockSwitches.find((item) => item.id === req.switchId);
+      if (!sw) {
+        throwMockErr("ERR_NOT_FOUND", "Switch not found");
+      }
+      if (sw.kind === "serving") {
+        return {
+          event: sw,
+          before: null,
+          after: null,
+          deltaUncached: null,
+          deltaHitPp: null,
+          reason: "serving_only",
+        };
+      }
+      return {
+        event: sw,
+        before: {
+          at: new Date(Date.parse(sw.at) - 18_000).toISOString(),
+          accountId: sw.fromSlot ?? "default-codex",
+          input: 10_000,
+          cached: 8_000,
+          uncached: 2_000,
+          hitPct: 80.0,
+          ttftMs: 240,
+          durationMs: 1450,
+          fiveHour: { label: "5-hour left", remainingPct: 4.0, resetAt: null },
+          weekly: { label: "Weekly left", remainingPct: 54.0, resetAt: null },
+          observedAt: new Date(Date.parse(sw.at) - 60_000).toISOString(),
+        },
+        after: {
+          at: sw.at,
+          accountId: sw.toSlot ?? "cdx_a1b2c3d4",
+          input: 11_000,
+          cached: 2_000,
+          uncached: 9_000,
+          hitPct: 18.1818181818,
+          ttftMs: 390,
+          durationMs: 1820,
+          fiveHour: { label: "5-hour left", remainingPct: 99.0, resetAt: null },
+          weekly: { label: "Weekly left", remainingPct: 82.5, resetAt: null },
+          observedAt: new Date(Date.parse(sw.at) - 30_000).toISOString(),
+        },
+        deltaUncached: 7_000,
+        deltaHitPp: -61.8181818182,
+        reason: null,
+      };
+    },
+
+    async clearTelemetry(req: ClearTelemetryQuery): Promise<ClearResult> {
+      if (!req.confirm) {
+        throwMockErr("ERR_VALIDATION", "Confirmation required");
+      }
+      mockCleared = true;
+      mockClearEpoch += 1;
+      emitMock("ops-changed", { area: "usage" });
+      emitMock("ops-changed", { area: "today" });
+      return {
+        clearedAt: new Date().toISOString(),
+        epoch: mockClearEpoch,
+      };
+    },
+
+    async exportUsage(req: ExportUsageQuery): Promise<ExportView> {
+      const usage = await mockApi.getUsage(req);
+      return {
+        version: 1,
+        from: req.from,
+        to: req.to,
+        summary: usage.summary,
+        buckets: usage.buckets,
+        bySlot: usage.bySlot.map((g, i) => ({ key: `slot-${i + 1}`, stats: g.stats })),
+        byModel: usage.byModel,
+        storage: usage.storage,
+      };
+    },
+
+    async retryWakeup(req: RetryWakeupQuery): Promise<WakeupRun> {
+      const target = mockOpsRuns.find((r) => r.id === req.runId);
+      if (!target) {
+        throwMockErr("ERR_NOT_FOUND", "Wakeup run not found");
+      }
+      if (!target.retryable || target.sentAt !== null) {
+        throwMockErr("ERR_INVALID_STATE", "Wakeup run cannot be retried");
+      }
+      target.status = "queued";
+      target.reason = null;
+      target.retryable = false;
+      emitMock("ops-changed", { area: "today" });
+      return { ...target };
+    },
   };
 
   return {
@@ -1326,6 +1856,15 @@ export const api: ApiClient = {
   deleteOrphanProfileDir: (req) => getClient().deleteOrphanProfileDir(req),
   windowControl: (req) => getClient().windowControl(req),
   updateCliTool: (req) => getClient().updateCliTool(req),
+  getToday: () => getClient().getToday(),
+  saveSchedule: (req) => getClient().saveSchedule(req),
+  runDiagnostics: (req) => getClient().runDiagnostics(req),
+  prepareAssistance: (req) => getClient().prepareAssistance(req),
+  getUsage: (req) => getClient().getUsage(req),
+  getSwitchDetail: (req) => getClient().getSwitchDetail(req),
+  clearTelemetry: (req) => getClient().clearTelemetry(req),
+  exportUsage: (req) => getClient().exportUsage(req),
+  retryWakeup: (req) => getClient().retryWakeup(req),
 };
 
 export async function listenEvent<K extends keyof AppEventMap>(

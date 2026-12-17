@@ -1,0 +1,206 @@
+import { describe, expect, it } from "vitest";
+import {
+  buildUsageRange,
+  createStaleRequestGuard,
+  formatDeltaPp,
+  formatDurationMs,
+  formatOpsCounter,
+  formatOpsPercent,
+  formatSignedOpsCounter,
+  formatSlotLabel,
+  mapOpsErrorToMessage,
+  splitTodayRuns,
+} from "./opsFormat";
+import {
+  createEmptyScheduleRule,
+  validateScheduleRules,
+  validateUsageModel,
+  validateUsageRange,
+} from "./opsValidation";
+import type { ScheduleRule, WakeupRun } from "../types";
+
+describe("opsFormat", () => {
+  it("distinguishes missing null values from genuine zeros and preserves large decimal integers", () => {
+    expect(formatOpsCounter(null)).toBe("—");
+    expect(formatOpsCounter(undefined)).toBe("—");
+    expect(formatOpsCounter(0)).toBe("0");
+    expect(formatOpsCounter("0")).toBe("0");
+    expect(formatOpsCounter("9007199254740993")).toBe("9,007,199,254,740,993");
+
+    expect(formatSignedOpsCounter(7000)).toBe("+7,000");
+    expect(formatSignedOpsCounter("-9007199254740995")).toBe("-9,007,199,254,740,995");
+    expect(formatSignedOpsCounter(0)).toBe("0");
+    expect(formatSignedOpsCounter(null)).toBe("—");
+
+    expect(formatOpsPercent(null)).toBe("—");
+    expect(formatOpsPercent(0)).toBe("0.0%");
+    expect(formatOpsPercent((90 / 110) * 100)).toBe("81.8%");
+
+    expect(formatDeltaPp(-60)).toBe("-60.0 pp");
+    expect(formatDeltaPp(null)).toBe("—");
+
+    expect(formatDurationMs(null)).toBe("—");
+    expect(formatDurationMs(0)).toBe("0 ms");
+    expect(formatDurationMs(1450)).toBe("1.45 s");
+  });
+
+  it("maps standard backend error codes to Vietnamese copy without leaking internals", () => {
+    expect(mapOpsErrorToMessage({ code: "ERR_VALIDATION", message: "raw bad input" })).toBe(
+      "Kiểm tra dữ liệu đã chọn.",
+    );
+    expect(mapOpsErrorToMessage({ code: "ERR_UNAUTHORIZED", message: "bad origin" })).toBe(
+      "Cửa sổ này không được phép.",
+    );
+    expect(mapOpsErrorToMessage({ code: "ERR_NOT_FOUND", message: "missing" })).toBe(
+      "Mục không còn tồn tại.",
+    );
+    expect(mapOpsErrorToMessage({ code: "ERR_CONFLICT", message: "rev mismatch" })).toBe(
+      "Dữ liệu đã thay đổi hoặc tác vụ đang chạy.",
+    );
+    expect(mapOpsErrorToMessage({ code: "ERR_INVALID_STATE", message: "expired" })).toBe(
+      "Thao tác không khả dụng.",
+    );
+  });
+
+  it("separates yesterday 23:59 retryable runs after midnight without adding them to today's runs", () => {
+    const runs: WakeupRun[] = [
+      {
+        id: "run-yesterday-retryable",
+        ruleId: "rule-1",
+        accountId: "cdx_1",
+        dueAt: "2026-12-16T23:59:00Z",
+        status: "failed",
+        reason: "preflight",
+        retryable: true,
+        sentAt: null,
+        finishedAt: "2026-12-16T23:59:05Z",
+      },
+      {
+        id: "run-today",
+        ruleId: "rule-1",
+        accountId: "cdx_1",
+        dueAt: "2026-12-17T08:00:00Z",
+        status: "confirmed",
+        reason: null,
+        retryable: false,
+        sentAt: "2026-12-17T08:00:01Z",
+        finishedAt: "2026-12-17T08:00:03Z",
+      },
+    ];
+
+    const split = splitTodayRuns(runs, "2026-12-17", "UTC");
+    expect(split.todayRuns.map((r) => r.id)).toEqual(["run-today"]);
+    expect(split.yesterdayRetryableRuns.map((r) => r.id)).toEqual(["run-yesterday-retryable"]);
+  });
+
+  it("ignores stale responses when newer filter sequence starts", () => {
+    const guard = createStaleRequestGuard();
+    const first = guard.next();
+    const second = guard.next();
+    expect(guard.isCurrent(first)).toBe(false);
+    expect(guard.isCurrent(second)).toBe(true);
+    guard.invalidate();
+    expect(guard.isCurrent(second)).toBe(false);
+  });
+
+  it("formats deleted slots consistently as Slot đã xóa", () => {
+    const map = new Map<string, string>([["cdx_1", "Work Pro"]]);
+    expect(formatSlotLabel("cdx_1", map)).toBe("Work Pro");
+    expect(formatSlotLabel("cdx_deleted", map)).toBe("Slot đã xóa");
+    expect(formatSlotLabel(null, map)).toBe("—");
+  });
+
+  it("converts custom local date ranges with inclusive end date into UTC half-open [from, to)", () => {
+    const range = buildUsageRange("custom", "2026-12-01", "2026-12-01");
+    expect(validateUsageRange(range.from, range.to)).toEqual({ ok: true });
+    expect(Date.parse(range.to) - Date.parse(range.from)).toBe(86_400_000);
+  });
+});
+
+describe("opsValidation", () => {
+  const validSlots = new Set(["default-codex", "cdx_a1b2c3d4"]);
+
+  it("creates disabled initial schedule rules by default", () => {
+    const rule = createEmptyScheduleRule("default-codex");
+    expect(rule.enabled).toBe(false);
+    expect(rule.days.length).toBeGreaterThan(0);
+    expect(validateScheduleRules([rule], validSlots)).toEqual({ ok: true });
+  });
+
+  it("rejects duplicate slot × day × time even when disabled", () => {
+    const base: ScheduleRule = {
+      id: "8c2f4f0e-4d5a-4b11-9b34-000000000001",
+      accountId: "cdx_a1b2c3d4",
+      enabled: false,
+      days: [1, 3],
+      time: "08:30",
+    };
+    const dup: ScheduleRule = {
+      id: "8c2f4f0e-4d5a-4b11-9b34-000000000002",
+      accountId: "cdx_a1b2c3d4",
+      enabled: false,
+      days: [3],
+      time: "08:30",
+    };
+    const res = validateScheduleRules([base, dup], validSlots);
+    expect(res.ok).toBe(false);
+    if (!res.ok) {
+      expect(res.fieldSelector).toBe('[data-testid="schedule-time-8c2f4f0e-4d5a-4b11-9b34-000000000002"]');
+    }
+  });
+
+  it("enforces max 100 schedule rules, valid slots, valid days, and 24h HH:mm", () => {
+    const missingSlot = validateScheduleRules(
+      [
+        {
+          id: "id-1",
+          accountId: "cdx_deleted",
+          enabled: false,
+          days: [1],
+          time: "09:00",
+        },
+      ],
+      validSlots,
+    );
+    expect(missingSlot.ok).toBe(false);
+
+    const badTime = validateScheduleRules(
+      [
+        {
+          id: "id-2",
+          accountId: "default-codex",
+          enabled: false,
+          days: [1],
+          time: "24:00",
+        },
+      ],
+      validSlots,
+    );
+    expect(badTime.ok).toBe(false);
+
+    const tooMany: ScheduleRule[] = Array.from({ length: 101 }, (_, i) => ({
+      id: `rule-${i}`,
+      accountId: i < 60 ? "default-codex" : "cdx_a1b2c3d4",
+      enabled: false,
+      days: [1],
+      time: `${String(Math.floor(i / 60)).padStart(2, "0")}:${String(i % 60).padStart(2, "0")}`,
+    }));
+    expect(validateScheduleRules(tooMany, validSlots).ok).toBe(false);
+  });
+
+  it("rejects usage range <= 0 or > 31 days and validates observed models", () => {
+    expect(validateUsageRange("2026-12-10T00:00:00Z", "2026-12-10T00:00:00Z").ok).toBe(false);
+    expect(validateUsageRange("2026-11-01T00:00:00Z", "2026-12-03T00:00:00Z").ok).toBe(false);
+    expect(validateUsageRange("2026-11-01T00:00:00Z", "2026-12-02T00:00:00Z").ok).toBe(true);
+
+    expect(validateUsageModel("gpt-5.3-codex", ["gpt-5.3-codex"])).toEqual({
+      ok: true,
+      value: "gpt-5.3-codex",
+    });
+    expect(validateUsageModel("unknown", ["gpt-5.3-codex"])).toEqual({
+      ok: true,
+      value: "unknown",
+    });
+    expect(validateUsageModel("arbitrary-user-input", ["gpt-5.3-codex"]).ok).toBe(false);
+  });
+});
