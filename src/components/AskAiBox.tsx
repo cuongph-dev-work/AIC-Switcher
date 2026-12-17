@@ -4,7 +4,7 @@ import { api } from "../tauri";
 import type { AssistanceKind, AssistancePreview } from "../types";
 import { copyPreviewWithFallback } from "../utils/mainWindowPlugins";
 import { runAskAiPreview } from "../utils/opsControllers";
-import { formatAssistanceKindLabel, formatLocalDateTime } from "../utils/opsFormat";
+import { formatAssistanceKindLabel, formatLocalDateTime, mapOpsErrorToMessage } from "../utils/opsFormat";
 
 interface AskAiBoxProps {
   kind: AssistanceKind;
@@ -25,15 +25,22 @@ export function AskAiBox({
   opsUnauthorized = false,
   onUnauthorized,
 }: AskAiBoxProps) {
-  const [preview, setPreview] = useState<AssistancePreview | null>(
-    initialPreview,
+  const [preview, setPreview] = useState<AssistancePreview | null>(() =>
+    opsUnauthorized ? null : initialPreview,
   );
   const [loading, setLoading] = useState(false);
-  const [localUnauthorized, setLocalUnauthorized] = useState(false);
+  const [localUnauthorized, setLocalUnauthorized] = useState(opsUnauthorized);
   const [copyStatus, setCopyStatus] = useState<"idle" | "copied" | "failed">(
     "idle",
   );
-  const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const [errorMessage, setErrorMessage] = useState<string | null>(() =>
+    opsUnauthorized
+      ? mapOpsErrorToMessage({
+          code: "ERR_UNAUTHORIZED",
+          message: "Unauthorized window",
+        })
+      : null,
+  );
   const mountedRef = useRef(true);
   const loadingRef = useRef(false);
   const unauthorizedRef = useRef(opsUnauthorized);
@@ -57,6 +64,12 @@ export function AskAiBox({
       setPreview(null);
       setCopyStatus("idle");
       setLoading(false);
+      setErrorMessage(
+        mapOpsErrorToMessage({
+          code: "ERR_UNAUTHORIZED",
+          message: "Unauthorized window",
+        }),
+      );
       loadingRef.current = false;
       previewSeqRef.current += 1;
     }
@@ -117,7 +130,7 @@ export function AskAiBox({
   };
 
   const handleCopy = async () => {
-    if (!preview) return;
+    if (!preview || unauthorizedRef.current || opsUnauthorized) return;
     const seqAtCopy = previewSeqRef.current;
     setErrorMessage(null);
     const res = await copyPreviewWithFallback(preview.text);
@@ -163,7 +176,7 @@ export function AskAiBox({
             type="button"
             className="btn btn--sm btn--primary"
             data-testid="ask-copy"
-            disabled={loading || !preview}
+            disabled={loading || !preview || opsUnauthorized || localUnauthorized}
             onClick={() => void handleCopy()}
           >
             <Copy size={12} />

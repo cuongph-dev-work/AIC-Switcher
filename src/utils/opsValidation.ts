@@ -76,7 +76,12 @@ export function validateScheduleRules(
   const seenOccurrences = new Set<string>();
 
   for (const rule of rules) {
-    if (!rule.id || !SAFE_RULE_ID_REGEX.test(rule.id) || seenIds.has(rule.id)) {
+    if (
+      typeof rule.id !== "string" ||
+      !rule.id ||
+      !SAFE_RULE_ID_REGEX.test(rule.id) ||
+      seenIds.has(rule.id)
+    ) {
       return {
         ok: false,
         message: "Mã lịch không hợp lệ hoặc bị trùng.",

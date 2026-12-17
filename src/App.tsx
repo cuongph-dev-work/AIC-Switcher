@@ -610,7 +610,7 @@ export function App() {
         />
       ) : null}
 
-      {switchDetailModal ? (
+      {switchDetailModal && !opsUnauthorized ? (
         <SwitchDetailModal
           switchId={switchDetailModal.switchId}
           accounts={snapshot.codexAccounts}

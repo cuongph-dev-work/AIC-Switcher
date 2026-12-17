@@ -419,6 +419,56 @@ describe("message catalog, error mapping, and edge helpers", () => {
     expect(bareRedacted).not.toContain("sk-proj-");
     expect(bareRedacted).not.toContain("ya29.");
     expect(bareRedacted).not.toContain("eyJhbGci");
+
+    // RFC 6265 quoted cookie headers & JSON-embedded cookies
+    expect(
+      redactSensitiveUiText('Set-Cookie: sid="top_secret_123"; Path=/; HttpOnly'),
+    ).toBe("Set-Cookie: [REDACTED]");
+    expect(
+      redactSensitiveUiText('Cookie: session="secret_val"; other=xyz'),
+    ).toBe("Cookie: [REDACTED]");
+    expect(
+      redactSensitiveUiText('Cookie: "sid"=secret_val; b=2'),
+    ).toBe("Cookie: [REDACTED]");
+    expect(
+      redactSensitiveUiText('Cookie: "sid=abc"; auth=xyz'),
+    ).toBe("Cookie: [REDACTED]");
+    expect(
+      redactSensitiveUiText('{"error":"Cookie: sid=\\"secret_val\\"; auth=xyz"}'),
+    ).toBe('{"error":"Cookie: [REDACTED]"}');
+    expect(
+      redactSensitiveUiText('{"error":"failed: Cookie: sid=abc"}'),
+    ).toBe('{"error":"failed: Cookie: [REDACTED]"}');
+    expect(
+      redactSensitiveUiText('{"Cookie": "sid=\\"secret\\"; auth=xyz", "user": "bob"}'),
+    ).toBe('{"Cookie": "[REDACTED]", "user": "bob"}');
+
+    // Structured JSON array/object secret & cookie headers + truncation + idempotency
+    expect(
+      redactSensitiveUiText('{"set-cookie": ["session=secret_val; Path=/", "csrf=tok"]}'),
+    ).toBe('{"set-cookie": [REDACTED]}');
+    expect(
+      redactSensitiveUiText('{"access_token": ["raw-secret-123"]}'),
+    ).toBe('{"access_token": [REDACTED]}');
+    expect(
+      redactSensitiveUiText('{\n  "access_token":\n  {"value": "raw-secret [keep-depth]"}\n}'),
+    ).toBe('{\n  "access_token":\n  [REDACTED]\n}');
+    expect(redactSensitiveUiText('{"set-cookie": ["secret_trunc')).toBe(
+      '{"set-cookie": [REDACTED]',
+    );
+    expect(redactSensitiveUiText('{"set-cookie": [REDACTED]}')).toBe(
+      '{"set-cookie": [REDACTED]}',
+    );
+
+    // 5-part JWE & linear O(n) stress check for structured/cookie inputs
+    const jwe = "eyJhbGciOiJSU0EtT0FFUCJ9.eyJrZXkiOiIxIn0.aXYxMjM0.Y2lwaGVydGV4dA.dGFnMTIz";
+    expect(redactSensitiveUiText(`token=${jwe} and bare ${jwe}`)).toBe(
+      "token=[REDACTED] and bare [REDACTED]",
+    );
+    const cookieStressStart = performance.now();
+    const unclosedNested = `access_token: ${"[".repeat(20_000)}`;
+    expect(redactSensitiveUiText(unclosedNested)).toBe("access_token: [REDACTED]");
+    expect(performance.now() - cookieStressStart).toBeLessThan(250);
   });
 
   it("distinguishes conflict reasons for refresh, delete, orphan, and login contexts", () => {

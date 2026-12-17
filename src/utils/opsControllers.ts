@@ -143,7 +143,10 @@ export async function submitScheduleDraft(
       let freshToday: TodayView | null = null;
       try {
         freshToday = await deps.getToday();
-      } catch {
+      } catch (refreshErr: unknown) {
+        if (extractErrorPayload(refreshErr).code === "ERR_UNAUTHORIZED") {
+          return { status: "unauthorized" };
+        }
         // Keep draft intact even if conflict refresh fails
       }
       return {
@@ -156,7 +159,10 @@ export async function submitScheduleDraft(
     if (payload.code === "ERR_INVALID_STATE") {
       try {
         freshToday = await deps.getToday();
-      } catch {
+      } catch (refreshErr: unknown) {
+        if (extractErrorPayload(refreshErr).code === "ERR_UNAUTHORIZED") {
+          return { status: "unauthorized" };
+        }
         // Non-fatal
       }
     }

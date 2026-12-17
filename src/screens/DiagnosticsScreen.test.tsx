@@ -187,4 +187,36 @@ describe("DiagnosticsScreen & AskAiBox (UI-WIN-06)", () => {
       preview: { text: "fresh provider text", generatedAt: "2026-12-17T08:00:05Z" },
     });
   });
+
+  it("renders fail-closed without initial preview or diagnostic steps when opsUnauthorized is true", () => {
+    const askHtml = renderToStaticMarkup(
+      <AskAiBox
+        kind="report"
+        opsUnauthorized={true}
+        initialPreview={{
+          text: "Sensitive preview that must stay hidden",
+          generatedAt: "2026-12-17T08:00:00Z",
+        }}
+      />,
+    );
+    expect(askHtml).not.toContain("Sensitive preview");
+    expect(askHtml).not.toContain('data-testid="ask-preview-text"');
+    expect(askHtml).toContain("Cửa sổ này không được phép.");
+    expect(askHtml).toContain('data-testid="ask-preview" disabled=""');
+    expect(askHtml).toContain('data-testid="ask-copy" disabled=""');
+
+    const diagHtml = renderToStaticMarkup(
+      <DiagnosticsScreen
+        accounts={[makeAccount()]}
+        initialReport={makeSampleReport()}
+        opsUnauthorized={true}
+        onClose={() => undefined}
+      />,
+    );
+    expect(diagHtml).not.toContain('data-testid="diagnostics-steps-list"');
+    expect(diagHtml).not.toContain('data-testid="diagnostics-step-cli"');
+    expect(diagHtml).toContain('data-testid="diagnostics-error"');
+    expect(diagHtml).toContain("Cửa sổ này không được phép.");
+    expect(diagHtml).toContain('data-testid="diagnostics-run" disabled=""');
+  });
 });

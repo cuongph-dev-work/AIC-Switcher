@@ -85,9 +85,18 @@ export function DiagnosticsScreen({
   const [selectedAccountId, setSelectedAccountId] = useState<string>(
     initialAccountId ?? "",
   );
-  const [report, setReport] = useState<DiagnosticReport | null>(initialReport);
+  const [report, setReport] = useState<DiagnosticReport | null>(() =>
+    opsUnauthorized ? null : initialReport,
+  );
   const [running, setRunning] = useState(false);
-  const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const [errorMessage, setErrorMessage] = useState<string | null>(() =>
+    opsUnauthorized
+      ? mapOpsErrorToMessage({
+          code: "ERR_UNAUTHORIZED",
+          message: "Unauthorized window",
+        })
+      : null,
+  );
   const [assistKind, setAssistKind] = useState<AssistanceKind>("troubleshoot");
   const runningRef = useRef(false);
   const mountedRef = useRef(true);
@@ -98,6 +107,20 @@ export function DiagnosticsScreen({
       mountedRef.current = false;
     };
   }, []);
+
+  useEffect(() => {
+    if (opsUnauthorized) {
+      runningRef.current = false;
+      setRunning(false);
+      setReport(null);
+      setErrorMessage(
+        mapOpsErrorToMessage({
+          code: "ERR_UNAUTHORIZED",
+          message: "Unauthorized window",
+        }),
+      );
+    }
+  }, [opsUnauthorized]);
 
   useEffect(() => {
     if (selectedAccountId && !accounts.some((a) => a.id === selectedAccountId)) {
