@@ -519,3 +519,79 @@ async fn shutdown_during_recovery_aborts_the_quota_wait_without_new_reads() {
     drop(controller);
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[tokio::test]
+async fn another_interruption_during_an_active_read_cannot_restore_from_that_read() {
+    for offline in [false, true] {
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let (signal, gate) = (entered.clone(), release.clone());
+        let app = Router::new()
+            .route("/usage", get(|| async { Json(good_quota()) }))
+            .route(
+                "/missing",
+                get(move || {
+                    let (signal, gate) = (signal.clone(), gate.clone());
+                    async move {
+                        signal.notify_one();
+                        gate.notified().await;
+                        Json(json!({"available_count":1}))
+                    }
+                }),
+            );
+        let (controller, dir, server) = with_quota(app).await;
+        let since = Instant::now() - COALESCE;
+        controller.recovery.observe(sample(0, 0, true), since);
+        controller
+            .recovery
+            .observe(sample(120_000, 1000, true), since);
+        assert!(controller.recovery.claim_episode(Instant::now()).is_some());
+        let job = controller.clone();
+        let recovering = tokio::spawn(async move { episode(job, since).await });
+        entered.notified().await;
+        if offline {
+            controller
+                .recovery
+                .observe(sample(121_000, 2000, false), Instant::now());
+            controller
+                .recovery
+                .observe(sample(122_000, 3000, true), Instant::now());
+        } else {
+            controller
+                .recovery
+                .observe(sample(240_000, 2000, true), Instant::now());
+        }
+        release.notify_one();
+        recovering.await.unwrap();
+        assert_eq!(
+            *controller.ops.recovery.lock().unwrap(),
+            RecoveryState::Degraded
+        );
+        assert_eq!(controller.ops.alerts.lock().unwrap().len(), 1);
+        assert!(controller
+            .recovery
+            .signals
+            .lock()
+            .unwrap()
+            .pending
+            .is_none());
+        assert_eq!(
+            controller
+                .store
+                .load_state_resilient()
+                .unwrap()
+                .state
+                .codex_accounts[0]
+                .quota
+                .as_ref()
+                .unwrap()
+                .five_hour
+                .remaining_pct,
+            Some(80.0)
+        );
+        server.abort();
+        let _ = server.await;
+        drop(controller);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}

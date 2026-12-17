@@ -341,7 +341,23 @@ async fn ready_slots(controller: &AppController, successful: &HashSet<String>) -
     })
 }
 
+fn restore_if_current(controller: &AppController, interruption: u64) -> bool {
+    // Serialize the final transition with signal admission so a newer interruption wins.
+    let _signals = controller
+        .recovery
+        .signals
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if !controller.recovery.is_online() || controller.recovery.interruption_epoch() != interruption
+    {
+        return false;
+    }
+    set_state(controller, RecoveryState::Restored);
+    true
+}
+
 pub(crate) async fn episode(controller: Arc<AppController>, since: Instant) {
+    let interruption = controller.recovery.interruption_epoch();
     set_state(&controller, RecoveryState::Checking);
     let mut bind_available = true;
     let mut targets = None;
@@ -354,7 +370,9 @@ pub(crate) async fn episode(controller: Arc<AppController>, since: Instant) {
         .chain(std::iter::once(None))
         .enumerate()
     {
-        if !controller.recovery.is_online() {
+        if !controller.recovery.is_online()
+            || controller.recovery.interruption_epoch() != interruption
+        {
             break;
         }
         let started = if attempt == 0 { since } else { Instant::now() };
@@ -382,6 +400,9 @@ pub(crate) async fn episode(controller: Arc<AppController>, since: Instant) {
         let Some(report) = report else {
             break;
         };
+        if controller.recovery.interruption_epoch() != interruption {
+            break;
+        }
         successful.extend(report.successful);
         let retryable: HashSet<_> = report
             .retryable
@@ -391,8 +412,8 @@ pub(crate) async fn episode(controller: Arc<AppController>, since: Instant) {
         if controller.recovery.is_online()
             && proxy == Health::Healthy
             && ready_slots(&controller, &successful).await
+            && restore_if_current(&controller, interruption)
         {
-            set_state(&controller, RecoveryState::Restored);
             return;
         }
         let Some(wait_after) = wait_after else {
@@ -465,11 +486,12 @@ async fn run_with_samples(
                         .is_some_and(|since| report.started >= since)
             }) {
                 last_report = Some(report.started);
+                let interruption = controller.recovery.interruption_epoch();
                 let mut no_bind = false;
                 if ready_slots(&controller, &report.successful).await
                     && proxy_health(&controller, &mut no_bind).await == Health::Healthy
                 {
-                    set_state(&controller, RecoveryState::Restored);
+                    restore_if_current(&controller, interruption);
                 }
             }
         }
