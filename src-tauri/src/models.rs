@@ -325,11 +325,13 @@ impl Default for WeeklyLock {
 
 /// Codex account persisted inside `state.json`.
 /// Ephemeral runtime fields (`runtimeState`, `cooldownUntil`) are intentionally absent here.
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+#[derive(Clone, Deserialize, Serialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct StoredCodexAccount {
     pub id: String,
     pub name: String,
+    #[serde(default)]
+    pub email: Option<String>,
     #[serde(default)]
     pub plan: Option<String>,
     #[serde(default)]
@@ -348,11 +350,31 @@ pub struct StoredCodexAccount {
     pub last_used_at: Option<String>,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+impl fmt::Debug for StoredCodexAccount {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("StoredCodexAccount")
+            .field("id", &self.id)
+            .field("name", &self.name)
+            .field("email", &self.email.as_ref().map(|_| "[REDACTED]"))
+            .field("plan", &self.plan)
+            .field("is_default", &self.is_default)
+            .field("order", &self.order)
+            .field("state", &self.state)
+            .field("pool_enabled", &self.pool_enabled)
+            .field("weekly_lock", &self.weekly_lock)
+            .field("quota", &self.quota)
+            .field("last_used_at", &self.last_used_at)
+            .finish()
+    }
+}
+
+#[derive(Clone, Deserialize, Serialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct CodexAccount {
     pub id: String,
     pub name: String,
+    #[serde(default)]
+    pub email: Option<String>,
     #[serde(default)]
     pub plan: Option<String>,
     #[serde(default)]
@@ -373,6 +395,26 @@ pub struct CodexAccount {
     pub quota: Option<QuotaInfo>,
     #[serde(default)]
     pub last_used_at: Option<String>,
+}
+
+impl fmt::Debug for CodexAccount {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CodexAccount")
+            .field("id", &self.id)
+            .field("name", &self.name)
+            .field("email", &self.email.as_ref().map(|_| "[REDACTED]"))
+            .field("plan", &self.plan)
+            .field("is_default", &self.is_default)
+            .field("order", &self.order)
+            .field("state", &self.state)
+            .field("runtime_state", &self.runtime_state)
+            .field("cooldown_until", &self.cooldown_until)
+            .field("pool_enabled", &self.pool_enabled)
+            .field("weekly_lock", &self.weekly_lock)
+            .field("quota", &self.quota)
+            .field("last_used_at", &self.last_used_at)
+            .finish()
+    }
 }
 
 impl CodexAccount {
@@ -401,6 +443,7 @@ impl CodexAccount {
         Self {
             id: stored.id.clone(),
             name: stored.name.clone(),
+            email: stored.email.clone(),
             plan: stored.plan.clone(),
             is_default: stored.is_default,
             order: stored.order,
@@ -1156,6 +1199,51 @@ pub fn normalize_failover_pct(pct: u8) -> u8 {
     }
 }
 
+pub fn normalize_optional_email(raw: Option<&str>) -> Option<String> {
+    let trimmed = raw?.trim().to_ascii_lowercase();
+    // Strict printable ASCII rejects Bidi overrides, zero-width Cf, control chars, whitespace, and non-ASCII homographs.
+    if trimmed.is_empty()
+        || trimmed.len() > 254
+        || !trimmed.is_ascii()
+        || !trimmed.bytes().all(|b| b.is_ascii_graphic())
+    {
+        return None;
+    }
+    let (local, domain) = trimmed.split_once('@')?;
+    if local.is_empty()
+        || local.len() > 64
+        || local.starts_with('.')
+        || local.ends_with('.')
+        || local.contains("..")
+        || domain.contains('@')
+        || domain.is_empty()
+        || domain.len() > 253
+    {
+        return None;
+    }
+    let labels: Vec<&str> = domain.split('.').collect();
+    if labels.len() < 2 {
+        return None;
+    }
+    for label in &labels {
+        if label.is_empty()
+            || label.len() > 63
+            || label.starts_with('-')
+            || label.ends_with('-')
+            || !label
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        {
+            return None;
+        }
+    }
+    let tld = labels.last()?;
+    if tld.len() < 2 || tld.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    Some(trimmed)
+}
+
 pub fn compute_initials(name_or_email: &str) -> String {
     let trimmed = name_or_email.trim();
     let base = if trimmed.contains('@') && !trimmed.contains(' ') {
@@ -1678,6 +1766,7 @@ mod tests {
                            quota: Option<QuotaInfo>| StoredCodexAccount {
             id: "cdx_1".into(),
             name: "Slot 1".into(),
+            email: Some("slot1@example.com".into()),
             plan: Some("plus".into()),
             is_default: false,
             order: 1,
@@ -1841,6 +1930,7 @@ mod tests {
             CodexAccount {
                 id: "1".into(),
                 name: "A".into(),
+                email: None,
                 plan: None,
                 is_default: true,
                 order: 1,
@@ -1855,6 +1945,7 @@ mod tests {
             CodexAccount {
                 id: "2".into(),
                 name: "B".into(),
+                email: None,
                 plan: None,
                 is_default: false,
                 order: 2,
@@ -1869,6 +1960,7 @@ mod tests {
             CodexAccount {
                 id: "3".into(),
                 name: "C".into(),
+                email: None,
                 plan: None,
                 is_default: false,
                 order: 3,
@@ -2071,5 +2163,73 @@ mod tests {
         assert_eq!(legacy.latest_version, None);
         assert!(!legacy.update_available);
         assert_eq!(legacy.version_checked_at, None);
+    }
+
+    #[test]
+    fn normalize_optional_email_and_stored_codex_account_default_on_missing() {
+        assert_eq!(
+            normalize_optional_email(Some("  Cuong.Work@Company.VN ")),
+            Some("cuong.work@company.vn".to_string())
+        );
+        assert_eq!(
+            normalize_optional_email(Some("idn.user@xn--bcher-kva.example")),
+            Some("idn.user@xn--bcher-kva.example".to_string())
+        );
+        for bad in [
+            "",
+            "   ",
+            "no-at-sign.com",
+            "a@b@c.com",
+            "@example.com",
+            "user@",
+            "user@localhost",
+            "user@.example.com",
+            "user@example.com.",
+            "user@ex..ample.com",
+            ".user@example.com",
+            "user.@example.com",
+            "user@example.123",
+            "user@-bad.com",
+            "user@bad-.com",
+            "user\n@example.com",
+            "bad user@example.com",
+            // Bidi override, zero-width space, and Cyrillic homograph 'а'
+            "user\u{202E}@example.com",
+            "user\u{200B}@example.com",
+            "us\u{0435}r@example.com",
+            "user@\u{0435}xample.com",
+        ] {
+            assert_eq!(normalize_optional_email(Some(bad)), None, "bad={bad:?}");
+        }
+        let too_long = format!("{}@example.com", "a".repeat(250));
+        assert_eq!(normalize_optional_email(Some(&too_long)), None);
+
+        let legacy_stored: StoredCodexAccount =
+            serde_json::from_str(r#"{"id":"cdx_legacy","name":"Legacy Slot"}"#).unwrap();
+        assert_eq!(legacy_stored.email, None);
+        let stored_json = serde_json::to_string(&legacy_stored).unwrap();
+        assert!(stored_json.contains(r#""email":null"#));
+
+        let legacy_codex: CodexAccount =
+            serde_json::from_str(r#"{"id":"cdx_legacy","name":"Legacy Slot"}"#).unwrap();
+        assert_eq!(legacy_codex.email, None);
+        let codex_json = serde_json::to_string(&legacy_codex).unwrap();
+        assert!(codex_json.contains(r#""email":null"#));
+
+        let stored_with_email = StoredCodexAccount {
+            email: Some("secret.mail@company.vn".into()),
+            ..legacy_stored
+        };
+        let stored_dbg = format!("{stored_with_email:?}");
+        assert!(!stored_dbg.contains("secret.mail@company.vn"));
+        assert!(stored_dbg.contains("[REDACTED]"));
+
+        let codex_with_email = CodexAccount {
+            email: Some("secret.mail@company.vn".into()),
+            ..legacy_codex
+        };
+        let codex_dbg = format!("{codex_with_email:?}");
+        assert!(!codex_dbg.contains("secret.mail@company.vn"));
+        assert!(codex_dbg.contains("[REDACTED]"));
     }
 }

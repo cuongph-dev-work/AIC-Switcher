@@ -35,6 +35,7 @@ import {
   mapErrorToMessage,
   redactSensitiveUiText,
 } from "../utils/messages";
+import { getCodexClockTickIntervalMs } from "../utils/quota";
 import { useRowActionMenu } from "../utils/useRowActionMenu";
 import { validateFailoverPct, validatePoolEnable } from "../utils/validation";
 
@@ -146,6 +147,20 @@ export function CodexScreen({
     () => sortedAccounts.some((acc) => acc.runtimeState === "coolingDown"),
     [sortedAccounts],
   );
+  const clockIntervalMs = getCodexClockTickIntervalMs(
+    sortedAccounts.length,
+    hasCoolingAccount,
+  );
+  const codexRefreshKey = useMemo(
+    () =>
+      sortedAccounts
+        .map(
+          (a) =>
+            `${a.id}:${a.quota?.updatedAt ?? ""}:${a.quota?.fiveHour.resetAt ?? ""}:${a.quota?.weekly.resetAt ?? ""}:${a.runtimeState}:${a.cooldownUntil ?? ""}`,
+        )
+        .join("|"),
+    [sortedAccounts],
+  );
 
   useEffect(() => {
     mountedRef.current = true;
@@ -155,11 +170,14 @@ export function CodexScreen({
   }, []);
 
   useEffect(() => {
-    if (!hasCoolingAccount) return;
     setNowMs(Date.now());
-    const id = window.setInterval(() => setNowMs(Date.now()), 1000);
+  }, [codexRefreshKey]);
+
+  useEffect(() => {
+    if (clockIntervalMs == null) return;
+    const id = window.setInterval(() => setNowMs(Date.now()), clockIntervalMs);
     return () => window.clearInterval(id);
-  }, [hasCoolingAccount]);
+  }, [clockIntervalMs]);
 
   const handleRefreshAll = async () => {
     if (refreshAllInFlightRef.current) return;
@@ -693,8 +711,7 @@ export function CodexScreen({
           <div className="queue-header">
             <span>Order</span>
             <span>Account</span>
-            <span>5-hour left</span>
-            <span>Weekly left</span>
+            <span>Quota · 5h / 7d</span>
             <span>Pool</span>
             <span className="sr-only">Actions</span>
           </div>

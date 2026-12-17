@@ -835,6 +835,7 @@ mod tests {
         state.codex_accounts.push(StoredCodexAccount {
             id: "cdx_p".into(),
             name: "Prime Slot".into(),
+            email: None,
             plan: None,
             is_default: false,
             order: 1,

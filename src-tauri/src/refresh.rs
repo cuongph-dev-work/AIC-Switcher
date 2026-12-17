@@ -20,6 +20,8 @@ pub const DEFAULT_CODEX_OAUTH_ISSUER: &str = "https://auth.openai.com";
 pub const DEFAULT_CODEX_OAUTH_CLIENT_ID: &str = "app_EMoamEEZ73f0CkXaXp7hrann";
 pub const TOKEN_PRE_EXPIRY_SKEW_SECS: i64 = 300;
 const MAX_OAUTH_RESPONSE_BYTES: usize = 1024 * 1024;
+const MAX_JWT_PAYLOAD_B64_BYTES: usize = 64 * 1024;
+const MAX_CODEX_AUTH_FILE_BYTES: u64 = 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RefreshReason {
@@ -57,6 +59,7 @@ pub struct CodexAuthInfo {
     pub refresh_token: Option<String>,
     pub account_id: Option<String>,
     pub id_token: Option<String>,
+    pub email: Option<String>,
     pub last_refresh: Option<String>,
     pub issuer: Option<String>,
     pub client_id: Option<String>,
@@ -76,6 +79,7 @@ impl fmt::Debug for CodexAuthInfo {
             )
             .field("account_id", &self.account_id)
             .field("id_token", &self.id_token.as_ref().map(|_| "[REDACTED]"))
+            .field("email", &self.email.as_ref().map(|_| "[REDACTED]"))
             .field("last_refresh", &self.last_refresh)
             .field("issuer", &self.issuer)
             .field("client_id", &self.client_id)
@@ -95,19 +99,54 @@ impl Drop for CodexAuthInfo {
         if let Some(ref mut s) = self.id_token {
             zeroize_string(s);
         }
+        if let Some(ref mut s) = self.email {
+            zeroize_string(s);
+        }
     }
 }
 
-pub fn parse_jwt_exp(token: &str) -> Option<i64> {
+fn decode_jwt_payload(token: &str) -> Option<Value> {
     let mut parts = token.split('.');
-    let _header = parts.next()?;
-    let payload_b64 = parts.next()?;
-    if payload_b64.is_empty() {
+    let header = parts.next()?;
+    if header.is_empty() {
+        return None;
+    }
+    let raw_payload = parts.next()?;
+    let _sig = parts.next();
+    if parts.next().is_some() {
+        return None;
+    }
+    let payload_b64 = raw_payload.trim_end_matches('=');
+    if raw_payload.len() - payload_b64.len() > 2
+        || payload_b64.is_empty()
+        || payload_b64.len() > MAX_JWT_PAYLOAD_B64_BYTES
+    {
         return None;
     }
     let decoded = URL_SAFE_NO_PAD.decode(payload_b64).ok()?;
-    let val: Value = serde_json::from_slice(&decoded).ok()?;
-    val.get("exp").and_then(Value::as_i64)
+    serde_json::from_slice(&decoded).ok()
+}
+
+pub fn parse_jwt_exp(token: &str) -> Option<i64> {
+    decode_jwt_payload(token)?
+        .get("exp")
+        .and_then(Value::as_i64)
+}
+
+fn extract_jwt_email(token: &str, prefer_profile_claim: bool) -> Option<String> {
+    let payload = decode_jwt_payload(token)?;
+    let top_email = payload.get("email").and_then(Value::as_str);
+    let profile_email = payload
+        .get("https://api.openai.com/profile")
+        .and_then(|p| p.get("email"))
+        .and_then(Value::as_str);
+    if prefer_profile_claim {
+        crate::models::normalize_optional_email(profile_email)
+            .or_else(|| crate::models::normalize_optional_email(top_email))
+    } else {
+        crate::models::normalize_optional_email(top_email)
+            .or_else(|| crate::models::normalize_optional_email(profile_email))
+    }
 }
 
 pub fn exp_to_rfc3339(exp: Option<i64>) -> Option<String> {
@@ -117,6 +156,10 @@ pub fn exp_to_rfc3339(exp: Option<i64>) -> Option<String> {
 
 pub fn read_codex_auth_info(config_dir: &Path) -> Option<CodexAuthInfo> {
     let auth_path = config_dir.join("auth.json");
+    let meta = fs::symlink_metadata(&auth_path).ok()?;
+    if !meta.is_file() || meta.len() > MAX_CODEX_AUTH_FILE_BYTES {
+        return None;
+    }
     let bytes = read_file_bytes_retry(&auth_path).ok()??;
     let val: Value = serde_json::from_slice(&bytes).ok()?;
     let tokens = val.get("tokens")?;
@@ -164,12 +207,21 @@ pub fn read_codex_auth_info(config_dir: &Path) -> Option<CodexAuthInfo> {
         .filter(|s| !s.is_empty())
         .map(ToString::to_string);
     let jwt_exp = access_token.as_deref().and_then(parse_jwt_exp);
+    let email = id_token
+        .as_deref()
+        .and_then(|t| extract_jwt_email(t, false))
+        .or_else(|| {
+            access_token
+                .as_deref()
+                .and_then(|t| extract_jwt_email(t, true))
+        });
 
     Some(CodexAuthInfo {
         access_token,
         refresh_token,
         account_id,
         id_token,
+        email,
         last_refresh,
         issuer,
         client_id,
@@ -656,6 +708,7 @@ mod tests {
         state.codex_accounts.push(StoredCodexAccount {
             id: "cdx_1".into(),
             name: "Slot 1".into(),
+            email: None,
             plan: None,
             is_default: false,
             order: 1,
@@ -949,6 +1002,7 @@ mod tests {
             refresh_token: Some("secret_refresh_tok".into()),
             account_id: Some("acct_public".into()),
             id_token: Some("secret_id_tok".into()),
+            email: Some("private.user@example.com".into()),
             last_refresh: Some("2026-12-16T00:00:00Z".into()),
             issuer: None,
             client_id: None,
@@ -958,6 +1012,7 @@ mod tests {
         assert!(!dbg.contains("secret_access_tok"));
         assert!(!dbg.contains("secret_refresh_tok"));
         assert!(!dbg.contains("secret_id_tok"));
+        assert!(!dbg.contains("private.user@example.com"));
         assert!(dbg.contains("[REDACTED]"));
         assert!(dbg.contains("acct_public"));
 
@@ -1130,5 +1185,175 @@ mod tests {
             srv.abort();
             let _ = fs::remove_dir_all(&dir);
         }
+    }
+
+    #[test]
+    fn jwt_email_extraction_supports_id_token_and_access_token_profile_and_rejects_malformed() {
+        let header = URL_SAFE_NO_PAD.encode(br#"{"alg":"RS256"}"#);
+        let id_payload = URL_SAFE_NO_PAD.encode(br#"{"email":"  IdUser@Example.COM "}"#);
+        let id_jwt_padded = format!("{header}.{id_payload}==.sig");
+        assert_eq!(
+            extract_jwt_email(&id_jwt_padded, false).as_deref(),
+            Some("iduser@example.com")
+        );
+
+        let profile_payload = URL_SAFE_NO_PAD.encode(
+            br#"{"https://api.openai.com/profile":{"email":"Access.Profile@Company.VN"}}"#,
+        );
+        let access_jwt = format!("{header}.{profile_payload}.sig");
+        assert_eq!(
+            extract_jwt_email(&access_jwt, true).as_deref(),
+            Some("access.profile@company.vn")
+        );
+
+        // When both top-level `email` and `https://api.openai.com/profile.email` exist:
+        // id_token mode (false) prefers top-level; access_token mode (true) prefers profile claim.
+        let both_payload = URL_SAFE_NO_PAD.encode(
+            br#"{"email":"Top.Email@Company.VN","https://api.openai.com/profile":{"email":"Profile.Email@Company.VN"}}"#,
+        );
+        let both_jwt = format!("{header}.{both_payload}.sig");
+        assert_eq!(
+            extract_jwt_email(&both_jwt, false).as_deref(),
+            Some("top.email@company.vn")
+        );
+        assert_eq!(
+            extract_jwt_email(&both_jwt, true).as_deref(),
+            Some("profile.email@company.vn")
+        );
+
+        // Two-part token without signature also decodes cleanly.
+        assert_eq!(
+            extract_jwt_email(&format!("{header}.{profile_payload}"), false).as_deref(),
+            Some("access.profile@company.vn")
+        );
+
+        // Oversized, excessive padding, 4-segment JWE, or malformed payloads return None.
+        let huge = format!("{header}.{}.sig", "A".repeat(MAX_JWT_PAYLOAD_B64_BYTES + 10));
+        assert_eq!(extract_jwt_email(&huge, false), None);
+        assert_eq!(
+            extract_jwt_email(&format!("{header}.{id_payload}===.sig"), false),
+            None
+        );
+        assert_eq!(
+            extract_jwt_email(&format!("{header}.{id_payload}.sig.extra"), false),
+            None
+        );
+        assert_eq!(extract_jwt_email("not-a-jwt", false), None);
+
+        let dir = std::env::temp_dir().join(format!("aisw-jwt-email-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("auth.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "tokens": {
+                    "access_token": access_jwt,
+                    "id_token": id_jwt_padded
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let info = read_codex_auth_info(&dir).unwrap();
+        // id_token takes priority over access_token
+        assert_eq!(info.email.as_deref(), Some("iduser@example.com"));
+
+        // Falls back from id_token["https://api.openai.com/profile"] before checking access_token["email"]
+        let access_top_jwt = format!(
+            "{header}.{}.sig",
+            URL_SAFE_NO_PAD.encode(br#"{"email":"Access.Top@Company.VN"}"#)
+        );
+        fs::write(
+            dir.join("auth.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "tokens": {
+                    "access_token": access_top_jwt,
+                    "id_token": access_jwt
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let id_profile_info = read_codex_auth_info(&dir).unwrap();
+        assert_eq!(
+            id_profile_info.email.as_deref(),
+            Some("access.profile@company.vn")
+        );
+
+        // Falls back to access_token top-level email when id_token has no email claims at all
+        fs::write(
+            dir.join("auth.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "tokens": {
+                    "access_token": access_top_jwt,
+                    "id_token": format!("{header}.{}.sig", URL_SAFE_NO_PAD.encode(br#"{"sub":"123"}"#))
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let access_top_info = read_codex_auth_info(&dir).unwrap();
+        assert_eq!(
+            access_top_info.email.as_deref(),
+            Some("access.top@company.vn")
+        );
+
+        // Falls back to access_token profile claim when id_token lacks email
+        fs::write(
+            dir.join("auth.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "tokens": {
+                    "access_token": format!("{header}.{profile_payload}.sig"),
+                    "id_token": format!("{header}.{}.sig", URL_SAFE_NO_PAD.encode(br#"{"sub":"123"}"#))
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let fallback_info = read_codex_auth_info(&dir).unwrap();
+        assert_eq!(
+            fallback_info.email.as_deref(),
+            Some("access.profile@company.vn")
+        );
+
+        // Boundary & mutation-resilient test for MAX_CODEX_AUTH_FILE_BYTES using VALID auth.json payloads
+        let base_json = serde_json::to_vec(&serde_json::json!({
+            "tokens": {
+                "access_token": format!("{header}.{profile_payload}.sig"),
+                "id_token": id_jwt_padded
+            },
+            "pad": ""
+        }))
+        .unwrap();
+        let exact_pad_len = (MAX_CODEX_AUTH_FILE_BYTES as usize).saturating_sub(base_json.len());
+        let exact_boundary_json = serde_json::to_vec(&serde_json::json!({
+            "tokens": {
+                "access_token": format!("{header}.{profile_payload}.sig"),
+                "id_token": id_jwt_padded
+            },
+            "pad": "a".repeat(exact_pad_len)
+        }))
+        .unwrap();
+        assert_eq!(exact_boundary_json.len(), MAX_CODEX_AUTH_FILE_BYTES as usize);
+        fs::write(dir.join("auth.json"), &exact_boundary_json).unwrap();
+        assert_eq!(
+            read_codex_auth_info(&dir)
+                .and_then(|i| i.email.clone())
+                .as_deref(),
+            Some("iduser@example.com")
+        );
+
+        let over_limit_json = serde_json::to_vec(&serde_json::json!({
+            "tokens": {
+                "access_token": format!("{header}.{profile_payload}.sig"),
+                "id_token": id_jwt_padded
+            },
+            "pad": "a".repeat(exact_pad_len + 1)
+        }))
+        .unwrap();
+        assert_eq!(over_limit_json.len(), (MAX_CODEX_AUTH_FILE_BYTES as usize) + 1);
+        fs::write(dir.join("auth.json"), &over_limit_json).unwrap();
+        assert!(read_codex_auth_info(&dir).is_none());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

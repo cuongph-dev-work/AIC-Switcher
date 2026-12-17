@@ -310,6 +310,7 @@ async fn telemetry_idle_serving_event_has_original_reason_and_no_session_compari
         state.codex_accounts.push(StoredCodexAccount {
             id: id.into(),
             name: "ops-private-serving-name".into(),
+            email: None,
             plan: None,
             is_default: false,
             order,

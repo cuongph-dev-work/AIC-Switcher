@@ -20,6 +20,7 @@ function makeSnapshot(): AppSnapshot {
       {
         id: "cdx_slot_a",
         name: "Slot Alpha",
+        email: "alpha.slot@company.vn",
         plan: "Plus",
         isDefault: true,
         order: 1,
@@ -34,6 +35,7 @@ function makeSnapshot(): AppSnapshot {
       {
         id: "cdx_slot_b",
         name: "Slot Beta",
+        email: "beta.slot@company.vn",
         plan: "Pro",
         isDefault: false,
         order: 2,
@@ -358,9 +360,12 @@ describe("UsageScreen & SwitchDetailModal (UI-WIN-07)", () => {
       /<textarea[^>]*data-testid="usage-export-json"[^>]*>([\s\S]*?)<\/textarea>/,
     );
     expect(exportHtml).toContain('data-testid="usage-export-modal"');
+    expect(exportHtml).toContain("alpha.slot@company.vn");
     expect(textareaMatch?.[1] ?? "").toContain("Slot 1");
     expect(textareaMatch?.[1] ?? "").not.toContain("Slot Alpha");
     expect(textareaMatch?.[1] ?? "").not.toContain("cdx_slot_a");
+    expect(textareaMatch?.[1] ?? "").not.toContain("alpha.slot@company.vn");
+    expect(textareaMatch?.[1] ?? "").not.toContain("beta.slot@company.vn");
   });
 
   it("keeps observedModels referentially stable, deduplicates paginated switches, and resets stale filters after clear", () => {

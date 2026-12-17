@@ -208,6 +208,10 @@ fn unix_to_rfc3339(epoch: i64) -> Option<String> {
     DateTime::from_timestamp(epoch, 0).map(|dt| dt.to_rfc3339())
 }
 
+pub fn parse_codex_wham_email(val: &Value) -> Option<String> {
+    crate::models::normalize_optional_email(val.get("email").and_then(Value::as_str))
+}
+
 pub fn compute_codex_prime_available(five_hour: &QuotaWindow, now: DateTime<Utc>) -> bool {
     if five_hour.remaining_pct == Some(100.0) {
         return true;
@@ -660,9 +664,12 @@ pub fn discover_codex_models_sync(binary_path: &Path) -> Option<Vec<String>> {
     result.filter(|m| !m.is_empty())
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 enum CodexFetchOutcome {
-    Ok(Box<QuotaInfo>),
+    Ok {
+        quota: Box<QuotaInfo>,
+        email: Option<String>,
+    },
     NeedsLogin,
     RateLimited {
         retry_after_secs: u64,
@@ -673,6 +680,37 @@ enum CodexFetchOutcome {
         set_cooldown: bool,
         retryable: bool,
     },
+}
+
+impl std::fmt::Debug for CodexFetchOutcome {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Ok { quota, email } => f
+                .debug_struct("Ok")
+                .field("quota", quota)
+                .field("email", &email.as_ref().map(|_| "[REDACTED]"))
+                .finish(),
+            Self::NeedsLogin => f.write_str("NeedsLogin"),
+            Self::RateLimited {
+                retry_after_secs,
+                message,
+            } => f
+                .debug_struct("RateLimited")
+                .field("retry_after_secs", retry_after_secs)
+                .field("message", message)
+                .finish(),
+            Self::TransientError {
+                message,
+                set_cooldown,
+                retryable,
+            } => f
+                .debug_struct("TransientError")
+                .field("message", message)
+                .field("set_cooldown", set_cooldown)
+                .field("retryable", retryable)
+                .finish(),
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -922,7 +960,14 @@ async fn fetch_single_codex_quota(
             }
         }
 
-        return CodexFetchOutcome::Ok(Box::new(quota));
+        let resolved_email = auth
+            .email
+            .clone()
+            .or_else(|| parse_codex_wham_email(&val));
+        return CodexFetchOutcome::Ok {
+            quota: Box::new(quota),
+            email: resolved_email,
+        };
     }
 }
 
@@ -1243,10 +1288,13 @@ pub(crate) async fn run_quota_tick_filtered(
                     }
                     applied.insert(acc.id.clone());
                     match outcome {
-                        CodexFetchOutcome::Ok(quota) => {
+                        CodexFetchOutcome::Ok { quota, email } => {
                             let quota = quota.as_ref();
                             clear_errored.push(acc.id.clone());
                             acc.plan = quota.plan.clone().or_else(|| acc.plan.clone());
+                            if let Some(em) = email {
+                                acc.email = Some(em.clone());
+                            }
                             acc.quota = Some(quota.clone());
                             let exhausted = quota.five_hour.remaining_pct.is_some_and(|p| p <= 0.0)
                                 || quota.weekly.remaining_pct.is_some_and(|p| p <= 0.0);
@@ -1450,7 +1498,7 @@ pub(crate) async fn run_quota_tick_filtered(
                 if !applied.contains(&account.id) {
                     return None;
                 }
-                let CodexFetchOutcome::Ok(quota) = codex_results.get(&account.id)? else {
+                let CodexFetchOutcome::Ok { quota, .. } = codex_results.get(&account.id)? else {
                     return None;
                 };
                 if quota.error.is_some() {
@@ -1472,7 +1520,7 @@ pub(crate) async fn run_quota_tick_filtered(
         let mut terminal = std::collections::HashSet::new();
         for account in &applied {
             match codex_results.get(account) {
-                Some(CodexFetchOutcome::Ok(_)) => {
+                Some(CodexFetchOutcome::Ok { .. }) => {
                     successful.insert(account.clone());
                 }
                 Some(CodexFetchOutcome::TransientError {
@@ -1488,7 +1536,7 @@ pub(crate) async fn run_quota_tick_filtered(
         }
         let single_codex_status = single_codex_id.as_deref().and_then(|single_id| {
             codex_results.get(single_id).map(|outcome| match outcome {
-                CodexFetchOutcome::Ok(_) => SingleRefreshStatus::Success,
+                CodexFetchOutcome::Ok { .. } => SingleRefreshStatus::Success,
                 CodexFetchOutcome::NeedsLogin => SingleRefreshStatus::SessionLost,
                 CodexFetchOutcome::RateLimited {
                     retry_after_secs,
@@ -1769,6 +1817,7 @@ mod tests {
             StoredCodexAccount {
                 id: "cdx_keep".into(),
                 name: "Keep".into(),
+                email: None,
                 plan: None,
                 is_default: false,
                 order: 1,
@@ -1785,6 +1834,7 @@ mod tests {
             StoredCodexAccount {
                 id: "cdx_del".into(),
                 name: "DeleteMe".into(),
+                email: None,
                 plan: None,
                 is_default: false,
                 order: 2,
@@ -1950,6 +2000,7 @@ mod tests {
         state.codex_accounts = vec![StoredCodexAccount {
             id: "cdx_victim".into(),
             name: "Victim".into(),
+            email: None,
             plan: None,
             is_default: false,
             order: 1,
@@ -2304,6 +2355,7 @@ mod tests {
         let account = StoredCodexAccount {
             id: "cdx_bound".into(),
             name: "Bound Test".into(),
+            email: None,
             plan: None,
             is_default: false,
             order: 1,
@@ -2578,6 +2630,138 @@ Start-Sleep -Milliseconds 150
         assert_eq!(
             after_bad.tool_setups.codex.latest_version.as_deref(),
             Some("0.178.0")
+        );
+
+        srv.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn wrk01_captures_and_preserves_codex_email_from_jwt_and_wham_fallback() {
+        use std::sync::atomic::AtomicUsize;
+        let wham_email_mode = Arc::new(AtomicUsize::new(0));
+        let mode_clone = Arc::clone(&wham_email_mode);
+        let mock_app = Router::new().route(
+            "/wham/usage",
+            get(move || {
+                let m = mode_clone.load(Ordering::Acquire);
+                async move {
+                    let body = if m == 0 {
+                        json!({
+                            "email": "Wham.Fallback@Company.VN",
+                            "plan_type": "plus",
+                            "rate_limit": {
+                                "primary_window": { "used_percent": 10.0, "limit_window_seconds": 18000 },
+                                "secondary_window": { "used_percent": 20.0, "limit_window_seconds": 604800 }
+                            }
+                        })
+                    } else {
+                        json!({
+                            "plan_type": "plus",
+                            "rate_limit": {
+                                "primary_window": { "used_percent": 15.0, "limit_window_seconds": 18000 },
+                                "secondary_window": { "used_percent": 25.0, "limit_window_seconds": 604800 }
+                            }
+                        })
+                    };
+                    Json(body)
+                }
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, mock_app).await;
+        });
+
+        let dir = std::env::temp_dir().join(format!("aisw-quota-email-{}", Uuid::new_v4()));
+        let store = Store::for_test(dir.clone()).unwrap();
+        let mut state = StoredState::default();
+        state.codex_accounts = vec![StoredCodexAccount {
+            id: "cdx_e1".into(),
+            name: "Slot Email".into(),
+            email: None,
+            plan: None,
+            is_default: false,
+            order: 1,
+            state: AccountState::Idle,
+            pool_enabled: true,
+            weekly_lock: None,
+            quota: None,
+            last_used_at: None,
+        }];
+        store.save_state(&state).unwrap();
+
+        let acc_dir = store.account_dir(&ToolId::Codex, "cdx_e1").unwrap();
+        std::fs::create_dir_all(&acc_dir).unwrap();
+        std::fs::write(
+            acc_dir.join("auth.json"),
+            serde_json::to_vec(&json!({
+                "tokens": { "access_token": make_jwt(Utc::now().timestamp() + 3600), "refresh_token": "rt" }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let mut runtime = ProxyRuntimeState::from_stored(&state, "aisw_test123456".into());
+        runtime.endpoints.wham_usage_url = format!("http://127.0.0.1:{port}/wham/usage");
+        runtime.endpoints.wham_reset_credits_url = format!("http://127.0.0.1:{port}/missing");
+        runtime.endpoints.codex_npm_latest_url = format!("http://127.0.0.1:{port}/missing");
+        let locks = Arc::new(AppLocks::default());
+        let sink = TestSink::default();
+        let agy_backend: Arc<dyn AgyCliBackend> = Arc::new(MockAgy {
+            status_email: StdMutex::new(None),
+            cred: StdMutex::new(None),
+            usage_payload: StdMutex::new(Err(ErrorPayload::new(
+                ErrorCode::ErrUpstream,
+                "unused",
+            ))),
+        });
+
+        run_quota_tick(
+            &store,
+            &runtime,
+            &locks,
+            &sink,
+            &agy_backend,
+            WorkerQuotaTickPayload {
+                tool_id: Some(ToolId::Codex),
+                account_id: Some("cdx_e1".into()),
+                trigger: QuotaTrigger::Manual,
+                force: true,
+                discover_models: false,
+            },
+        )
+        .await
+        .unwrap();
+        let after_first = store.load_state_resilient().unwrap().state;
+        assert_eq!(
+            after_first.codex_accounts[0].email.as_deref(),
+            Some("wham.fallback@company.vn")
+        );
+
+        // Next tick without email in JWT or wham JSON must preserve existing email
+        wham_email_mode.store(1, Ordering::Release);
+        run_quota_tick(
+            &store,
+            &runtime,
+            &locks,
+            &sink,
+            &agy_backend,
+            WorkerQuotaTickPayload {
+                tool_id: Some(ToolId::Codex),
+                account_id: Some("cdx_e1".into()),
+                trigger: QuotaTrigger::Manual,
+                force: true,
+                discover_models: false,
+            },
+        )
+        .await
+        .unwrap();
+        let after_second = store.load_state_resilient().unwrap().state;
+        assert_eq!(
+            after_second.codex_accounts[0].email.as_deref(),
+            Some("wham.fallback@company.vn")
         );
 
         srv.abort();

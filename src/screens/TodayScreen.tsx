@@ -184,6 +184,11 @@ export function TodayScreen({
     [snapshot.codexAccounts],
   );
 
+  const slotEmailsById = useMemo(
+    () => new Map(snapshot.codexAccounts.map((a) => [a.id, a.email])),
+    [snapshot.codexAccounts],
+  );
+
   const fetchToday = useCallback(
     async (
       isBackground = false,
@@ -712,12 +717,22 @@ export function TodayScreen({
               <div className="ops-slot-grid">
                 {todayView.slots.map((slot) => {
                   const slotLabel = formatSlotLabel(slot.accountId, slotNamesById);
+                  const slotEmail = slotEmailsById.get(slot.accountId) ?? null;
                   const age = formatDataAge(slot.observedAt, nowMs);
                   return (
                     <div key={slot.accountId} className="ops-slot-card">
                       <div className="ops-slot-top">
-                        <div>
-                          <strong>{slotLabel}</strong>
+                        <div className="ops-slot-identity">
+                          <strong title={slotLabel}>{slotLabel}</strong>
+                          {slotEmail ? (
+                            <div
+                              className="ops-slot-email mono"
+                              title={slotEmail}
+                              data-testid={`today-slot-email-${slot.accountId}`}
+                            >
+                              {slotEmail}
+                            </div>
+                          ) : null}
                           <span className="ops-slot-badges">
                             {slot.serving ? (
                               <span className="status-pill status-pill--ok">Serving</span>

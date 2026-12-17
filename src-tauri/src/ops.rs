@@ -581,6 +581,7 @@ mod tests {
         state.codex_accounts.push(StoredCodexAccount {
             id: "cdx_test".into(),
             name: "Never exported".into(),
+            email: None,
             plan: None,
             is_default: false,
             order: 1,

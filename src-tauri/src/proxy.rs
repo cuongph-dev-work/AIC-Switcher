@@ -2708,6 +2708,7 @@ mod tests {
         StoredCodexAccount {
             id: id.into(),
             name: name.into(),
+            email: None,
             plan: Some("plus".into()),
             is_default: false,
             order,

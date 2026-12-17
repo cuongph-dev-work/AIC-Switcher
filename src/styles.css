@@ -804,9 +804,9 @@ input {
 
 .queue-header {
   display: grid;
-  grid-template-columns: 56px minmax(118px, 1.35fr) minmax(94px, 1fr) minmax(94px, 1fr) 38px 30px;
+  grid-template-columns: 56px minmax(156px, 1.25fr) minmax(208px, 1.45fr) 40px 30px;
   align-items: center;
-  gap: 6px;
+  gap: 8px;
   padding: 8px 10px;
   border-bottom: 1px solid var(--border-divider);
   font-size: 11px;
@@ -816,10 +816,10 @@ input {
 
 .queue-row {
   display: grid;
-  grid-template-columns: 56px minmax(118px, 1.35fr) minmax(94px, 1fr) minmax(94px, 1fr) 38px 30px;
+  grid-template-columns: 56px minmax(156px, 1.25fr) minmax(208px, 1.45fr) 40px 30px;
   align-items: center;
-  gap: 6px;
-  padding: 10px;
+  gap: 8px;
+  padding: 9px 10px;
   border-bottom: 1px solid var(--border-divider);
   background: var(--surface-elevated);
   transition: background 0.12s ease;
@@ -915,6 +915,15 @@ input {
   font-size: 13px;
   font-weight: 600;
   color: var(--ink-primary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.account-email {
+  font-size: 11px;
+  line-height: 1.35;
+  color: var(--ink-muted);
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -1069,6 +1078,70 @@ input {
   background: var(--ink-secondary);
   opacity: 0.7;
   pointer-events: none;
+}
+
+.stacked-quota {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.stacked-quota-row {
+  display: grid;
+  grid-template-columns: 20px minmax(72px, 1fr) 36px 46px;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.stacked-quota-tag {
+  font-size: 10.5px;
+  font-weight: 600;
+  color: var(--ink-muted);
+}
+
+.stacked-quota-track {
+  position: relative;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--surface-well);
+  border: 1px solid var(--border-subtle);
+  overflow: visible;
+}
+
+.stacked-quota-fill {
+  height: 100%;
+  border-radius: 999px;
+  transition: width 0.2s ease, background-color 0.2s ease;
+}
+
+.stacked-quota-marker {
+  position: absolute;
+  top: -2px;
+  bottom: -2px;
+  width: 2px;
+  margin-left: -1px;
+  border-radius: 999px;
+  background: var(--surface-elevated);
+  box-shadow: 0 0 0 0.75px rgba(18, 21, 25, 0.45);
+  pointer-events: none;
+}
+
+.stacked-quota-pct {
+  font-size: 11px;
+  font-weight: 600;
+  text-align: right;
+  white-space: nowrap;
+}
+
+.stacked-quota-reset {
+  font-size: 10.5px;
+  color: var(--ink-muted);
+  text-align: right;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 /* ---------- Row Dropdown Menu ---------- */
@@ -2129,6 +2202,7 @@ input {
 }
 
 .ops-slot-card {
+  min-width: 0;
   padding: 10px 12px;
   border-radius: var(--radius-md);
   border: 1px solid var(--border-subtle);
@@ -2143,6 +2217,38 @@ input {
   align-items: flex-start;
   justify-content: space-between;
   gap: 8px;
+}
+
+.ops-slot-identity {
+  flex: 1;
+  min-width: 0;
+}
+
+.ops-slot-identity strong {
+  display: block;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.ops-slot-top > .btn {
+  flex-shrink: 0;
+}
+
+.ops-slot-email,
+.usage-slot-email {
+  font-size: 11px;
+  line-height: 1.35;
+  color: var(--ink-muted);
+  margin-top: 2px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 100%;
+}
+
+.usage-slot-email {
+  max-width: 240px;
 }
 
 .ops-slot-badges {

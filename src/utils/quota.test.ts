@@ -7,11 +7,13 @@ import {
   codexFiveHourTone,
   codexWeeklyTone,
   formatQuotaTooltip,
+  formatCompactResetCountdown,
   formatRelativeTime,
   formatRemainingPct,
   formatResetCountdown,
   getAgyBucket,
   getAgyRowStatus,
+  getCodexClockTickIntervalMs,
   getCodexRowStatus,
   sortAntigravityAccounts,
 } from "./quota";
@@ -20,6 +22,7 @@ function makeCodexAccount(overrides: Partial<CodexAccount> = {}): CodexAccount {
   return {
     id: "cdx_1",
     name: "Work Slot",
+    email: "work@example.com",
     plan: "Plus",
     isDefault: false,
     order: 1,
@@ -223,6 +226,18 @@ describe("getCodexRowStatus 8-level priority order", () => {
       label: "Cooling 45s",
       poolDisabled: false,
       trayGlyph: "dot-amber",
+    });
+    expect(getCodexRowStatus(lvl3, cfg, runningStatus, Number.NaN)).toMatchObject({
+      level: 3,
+      kind: "cooling-down",
+      label: "Cooling 60s",
+    });
+    expect(
+      getCodexRowStatus(lvl3, cfg, runningStatus, Number.POSITIVE_INFINITY),
+    ).toMatchObject({
+      level: 3,
+      kind: "cooling-down",
+      label: "Cooling 60s",
     });
 
     // Level 4: errored overrides exhausted, serving
@@ -484,12 +499,68 @@ describe("getCodexRowStatus 8-level priority order", () => {
     expect(formatResetCountdown("invalid-date", now)).toBe("—");
     expect(formatResetCountdown(null, now)).toBe("—");
 
+    expect(
+      formatCompactResetCountdown(
+        { label: "5-hour left", remainingPct: 68, resetAt: "2026-12-18T08:30:00Z" },
+        { showIdleWhenFull: true, nowMs: now },
+      ),
+    ).toBe("2d 3h");
+    expect(
+      formatCompactResetCountdown(
+        { label: "5-hour left", remainingPct: 68, resetAt: "2026-12-16T07:15:00Z" },
+        { showIdleWhenFull: true, nowMs: now },
+      ),
+    ).toBe("2h 15m");
+    expect(
+      formatCompactResetCountdown(
+        { label: "5-hour left", remainingPct: 68, resetAt: "2026-12-16T05:00:20Z" },
+        { showIdleWhenFull: true, nowMs: now },
+      ),
+    ).toBe("1m");
+    expect(
+      formatCompactResetCountdown(
+        { label: "5-hour left", remainingPct: 68, resetAt: "2026-12-16T04:59:00Z" },
+        { showIdleWhenFull: true, nowMs: now },
+      ),
+    ).toBe("Soon");
+    expect(
+      formatCompactResetCountdown(
+        { label: "5-hour left", remainingPct: 100, resetAt: null },
+        { showIdleWhenFull: true, nowMs: now },
+      ),
+    ).toBe("Idle");
+    expect(
+      formatCompactResetCountdown(
+        { label: "Weekly left", remainingPct: 100, resetAt: null },
+        { showIdleWhenFull: false, nowMs: now },
+      ),
+    ).toBe("—");
+    expect(
+      formatCompactResetCountdown(
+        { label: "5-hour left", remainingPct: 100, resetAt: "2026-12-16T07:15:00Z" },
+        { showIdleWhenFull: true, nowMs: Number.NaN },
+      ),
+    ).toBe("—");
+    expect(
+      formatCompactResetCountdown(
+        { label: "5-hour left", remainingPct: 100, resetAt: "invalid-date" },
+        { showIdleWhenFull: true, nowMs: now },
+      ),
+    ).toBe("—");
+
+    expect(getCodexClockTickIntervalMs(0, false)).toBeNull();
+    expect(getCodexClockTickIntervalMs(Number.NaN, false)).toBeNull();
+    expect(getCodexClockTickIntervalMs(2, false)).toBe(60_000);
+    expect(getCodexClockTickIntervalMs(2, true)).toBe(1000);
+
     expect(formatRelativeTime("2026-12-16T04:59:30Z", now)).toBe("Just now");
     expect(formatRelativeTime("2026-12-16T04:55:00Z", now)).toBe("5m ago");
     expect(formatRelativeTime("2026-12-16T02:00:00Z", now)).toBe("3h ago");
     expect(formatRelativeTime("2026-12-13T05:00:00Z", now)).toBe("3d ago");
     expect(formatRelativeTime("invalid-date", now)).toBe("Never");
     expect(formatRelativeTime(null, now)).toBe("Never");
+    expect(formatRelativeTime("2026-12-16T04:59:30Z", Number.NaN)).toBe("Never");
+    expect(formatRelativeTime("2026-12-16T04:59:30Z", Number.POSITIVE_INFINITY)).toBe("Never");
 
     const acc = makeAgyAccount({
       quota: {

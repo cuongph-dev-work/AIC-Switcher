@@ -102,6 +102,7 @@ export interface WeeklyLock {
 export interface CodexAccount {
   id: string;
   name: string;
+  email: string | null;
   plan: string | null;
   isDefault: boolean;
   order: number;

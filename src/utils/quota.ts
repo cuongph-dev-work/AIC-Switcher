@@ -262,9 +262,10 @@ export function getCodexRowStatus(
 
   if (account.runtimeState === "coolingDown") {
     const parsedUntil = account.cooldownUntil ? Date.parse(account.cooldownUntil) : NaN;
-    const remainingSeconds = Number.isFinite(parsedUntil)
-      ? Math.max(1, Math.ceil((parsedUntil - nowMs) / 1000))
-      : 60;
+    const remainingSeconds =
+      Number.isFinite(parsedUntil) && Number.isFinite(nowMs)
+        ? Math.max(1, Math.ceil((parsedUntil - nowMs) / 1000))
+        : 60;
     return {
       level: 3,
       kind: "cooling-down",
@@ -423,28 +424,60 @@ export function getAgyRowStatus(
   return "idle";
 }
 
+function parseResetDiffParts(
+  resetAt: string | null | undefined,
+  nowMs: number,
+): { expired: boolean; days: number; hours: number; mins: number } | null {
+  if (!resetAt || !Number.isFinite(nowMs)) return null;
+  const target = Date.parse(resetAt);
+  if (!Number.isFinite(target)) return null;
+  const diffSec = Math.floor((target - nowMs) / 1000);
+  if (diffSec <= 0) {
+    return { expired: true, days: 0, hours: 0, mins: 0 };
+  }
+  return {
+    expired: false,
+    days: Math.floor(diffSec / 86_400),
+    hours: Math.floor((diffSec % 86_400) / 3600),
+    mins: Math.floor((diffSec % 3600) / 60),
+  };
+}
+
 export function formatResetCountdown(
   resetAt: string | null | undefined,
   nowMs = Date.now(),
 ): string {
-  if (!resetAt) return "—";
-  const target = Date.parse(resetAt);
-  if (!Number.isFinite(target)) return "—";
-  const diffSec = Math.floor((target - nowMs) / 1000);
-  if (diffSec <= 0) return "Resetting soon";
-  const days = Math.floor(diffSec / 86_400);
-  const hours = Math.floor((diffSec % 86_400) / 3600);
-  const mins = Math.floor((diffSec % 3600) / 60);
-  if (days > 0) return `Resets in ${days}d ${hours}h`;
-  if (hours > 0) return `Resets in ${hours}h ${mins}m`;
-  return `Resets in ${Math.max(1, mins)}m`;
+  const parts = parseResetDiffParts(resetAt, nowMs);
+  if (!parts) return "—";
+  if (parts.expired) return "Resetting soon";
+  if (parts.days > 0) return `Resets in ${parts.days}d ${parts.hours}h`;
+  if (parts.hours > 0) return `Resets in ${parts.hours}h ${parts.mins}m`;
+  return `Resets in ${Math.max(1, parts.mins)}m`;
+}
+
+export function formatCompactResetCountdown(
+  window: QuotaWindow | null | undefined,
+  options?: { showIdleWhenFull?: boolean; nowMs?: number },
+): string {
+  const nowMs = options?.nowMs ?? Date.now();
+  const parts = parseResetDiffParts(window?.resetAt, nowMs);
+  if (parts) {
+    if (parts.expired) return "Soon";
+    if (parts.days > 0) return `${parts.days}d ${parts.hours}h`;
+    if (parts.hours > 0) return `${parts.hours}h ${parts.mins}m`;
+    return `${Math.max(1, parts.mins)}m`;
+  }
+  if (options?.showIdleWhenFull && !window?.resetAt && window?.remainingPct === 100) {
+    return "Idle";
+  }
+  return "—";
 }
 
 export function formatRelativeTime(
   iso: string | null | undefined,
   nowMs = Date.now(),
 ): string {
-  if (!iso) return "Never";
+  if (!iso || !Number.isFinite(nowMs)) return "Never";
   const ts = Date.parse(iso);
   if (!Number.isFinite(ts)) return "Never";
   const diffSec = Math.max(0, Math.floor((nowMs - ts) / 1000));
@@ -462,4 +495,12 @@ export function getAgyBucket(
   group: AntigravityBucketGroupId,
 ): AntigravityBucketGroup | null {
   return account.quota?.antigravityBuckets?.find((b) => b.group === group) ?? null;
+}
+
+export function getCodexClockTickIntervalMs(
+  accountCount: number,
+  hasCoolingAccount: boolean,
+): number | null {
+  if (!Number.isFinite(accountCount) || accountCount <= 0) return null;
+  return hasCoolingAccount ? 1000 : 60_000;
 }

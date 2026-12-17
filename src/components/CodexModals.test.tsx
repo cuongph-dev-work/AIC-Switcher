@@ -12,6 +12,7 @@ import {
 const sampleCodexAccount: CodexAccount = {
   id: "cdx_test01",
   name: "Work Slot",
+  email: "work@example.com",
   plan: "Pro",
   isDefault: false,
   order: 1,

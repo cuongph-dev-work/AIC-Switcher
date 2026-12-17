@@ -451,6 +451,32 @@ impl AppController {
                 }
             }
 
+            // Self-heal missing Codex emails offline from local auth.json files
+            let healed_codex_emails: Vec<(String, String)> = state
+                .codex_accounts
+                .iter()
+                .filter(|acc| acc.email.is_none())
+                .filter_map(|acc| {
+                    let dir = resolve_codex_config_dir(&store, &state, acc).ok()?;
+                    let email = read_codex_auth_info(&dir).and_then(|info| info.email.clone())?;
+                    Some((acc.id.clone(), email))
+                })
+                .collect();
+            if !healed_codex_emails.is_empty() {
+                if let Ok(updated) = store.update_state(|st| {
+                    for (acc_id, email) in &healed_codex_emails {
+                        if let Some(acc) = st.codex_accounts.iter_mut().find(|a| &a.id == acc_id) {
+                            if acc.email.is_none() {
+                                acc.email = Some(email.clone());
+                            }
+                        }
+                    }
+                    Ok(st.clone())
+                }) {
+                    state = updated;
+                }
+            }
+
             // Sync Antigravity active session from agy CLI if detected
             if state.tool_setups.antigravity.detected {
                 if let Some(ref bin) = state.tool_setups.antigravity.binary_path {
@@ -691,6 +717,7 @@ impl AppController {
                     st.codex_accounts.push(StoredCodexAccount {
                         id: "default-codex".to_string(),
                         name: clean_name,
+                        email: auth.email.clone(),
                         plan: None,
                         is_default: true,
                         order: max_order + 1,
@@ -2808,6 +2835,7 @@ mod tests {
         state.codex_accounts.push(StoredCodexAccount {
             id: "cdx_sync1".into(),
             name: "Before Tick".into(),
+            email: None,
             plan: None,
             is_default: false,
             order: 1,
@@ -3316,6 +3344,7 @@ mod tests {
         st.codex_accounts.push(StoredCodexAccount {
             id: "cdx_s".into(),
             name: "Shutdown Test".into(),
+            email: None,
             plan: None,
             is_default: false,
             order: 1,
@@ -3800,6 +3829,117 @@ mod tests {
 
         ctrl.shutdown_gracefully().await;
         assert!(fast_finished.load(Ordering::Acquire));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn cmd05_import_and_cmd01_self_heal_extract_codex_emails_offline() {
+        use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+
+        fn jwt_with(payload: serde_json::Value) -> String {
+            let hdr = URL_SAFE_NO_PAD.encode(br#"{"alg":"RS256"}"#);
+            let pay = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&payload).unwrap());
+            format!("{hdr}.{pay}.sig")
+        }
+
+        let dir = std::env::temp_dir().join(format!("aisw-cmd01-email-heal-{}", Uuid::new_v4()));
+        let store = Store::for_test(dir.clone()).unwrap();
+        let default_dir = dir.join("default_codex");
+        fs::create_dir_all(&default_dir).unwrap();
+        fs::write(
+            default_dir.join("auth.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "tokens": {
+                    "access_token": jwt_with(serde_json::json!({"exp": 4_102_444_800_i64})),
+                    "id_token": jwt_with(serde_json::json!({"email": "Default.User@Company.VN"}))
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let isolated_dir = store.account_dir(&ToolId::Codex, "cdx_heal1").unwrap();
+        fs::create_dir_all(&isolated_dir).unwrap();
+        fs::write(
+            isolated_dir.join("auth.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "tokens": {
+                    "access_token": jwt_with(serde_json::json!({
+                        "exp": 4_102_444_800_i64,
+                        "https://api.openai.com/profile": { "email": "Iso.Slot@Company.VN" }
+                    }))
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let mut st = StoredState::default();
+        st.settings.auto_start_proxy = false;
+        st.tool_setups.codex.default_config_dir = Some(default_dir.to_string_lossy().to_string());
+        st.codex_accounts = vec![
+            StoredCodexAccount {
+                id: "cdx_heal1".into(),
+                name: "Missing Email Slot".into(),
+                email: None,
+                plan: None,
+                is_default: false,
+                order: 1,
+                state: AccountState::Idle,
+                pool_enabled: true,
+                weekly_lock: None,
+                quota: None,
+                last_used_at: None,
+            },
+            StoredCodexAccount {
+                id: "cdx_missing_file".into(),
+                name: "No Auth File".into(),
+                email: None,
+                plan: None,
+                is_default: false,
+                order: 2,
+                state: AccountState::NeedsLogin,
+                pool_enabled: true,
+                weekly_lock: None,
+                quota: None,
+                last_used_at: None,
+            },
+        ];
+        store.save_state(&st).unwrap();
+
+        let sink = Arc::new(TestSink::default());
+        let mut ctrl = AppController::new(store.clone(), Arc::clone(&sink) as Arc<dyn AppEventSink>);
+        ctrl.agy_backend = Arc::new(MockAgy::with_emails(vec![], None));
+        struct FixedCliDetect(CliSetupInfo);
+        impl CliDetectBackend for FixedCliDetect {
+            fn detect(&self, prev: Option<&ToolSetupsSnapshot>) -> ToolSetupsSnapshot {
+                let mut out = prev.cloned().unwrap_or_default();
+                out.codex = self.0.clone();
+                out
+            }
+        }
+        ctrl.cli_detect_backend = Arc::new(FixedCliDetect(st.tool_setups.codex.clone()));
+
+        let snap = ctrl.load_snapshot().await.unwrap();
+        assert_eq!(
+            snap.codex_accounts[0].email.as_deref(),
+            Some("iso.slot@company.vn")
+        );
+        assert_eq!(snap.codex_accounts[1].email, None);
+
+        let after_import = ctrl
+            .import_default_codex_account(ImportDefaultCodexRequest {
+                name: "Machine Default".into(),
+            })
+            .await
+            .unwrap();
+        let def = after_import
+            .codex_accounts
+            .iter()
+            .find(|a| a.id == "default-codex")
+            .unwrap();
+        assert_eq!(def.email.as_deref(), Some("default.user@company.vn"));
 
         let _ = fs::remove_dir_all(&dir);
     }
