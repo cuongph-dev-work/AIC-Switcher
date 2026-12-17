@@ -454,6 +454,7 @@ pub(crate) async fn execute(
     })
     .await;
     drop(guard);
+    crate::alerts::refresh(&controller).await;
     controller.ops.changed(
         OpsArea::Today,
         controller.sink.clone(),

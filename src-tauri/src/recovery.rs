@@ -1,5 +1,5 @@
 use crate::app_state::AppController;
-use crate::models::ops::{Alert, AlertAction, AlertKind, OpsArea, RecoveryState};
+use crate::models::ops::{OpsArea, RecoveryState};
 use crate::models::ToolId;
 use crate::quota::coordination::ReadReport;
 use crate::quota::{run_quota_tick_filtered, QuotaTrigger, WorkerQuotaTickPayload};
@@ -172,41 +172,7 @@ impl Recovery {
 }
 
 fn set_state(controller: &AppController, state: RecoveryState) {
-    let mut current = controller
-        .ops
-        .recovery
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    if *current == state {
-        return;
-    }
-    *current = state;
-    drop(current);
-    let mut alerts = controller
-        .ops
-        .alerts
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    if state == RecoveryState::Restored {
-        alerts.retain(|alert| alert.kind != AlertKind::Recovery);
-    }
-    if state == RecoveryState::Degraded
-        && !alerts.iter().any(|alert| alert.kind == AlertKind::Recovery)
-    {
-        alerts.push(Alert {
-            id: uuid::Uuid::new_v4().to_string(),
-            kind: AlertKind::Recovery,
-            account_id: None,
-            run_id: None,
-            action: AlertAction::Diagnose,
-        });
-    }
-    drop(alerts);
-    controller.ops.changed(
-        OpsArea::Today,
-        controller.sink.clone(),
-        controller.runtime.clone(),
-    );
+    crate::alerts::set_recovery(controller, state);
 }
 
 async fn interrupt_unclaimed(controller: &AppController) {

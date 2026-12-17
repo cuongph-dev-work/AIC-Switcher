@@ -246,6 +246,8 @@ pub struct AppController {
     pub vault_backend: Arc<dyn ProxyKeyVaultBackend>,
     pub cli_detect_backend: Arc<dyn CliDetectBackend>,
     pub cli_update_backend: Arc<dyn CliUpdateBackend>,
+    background_workers: std::sync::Mutex<Vec<tauri::async_runtime::JoinHandle<()>>>,
+    shutdown_lock: tokio::sync::Mutex<bool>,
 }
 
 impl AppController {
@@ -280,7 +282,26 @@ impl AppController {
             vault_backend: Arc::new(RealProxyKeyVaultBackend),
             cli_detect_backend: Arc::new(RealCliDetectBackend),
             cli_update_backend: Arc::new(RealCliUpdateBackend),
+            background_workers: std::sync::Mutex::new(Vec::new()),
+            shutdown_lock: tokio::sync::Mutex::new(false),
         }
+    }
+
+    pub fn register_background_worker(&self, handle: tauri::async_runtime::JoinHandle<()>) {
+        if *self.runtime.subscribe_shutdown().borrow() {
+            handle.abort();
+            return;
+        }
+        let mut workers = self
+            .background_workers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        workers.retain(|worker| !worker.inner().is_finished());
+        if *self.runtime.subscribe_shutdown().borrow() {
+            handle.abort();
+            return;
+        }
+        workers.push(handle);
     }
 
     pub fn should_minimize_to_tray_on_close(&self) -> bool {
@@ -2127,6 +2148,10 @@ impl AppController {
     }
 
     pub async fn shutdown_gracefully(&self) {
+        let mut done = self.shutdown_lock.lock().await;
+        if *done {
+            return;
+        }
         self.runtime.signal_shutdown();
 
         let mut codex_notify = None;
@@ -2185,6 +2210,21 @@ impl AppController {
         }
 
         let _ = self.stop_codex_proxy().await;
+        let workers = {
+            let mut guard = self
+                .background_workers
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            std::mem::take(&mut *guard)
+        };
+        let worker_deadline = tokio::time::Instant::now() + Duration::from_millis(2500);
+        for mut worker in workers {
+            let remaining = worker_deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() || tokio::time::timeout(remaining, &mut worker).await.is_err() {
+                worker.abort();
+                let _ = worker.await;
+            }
+        }
         if let Some(telemetry) = self.runtime.telemetry.get() {
             let _ = telemetry.shutdown().await;
         }
@@ -2197,6 +2237,7 @@ impl AppController {
         self.runtime
             .wait_pending_usage_writes(Duration::from_secs(3))
             .await;
+        *done = true;
     }
 
     /// CMD-26: window_control (non-Tauri helper + full Tauri window dispatch in lib.rs/tray.rs)
@@ -3591,6 +3632,39 @@ mod tests {
         assert_eq!(missing_err.code, ErrorCode::ErrCliMissing);
 
         srv.abort();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn app_state_hide_to_tray_keeps_workers_running_and_quit_stops_all_background_workers() {
+        let dir = std::env::temp_dir().join(format!("aisw-workers-quit-{}", Uuid::new_v4()));
+        let store = Store::for_test(dir.clone()).unwrap();
+        let ctrl = Arc::new(AppController::new(store, Arc::new(TestSink::default())));
+        let mut shutdown_rx = ctrl.runtime.subscribe_shutdown();
+
+        let alerts_handle = tauri::async_runtime::JoinHandle::Tokio(tokio::spawn(
+            crate::alerts::run(Arc::clone(&ctrl)),
+        ));
+        let scheduler_handle = tauri::async_runtime::JoinHandle::Tokio(tokio::spawn(
+            crate::scheduler::run(Arc::clone(&ctrl)),
+        ));
+        ctrl.register_background_worker(alerts_handle);
+        ctrl.register_background_worker(scheduler_handle);
+
+        ctrl.handle_window_control_headless(WindowControlRequest {
+            action: WindowControlAction::HideToTray,
+            initial_tab: None,
+            focus_account_id: None,
+        })
+        .await
+        .unwrap();
+        assert!(!*shutdown_rx.borrow());
+        assert_eq!(ctrl.background_workers.lock().unwrap().len(), 2);
+
+        tokio::join!(ctrl.shutdown_gracefully(), ctrl.shutdown_gracefully());
+        assert!(*shutdown_rx.borrow_and_update());
+        assert!(ctrl.background_workers.lock().unwrap().is_empty());
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

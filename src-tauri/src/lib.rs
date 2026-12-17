@@ -1,4 +1,5 @@
 pub mod app_state;
+pub mod alerts;
 pub mod diagnostics;
 pub mod login_watch;
 pub mod models;
@@ -47,6 +48,9 @@ struct TauriEventSink {
 }
 
 impl AppEventSink for TauriEventSink {
+    fn notify_ops_alert(&self, id: &str, kind: models::AlertKind) {
+        alerts::show_native(&self.app, id, kind);
+    }
     fn emit_ops_changed(&self, event: &models::OpsChanged) {
         let _ = self.app.emit_to("main", "ops-changed", event);
     }
@@ -438,11 +442,18 @@ pub fn run() {
 
             // Background WRK-01 poller (500ms warm-up, then 300s periodic)
             let recovery_controller = Arc::clone(&controller);
-            tauri::async_runtime::spawn(crate::recovery::run(recovery_controller));
-            tauri::async_runtime::spawn(crate::scheduler::run(Arc::clone(&controller)));
+            controller.register_background_worker(tauri::async_runtime::spawn(
+                crate::recovery::run(recovery_controller),
+            ));
+            controller.register_background_worker(tauri::async_runtime::spawn(
+                crate::scheduler::run(Arc::clone(&controller)),
+            ));
+            controller.register_background_worker(tauri::async_runtime::spawn(crate::alerts::run(
+                Arc::clone(&controller),
+            )));
             let ctrl_poller = Arc::clone(&controller);
             let sink_poller = Arc::clone(&sink);
-            tauri::async_runtime::spawn(async move {
+            controller.register_background_worker(tauri::async_runtime::spawn(async move {
                 let mut shutdown_rx = ctrl_poller.runtime.subscribe_shutdown();
                 tokio::select! {
                     biased;
@@ -494,11 +505,11 @@ pub fn run() {
                     )
                     .await;
                 }
-            });
+            }));
 
             // Background 60s lastUsedAt flush task
             let runtime_flush = Arc::clone(&controller.runtime);
-            tauri::async_runtime::spawn(async move {
+            controller.register_background_worker(tauri::async_runtime::spawn(async move {
                 let mut shutdown_rx = runtime_flush.subscribe_shutdown();
                 loop {
                     tokio::select! {
@@ -516,7 +527,7 @@ pub fn run() {
                     })
                     .await;
                 }
-            });
+            }));
 
             Ok(())
         })

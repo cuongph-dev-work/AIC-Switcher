@@ -10,6 +10,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 pub struct OpsRuntime {
+    pub(crate) alert_ledger: Mutex<crate::alerts::AlertLedger>,
     pub(crate) wakeup: tokio::sync::Notify,
     pub(crate) wakeup_ready: AtomicBool,
     pub db: Option<Arc<OpsStore>>,
@@ -32,6 +33,7 @@ impl OpsRuntime {
             .as_ref()
             .is_some_and(|db| db.recover_wakeups(Utc::now()).is_ok());
         Self {
+            alert_ledger: Mutex::new(crate::alerts::AlertLedger::default()),
             wakeup: tokio::sync::Notify::new(),
             wakeup_ready: AtomicBool::new(wakeup_ready),
             db,
@@ -294,6 +296,7 @@ impl AppController {
         .await
         .map_err(|_| storage_error())??;
         drop(guard);
+        crate::alerts::refresh(self).await;
         self.ops.changed(
             OpsArea::Today,
             Arc::clone(&self.sink),
@@ -358,6 +361,7 @@ impl AppController {
             })
             .await;
         }
+        crate::alerts::refresh(self).await;
         self.ops.changed(
             OpsArea::Today,
             Arc::clone(&self.sink),

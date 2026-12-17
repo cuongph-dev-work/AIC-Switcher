@@ -1,4 +1,5 @@
 mod maintenance;
+mod alerts;
 mod privacy;
 mod telemetry;
 mod wakeups;
