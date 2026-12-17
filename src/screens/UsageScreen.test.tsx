@@ -1,12 +1,14 @@
 import { renderToStaticMarkup } from "react-dom/server";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { SwitchDetailModal } from "../components/SwitchDetailModal";
 import type { AppSnapshot, ExportView, SwitchDetail, UsageGroup, UsageView } from "../types";
 import {
   computePostClearFilters,
+  executeClearTelemetryFlow,
   mergeObservedModels,
   mergePaginatedSwitches,
 } from "../utils/opsControllers";
+import { formatUtcBucketAxisLabel, isDailyUtcBucketSeries } from "../utils/opsFormat";
 import { UsageScreen } from "./UsageScreen";
 
 function makeSnapshot(): AppSnapshot {
@@ -388,5 +390,159 @@ describe("UsageScreen & SwitchDetailModal (UI-WIN-07)", () => {
       modelFilter: "",
       accountFilter: "cdx_slot_a",
     });
+  });
+
+  it("holds clear lock until post-clear reload finishes, resets invalid custom range, and fails closed on ERR_UNAUTHORIZED", async () => {
+    const trace: string[] = [];
+    let lockHeld = false;
+    let resolveReload!: () => void;
+    const reloadGate = new Promise<void>((resolve) => {
+      resolveReload = resolve;
+    });
+
+    const pending = executeClearTelemetryFlow({
+      currentAccountFilter: "cdx_slot_a",
+      validAccountIds: new Set(["cdx_slot_a"]),
+      isCurrentRangeValid: false,
+      acquireLock: () => {
+        if (lockHeld) return false;
+        lockHeld = true;
+        return true;
+      },
+      releaseLock: () => {
+        lockHeld = false;
+        trace.push("releaseLock");
+      },
+      setClearing: (v) => trace.push(`setClearing:${v}`),
+      clearError: () => trace.push("clearError"),
+      clearTelemetry: async () => {
+        trace.push("clearTelemetry");
+      },
+      applyPostClearReset: (reset) => {
+        trace.push(`reset:${reset.accountFilter}:${reset.modelFilter}:${reset.resetRangeToToday}`);
+      },
+      reloadUsage: async (opts) => {
+        trace.push(`reloadStart:${opts.accountId}:${opts.resetRangeToToday}`);
+        await reloadGate;
+        trace.push("reloadDone");
+      },
+      finishAndClose: () => {
+        trace.push("finishAndClose");
+      },
+      onUnauthorized: () => trace.push("unauthorized"),
+      onError: (msg) => trace.push(`error:${msg}`),
+    });
+
+    // Duplicate click while reload is still in-flight is rejected because clearing lock stays held
+    await new Promise((r) => setTimeout(r, 0));
+    expect(lockHeld).toBe(true);
+    expect(trace).not.toContain("finishAndClose");
+
+    const concurrent = await executeClearTelemetryFlow({
+      currentAccountFilter: "",
+      validAccountIds: new Set(),
+      isCurrentRangeValid: true,
+      acquireLock: () => !lockHeld,
+      releaseLock: vi.fn(),
+      setClearing: vi.fn(),
+      clearError: vi.fn(),
+      clearTelemetry: vi.fn(),
+      applyPostClearReset: vi.fn(),
+      reloadUsage: vi.fn(),
+      finishAndClose: vi.fn(),
+      onUnauthorized: vi.fn(),
+      onError: vi.fn(),
+    });
+    expect(concurrent.status).toBe("locked");
+
+    resolveReload();
+    const res = await pending;
+    expect(res.status).toBe("ok");
+    expect(lockHeld).toBe(false);
+    expect(trace).toEqual([
+      "setClearing:true",
+      "clearError",
+      "clearTelemetry",
+      "reset:cdx_slot_a::true",
+      "reloadStart:cdx_slot_a:true",
+      "reloadDone",
+      "releaseLock",
+      "finishAndClose",
+    ]);
+
+    const unauthTrace: string[] = [];
+    const unauthRes = await executeClearTelemetryFlow({
+      currentAccountFilter: "",
+      validAccountIds: new Set(),
+      isCurrentRangeValid: true,
+      acquireLock: () => true,
+      releaseLock: () => unauthTrace.push("releaseLock"),
+      setClearing: (v) => unauthTrace.push(`setClearing:${v}`),
+      clearError: () => undefined,
+      clearTelemetry: async () => {
+        throw { code: "ERR_UNAUTHORIZED", message: "Forbidden" };
+      },
+      applyPostClearReset: vi.fn(),
+      reloadUsage: vi.fn(),
+      finishAndClose: vi.fn(),
+      onUnauthorized: () => unauthTrace.push("unauthorized"),
+      onError: vi.fn(),
+    });
+    expect(unauthRes.status).toBe("unauthorized");
+    expect(unauthTrace).toEqual([
+      "setClearing:true",
+      "unauthorized",
+      "releaseLock",
+      "setClearing:false",
+    ]);
+  });
+
+  it("uses uniform dd/MM UTC axis labels across clipped multi-day edges instead of mixing HH:mm and dd/MM", () => {
+    const base = makePlanSampleUsageView();
+    const clipped7dView: UsageView = {
+      ...base,
+      buckets: [
+        // UTC+7 midnight start produces a partial 17h UTC bucket on edge, 24h middle, 7h end
+        {
+          start: "2026-12-10T17:00:00Z",
+          end: "2026-12-11T00:00:00Z",
+          stats: base.summary,
+        },
+        {
+          start: "2026-12-11T00:00:00Z",
+          end: "2026-12-12T00:00:00Z",
+          stats: base.summary,
+        },
+        {
+          start: "2026-12-12T00:00:00Z",
+          end: "2026-12-12T17:00:00Z",
+          stats: base.summary,
+        },
+      ],
+    };
+    const html = renderToStaticMarkup(
+      <UsageScreen snapshot={makeSnapshot()} initialUsageView={clipped7dView} />,
+    );
+    expect(html).toContain(">10/12</text>");
+    expect(html).toContain(">11/12</text>");
+    expect(html).toContain(">12/12</text>");
+    expect(html).not.toContain(">17:00</text>");
+    expect(html).not.toContain(">00:00</text>");
+
+    // 25h span across two clipped buckets (<20h each) also selects dd/MM uniformly
+    const twoClippedBuckets = [
+      { start: "2026-12-10T17:00:00Z", end: "2026-12-11T00:00:00Z" },
+      { start: "2026-12-11T00:00:00Z", end: "2026-12-11T18:00:00Z" },
+    ];
+    expect(isDailyUtcBucketSeries(twoClippedBuckets)).toBe(true);
+    expect(formatUtcBucketAxisLabel(twoClippedBuckets[0]!.start, true)).toBe("10/12");
+
+    // 24h hourly buckets use HH:mm uniformly
+    const hourlyBuckets = [
+      { start: "2026-12-17T08:00:00Z", end: "2026-12-17T09:00:00Z" },
+      { start: "2026-12-17T09:00:00Z", end: "2026-12-17T10:00:00Z" },
+    ];
+    expect(isDailyUtcBucketSeries(hourlyBuckets, 24 * 3600_000)).toBe(false);
+    expect(formatUtcBucketAxisLabel(hourlyBuckets[0]!.start, false)).toBe("08:00");
   });
 });

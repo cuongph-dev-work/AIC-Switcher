@@ -18,7 +18,10 @@ import type {
   WakeupRun,
 } from "../types";
 import { mapErrorToMessage } from "../utils/messages";
-import { executeTodayAlertAction } from "../utils/opsControllers";
+import {
+  decideFocusedAlertEffect,
+  executeTodayAlertAction,
+} from "../utils/opsControllers";
 import {
   createStaleRequestGuard,
   formatAlertCopy,
@@ -42,7 +45,10 @@ interface TodayScreenProps {
   snapshot: AppSnapshot;
   refreshTick?: number;
   initialTodayView?: TodayView | null;
+  syncedTodayView?: { seq: number; view: TodayView } | null;
   focusedAlertId?: string | null;
+  hasExternalModal?: boolean;
+  unauthorizedSignal?: number;
   onConsumeFocusedAlert?: () => void;
   initialScheduleAccountId?: string | null;
   onConsumeInitialScheduleAccount?: () => void;
@@ -61,7 +67,10 @@ export function TodayScreen({
   snapshot,
   refreshTick = 0,
   initialTodayView = null,
+  syncedTodayView = null,
   focusedAlertId = null,
+  hasExternalModal = false,
+  unauthorizedSignal = 0,
   onConsumeFocusedAlert,
   initialScheduleAccountId = null,
   onConsumeInitialScheduleAccount,
@@ -97,7 +106,12 @@ export function TodayScreen({
     triggerEl: HTMLElement | null;
   } | null>(null);
   const [checkingQuotaSlotId, setCheckingQuotaSlotId] = useState<string | null>(null);
+  const [appliedRefreshTick, setAppliedRefreshTick] = useState<number>(
+    initialTodayView !== null ? refreshTick : -1,
+  );
 
+  const rootRef = useRef<HTMLDivElement>(null);
+  const refreshBtnRef = useRef<HTMLButtonElement>(null);
   const mountedRef = useRef(true);
   const requestGuardRef = useRef(createStaleRequestGuard());
   const alertClickLockRef = useRef(false);
@@ -107,6 +121,12 @@ export function TodayScreen({
   const consumedAlertFocusRef = useRef<string | null>(null);
   const onConsumeFocusedAlertRef = useRef(onConsumeFocusedAlert);
   onConsumeFocusedAlertRef.current = onConsumeFocusedAlert;
+  const onConsumeInitialScheduleAccountRef = useRef(onConsumeInitialScheduleAccount);
+  onConsumeInitialScheduleAccountRef.current = onConsumeInitialScheduleAccount;
+  const refreshTickRef = useRef(refreshTick);
+  refreshTickRef.current = refreshTick;
+  const lastSyncedSeqRef = useRef(0);
+  const lastUnauthorizedSeqRef = useRef(unauthorizedSignal);
   const lastLocalDateRef = useRef<string>(getMachineLocalDateString());
 
   useEffect(() => {
@@ -118,13 +138,46 @@ export function TodayScreen({
     };
   }, []);
 
+  const handleLocalUnauthorized = useCallback(
+    (message?: string) => {
+      requestGuardRef.current.invalidate();
+      setTodayView(null);
+      setConfirmRetryRun(null);
+      setDetailRun(null);
+      setScheduleDrawerOpen(false);
+      setScheduleFocusAccountId(null);
+      setActionMessage(null);
+      setLoading(false);
+      setRefreshing(false);
+      setLoadError(
+        message ??
+          mapOpsErrorToMessage({
+            code: "ERR_UNAUTHORIZED",
+            message: "Unauthorized window",
+          }),
+      );
+      onAlertsCountChange?.(0);
+    },
+    [onAlertsCountChange],
+  );
+
+  useEffect(() => {
+    if (unauthorizedSignal > lastUnauthorizedSeqRef.current) {
+      lastUnauthorizedSeqRef.current = unauthorizedSignal;
+      handleLocalUnauthorized();
+    }
+  }, [handleLocalUnauthorized, unauthorizedSignal]);
+
   const slotNamesById = useMemo(
     () => new Map(snapshot.codexAccounts.map((a) => [a.id, a.name])),
     [snapshot.codexAccounts],
   );
 
   const fetchToday = useCallback(
-    async (isBackground = false) => {
+    async (
+      isBackground = false,
+      forRefreshTick = refreshTickRef.current,
+    ) => {
       const seq = requestGuardRef.current.next();
       if (!isBackground) {
         setRefreshing(true);
@@ -135,6 +188,7 @@ export function TodayScreen({
           return null;
         }
         setTodayView(view);
+        setAppliedRefreshTick((prev) => Math.max(prev, forRefreshTick));
         setLoadError(null);
         setLoading(false);
         onAlertsCountChange?.(view.alerts.length);
@@ -145,16 +199,11 @@ export function TodayScreen({
         }
         const payload = extractErrorPayload(err);
         if (payload.code === "ERR_UNAUTHORIZED") {
-          setTodayView(null);
-          setConfirmRetryRun(null);
-          setDetailRun(null);
-          setScheduleDrawerOpen(false);
-          setLoading(false);
-          setLoadError(mapOpsErrorToMessage(payload));
-          onAlertsCountChange?.(0);
+          handleLocalUnauthorized(mapOpsErrorToMessage(payload));
           onUnauthorized?.();
           return null;
         }
+        setAppliedRefreshTick((prev) => Math.max(prev, forRefreshTick));
         setLoading(false);
         setLoadError(mapOpsErrorToMessage(payload));
         return null;
@@ -164,37 +213,59 @@ export function TodayScreen({
         }
       }
     },
-    [onAlertsCountChange, onUnauthorized],
+    [handleLocalUnauthorized, onAlertsCountChange, onUnauthorized],
   );
+
+  useEffect(() => {
+    if (!syncedTodayView || syncedTodayView.seq <= lastSyncedSeqRef.current) {
+      return;
+    }
+    lastSyncedSeqRef.current = syncedTodayView.seq;
+    requestGuardRef.current.invalidate();
+    setTodayView(syncedTodayView.view);
+    setAppliedRefreshTick((prev) => Math.max(prev, refreshTickRef.current));
+    setLoadError(null);
+    setLoading(false);
+    setRefreshing(false);
+    onAlertsCountChange?.(syncedTodayView.view.alerts.length);
+  }, [onAlertsCountChange, syncedTodayView]);
 
   useEffect(() => {
     if (initialTodayView !== null && refreshTick === 0) {
       return;
     }
-    void fetchToday(refreshTick > 0);
+    void fetchToday(refreshTick > 0, refreshTick);
   }, [fetchToday, initialTodayView, refreshTick]);
 
   useEffect(() => {
     if (initialScheduleAccountId) {
       setScheduleFocusAccountId(initialScheduleAccountId);
       setScheduleDrawerOpen(true);
-      onConsumeInitialScheduleAccount?.();
+      onConsumeInitialScheduleAccountRef.current?.();
     }
-  }, [initialScheduleAccountId, onConsumeInitialScheduleAccount]);
+  }, [initialScheduleAccountId]);
 
   useEffect(() => {
     if (!focusedAlertId) {
       consumedAlertFocusRef.current = null;
       return;
     }
-    if (!todayView || consumedAlertFocusRef.current === focusedAlertId) {
+    const decision = decideFocusedAlertEffect({
+      focusedAlertId,
+      consumedAlertId: consumedAlertFocusRef.current,
+      hasBlockingModal:
+        scheduleDrawerOpen ||
+        Boolean(confirmRetryRun) ||
+        Boolean(detailRun) ||
+        hasExternalModal,
+      todayView,
+      appliedRefreshTick,
+      requiredRefreshTick: refreshTick,
+    });
+    if (decision === "wait") {
       return;
     }
-    if (scheduleDrawerOpen || confirmRetryRun || detailRun) {
-      return;
-    }
-    const exists = todayView.alerts.some((a) => a.id === focusedAlertId);
-    if (!exists) {
+    if (decision === "consume_missing") {
       consumedAlertFocusRef.current = focusedAlertId;
       onConsumeFocusedAlertRef.current?.();
       return;
@@ -207,9 +278,12 @@ export function TodayScreen({
       onConsumeFocusedAlertRef.current?.();
     }
   }, [
+    appliedRefreshTick,
     confirmRetryRun,
     detailRun,
     focusedAlertId,
+    hasExternalModal,
+    refreshTick,
     scheduleDrawerOpen,
     todayView,
   ]);
@@ -284,26 +358,25 @@ export function TodayScreen({
     try {
       await api.retryWakeup({ runId: target.id });
       if (!mountedRef.current) return;
-      setConfirmRetryRun(null);
       await fetchToday(true);
+      if (!mountedRef.current) return;
+      setRetryingRunId(null);
+      setConfirmRetryRun(null);
     } catch (err: unknown) {
       if (!mountedRef.current) return;
       const payload = extractErrorPayload(err);
       if (payload.code === "ERR_UNAUTHORIZED") {
-        setConfirmRetryRun(null);
-        setDetailRun(null);
-        setScheduleDrawerOpen(false);
-        setTodayView(null);
-        setLoadError(mapOpsErrorToMessage(payload));
-        onAlertsCountChange?.(0);
+        handleLocalUnauthorized(mapOpsErrorToMessage(payload));
         onUnauthorized?.();
         return;
       }
       setActionMessage(mapOpsErrorToMessage(payload));
-      setConfirmRetryRun(null);
       if (payload.code === "ERR_INVALID_STATE" || payload.code === "ERR_NOT_FOUND") {
         await fetchToday(true);
+        if (!mountedRef.current) return;
       }
+      setRetryingRunId(null);
+      setConfirmRetryRun(null);
     } finally {
       retryLockRef.current = false;
       if (mountedRef.current) {
@@ -340,7 +413,7 @@ export function TodayScreen({
 
   if (loading && !todayView) {
     return (
-      <div className="screen-root" data-testid="today-page">
+      <div ref={rootRef} tabIndex={-1} className="screen-root" data-testid="today-page">
         <div className="page-header">
           <div>
             <h1 className="page-title">Today</h1>
@@ -368,7 +441,7 @@ export function TodayScreen({
     : "Chưa có dữ liệu";
 
   return (
-    <div className="screen-root ops-page" data-testid="today-page">
+    <div ref={rootRef} tabIndex={-1} className="screen-root ops-page" data-testid="today-page">
       <div className="page-header">
         <div>
           <h1 className="page-title">Today</h1>
@@ -406,6 +479,7 @@ export function TodayScreen({
           </button>
 
           <button
+            ref={refreshBtnRef}
             type="button"
             className="btn btn--primary"
             data-testid="today-refresh"
@@ -849,11 +923,15 @@ export function TodayScreen({
           accounts={snapshot.codexAccounts}
           focusAccountId={scheduleFocusAccountId}
           returnFocusElement={scheduleTriggerEl}
+          fallbackFocusTargets={[refreshBtnRef.current, rootRef.current]}
           onSaved={(next) => {
             setTodayView(next);
             onAlertsCountChange?.(next.alerts.length);
           }}
-          onUnauthorized={onUnauthorized}
+          onUnauthorized={() => {
+            handleLocalUnauthorized();
+            onUnauthorized?.();
+          }}
           onClose={() => {
             setScheduleDrawerOpen(false);
             setScheduleFocusAccountId(null);
@@ -868,6 +946,7 @@ export function TodayScreen({
           testId="wake-retry-confirm-modal"
           closeDisabled={retryingRunId === confirmRetryRun.run.id}
           returnFocusElement={confirmRetryRun.triggerEl}
+          fallbackFocusTargets={[refreshBtnRef.current, rootRef.current]}
           onClose={() => setConfirmRetryRun(null)}
           footer={
             <>
@@ -904,6 +983,7 @@ export function TodayScreen({
           subtitle={formatSlotLabel(detailRun.run.accountId, slotNamesById)}
           testId="wake-detail-modal"
           returnFocusElement={detailRun.triggerEl}
+          fallbackFocusTargets={[refreshBtnRef.current, rootRef.current]}
           onClose={() => setDetailRun(null)}
           footer={
             <button

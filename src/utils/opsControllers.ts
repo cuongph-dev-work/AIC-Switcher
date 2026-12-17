@@ -4,6 +4,7 @@ import type {
   AssistancePreview,
   AssistanceQuery,
   ErrorCode,
+  ErrorPayload,
   OpsCounter,
   ScheduleRule,
   ScheduleWriteRequest,
@@ -30,6 +31,26 @@ export function isTopModalElement<T>(stack: readonly T[], element: T): boolean {
   return stack.length === 0 || stack[stack.length - 1] === element;
 }
 
+export interface FocusableCandidateLike {
+  isConnected: boolean;
+  disabled?: boolean;
+  isBodyOrRoot?: boolean;
+}
+
+export function isFocusableCandidate<T extends FocusableCandidateLike>(
+  candidate: T | null | undefined,
+): candidate is T {
+  if (
+    !candidate ||
+    !candidate.isConnected ||
+    candidate.isBodyOrRoot ||
+    candidate.disabled
+  ) {
+    return false;
+  }
+  return true;
+}
+
 export function pickModalRestoreTarget<T>(
   candidates: ReadonlyArray<T | null | undefined>,
   isEligible: (candidate: T | null | undefined) => candidate is T,
@@ -40,6 +61,33 @@ export function pickModalRestoreTarget<T>(
     }
   }
   return null;
+}
+
+export type FocusedAlertDecision = "wait" | "focus" | "consume_missing";
+
+export function decideFocusedAlertEffect(params: {
+  focusedAlertId: string | null;
+  consumedAlertId: string | null;
+  hasBlockingModal: boolean;
+  todayView: Pick<TodayView, "alerts"> | null;
+  appliedRefreshTick: number;
+  requiredRefreshTick: number;
+}): FocusedAlertDecision {
+  if (
+    !params.focusedAlertId ||
+    params.consumedAlertId === params.focusedAlertId ||
+    params.hasBlockingModal ||
+    !params.todayView
+  ) {
+    return "wait";
+  }
+  if (params.todayView.alerts.some((a) => a.id === params.focusedAlertId)) {
+    return "focus";
+  }
+  if (params.appliedRefreshTick < params.requiredRefreshTick) {
+    return "wait";
+  }
+  return "consume_missing";
 }
 
 export interface SubmitScheduleDraftDeps {
@@ -262,4 +310,73 @@ export function computePostClearFilters(
         ? currentAccountFilter
         : "",
   };
+}
+
+export interface ClearTelemetryFlowDeps {
+  currentAccountFilter: string;
+  validAccountIds: ReadonlySet<string>;
+  isCurrentRangeValid: boolean;
+  acquireLock: () => boolean;
+  releaseLock: () => void;
+  setClearing: (clearing: boolean) => void;
+  clearError: () => void;
+  clearTelemetry: () => Promise<unknown>;
+  applyPostClearReset: (reset: {
+    modelFilter: "";
+    accountFilter: string;
+    resetRangeToToday: boolean;
+  }) => void;
+  reloadUsage: (opts: {
+    accountId: string | null;
+    model: null;
+    resetRangeToToday: boolean;
+  }) => Promise<unknown>;
+  finishAndClose: () => void;
+  onUnauthorized: (payload: ErrorPayload) => void;
+  onError: (message: string) => void;
+}
+
+export async function executeClearTelemetryFlow(
+  deps: ClearTelemetryFlowDeps,
+): Promise<{ status: "locked" | "ok" | "unauthorized" | "error" }> {
+  if (!deps.acquireLock()) {
+    return { status: "locked" };
+  }
+  deps.setClearing(true);
+  deps.clearError();
+  let closeHandled = false;
+  try {
+    await deps.clearTelemetry();
+    const nextFilters = computePostClearFilters(
+      deps.currentAccountFilter,
+      deps.validAccountIds,
+    );
+    const resetRangeToToday = !deps.isCurrentRangeValid;
+    deps.applyPostClearReset({
+      ...nextFilters,
+      resetRangeToToday,
+    });
+    await deps.reloadUsage({
+      accountId: nextFilters.accountFilter || null,
+      model: null,
+      resetRangeToToday,
+    });
+    closeHandled = true;
+    deps.releaseLock();
+    deps.finishAndClose();
+    return { status: "ok" };
+  } catch (err: unknown) {
+    const payload = extractErrorPayload(err);
+    if (payload.code === "ERR_UNAUTHORIZED") {
+      deps.onUnauthorized(payload);
+      return { status: "unauthorized" };
+    }
+    deps.onError(mapOpsErrorToMessage(payload));
+    return { status: "error" };
+  } finally {
+    if (!closeHandled) {
+      deps.releaseLock();
+      deps.setClearing(false);
+    }
+  }
 }

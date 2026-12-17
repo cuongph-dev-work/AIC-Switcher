@@ -17,6 +17,7 @@ interface ScheduleDrawerProps {
   accounts: readonly CodexAccount[];
   focusAccountId?: string | null;
   returnFocusElement?: HTMLElement | null;
+  fallbackFocusTargets?: ReadonlyArray<HTMLElement | null | undefined>;
   onSaved: (nextToday: TodayView) => void;
   onUnauthorized?: () => void;
   onClose: () => void;
@@ -38,6 +39,7 @@ export function ScheduleDrawer({
   accounts,
   focusAccountId = null,
   returnFocusElement,
+  fallbackFocusTargets,
   onSaved,
   onUnauthorized,
   onClose,
@@ -214,6 +216,7 @@ export function ScheduleDrawer({
         closeDisabled={saving}
         closeOnBackdrop={!saving && !confirmAction}
         returnFocusElement={returnFocusElement}
+        fallbackFocusTargets={fallbackFocusTargets}
         onClose={() => {
           if (!saving) onClose();
         }}

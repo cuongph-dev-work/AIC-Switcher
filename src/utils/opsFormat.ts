@@ -14,6 +14,7 @@ import type {
   StorageState,
   SwitchKind,
   SwitchReason,
+  UsageBucket,
   WakeupRun,
 } from "../types";
 import { redactSensitiveUiText } from "./messages";
@@ -113,10 +114,11 @@ export function formatDataAge(
     return { label: "Chưa có mẫu", stale: true };
   }
   const observedMs = Date.parse(observedAtIso);
+  const safeNowMs = Number.isFinite(nowMs) ? nowMs : Date.now();
   if (Number.isNaN(observedMs)) {
     return { label: "Không rõ", stale: true };
   }
-  const diffSec = Math.max(0, Math.floor((nowMs - observedMs) / 1000));
+  const diffSec = Math.max(0, Math.floor((safeNowMs - observedMs) / 1000));
   if (diffSec < 60) {
     return { label: "vừa xong", stale: false };
   }
@@ -243,7 +245,18 @@ export function buildUsageRange(
     if (!raw) return null;
     const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(raw.trim());
     if (!match) return null;
-    return [Number(match[1]), Number(match[2]), Number(match[3])];
+    const year = Number(match[1]);
+    const month = Number(match[2]);
+    const day = Number(match[3]);
+    const check = new Date(year, month - 1, day, 0, 0, 0, 0);
+    if (
+      check.getFullYear() !== year ||
+      check.getMonth() !== month - 1 ||
+      check.getDate() !== day
+    ) {
+      return null;
+    }
+    return [year, month, day];
   };
   const s = parseLocalYmd(customStartDate);
   const e = parseLocalYmd(customEndDate);
@@ -253,7 +266,54 @@ export function buildUsageRange(
   const fromDate = new Date(s[0], s[1] - 1, s[2], 0, 0, 0, 0);
   // Inclusive end date in machine local timezone converted to UTC half-open [from, to)
   const toDate = new Date(e[0], e[1] - 1, e[2] + 1, 0, 0, 0, 0);
-  return { from: fromDate.toISOString(), to: toDate.toISOString() };
+    return { from: fromDate.toISOString(), to: toDate.toISOString() };
+}
+
+export function isDailyUtcBucketSeries(
+  buckets: ReadonlyArray<Pick<UsageBucket, "start" | "end">>,
+  rangeSpanMs?: number,
+): boolean {
+  if (buckets.length === 0) {
+    return false;
+  }
+  if (
+    rangeSpanMs !== undefined &&
+    Number.isFinite(rangeSpanMs) &&
+    rangeSpanMs > 24 * 3600_000
+  ) {
+    return true;
+  }
+  for (const bucket of buckets) {
+    const spanMs = Date.parse(bucket.end) - Date.parse(bucket.start);
+    if (!Number.isNaN(spanMs) && spanMs >= 20 * 3600_000) {
+      return true;
+    }
+  }
+  const firstStartMs = Date.parse(buckets[0].start);
+  const lastEndMs = Date.parse(buckets[buckets.length - 1].end);
+  if (
+    !Number.isNaN(firstStartMs) &&
+    !Number.isNaN(lastEndMs) &&
+    lastEndMs - firstStartMs > 24 * 3600_000
+  ) {
+    return true;
+  }
+  return false;
+}
+
+export function formatUtcBucketAxisLabel(
+  startIso: string,
+  useDailyFormat: boolean,
+): string {
+  if (useDailyFormat) {
+    const date = new Date(startIso);
+    if (!Number.isNaN(date.getTime())) {
+      const dd = String(date.getUTCDate()).padStart(2, "0");
+      const mm = String(date.getUTCMonth() + 1).padStart(2, "0");
+      return `${dd}/${mm}`;
+    }
+  }
+  return formatLocalTime(startIso, "UTC");
 }
 
 export function createStaleRequestGuard() {

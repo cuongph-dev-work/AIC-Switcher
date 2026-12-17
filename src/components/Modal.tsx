@@ -1,6 +1,7 @@
 import { useEffect, useId, useRef, type ReactNode } from "react";
 import { X } from "lucide-react";
 import {
+  isFocusableCandidate,
   isTopModalElement,
   pickModalRestoreTarget,
   registerModalElement,
@@ -18,6 +19,7 @@ interface ModalProps {
   initialFocusSelector?: string;
   returnFocusElement?: HTMLElement | null;
   fallbackFocusTarget?: HTMLElement | null;
+  fallbackFocusTargets?: ReadonlyArray<HTMLElement | null | undefined>;
   children: ReactNode;
   footer?: ReactNode;
 }
@@ -36,18 +38,12 @@ const FOCUSABLE_SELECTOR = [
 function isFocusableElement(
   el: HTMLElement | null | undefined,
 ): el is HTMLElement {
-  if (
-    !el ||
-    !el.isConnected ||
-    el === document.body ||
-    el === document.documentElement
-  ) {
-    return false;
-  }
-  if ("disabled" in el && Boolean((el as HTMLButtonElement).disabled)) {
-    return false;
-  }
-  return true;
+  if (!el) return false;
+  return isFocusableCandidate({
+    isConnected: el.isConnected,
+    disabled: "disabled" in el && Boolean((el as HTMLButtonElement).disabled),
+    isBodyOrRoot: el === document.body || el === document.documentElement,
+  });
 }
 
 export function Modal({
@@ -61,6 +57,7 @@ export function Modal({
   initialFocusSelector,
   returnFocusElement,
   fallbackFocusTarget,
+  fallbackFocusTargets,
   children,
   footer,
 }: ModalProps) {
@@ -72,8 +69,9 @@ export function Modal({
   closeDisabledRef.current = closeDisabled;
   const returnFocusRef = useRef<HTMLElement | null>(returnFocusElement ?? null);
   returnFocusRef.current = returnFocusElement ?? returnFocusRef.current;
-  const fallbackFocusRef = useRef<HTMLElement | null>(fallbackFocusTarget ?? null);
-  fallbackFocusRef.current = fallbackFocusTarget ?? fallbackFocusRef.current;
+  const fallbackFocusTargetsRef = useRef<ReadonlyArray<HTMLElement | null | undefined>>([]);
+  fallbackFocusTargetsRef.current =
+    fallbackFocusTargets ?? (fallbackFocusTarget ? [fallbackFocusTarget] : []);
 
   useEffect(() => {
     const previouslyFocused = document.activeElement as HTMLElement | null;
@@ -146,7 +144,7 @@ export function Modal({
       const restoreTarget = pickModalRestoreTarget(
         [
           returnFocusRef.current,
-          fallbackFocusRef.current,
+          ...fallbackFocusTargetsRef.current,
           fallbackFocusableInParent,
           previouslyFocused,
         ],

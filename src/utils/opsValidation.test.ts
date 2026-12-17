@@ -3,6 +3,7 @@ import {
   buildUsageRange,
   createStaleRequestGuard,
   formatDeltaPp,
+  formatDataAge,
   formatDurationMs,
   formatOpsCounter,
   formatOpsPercent,
@@ -288,5 +289,12 @@ describe("opsValidation", () => {
       value: "unknown",
     });
     expect(validateUsageModel("arbitrary-user-input", ["gpt-5.3-codex"]).ok).toBe(false);
+
+    // Non-existent calendar dates must not roll over into next month
+    expect(buildUsageRange("custom", "2026-02-31", "2026-03-01")).toEqual({
+      from: "invalid",
+      to: "invalid",
+    });
+    expect(formatDataAge("2026-12-17T00:00:00Z", Number.NaN).stale).toBeTypeOf("boolean");
   });
 });

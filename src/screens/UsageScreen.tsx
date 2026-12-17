@@ -24,6 +24,7 @@ import type {
 import { copyPreviewWithFallback } from "../utils/mainWindowPlugins";
 import {
   computePostClearFilters,
+  executeClearTelemetryFlow,
   mergeObservedModels,
   mergePaginatedSwitches,
 } from "../utils/opsControllers";
@@ -32,14 +33,15 @@ import {
   createStaleRequestGuard,
   formatDurationMs,
   formatLocalDateTime,
-  formatLocalTime,
   formatOpsCounter,
   formatOpsPercent,
   formatSlotLabel,
   formatStorageLabel,
   formatSwitchKindLabel,
   formatSwitchReasonLabel,
+  formatUtcBucketAxisLabel,
   getMachineLocalDateString,
+  isDailyUtcBucketSeries,
   mapOpsErrorToMessage,
   toBigIntOrNull,
   type UsageRangePreset,
@@ -51,6 +53,7 @@ interface UsageScreenProps {
   refreshTick?: number;
   initialUsageView?: UsageView | null;
   initialExportView?: ExportView | null;
+  unauthorizedSignal?: number;
   onOpenSwitchDetail?: (switchId: string, triggerEl?: HTMLElement | null) => void;
   onUnauthorized?: () => void;
 }
@@ -62,25 +65,14 @@ function getBucketNumber(val: number | string | null | undefined): number {
   return Number.isFinite(asNum) ? asNum : 0;
 }
 
-function formatUtcAxisLabel(startIso: string, endIso: string): string {
-  const spanMs = Date.parse(endIso) - Date.parse(startIso);
-  if (!Number.isNaN(spanMs) && spanMs >= 20 * 3600_000) {
-    const date = new Date(startIso);
-    if (!Number.isNaN(date.getTime())) {
-      const dd = String(date.getUTCDate()).padStart(2, "0");
-      const mm = String(date.getUTCMonth() + 1).padStart(2, "0");
-      return `${dd}/${mm}`;
-    }
-  }
-  return formatLocalTime(startIso, "UTC");
-}
-
 function BucketUsageChart({
   buckets,
   switches,
+  rangeSpanMs,
 }: {
   buckets: readonly UsageBucket[];
   switches: readonly SwitchEvent[];
+  rangeSpanMs?: number;
 }) {
   if (buckets.length === 0) {
     return (
@@ -89,6 +81,8 @@ function BucketUsageChart({
       </div>
     );
   }
+
+  const useDailyFormat = isDailyUtcBucketSeries(buckets, rangeSpanMs);
 
   const maxTokenTotal = Math.max(
     1,
@@ -193,7 +187,7 @@ function BucketUsageChart({
                   fontSize="10"
                   fill="var(--ink-muted)"
                 >
-                  {formatUtcAxisLabel(bucket.start, bucket.end)}
+                  {formatUtcBucketAxisLabel(bucket.start, useDailyFormat)}
                 </text>
               </g>
             );
@@ -292,6 +286,7 @@ export function UsageScreen({
   refreshTick = 0,
   initialUsageView = null,
   initialExportView = null,
+  unauthorizedSignal = 0,
   onOpenSwitchDetail,
   onUnauthorized,
 }: UsageScreenProps) {
@@ -303,6 +298,7 @@ export function UsageScreen({
   const [modelFilter, setModelFilter] = useState<string>("");
 
   const [usageView, setUsageView] = useState<UsageView | null>(initialUsageView);
+  const [querySpanMs, setQuerySpanMs] = useState<number | undefined>(undefined);
   const [observedModels, setObservedModels] = useState<readonly string[]>(() =>
     initialUsageView
       ? mergeObservedModels([], initialUsageView.byModel)
@@ -342,6 +338,11 @@ export function UsageScreen({
   );
   const clearingRef = useRef(false);
   const exportingRef = useRef(false);
+  const refreshTickRef = useRef(refreshTick);
+  refreshTickRef.current = refreshTick;
+  const lastHandledRefreshTickRef = useRef(refreshTick);
+  const skipEffectFilterKeyRef = useRef<string | null>(null);
+  const lastUnauthorizedSeqRef = useRef(unauthorizedSignal);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -351,6 +352,38 @@ export function UsageScreen({
       guard.invalidate();
     };
   }, []);
+
+  const handleLocalUnauthorized = useCallback((message?: string) => {
+    staleGuardRef.current.invalidate();
+    activeQueryRef.current = null;
+    observedModelsRef.current = [];
+    setUsageView(null);
+    setQuerySpanMs(undefined);
+    setObservedModels([]);
+    setExportView(null);
+    setExportError(null);
+    setExportModalOpen(false);
+    setClearError(null);
+    setClearConfirmOpen(false);
+    setInternalSwitchId(null);
+    setLoading(false);
+    setRefreshing(false);
+    setLoadingMore(false);
+    setLoadError(
+      message ??
+        mapOpsErrorToMessage({
+          code: "ERR_UNAUTHORIZED",
+          message: "Unauthorized window",
+        }),
+    );
+  }, []);
+
+  useEffect(() => {
+    if (unauthorizedSignal > lastUnauthorizedSeqRef.current) {
+      lastUnauthorizedSeqRef.current = unauthorizedSignal;
+      handleLocalUnauthorized();
+    }
+  }, [handleLocalUnauthorized, unauthorizedSignal]);
 
   const validAccountIds = useMemo(
     () => new Set(snapshot.codexAccounts.map((a) => a.id)),
@@ -385,13 +418,18 @@ export function UsageScreen({
   }, [accountFilter, slotNamesById, snapshot.codexAccounts, usageView?.bySlot]);
 
   const resolveValidatedQuery = useCallback(
-    (overrides?: { accountId?: string | null; model?: string | null }): {
+    (overrides?: {
+      accountId?: string | null;
+      model?: string | null;
+      rangePreset?: UsageRangePreset;
+    }): {
       from: string;
       to: string;
       accountId: string | null;
       model: string | null;
     } | null => {
-      const range = buildUsageRange(rangePreset, customStartDate, customEndDate);
+      const effectivePreset = overrides?.rangePreset ?? rangePreset;
+      const range = buildUsageRange(effectivePreset, customStartDate, customEndDate);
       const rangeCheck = validateUsageRange(range.from, range.to);
       if (!rangeCheck.ok) {
         setFilterError(rangeCheck.message);
@@ -402,7 +440,10 @@ export function UsageScreen({
         return null;
       }
 
-      const rawModel = overrides !== undefined ? overrides.model : modelFilter;
+      const rawModel =
+        overrides !== undefined && overrides.model !== undefined
+          ? overrides.model
+          : modelFilter;
       const modelCheck = validateUsageModel(rawModel, observedModelsRef.current);
       if (!modelCheck.ok) {
         setFilterError(modelCheck.message);
@@ -431,13 +472,18 @@ export function UsageScreen({
     async (
       offset: number | null = null,
       append = false,
-      overrides?: { accountId?: string | null; model?: string | null },
+      overrides?: {
+        accountId?: string | null;
+        model?: string | null;
+        rangePreset?: UsageRangePreset;
+      },
     ) => {
       const queryBase =
         append && activeQueryRef.current
           ? activeQueryRef.current
           : resolveValidatedQuery(overrides);
       if (!queryBase) {
+        staleGuardRef.current.invalidate();
         setRefreshing(false);
         setLoadingMore(false);
         return;
@@ -464,6 +510,8 @@ export function UsageScreen({
         if (!mountedRef.current || !staleGuardRef.current.isCurrent(seq)) {
           return;
         }
+        const spanMs = Date.parse(queryBase.to) - Date.parse(queryBase.from);
+        setQuerySpanMs(Number.isFinite(spanMs) ? spanMs : undefined);
         setUsageView((prev) =>
           append && prev
             ? {
@@ -481,13 +529,7 @@ export function UsageScreen({
         }
         const payload = extractErrorPayload(err);
         if (payload.code === "ERR_UNAUTHORIZED") {
-          setUsageView(null);
-          setExportView(null);
-          setExportModalOpen(false);
-          setClearConfirmOpen(false);
-          setInternalSwitchId(null);
-          setLoading(false);
-          setLoadError(mapOpsErrorToMessage(payload));
+          handleLocalUnauthorized(mapOpsErrorToMessage(payload));
           onUnauthorized?.();
           return;
         }
@@ -500,15 +542,31 @@ export function UsageScreen({
         }
       }
     },
-    [onUnauthorized, resolveValidatedQuery],
+    [handleLocalUnauthorized, onUnauthorized, resolveValidatedQuery],
   );
 
+  const filterKey = `${rangePreset}|${customStartDate}|${customEndDate}|${accountFilter}|${modelFilter}`;
+
   useEffect(() => {
+    if (clearingRef.current) {
+      lastHandledRefreshTickRef.current = refreshTick;
+      return;
+    }
+    if (
+      skipEffectFilterKeyRef.current !== null &&
+      skipEffectFilterKeyRef.current === filterKey &&
+      lastHandledRefreshTickRef.current === refreshTick
+    ) {
+      skipEffectFilterKeyRef.current = null;
+      return;
+    }
+    skipEffectFilterKeyRef.current = null;
+    lastHandledRefreshTickRef.current = refreshTick;
     if (initialUsageView !== null && refreshTick === 0) {
       return;
     }
     void fetchUsage(null, false);
-  }, [fetchUsage, initialUsageView, refreshTick]);
+  }, [fetchUsage, filterKey, initialUsageView, refreshTick]);
 
   const handleOpenExport = async (triggerEl: HTMLElement | null) => {
     if (exportingRef.current || clearingRef.current) return;
@@ -536,8 +594,7 @@ export function UsageScreen({
       if (!mountedRef.current) return;
       const payload = extractErrorPayload(err);
       if (payload.code === "ERR_UNAUTHORIZED") {
-        setExportModalOpen(false);
-        setUsageView(null);
+        handleLocalUnauthorized(mapOpsErrorToMessage(payload));
         onUnauthorized?.();
         return;
       }
@@ -567,54 +624,89 @@ export function UsageScreen({
   };
 
   const handleClearConfirm = async () => {
-    if (clearingRef.current) return;
-    clearingRef.current = true;
-    setClearing(true);
-    setClearError(null);
-    try {
-      await api.clearTelemetry({ confirm: true });
-      if (!mountedRef.current) return;
+    const currentRange = buildUsageRange(rangePreset, customStartDate, customEndDate);
+    const isCurrentRangeValid = validateUsageRange(
+      currentRange.from,
+      currentRange.to,
+    ).ok;
 
-      const nextFilters = computePostClearFilters(accountFilter, validAccountIds);
-      staleGuardRef.current.invalidate();
-      activeQueryRef.current = null;
-      observedModelsRef.current = [];
+    await executeClearTelemetryFlow({
+      currentAccountFilter: accountFilter,
+      validAccountIds,
+      isCurrentRangeValid,
+      acquireLock: () => {
+        if (clearingRef.current) return false;
+        clearingRef.current = true;
+        return true;
+      },
+      releaseLock: () => {
+        clearingRef.current = false;
+      },
+      setClearing: (value) => {
+        if (mountedRef.current) {
+          setClearing(value);
+        }
+      },
+      clearError: () => {
+        if (mountedRef.current) {
+          setClearError(null);
+        }
+      },
+      clearTelemetry: () => api.clearTelemetry({ confirm: true }),
+      applyPostClearReset: ({
+        modelFilter: nextModelFilter,
+        accountFilter: nextAccountFilter,
+        resetRangeToToday,
+      }) => {
+        if (!mountedRef.current) return;
+        const nextPreset: UsageRangePreset = resetRangeToToday ? "today" : rangePreset;
+        skipEffectFilterKeyRef.current = `${nextPreset}|${customStartDate}|${customEndDate}|${nextAccountFilter}|${nextModelFilter}`;
+        lastHandledRefreshTickRef.current = refreshTickRef.current;
 
-      setRefreshing(false);
-      setLoadingMore(false);
-      setUsageView(null);
-      setObservedModels([]);
-      setModelFilter(nextFilters.modelFilter);
-      setAccountFilter(nextFilters.accountFilter);
-      setExportModalOpen(false);
-      setExportView(null);
-      setExportError(null);
-      setInternalSwitchId(null);
+        staleGuardRef.current.invalidate();
+        activeQueryRef.current = null;
+        observedModelsRef.current = [];
 
-      await fetchUsage(null, false, {
-        accountId: nextFilters.accountFilter || null,
-        model: null,
-      });
-      if (!mountedRef.current) return;
-      clearingRef.current = false;
-      setClearing(false);
-      setClearConfirmOpen(false);
-    } catch (err: unknown) {
-      if (!mountedRef.current) return;
-      const payload = extractErrorPayload(err);
-      if (payload.code === "ERR_UNAUTHORIZED") {
-        setClearConfirmOpen(false);
+        setRefreshing(false);
+        setLoadingMore(false);
         setUsageView(null);
-        onUnauthorized?.();
-        return;
-      }
-      setClearError(mapOpsErrorToMessage(payload));
-    } finally {
-      clearingRef.current = false;
-      if (mountedRef.current) {
+        setQuerySpanMs(undefined);
+        setObservedModels([]);
+        setFilterError(null);
+        if (resetRangeToToday) {
+          setRangePreset("today");
+        }
+        setModelFilter(nextModelFilter);
+        setAccountFilter(nextAccountFilter);
+        setExportModalOpen(false);
+        setExportView(null);
+        setExportError(null);
+        setInternalSwitchId(null);
+      },
+      reloadUsage: async ({ accountId, resetRangeToToday }) => {
+        if (!mountedRef.current) return;
+        await fetchUsage(null, false, {
+          accountId,
+          model: null,
+          rangePreset: resetRangeToToday ? "today" : undefined,
+        });
+      },
+      finishAndClose: () => {
+        if (!mountedRef.current) return;
+        lastHandledRefreshTickRef.current = refreshTickRef.current;
         setClearing(false);
-      }
-    }
+        setClearConfirmOpen(false);
+      },
+      onUnauthorized: (payload) => {
+        if (!mountedRef.current) return;
+        handleLocalUnauthorized(mapOpsErrorToMessage(payload));
+        onUnauthorized?.();
+      },
+      onError: (message) => {
+        if (!mountedRef.current) return;
+        setClearError(message);
+      },
+    });
   };
 
   const storageUnavailable = usageView?.storage === "unavailable";
@@ -911,7 +1003,11 @@ export function UsageScreen({
               <span className="muted-text tabular">{usageView.buckets.length} khung</span>
             </div>
 
-            <BucketUsageChart buckets={usageView.buckets} switches={usageView.switches} />
+            <BucketUsageChart
+              buckets={usageView.buckets}
+              switches={usageView.switches}
+              rangeSpanMs={querySpanMs}
+            />
 
             {usageView.buckets.length > 0 ? (
               <div className="usage-table-wrap">
@@ -1050,6 +1146,7 @@ export function UsageScreen({
           testId="usage-export-modal"
           closeDisabled={exporting}
           returnFocusElement={exportTriggerEl}
+          fallbackFocusTargets={[refreshBtnRef.current, rootRef.current]}
           onClose={() => {
             if (!exporting) {
               setExportModalOpen(false);
@@ -1122,7 +1219,7 @@ export function UsageScreen({
           testId="usage-clear-modal"
           closeDisabled={clearing}
           returnFocusElement={clearTriggerEl}
-          fallbackFocusTarget={refreshBtnRef.current ?? rootRef.current}
+          fallbackFocusTargets={[refreshBtnRef.current, rootRef.current]}
           onClose={() => {
             if (!clearing) setClearConfirmOpen(false);
           }}
@@ -1173,7 +1270,10 @@ export function UsageScreen({
           onNotFound={() => {
             void fetchUsage(null, false);
           }}
-          onUnauthorized={onUnauthorized}
+          onUnauthorized={() => {
+            handleLocalUnauthorized();
+            onUnauthorized?.();
+          }}
           onClose={() => setInternalSwitchId(null)}
         />
       ) : null}

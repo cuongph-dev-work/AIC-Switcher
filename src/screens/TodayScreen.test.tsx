@@ -1,7 +1,9 @@
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it, vi } from "vitest";
 import {
+  decideFocusedAlertEffect,
   executeTodayAlertAction,
+  isFocusableCandidate,
   isTopModalElement,
   pickModalRestoreTarget,
   registerModalElement,
@@ -361,10 +363,84 @@ describe("TodayScreen (UI-WIN-05)", () => {
     unregisterModalElement(stack, "confirm-dialog");
     expect(isTopModalElement(stack, "drawer")).toBe(true);
 
+    const disabledTrigger = { id: "trigger", isConnected: true, disabled: true };
+    const disabledRefresh = { id: "refresh", isConnected: true, disabled: true };
+    const disconnectedNode = { id: "gone", isConnected: false, disabled: false };
+    const bodyNode = { id: "body", isConnected: true, disabled: false, isBodyOrRoot: true };
+    const rootNode = { id: "root", isConnected: true, disabled: false };
+
+    expect(isFocusableCandidate(disabledTrigger)).toBe(false);
+    expect(isFocusableCandidate(disconnectedNode)).toBe(false);
+    expect(isFocusableCandidate(bodyNode)).toBe(false);
+    expect(isFocusableCandidate(rootNode)).toBe(true);
+
     const restored = pickModalRestoreTarget(
-      ["removed-trigger", "drawer-add-btn", "body-prev"],
-      (el): el is string => el === "drawer-add-btn" || el === "body-prev",
+      [disabledTrigger, disabledRefresh, disconnectedNode, bodyNode, rootNode],
+      isFocusableCandidate,
     );
-    expect(restored).toBe("drawer-add-btn");
+    expect(restored?.id).toBe("root");
+  });
+
+  it("defers focusedAlertId consumption while refreshTick is stale or modals are open", () => {
+    const oldView = { alerts: [] };
+    const freshWithAlert = {
+      alerts: [
+        {
+          id: "alert-new",
+          kind: "wake_failed" as const,
+          accountId: "default-codex",
+          runId: "r-new",
+          action: "retry" as const,
+        },
+      ],
+    };
+
+    // Stale todayView with pending refreshTick MUST wait instead of dropping focusedAlertId
+    expect(
+      decideFocusedAlertEffect({
+        focusedAlertId: "alert-new",
+        consumedAlertId: null,
+        hasBlockingModal: false,
+        todayView: oldView,
+        appliedRefreshTick: 0,
+        requiredRefreshTick: 1,
+      }),
+    ).toBe("wait");
+
+    // External or child modal open defers focus without consuming
+    expect(
+      decideFocusedAlertEffect({
+        focusedAlertId: "alert-new",
+        consumedAlertId: null,
+        hasBlockingModal: true,
+        todayView: freshWithAlert,
+        appliedRefreshTick: 1,
+        requiredRefreshTick: 1,
+      }),
+    ).toBe("wait");
+
+    // Fresh view containing the alert focuses it
+    expect(
+      decideFocusedAlertEffect({
+        focusedAlertId: "alert-new",
+        consumedAlertId: null,
+        hasBlockingModal: false,
+        todayView: freshWithAlert,
+        appliedRefreshTick: 1,
+        requiredRefreshTick: 1,
+      }),
+    ).toBe("focus");
+
+    // Only once refreshed view confirms absence does it consume
+    expect(
+      decideFocusedAlertEffect({
+        focusedAlertId: "alert-gone",
+        consumedAlertId: null,
+        hasBlockingModal: false,
+        todayView: oldView,
+        appliedRefreshTick: 1,
+        requiredRefreshTick: 1,
+      }),
+    ).toBe("consume_missing");
   });
 });

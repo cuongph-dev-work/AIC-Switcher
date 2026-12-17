@@ -46,6 +46,7 @@ export interface OpsToastActivationDeps {
   openMain: () => Promise<unknown>;
   fetchToday: () => Promise<TodayView>;
   onSelectToday: () => void;
+  onTodayLoaded?: (today: TodayView) => void;
   onFocusAlert: (alertId: string | null) => void;
   onUnauthorized?: () => void;
 }
@@ -62,6 +63,7 @@ export async function resolveOpsToastActivation(
 
   try {
     const today = await deps.fetchToday();
+    deps.onTodayLoaded?.(today);
     const exists = today.alerts.some((item) => item.id === deps.alertId);
     const focusedAlertId = exists ? deps.alertId : null;
     deps.onFocusAlert(focusedAlertId);
