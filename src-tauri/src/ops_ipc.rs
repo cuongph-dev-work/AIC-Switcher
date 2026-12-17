@@ -39,23 +39,17 @@ fn authorize(webview: &Webview) -> Result<(), ErrorPayload> {
     }
 }
 
+fn parse_value<T: DeserializeOwned>(value: serde_json::Value) -> Result<T, ErrorPayload> {
+    serde_json::from_value(value).map_err(|_| ops_validation("Invalid operations request"))
+}
+
 fn parse<T: DeserializeOwned>(req: tauri::ipc::Request<'_>) -> Result<T, ErrorPayload> {
     let value = match req.body() {
         tauri::ipc::InvokeBody::Json(value) => value.clone(),
         tauri::ipc::InvokeBody::Raw(bytes) => serde_json::from_slice(bytes)
             .map_err(|_| ops_validation("Invalid operations request"))?,
     };
-    let value = if let Some(object) = value.as_object().filter(|obj| obj.len() == 1) {
-        object
-            .get("input")
-            .or_else(|| object.get("request"))
-            .or_else(|| object.get("req"))
-            .unwrap_or(&value)
-            .clone()
-    } else {
-        value
-    };
-    serde_json::from_value(value).map_err(|_| ops_validation("Invalid operations request"))
+    parse_value(value)
 }
 
 macro_rules! ops_command {
@@ -146,5 +140,37 @@ mod tests {
                 .unwrap()
                 .contains(&serde_json::json!("legacy-commands")));
         }
+    }
+
+    #[test]
+    fn ops_ipc_parse_value_enforces_flat_strict_payloads() {
+        assert_eq!(parse_value::<TodayQuery>(serde_json::json!({})), Ok(TodayQuery {}));
+        assert_eq!(
+            parse_value::<DiagnosticQuery>(serde_json::json!({ "accountId": null })),
+            Ok(DiagnosticQuery { account_id: None })
+        );
+        assert_eq!(
+            parse_value::<ClearQuery>(serde_json::json!({ "confirm": true })),
+            Ok(ClearQuery { confirm: true })
+        );
+        assert_eq!(
+            parse_value::<RetryQuery>(serde_json::json!({ "runId": "run_1" })),
+            Ok(RetryQuery {
+                run_id: "run_1".into()
+            })
+        );
+
+        for invalid in [
+            serde_json::json!({ "input": { "confirm": true } }),
+            serde_json::json!({ "request": { "confirm": true } }),
+            serde_json::json!({ "req": { "confirm": true } }),
+            serde_json::json!({ "confirm": true, "extra": 1 }),
+        ] {
+            let err = parse_value::<ClearQuery>(invalid).unwrap_err();
+            assert_eq!(err.code, ErrorCode::ErrValidation);
+        }
+
+        let err = parse_value::<TodayQuery>(serde_json::json!({ "input": {} })).unwrap_err();
+        assert_eq!(err.code, ErrorCode::ErrValidation);
     }
 }
