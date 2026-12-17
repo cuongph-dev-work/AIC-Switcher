@@ -9,7 +9,7 @@ import {
 } from "../components/CodexModals";
 import type { AssistanceKind, CodexAccount, DiagnosticReport } from "../types";
 import { copyPreviewWithFallback } from "../utils/mainWindowPlugins";
-import { createStaleRequestGuard } from "../utils/opsFormat";
+import { runAskAiPreview } from "../utils/opsControllers";
 import { DiagnosticsScreen } from "./DiagnosticsScreen";
 
 function makeAccount(): CodexAccount {
@@ -158,9 +158,33 @@ describe("DiagnosticsScreen & AskAiBox (UI-WIN-06)", () => {
     const ok = await copyPreviewWithFallback("safe preview text", async () => undefined);
     expect(ok).toEqual({ copied: true, errorMessage: null });
 
-    const seq = createStaleRequestGuard();
-    const inFlightKindA = seq.next();
-    seq.invalidate(); // simulates kind switch cancelling prior request
-    expect(seq.isCurrent(inFlightKindA)).toBe(false);
+    let activeSeq = 1;
+    const staleResult = await runAskAiPreview({
+      kind: "install",
+      accountId: null,
+      seq: 1,
+      getCurrentSeq: () => activeSeq,
+      prepareAssistance: async () => {
+        // User switches kind while request 1 is in flight
+        activeSeq = 2;
+        return { text: "old kind text", generatedAt: "2026-12-17T08:00:00Z" };
+      },
+    });
+    expect(staleResult).toEqual({ status: "stale" });
+
+    const freshResult = await runAskAiPreview({
+      kind: "provider",
+      accountId: null,
+      seq: 2,
+      getCurrentSeq: () => activeSeq,
+      prepareAssistance: async () => ({
+        text: "fresh provider text",
+        generatedAt: "2026-12-17T08:00:05Z",
+      }),
+    });
+    expect(freshResult).toEqual({
+      status: "ok",
+      preview: { text: "fresh provider text", generatedAt: "2026-12-17T08:00:05Z" },
+    });
   });
 });

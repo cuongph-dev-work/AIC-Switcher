@@ -97,6 +97,12 @@ export function DiagnosticsScreen({
     };
   }, []);
 
+  useEffect(() => {
+    if (selectedAccountId && !accounts.some((a) => a.id === selectedAccountId)) {
+      setSelectedAccountId("");
+    }
+  }, [accounts, selectedAccountId]);
+
   const handleRunDiagnostics = async () => {
     if (runningRef.current) return;
     runningRef.current = true;

@@ -18,6 +18,7 @@ import type {
   WakeupRun,
 } from "../types";
 import { mapErrorToMessage } from "../utils/messages";
+import { executeTodayAlertAction } from "../utils/opsControllers";
 import {
   createStaleRequestGuard,
   formatAlertCopy,
@@ -42,6 +43,7 @@ interface TodayScreenProps {
   refreshTick?: number;
   initialTodayView?: TodayView | null;
   focusedAlertId?: string | null;
+  onConsumeFocusedAlert?: () => void;
   initialScheduleAccountId?: string | null;
   onConsumeInitialScheduleAccount?: () => void;
   onOpenDiagnostics?: (accountId?: string | null, triggerEl?: HTMLElement | null) => void;
@@ -55,75 +57,12 @@ interface TodayScreenProps {
 
 const LIVE_RUN_STATUSES = new Set(["queued", "checking", "sending", "verifying"]);
 
-export type AlertActionOutcome =
-  | { type: "expired"; message: string }
-  | { type: "missing_target"; message: string }
-  | { type: "relogin"; accountId: string }
-  | { type: "diagnose"; accountId: string | null }
-  | { type: "pool" }
-  | { type: "confirm_retry"; run: WakeupRun }
-  | { type: "run_detail"; run: WakeupRun };
-
-export async function executeTodayAlertAction(deps: {
-  alertId: string;
-  fetchLatestToday: () => Promise<TodayView | null>;
-  hasCodexAccount: (accountId: string) => boolean;
-}): Promise<AlertActionOutcome | null> {
-  const latest = await deps.fetchLatestToday();
-  if (!latest) return null;
-
-  const currentAlert = latest.alerts.find((item) => item.id === deps.alertId);
-  if (!currentAlert) {
-    return {
-      type: "expired",
-      message: "Cảnh báo này đã được xử lý hoặc hết hiệu lực.",
-    };
-  }
-
-  switch (currentAlert.action) {
-    case "relogin":
-      if (!currentAlert.accountId || !deps.hasCodexAccount(currentAlert.accountId)) {
-        return {
-          type: "missing_target",
-          message: "Tài khoản mục tiêu không còn tồn tại.",
-        };
-      }
-      return { type: "relogin", accountId: currentAlert.accountId };
-    case "diagnose":
-      return { type: "diagnose", accountId: currentAlert.accountId };
-    case "pool":
-      return { type: "pool" };
-    case "retry": {
-      const targetRun = latest.runs.find((r) => r.id === currentAlert.runId);
-      if (!targetRun) {
-        return {
-          type: "missing_target",
-          message: "Lượt đánh thức không còn tồn tại.",
-        };
-      }
-      if (targetRun.retryable && latest.storage !== "unavailable") {
-        return { type: "confirm_retry", run: targetRun };
-      }
-      return { type: "run_detail", run: targetRun };
-    }
-    case "detail": {
-      const targetRun = latest.runs.find((r) => r.id === currentAlert.runId);
-      if (!targetRun) {
-        return {
-          type: "missing_target",
-          message: "Lượt đánh thức không còn tồn tại.",
-        };
-      }
-      return { type: "run_detail", run: targetRun };
-    }
-  }
-}
-
 export function TodayScreen({
   snapshot,
   refreshTick = 0,
   initialTodayView = null,
   focusedAlertId = null,
+  onConsumeFocusedAlert,
   initialScheduleAccountId = null,
   onConsumeInitialScheduleAccount,
   onOpenDiagnostics,
@@ -165,6 +104,9 @@ export function TodayScreen({
   const retryLockRef = useRef(false);
   const quotaCheckLockRef = useRef(false);
   const alertBtnRefs = useRef<Map<string, HTMLButtonElement>>(new Map());
+  const consumedAlertFocusRef = useRef<string | null>(null);
+  const onConsumeFocusedAlertRef = useRef(onConsumeFocusedAlert);
+  onConsumeFocusedAlertRef.current = onConsumeFocusedAlert;
   const lastLocalDateRef = useRef<string>(getMachineLocalDateString());
 
   useEffect(() => {
@@ -204,6 +146,9 @@ export function TodayScreen({
         const payload = extractErrorPayload(err);
         if (payload.code === "ERR_UNAUTHORIZED") {
           setTodayView(null);
+          setConfirmRetryRun(null);
+          setDetailRun(null);
+          setScheduleDrawerOpen(false);
           setLoading(false);
           setLoadError(mapOpsErrorToMessage(payload));
           onAlertsCountChange?.(0);
@@ -238,15 +183,36 @@ export function TodayScreen({
   }, [initialScheduleAccountId, onConsumeInitialScheduleAccount]);
 
   useEffect(() => {
-    if (!focusedAlertId || !todayView) return;
+    if (!focusedAlertId) {
+      consumedAlertFocusRef.current = null;
+      return;
+    }
+    if (!todayView || consumedAlertFocusRef.current === focusedAlertId) {
+      return;
+    }
+    if (scheduleDrawerOpen || confirmRetryRun || detailRun) {
+      return;
+    }
     const exists = todayView.alerts.some((a) => a.id === focusedAlertId);
-    if (!exists) return;
+    if (!exists) {
+      consumedAlertFocusRef.current = focusedAlertId;
+      onConsumeFocusedAlertRef.current?.();
+      return;
+    }
     const btn = alertBtnRefs.current.get(focusedAlertId);
     if (btn) {
+      consumedAlertFocusRef.current = focusedAlertId;
       btn.scrollIntoView?.({ block: "nearest" });
       btn.focus();
+      onConsumeFocusedAlertRef.current?.();
     }
-  }, [focusedAlertId, todayView]);
+  }, [
+    confirmRetryRun,
+    detailRun,
+    focusedAlertId,
+    scheduleDrawerOpen,
+    todayView,
+  ]);
 
   // 60s clock + midnight rollover reload without resetting open ScheduleDrawer
   useEffect(() => {
@@ -324,6 +290,12 @@ export function TodayScreen({
       if (!mountedRef.current) return;
       const payload = extractErrorPayload(err);
       if (payload.code === "ERR_UNAUTHORIZED") {
+        setConfirmRetryRun(null);
+        setDetailRun(null);
+        setScheduleDrawerOpen(false);
+        setTodayView(null);
+        setLoadError(mapOpsErrorToMessage(payload));
+        onAlertsCountChange?.(0);
         onUnauthorized?.();
         return;
       }
@@ -673,7 +645,7 @@ export function TodayScreen({
                           className="btn btn--sm"
                           data-testid={`today-check-quota-${slot.accountId}`}
                           aria-label={`Đọc quota cho ${slotLabel}`}
-                          disabled={checkingQuotaSlotId === slot.accountId}
+                          disabled={checkingQuotaSlotId !== null}
                           onClick={() => void handleRefreshSingleQuota(slot.accountId)}
                         >
                           {checkingQuotaSlotId === slot.accountId ? "Đang đọc..." : "Đọc quota"}
@@ -787,7 +759,7 @@ export function TodayScreen({
                             className="btn btn--sm"
                             data-testid={`wake-check-quota-${run.id}`}
                             aria-label={`Kiểm tra quota sau lượt ${timeLabel} cho ${slotLabel}`}
-                            disabled={checkingQuotaSlotId === run.accountId}
+                            disabled={checkingQuotaSlotId !== null}
                             onClick={() => void handleRefreshSingleQuota(run.accountId)}
                           >
                             Kiểm tra quota

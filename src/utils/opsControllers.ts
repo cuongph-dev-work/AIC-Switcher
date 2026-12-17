@@ -1,0 +1,265 @@
+import { extractErrorPayload } from "../tauri";
+import type {
+  AssistanceKind,
+  AssistancePreview,
+  AssistanceQuery,
+  ErrorCode,
+  OpsCounter,
+  ScheduleRule,
+  ScheduleWriteRequest,
+  SwitchEvent,
+  TodayView,
+  UsageGroup,
+  WakeupRun,
+} from "../types";
+import { mapOpsErrorToMessage } from "./opsFormat";
+import { normalizeScheduleRulesForSave, validateScheduleRules } from "./opsValidation";
+
+export function registerModalElement<T>(stack: T[], element: T): void {
+  stack.push(element);
+}
+
+export function unregisterModalElement<T>(stack: T[], element: T): void {
+  const idx = stack.lastIndexOf(element);
+  if (idx >= 0) {
+    stack.splice(idx, 1);
+  }
+}
+
+export function isTopModalElement<T>(stack: readonly T[], element: T): boolean {
+  return stack.length === 0 || stack[stack.length - 1] === element;
+}
+
+export function pickModalRestoreTarget<T>(
+  candidates: ReadonlyArray<T | null | undefined>,
+  isEligible: (candidate: T | null | undefined) => candidate is T,
+): T | null {
+  for (const candidate of candidates) {
+    if (isEligible(candidate)) {
+      return candidate;
+    }
+  }
+  return null;
+}
+
+export interface SubmitScheduleDraftDeps {
+  baseRevision: OpsCounter;
+  conflictRevision: OpsCounter | null;
+  draftRules: readonly ScheduleRule[];
+  validAccountIds: ReadonlySet<string>;
+  saveSchedule: (req: ScheduleWriteRequest) => Promise<TodayView>;
+  getToday: () => Promise<TodayView>;
+}
+
+export type SubmitScheduleDraftResult =
+  | { status: "saved"; nextToday: TodayView }
+  | {
+      status: "validation_error";
+      message: string;
+      fieldSelector: string;
+      ruleId?: string;
+    }
+  | { status: "conflict"; message: string; freshToday: TodayView | null }
+  | { status: "unauthorized" }
+  | { status: "error"; message: string; code: ErrorCode; freshToday: TodayView | null };
+
+export async function submitScheduleDraft(
+  deps: SubmitScheduleDraftDeps,
+): Promise<SubmitScheduleDraftResult> {
+  const normalizedRules = normalizeScheduleRulesForSave(deps.draftRules);
+  const validation = validateScheduleRules(normalizedRules, deps.validAccountIds);
+  if (!validation.ok) {
+    return {
+      status: "validation_error",
+      message: validation.message,
+      fieldSelector: validation.fieldSelector,
+      ruleId: validation.ruleId,
+    };
+  }
+
+  const expectedRevision =
+    deps.conflictRevision !== null ? deps.conflictRevision : deps.baseRevision;
+
+  try {
+    const nextToday = await deps.saveSchedule({
+      expectedRevision,
+      rules: normalizedRules,
+    });
+    return { status: "saved", nextToday };
+  } catch (err: unknown) {
+    const payload = extractErrorPayload(err);
+    if (payload.code === "ERR_UNAUTHORIZED") {
+      return { status: "unauthorized" };
+    }
+    if (payload.code === "ERR_CONFLICT") {
+      let freshToday: TodayView | null = null;
+      try {
+        freshToday = await deps.getToday();
+      } catch {
+        // Keep draft intact even if conflict refresh fails
+      }
+      return {
+        status: "conflict",
+        message: mapOpsErrorToMessage(payload),
+        freshToday,
+      };
+    }
+    let freshToday: TodayView | null = null;
+    if (payload.code === "ERR_INVALID_STATE") {
+      try {
+        freshToday = await deps.getToday();
+      } catch {
+        // Non-fatal
+      }
+    }
+    return {
+      status: "error",
+      message: mapOpsErrorToMessage(payload),
+      code: payload.code,
+      freshToday,
+    };
+  }
+}
+
+export type AlertActionOutcome =
+  | { type: "expired"; message: string }
+  | { type: "missing_target"; message: string }
+  | { type: "relogin"; accountId: string }
+  | { type: "diagnose"; accountId: string | null }
+  | { type: "pool" }
+  | { type: "confirm_retry"; run: WakeupRun }
+  | { type: "run_detail"; run: WakeupRun };
+
+export async function executeTodayAlertAction(deps: {
+  alertId: string;
+  fetchLatestToday: () => Promise<TodayView | null>;
+  hasCodexAccount: (accountId: string) => boolean;
+}): Promise<AlertActionOutcome | null> {
+  const latest = await deps.fetchLatestToday();
+  if (!latest) return null;
+
+  const currentAlert = latest.alerts.find((item) => item.id === deps.alertId);
+  if (!currentAlert) {
+    return {
+      type: "expired",
+      message: "Cảnh báo này đã được xử lý hoặc hết hiệu lực.",
+    };
+  }
+
+  switch (currentAlert.action) {
+    case "relogin":
+      if (!currentAlert.accountId || !deps.hasCodexAccount(currentAlert.accountId)) {
+        return {
+          type: "missing_target",
+          message: "Tài khoản mục tiêu không còn tồn tại.",
+        };
+      }
+      return { type: "relogin", accountId: currentAlert.accountId };
+    case "diagnose":
+      return { type: "diagnose", accountId: currentAlert.accountId };
+    case "pool":
+      return { type: "pool" };
+    case "retry": {
+      const targetRun = latest.runs.find((r) => r.id === currentAlert.runId);
+      if (!targetRun) {
+        return {
+          type: "missing_target",
+          message: "Lượt đánh thức không còn tồn tại.",
+        };
+      }
+      if (targetRun.retryable && latest.storage !== "unavailable") {
+        return { type: "confirm_retry", run: targetRun };
+      }
+      return { type: "run_detail", run: targetRun };
+    }
+    case "detail": {
+      const targetRun = latest.runs.find((r) => r.id === currentAlert.runId);
+      if (!targetRun) {
+        return {
+          type: "missing_target",
+          message: "Lượt đánh thức không còn tồn tại.",
+        };
+      }
+      return { type: "run_detail", run: targetRun };
+    }
+  }
+}
+
+export async function runAskAiPreview(deps: {
+  kind: AssistanceKind;
+  accountId: string | null;
+  seq: number;
+  getCurrentSeq: () => number;
+  prepareAssistance: (req: AssistanceQuery) => Promise<AssistancePreview>;
+}): Promise<
+  | { status: "stale" }
+  | { status: "ok"; preview: AssistancePreview }
+  | { status: "unauthorized"; message: string }
+  | { status: "error"; message: string }
+> {
+  try {
+    const preview = await deps.prepareAssistance({
+      kind: deps.kind,
+      accountId: deps.accountId,
+    });
+    if (deps.getCurrentSeq() !== deps.seq) {
+      return { status: "stale" };
+    }
+    return { status: "ok", preview };
+  } catch (err: unknown) {
+    if (deps.getCurrentSeq() !== deps.seq) {
+      return { status: "stale" };
+    }
+    const payload = extractErrorPayload(err);
+    if (payload.code === "ERR_UNAUTHORIZED") {
+      return { status: "unauthorized", message: mapOpsErrorToMessage(payload) };
+    }
+    return { status: "error", message: mapOpsErrorToMessage(payload) };
+  }
+}
+
+export function mergeObservedModels(
+  prev: readonly string[],
+  byModel: readonly UsageGroup[],
+): readonly string[] {
+  const nextSet = new Set(prev);
+  let changed = false;
+  for (const grp of byModel) {
+    if (grp.key && grp.key !== "unknown" && !nextSet.has(grp.key)) {
+      nextSet.add(grp.key);
+      changed = true;
+    }
+  }
+  if (!changed) {
+    return prev;
+  }
+  return Array.from(nextSet).sort();
+}
+
+export function mergePaginatedSwitches(
+  prev: readonly SwitchEvent[],
+  next: readonly SwitchEvent[],
+): SwitchEvent[] {
+  const seen = new Set(prev.map((sw) => sw.id));
+  const merged = [...prev];
+  for (const item of next) {
+    if (!seen.has(item.id)) {
+      seen.add(item.id);
+      merged.push(item);
+    }
+  }
+  return merged;
+}
+
+export function computePostClearFilters(
+  currentAccountFilter: string,
+  validAccountIds: ReadonlySet<string>,
+): { modelFilter: ""; accountFilter: string } {
+  return {
+    modelFilter: "",
+    accountFilter:
+      currentAccountFilter && validAccountIds.has(currentAccountFilter)
+        ? currentAccountFilter
+        : "",
+  };
+}

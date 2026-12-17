@@ -23,6 +23,11 @@ import type {
 } from "../types";
 import { copyPreviewWithFallback } from "../utils/mainWindowPlugins";
 import {
+  computePostClearFilters,
+  mergeObservedModels,
+  mergePaginatedSwitches,
+} from "../utils/opsControllers";
+import {
   buildUsageRange,
   createStaleRequestGuard,
   formatDurationMs,
@@ -50,52 +55,6 @@ interface UsageScreenProps {
   onUnauthorized?: () => void;
 }
 
-export function mergeObservedModels(
-  prev: readonly string[],
-  byModel: readonly UsageGroup[],
-): readonly string[] {
-  const nextSet = new Set(prev);
-  let changed = false;
-  for (const grp of byModel) {
-    if (grp.key && grp.key !== "unknown" && !nextSet.has(grp.key)) {
-      nextSet.add(grp.key);
-      changed = true;
-    }
-  }
-  if (!changed) {
-    return prev;
-  }
-  return Array.from(nextSet).sort();
-}
-
-export function mergePaginatedSwitches(
-  prev: readonly SwitchEvent[],
-  next: readonly SwitchEvent[],
-): SwitchEvent[] {
-  const seen = new Set(prev.map((sw) => sw.id));
-  const merged = [...prev];
-  for (const item of next) {
-    if (!seen.has(item.id)) {
-      seen.add(item.id);
-      merged.push(item);
-    }
-  }
-  return merged;
-}
-
-export function computePostClearFilters(
-  currentAccountFilter: string,
-  validAccountIds: ReadonlySet<string>,
-): { modelFilter: ""; accountFilter: string } {
-  return {
-    modelFilter: "",
-    accountFilter:
-      currentAccountFilter && validAccountIds.has(currentAccountFilter)
-        ? currentAccountFilter
-        : "",
-  };
-}
-
 function getBucketNumber(val: number | string | null | undefined): number {
   const parsed = toBigIntOrNull(val);
   if (parsed === null || parsed <= 0n) return 0;
@@ -103,7 +62,20 @@ function getBucketNumber(val: number | string | null | undefined): number {
   return Number.isFinite(asNum) ? asNum : 0;
 }
 
-export function BucketUsageChart({
+function formatUtcAxisLabel(startIso: string, endIso: string): string {
+  const spanMs = Date.parse(endIso) - Date.parse(startIso);
+  if (!Number.isNaN(spanMs) && spanMs >= 20 * 3600_000) {
+    const date = new Date(startIso);
+    if (!Number.isNaN(date.getTime())) {
+      const dd = String(date.getUTCDate()).padStart(2, "0");
+      const mm = String(date.getUTCMonth() + 1).padStart(2, "0");
+      return `${dd}/${mm}`;
+    }
+  }
+  return formatLocalTime(startIso, "UTC");
+}
+
+function BucketUsageChart({
   buckets,
   switches,
 }: {
@@ -135,97 +107,99 @@ export function BucketUsageChart({
   const barWidth = 22;
 
   return (
-    <div className="usage-chart-wrap">
-      <svg
-        className="usage-svg-chart"
-        width={chartWidth}
-        height={totalHeight}
-        viewBox={`0 0 ${chartWidth} ${totalHeight}`}
-        role="img"
-        aria-label="Biểu đồ token cached, uncached, output và mốc chuyển slot theo khung giờ UTC"
-      >
-        <line
-          x1="8"
-          y1={chartHeight}
-          x2={chartWidth - 8}
-          y2={chartHeight}
-          stroke="var(--border-subtle)"
-          strokeWidth="1"
-        />
-        {buckets.map((bucket, idx) => {
-          const x = 16 + idx * 42;
-          const cached = getBucketNumber(bucket.stats.cached);
-          const uncached = getBucketNumber(bucket.stats.uncached);
-          const output = getBucketNumber(bucket.stats.output);
+    <div className="usage-chart-container">
+      <div className="usage-chart-wrap">
+        <svg
+          className="usage-svg-chart"
+          width={chartWidth}
+          height={totalHeight}
+          viewBox={`0 0 ${chartWidth} ${totalHeight}`}
+          role="img"
+          aria-label="Biểu đồ token cached, uncached, output và mốc chuyển slot theo khung giờ UTC"
+        >
+          <line
+            x1="8"
+            y1={chartHeight}
+            x2={chartWidth - 8}
+            y2={chartHeight}
+            stroke="var(--border-subtle)"
+            strokeWidth="1"
+          />
+          {buckets.map((bucket, idx) => {
+            const x = 16 + idx * 42;
+            const cached = getBucketNumber(bucket.stats.cached);
+            const uncached = getBucketNumber(bucket.stats.uncached);
+            const output = getBucketNumber(bucket.stats.output);
 
-          const cachedH = Math.round((cached / maxTokenTotal) * (chartHeight - 24));
-          const uncachedH = Math.round((uncached / maxTokenTotal) * (chartHeight - 24));
-          const outputH = Math.round((output / maxTokenTotal) * (chartHeight - 24));
+            const cachedH = Math.round((cached / maxTokenTotal) * (chartHeight - 24));
+            const uncachedH = Math.round((uncached / maxTokenTotal) * (chartHeight - 24));
+            const outputH = Math.round((output / maxTokenTotal) * (chartHeight - 24));
 
-          const yOutput = chartHeight - outputH;
-          const yUncached = yOutput - uncachedH;
-          const yCached = yUncached - cachedH;
+            const yOutput = chartHeight - outputH;
+            const yUncached = yOutput - uncachedH;
+            const yCached = yUncached - cachedH;
 
-          const startMs = Date.parse(bucket.start);
-          const endMs = Date.parse(bucket.end);
-          const hasSwitch = switches.some((sw) => {
-            const atMs = Date.parse(sw.at);
-            return atMs >= startMs && atMs < endMs;
-          });
+            const startMs = Date.parse(bucket.start);
+            const endMs = Date.parse(bucket.end);
+            const hasSwitch = switches.some((sw) => {
+              const atMs = Date.parse(sw.at);
+              return atMs >= startMs && atMs < endMs;
+            });
 
-          return (
-            <g key={bucket.start}>
-              {cachedH > 0 ? (
-                <rect
-                  x={x}
-                  y={yCached}
-                  width={barWidth}
-                  height={cachedH}
-                  rx="2"
-                  fill="var(--accent-pine)"
-                />
-              ) : null}
-              {uncachedH > 0 ? (
-                <rect
-                  x={x}
-                  y={yUncached}
-                  width={barWidth}
-                  height={uncachedH}
-                  rx="2"
-                  fill="var(--semantic-amber-fill)"
-                />
-              ) : null}
-              {outputH > 0 ? (
-                <rect
-                  x={x}
-                  y={yOutput}
-                  width={barWidth}
-                  height={outputH}
-                  rx="2"
-                  fill="var(--semantic-slate-fill)"
-                />
-              ) : null}
-              {hasSwitch ? (
-                <circle
-                  cx={x + barWidth / 2}
-                  cy="10"
-                  r="4"
-                  fill="var(--semantic-critical-fill)"
-                />
-              ) : null}
-              <text
-                x={x + barWidth / 2}
-                y={chartHeight + 16}
-                textAnchor="middle"
-                fontSize="10"
-                fill="var(--ink-muted)"
-              >
-                {formatLocalTime(bucket.start, "UTC")}
-              </text>
-            </g>
-          );
-        })}
-      </svg>
+            return (
+              <g key={bucket.start}>
+                {cachedH > 0 ? (
+                  <rect
+                    x={x}
+                    y={yCached}
+                    width={barWidth}
+                    height={cachedH}
+                    rx="2"
+                    fill="var(--accent-pine)"
+                  />
+                ) : null}
+                {uncachedH > 0 ? (
+                  <rect
+                    x={x}
+                    y={yUncached}
+                    width={barWidth}
+                    height={uncachedH}
+                    rx="2"
+                    fill="var(--semantic-amber-fill)"
+                  />
+                ) : null}
+                {outputH > 0 ? (
+                  <rect
+                    x={x}
+                    y={yOutput}
+                    width={barWidth}
+                    height={outputH}
+                    rx="2"
+                    fill="var(--semantic-slate-fill)"
+                  />
+                ) : null}
+                {hasSwitch ? (
+                  <circle
+                    cx={x + barWidth / 2}
+                    cy="10"
+                    r="4"
+                    fill="var(--semantic-critical-fill)"
+                  />
+                ) : null}
+                <text
+                  x={x + barWidth / 2}
+                  y={chartHeight + 16}
+                  textAnchor="middle"
+                  fontSize="10"
+                  fill="var(--ink-muted)"
+                >
+                  {formatUtcAxisLabel(bucket.start, bucket.end)}
+                </text>
+              </g>
+            );
+          })}
+        </svg>
+      </div>
 
       <div className="usage-chart-legend muted-text">
         <span className="legend-item">
@@ -353,6 +327,7 @@ export function UsageScreen({
   const [clearConfirmOpen, setClearConfirmOpen] = useState(false);
   const [clearing, setClearing] = useState(false);
   const [clearError, setClearError] = useState<string | null>(null);
+  const [clearTriggerEl, setClearTriggerEl] = useState<HTMLElement | null>(null);
 
   const [internalSwitchId, setInternalSwitchId] = useState<string | null>(null);
   const [internalSwitchTrigger, setInternalSwitchTrigger] = useState<HTMLElement | null>(null);
@@ -462,7 +437,11 @@ export function UsageScreen({
         append && activeQueryRef.current
           ? activeQueryRef.current
           : resolveValidatedQuery(overrides);
-      if (!queryBase) return;
+      if (!queryBase) {
+        setRefreshing(false);
+        setLoadingMore(false);
+        return;
+      }
       if (!append) {
         activeQueryRef.current = queryBase;
       }
@@ -505,6 +484,7 @@ export function UsageScreen({
           setUsageView(null);
           setExportView(null);
           setExportModalOpen(false);
+          setClearConfirmOpen(false);
           setInternalSwitchId(null);
           setLoading(false);
           setLoadError(mapOpsErrorToMessage(payload));
@@ -600,19 +580,25 @@ export function UsageScreen({
       activeQueryRef.current = null;
       observedModelsRef.current = [];
 
-      setClearConfirmOpen(false);
+      setRefreshing(false);
+      setLoadingMore(false);
+      setUsageView(null);
+      setObservedModels([]);
+      setModelFilter(nextFilters.modelFilter);
+      setAccountFilter(nextFilters.accountFilter);
       setExportModalOpen(false);
       setExportView(null);
       setExportError(null);
       setInternalSwitchId(null);
-      setObservedModels([]);
-      setModelFilter(nextFilters.modelFilter);
-      setAccountFilter(nextFilters.accountFilter);
 
       await fetchUsage(null, false, {
         accountId: nextFilters.accountFilter || null,
         model: null,
       });
+      if (!mountedRef.current) return;
+      clearingRef.current = false;
+      setClearing(false);
+      setClearConfirmOpen(false);
     } catch (err: unknown) {
       if (!mountedRef.current) return;
       const payload = extractErrorPayload(err);
@@ -640,7 +626,7 @@ export function UsageScreen({
 
   if (loading && !usageView) {
     return (
-      <div className="screen-root ops-page" data-testid="usage-page">
+      <div ref={rootRef} tabIndex={-1} className="screen-root ops-page" data-testid="usage-page">
         <div className="page-header">
           <div>
             <h1 className="page-title">Usage &amp; Telemetry</h1>
@@ -656,7 +642,7 @@ export function UsageScreen({
   }
 
   return (
-    <div ref={rootRef} className="screen-root ops-page" data-testid="usage-page">
+    <div ref={rootRef} tabIndex={-1} className="screen-root ops-page" data-testid="usage-page">
       <div className="page-header">
         <div>
           <h1 className="page-title">Usage &amp; Telemetry</h1>
@@ -684,8 +670,9 @@ export function UsageScreen({
             className="btn btn--danger"
             data-testid="usage-clear"
             disabled={!usageView || storageUnavailable || clearing}
-            onClick={() => {
+            onClick={(e) => {
               setClearError(null);
+              setClearTriggerEl(e.currentTarget);
               setClearConfirmOpen(true);
             }}
           >
@@ -1134,7 +1121,8 @@ export function UsageScreen({
           subtitle="Thao tác không thể hoàn tác"
           testId="usage-clear-modal"
           closeDisabled={clearing}
-          returnFocusElement={refreshBtnRef.current}
+          returnFocusElement={clearTriggerEl}
+          fallbackFocusTarget={refreshBtnRef.current ?? rootRef.current}
           onClose={() => {
             if (!clearing) setClearConfirmOpen(false);
           }}

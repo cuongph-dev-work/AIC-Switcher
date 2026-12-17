@@ -1,13 +1,10 @@
 import { useEffect, useRef, useState } from "react";
 import { AlertCircle, CheckCircle2, Copy, Eye } from "lucide-react";
-import { api, extractErrorPayload } from "../tauri";
+import { api } from "../tauri";
 import type { AssistanceKind, AssistancePreview } from "../types";
 import { copyPreviewWithFallback } from "../utils/mainWindowPlugins";
-import {
-  formatAssistanceKindLabel,
-  formatLocalDateTime,
-  mapOpsErrorToMessage,
-} from "../utils/opsFormat";
+import { runAskAiPreview } from "../utils/opsControllers";
+import { formatAssistanceKindLabel, formatLocalDateTime } from "../utils/opsFormat";
 
 interface AskAiBoxProps {
   kind: AssistanceKind;
@@ -51,12 +48,10 @@ export function AskAiBox({
   useEffect(() => {
     previewSeqRef.current += 1;
     loadingRef.current = false;
-    if (initialPreview === null) {
-      setLoading(false);
-      setPreview(null);
-      setCopyStatus("idle");
-      setErrorMessage(null);
-    }
+    setLoading(false);
+    setCopyStatus("idle");
+    setErrorMessage(null);
+    setPreview(initialPreview);
   }, [kind, accountId, initialPreview]);
 
   const handlePreview = async () => {
@@ -66,21 +61,26 @@ export function AskAiBox({
     setLoading(true);
     setCopyStatus("idle");
     setErrorMessage(null);
+
     try {
-      const next = await api.prepareAssistance({
+      const result = await runAskAiPreview({
         kind,
         accountId: accountId ?? null,
+        seq,
+        getCurrentSeq: () => previewSeqRef.current,
+        prepareAssistance: api.prepareAssistance,
       });
-      if (!mountedRef.current || previewSeqRef.current !== seq) return;
-      setPreview(next);
-    } catch (err: unknown) {
-      if (!mountedRef.current || previewSeqRef.current !== seq) return;
-      const payload = extractErrorPayload(err);
-      if (payload.code === "ERR_UNAUTHORIZED") {
+      if (!mountedRef.current || result.status === "stale") return;
+
+      if (result.status === "ok") {
+        setPreview(result.preview);
+        return;
+      }
+      if (result.status === "unauthorized") {
         setPreview(null);
         onUnauthorized?.();
       }
-      setErrorMessage(mapOpsErrorToMessage(payload));
+      setErrorMessage(result.message);
     } finally {
       if (mountedRef.current && previewSeqRef.current === seq) {
         loadingRef.current = false;
@@ -91,9 +91,10 @@ export function AskAiBox({
 
   const handleCopy = async () => {
     if (!preview) return;
+    const seqAtCopy = previewSeqRef.current;
     setErrorMessage(null);
     const res = await copyPreviewWithFallback(preview.text);
-    if (!mountedRef.current) return;
+    if (!mountedRef.current || previewSeqRef.current !== seqAtCopy) return;
     if (res.copied) {
       setCopyStatus("copied");
       return;

@@ -1,25 +1,16 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { AlertCircle, Plus, RefreshCw, Trash2 } from "lucide-react";
 import { Modal } from "./Modal";
-import { api, extractErrorPayload } from "../tauri";
+import { api } from "../tauri";
 import type {
   CodexAccount,
-  ErrorCode,
   OpsCounter,
   ScheduleRule,
-  ScheduleWriteRequest,
   TodayView,
 } from "../types";
-import {
-  DAY_SHORT_LABELS,
-  formatDaysLabel,
-  mapOpsErrorToMessage,
-} from "../utils/opsFormat";
-import {
-  createEmptyScheduleRule,
-  normalizeScheduleRulesForSave,
-  validateScheduleRules,
-} from "../utils/opsValidation";
+import { submitScheduleDraft } from "../utils/opsControllers";
+import { DAY_SHORT_LABELS, formatDaysLabel } from "../utils/opsFormat";
+import { createEmptyScheduleRule } from "../utils/opsValidation";
 
 interface ScheduleDrawerProps {
   todayView: TodayView;
@@ -40,89 +31,6 @@ const ISO_DAYS = [1, 2, 3, 4, 5, 6, 7] as const;
 
 function cloneRules(rules: readonly ScheduleRule[]): ScheduleRule[] {
   return rules.map((r) => ({ ...r, days: [...r.days] }));
-}
-
-export interface SubmitScheduleDraftDeps {
-  baseRevision: OpsCounter;
-  conflictRevision: OpsCounter | null;
-  draftRules: readonly ScheduleRule[];
-  validAccountIds: ReadonlySet<string>;
-  saveSchedule: (req: ScheduleWriteRequest) => Promise<TodayView>;
-  getToday: () => Promise<TodayView>;
-}
-
-export type SubmitScheduleDraftResult =
-  | { status: "saved"; nextToday: TodayView }
-  | {
-      status: "validation_error";
-      message: string;
-      fieldSelector: string;
-      ruleId?: string;
-    }
-  | { status: "conflict"; message: string; freshToday: TodayView | null }
-  | { status: "unauthorized" }
-  | { status: "error"; message: string; code: ErrorCode; freshToday: TodayView | null };
-
-export async function submitScheduleDraft(
-  deps: SubmitScheduleDraftDeps,
-): Promise<SubmitScheduleDraftResult> {
-  const normalizedRules = normalizeScheduleRulesForSave(deps.draftRules);
-  const validation = validateScheduleRules(normalizedRules, deps.validAccountIds);
-  if (!validation.ok) {
-    const matchedRule = normalizedRules.find(
-      (r) =>
-        validation.fieldSelector.includes(r.id),
-    );
-    return {
-      status: "validation_error",
-      message: validation.message,
-      fieldSelector: validation.fieldSelector,
-      ruleId: matchedRule?.id,
-    };
-  }
-
-  const expectedRevision =
-    deps.conflictRevision !== null ? deps.conflictRevision : deps.baseRevision;
-
-  try {
-    const nextToday = await deps.saveSchedule({
-      expectedRevision,
-      rules: normalizedRules,
-    });
-    return { status: "saved", nextToday };
-  } catch (err: unknown) {
-    const payload = extractErrorPayload(err);
-    if (payload.code === "ERR_UNAUTHORIZED") {
-      return { status: "unauthorized" };
-    }
-    if (payload.code === "ERR_CONFLICT") {
-      let freshToday: TodayView | null = null;
-      try {
-        freshToday = await deps.getToday();
-      } catch {
-        // Keep draft intact even if conflict refresh fails
-      }
-      return {
-        status: "conflict",
-        message: mapOpsErrorToMessage(payload),
-        freshToday,
-      };
-    }
-    let freshToday: TodayView | null = null;
-    if (payload.code === "ERR_INVALID_STATE") {
-      try {
-        freshToday = await deps.getToday();
-      } catch {
-        // Non-fatal
-      }
-    }
-    return {
-      status: "error",
-      message: mapOpsErrorToMessage(payload),
-      code: payload.code,
-      freshToday,
-    };
-  }
 }
 
 export function ScheduleDrawer({
@@ -249,7 +157,10 @@ export function ScheduleDrawer({
           setEditingRuleId(outcome.ruleId);
         }
         requestAnimationFrame(() => {
-          const target = drawerRootRef.current?.querySelector<HTMLElement>(
+          const dialogContainer =
+            drawerRootRef.current?.closest('[role="dialog"]') ??
+            drawerRootRef.current;
+          const target = dialogContainer?.querySelector<HTMLElement>(
             outcome.fieldSelector,
           );
           target?.focus();
@@ -641,7 +552,8 @@ export function ScheduleDrawer({
           title="Xác nhận xóa lịch đánh thức"
           subtitle={`${slotNameById.get(confirmAction.rule.accountId) ?? "Slot"} · ${confirmAction.rule.time}`}
           testId="schedule-remove-confirm-modal"
-          returnFocusElement={addRuleBtnRef.current ?? confirmAction.triggerEl}
+          returnFocusElement={confirmAction.triggerEl}
+          fallbackFocusTarget={addRuleBtnRef.current}
           onClose={() => setConfirmAction(null)}
           footer={
             <>

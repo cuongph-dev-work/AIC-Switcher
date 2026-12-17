@@ -2,7 +2,7 @@ import type { OpsCounter, ScheduleRule } from "../types";
 
 export type OpsValidationResult =
   | { ok: true }
-  | { ok: false; message: string; fieldSelector: string };
+  | { ok: false; message: string; fieldSelector: string; ruleId?: string };
 
 const TIME_24H_RE = /^(?:[01]\d|2[0-3]):[0-5]\d$/;
 const MAX_SCHEDULE_RULES = 100;
@@ -79,7 +79,8 @@ export function validateScheduleRules(
       return {
         ok: false,
         message: "Mã lịch không hợp lệ hoặc bị trùng.",
-        fieldSelector: `[data-testid="schedule-save"]`,
+        fieldSelector: '[data-testid="schedule-save"]',
+        ruleId: rule.id || undefined,
       };
     }
     seenIds.add(rule.id);
@@ -89,6 +90,7 @@ export function validateScheduleRules(
         ok: false,
         message: "Mỗi lịch phải chọn một slot Codex hiện có.",
         fieldSelector: `[data-testid="schedule-slot-${rule.id}"]`,
+        ruleId: rule.id,
       };
     }
 
@@ -101,6 +103,7 @@ export function validateScheduleRules(
         ok: false,
         message: "Chọn ít nhất một thứ trong tuần (Thứ 2 đến Chủ nhật).",
         fieldSelector: `[data-testid="schedule-days-${rule.id}"] button`,
+        ruleId: rule.id,
       };
     }
 
@@ -109,6 +112,7 @@ export function validateScheduleRules(
         ok: false,
         message: "Giờ hẹn phải theo định dạng 24h HH:mm (00:00 đến 23:59).",
         fieldSelector: `[data-testid="schedule-time-${rule.id}"]`,
+        ruleId: rule.id,
       };
     }
 
@@ -120,6 +124,7 @@ export function validateScheduleRules(
           ok: false,
           message: "Không được chọn trùng thứ trong cùng một lịch.",
           fieldSelector: `[data-testid="schedule-days-${rule.id}"] button`,
+          ruleId: rule.id,
         };
       }
       daysSeenInRule.add(day);
@@ -130,6 +135,7 @@ export function validateScheduleRules(
           ok: false,
           message: "Không được trùng slot, thứ và phút (kể cả khi lịch đang tắt).",
           fieldSelector: `[data-testid="schedule-time-${rule.id}"]`,
+          ruleId: rule.id,
         };
       }
       seenOccurrences.add(occKey);

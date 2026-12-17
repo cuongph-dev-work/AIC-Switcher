@@ -1,13 +1,15 @@
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it, vi } from "vitest";
 import {
+  executeTodayAlertAction,
   isTopModalElement,
   pickModalRestoreTarget,
   registerModalElement,
+  submitScheduleDraft,
   unregisterModalElement,
-} from "../components/Modal";
-import { ScheduleDrawer, submitScheduleDraft } from "../components/ScheduleDrawer";
-import { executeTodayAlertAction, TodayScreen } from "./TodayScreen";
+} from "../utils/opsControllers";
+import { ScheduleDrawer } from "../components/ScheduleDrawer";
+import { TodayScreen } from "./TodayScreen";
 import type { AppSnapshot, TodayView } from "../types";
 
 function makeSnapshot(): AppSnapshot {
@@ -277,6 +279,34 @@ describe("TodayScreen (UI-WIN-05)", () => {
       status: "conflict",
       message: "Dữ liệu đã thay đổi hoặc tác vụ đang chạy.",
       freshToday: freshView,
+    });
+
+    const exactMatchErr = await submitScheduleDraft({
+      baseRevision: 3,
+      conflictRevision: null,
+      draftRules: [
+        {
+          id: "rule-1",
+          accountId: "default-codex",
+          enabled: false,
+          days: [1],
+          time: "08:00",
+        },
+        {
+          id: "rule-10",
+          accountId: "default-codex",
+          enabled: false,
+          days: [],
+          time: "09:00",
+        },
+      ],
+      validAccountIds: new Set(["default-codex"]),
+      saveSchedule,
+      getToday,
+    });
+    expect(exactMatchErr).toMatchObject({
+      status: "validation_error",
+      ruleId: "rule-10",
     });
   });
 

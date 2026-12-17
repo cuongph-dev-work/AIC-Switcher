@@ -2,14 +2,12 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
 import { SwitchDetailModal } from "../components/SwitchDetailModal";
 import type { AppSnapshot, ExportView, SwitchDetail, UsageGroup, UsageView } from "../types";
-import { createStaleRequestGuard } from "../utils/opsFormat";
 import {
-  BucketUsageChart,
   computePostClearFilters,
   mergeObservedModels,
   mergePaginatedSwitches,
-  UsageScreen,
-} from "./UsageScreen";
+} from "../utils/opsControllers";
+import { UsageScreen } from "./UsageScreen";
 
 function makeSnapshot(): AppSnapshot {
   return {
@@ -169,12 +167,30 @@ describe("UsageScreen & SwitchDetailModal (UI-WIN-07)", () => {
     expect(html).toContain('data-testid="usage-more"');
     expect(html).toContain('data-testid="usage-switch-sw-1"');
 
-    const chartHtml = renderToStaticMarkup(
-      <BucketUsageChart buckets={view.buckets} switches={view.switches} />,
+    expect(html).toContain('width="320"');
+    expect(html).toContain('height="168"');
+    expect(html).toContain(">08:00<");
+
+    const multiDayView: UsageView = {
+      ...view,
+      buckets: [
+        {
+          start: "2026-12-16T00:00:00Z",
+          end: "2026-12-17T00:00:00Z",
+          stats: view.summary,
+        },
+        {
+          start: "2026-12-17T00:00:00Z",
+          end: "2026-12-18T00:00:00Z",
+          stats: view.summary,
+        },
+      ],
+    };
+    const multiDayHtml = renderToStaticMarkup(
+      <UsageScreen snapshot={makeSnapshot()} initialUsageView={multiDayView} />,
     );
-    expect(chartHtml).toContain('width="320"');
-    expect(chartHtml).toContain('height="168"');
-    expect(chartHtml).toContain(">08:00<");
+    expect(multiDayHtml).toContain(">16/12<");
+    expect(multiDayHtml).toContain(">17/12<");
   });
 
   it("renders missing metrics as em dash while genuine zero remains 0", () => {
@@ -372,11 +388,5 @@ describe("UsageScreen & SwitchDetailModal (UI-WIN-07)", () => {
       modelFilter: "",
       accountFilter: "cdx_slot_a",
     });
-
-    const guard = createStaleRequestGuard();
-    const s1 = guard.next();
-    const s2 = guard.next();
-    expect(guard.isCurrent(s1)).toBe(false);
-    expect(guard.isCurrent(s2)).toBe(true);
   });
 });

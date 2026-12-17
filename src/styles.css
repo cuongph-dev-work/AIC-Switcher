@@ -2463,10 +2463,15 @@ input {
   gap: 10px;
 }
 
-.usage-chart-wrap {
+.usage-chart-container {
   display: flex;
   flex-direction: column;
   gap: 8px;
+}
+
+.usage-chart-wrap {
+  display: flex;
+  flex-direction: column;
   overflow-x: auto;
 }
 

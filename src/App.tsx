@@ -472,6 +472,7 @@ export function App() {
           snapshot={snapshot}
           refreshTick={todayRefreshTick}
           focusedAlertId={focusedOpsAlertId}
+          onConsumeFocusedAlert={() => setFocusedOpsAlertId(null)}
           initialScheduleAccountId={pendingScheduleAccountId}
           onConsumeInitialScheduleAccount={() => setPendingScheduleAccountId(null)}
           onOpenDiagnostics={(accountId, triggerEl) =>
