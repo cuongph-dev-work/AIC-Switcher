@@ -100,6 +100,7 @@ export function DiagnosticsScreen({
   const [assistKind, setAssistKind] = useState<AssistanceKind>("troubleshoot");
   const runningRef = useRef(false);
   const mountedRef = useRef(true);
+  const unauthorizedRef = useRef(opsUnauthorized);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -109,6 +110,7 @@ export function DiagnosticsScreen({
   }, []);
 
   useEffect(() => {
+    unauthorizedRef.current = opsUnauthorized;
     if (opsUnauthorized) {
       runningRef.current = false;
       setRunning(false);
@@ -137,18 +139,20 @@ export function DiagnosticsScreen({
       const next = await api.runDiagnostics({
         accountId: selectedAccountId || null,
       });
-      if (!mountedRef.current) return;
+      if (!mountedRef.current || unauthorizedRef.current) return;
       setReport(next);
     } catch (err: unknown) {
       if (!mountedRef.current) return;
       const payload = extractErrorPayload(err);
       if (payload.code === "ERR_UNAUTHORIZED") {
+        unauthorizedRef.current = true;
         setReport(null);
         setErrorMessage(mapOpsErrorToMessage(payload));
         onUnauthorized?.();
         onClose();
         return;
       }
+      if (unauthorizedRef.current) return;
       if (payload.code === "ERR_NOT_FOUND") {
         setErrorMessage(mapOpsErrorToMessage(payload));
         setSelectedAccountId("");
@@ -195,7 +199,7 @@ export function DiagnosticsScreen({
               className="select-input"
               data-testid="diagnostics-account-select"
               value={selectedAccountId}
-              disabled={running}
+              disabled={running || opsUnauthorized}
               onChange={(e) => setSelectedAccountId(e.target.value)}
             >
               <option value="">Slot đang phục vụ / mặc định</option>
@@ -226,7 +230,7 @@ export function DiagnosticsScreen({
           </div>
         ) : null}
 
-        {report ? (
+        {report && !opsUnauthorized ? (
           <div className="diagnostics-steps" data-testid="diagnostics-steps-list">
             <div className="muted-text tabular">
               Kiểm tra lúc: {formatLocalDateTime(report.checkedAt)}
@@ -270,6 +274,7 @@ export function DiagnosticsScreen({
                 className="select-input"
                 data-testid="diagnostics-ask-kind"
                 value={assistKind}
+                disabled={running || opsUnauthorized}
                 onChange={(e) => setAssistKind(e.target.value as AssistanceKind)}
               >
                 {ASSISTANCE_KINDS.map((k) => (

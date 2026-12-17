@@ -358,5 +358,37 @@ describe("opsValidation", () => {
       label: "2 giờ trước",
       stale: true,
     });
+
+    // Runtime coercion guards for non-string rule.id / time and non-array days
+    expect(
+      validateScheduleRules(
+        [
+          {
+            id: 123 as unknown as string,
+            accountId: "default-codex",
+            enabled: false,
+            days: [1],
+            time: "09:00",
+          },
+        ],
+        validSlots,
+      ),
+    ).toMatchObject({
+      ok: false,
+      fieldSelector: '[data-testid="schedule-save"]',
+      ruleId: undefined,
+    });
+
+    const coerced = normalizeScheduleRulesForSave([
+      {
+        id: "r1",
+        accountId: "default-codex",
+        enabled: false,
+        days: "1,2" as unknown as number[],
+        time: 900 as unknown as string,
+      },
+    ]);
+    expect(coerced[0]).toMatchObject({ days: [], time: "" });
+    expect(validateScheduleRules(coerced, validSlots).ok).toBe(false);
   });
 });

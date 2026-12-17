@@ -185,7 +185,7 @@ export function AskAiBox({
         </div>
       </div>
 
-      {preview ? (
+      {preview && !opsUnauthorized && !localUnauthorized ? (
         <div className="ask-ai-preview-wrap">
           <div className="ask-ai-meta muted-text tabular">
             Tạo lúc: {formatLocalDateTime(preview.generatedAt)}

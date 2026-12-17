@@ -51,12 +51,13 @@ export function validateRevisionCounter(rev: OpsCounter): boolean {
 export function normalizeScheduleRulesForSave(
   rules: readonly ScheduleRule[],
 ): ScheduleRule[] {
+  if (!Array.isArray(rules)) return [];
   return rules.map((rule) => ({
     id: rule.id,
     accountId: rule.accountId,
     enabled: rule.enabled,
-    days: [...rule.days],
-    time: rule.time.trim(),
+    days: Array.isArray(rule.days) ? [...rule.days] : [],
+    time: typeof rule.time === "string" ? rule.time.trim() : "",
   }));
 }
 

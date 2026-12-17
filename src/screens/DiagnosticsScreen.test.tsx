@@ -217,6 +217,8 @@ describe("DiagnosticsScreen & AskAiBox (UI-WIN-06)", () => {
     expect(diagHtml).not.toContain('data-testid="diagnostics-step-cli"');
     expect(diagHtml).toContain('data-testid="diagnostics-error"');
     expect(diagHtml).toContain("Cửa sổ này không được phép.");
+    expect(diagHtml).toContain('data-testid="diagnostics-account-select" disabled=""');
+    expect(diagHtml).toContain('data-testid="diagnostics-ask-kind" disabled=""');
     expect(diagHtml).toContain('data-testid="diagnostics-run" disabled=""');
   });
 });

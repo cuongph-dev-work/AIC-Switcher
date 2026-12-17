@@ -181,69 +181,37 @@ function isBase64UrlChar(ch: string | undefined): boolean {
   );
 }
 
-function canOpenCookieQuote(input: string, start: number, pos: number): boolean {
-  if (pos <= start) {
-    return true;
-  }
-  let lookback = pos - 1;
-  while (lookback >= start && HORIZONTAL_WS.has(input[lookback])) {
-    lookback -= 1;
-  }
-  if (lookback < start) {
-    return true;
-  }
-  const prev = input[lookback];
-  return prev === "=" || prev === ";" || prev === ":";
+const MAX_JSON_STRING_DEPTH = 12;
+const CLOSING_DOUBLE_QUOTE_BOUNDARY_CHARS = new Set([
+  ",",
+  "}",
+  "]",
+  ")",
+  ";",
+  ".",
+  "!",
+  "?",
+  "&",
+  "|",
+  "+",
+  "/",
+  "'",
+  ">",
+]);
+
+function isAsciiWhitespace(ch: string | undefined): boolean {
+  return ch !== undefined && (HORIZONTAL_WS.has(ch) || LINE_BREAK_CHARS.has(ch));
 }
 
-function scanCookieHeaderValueEnd(
-  input: string,
-  start: number,
-  outerQuote: QuoteState | null,
-): number {
+function isClosingDoubleQuoteBoundary(input: string, index: number): boolean {
+  if (index >= input.length) return true;
+  const ch = input[index];
+  return isAsciiWhitespace(ch) || CLOSING_DOUBLE_QUOTE_BOUNDARY_CHARS.has(ch);
+}
+
+function scanCookieHeaderLineEnd(input: string, start: number): number {
   let end = start;
-  while (end < input.length) {
-    const ch = input[end];
-    if (
-      LINE_BREAK_CHARS.has(ch) ||
-      ch === "}" ||
-      ch === "]" ||
-      ch === ")"
-    ) {
-      break;
-    }
-    if (outerQuote) {
-      if (!outerQuote.escaped && ch === outerQuote.q && !canOpenCookieQuote(input, start, end)) {
-        break;
-      }
-      if (
-        outerQuote.escaped &&
-        ch === BACKSLASH_CHAR &&
-        end + 1 < input.length &&
-        input[end + 1] === outerQuote.q &&
-        !canOpenCookieQuote(input, start, end)
-      ) {
-        break;
-      }
-    }
-    const quoted = parseQuotedValueSpan(input, end);
-    if (quoted) {
-      if (!canOpenCookieQuote(input, start, end)) {
-        break;
-      }
-      end = quoted.nextI > end ? quoted.nextI : end + 1;
-      continue;
-    }
-    if (PLAIN_QUOTE_CHARS.has(ch)) {
-      break;
-    }
-    if (
-      ch === BACKSLASH_CHAR &&
-      end + 1 < input.length &&
-      ESCAPABLE_QUOTE_CHARS.has(input[end + 1])
-    ) {
-      break;
-    }
+  while (end < input.length && !LINE_BREAK_CHARS.has(input[end])) {
     end += 1;
   }
   while (end > start && HORIZONTAL_WS.has(input[end - 1])) {
@@ -265,9 +233,9 @@ function tryRedactStructuredValue(
     return null;
   }
 
-  let depth = 0;
-  let cursor = startPos;
-  while (cursor < input.length) {
+  const stack: string[] = [input[startPos]];
+  let cursor = startPos + 1;
+  while (cursor < input.length && stack.length > 0) {
     const quoted = parseQuotedValueSpan(input, cursor);
     if (quoted) {
       cursor = quoted.nextI > cursor ? quoted.nextI : cursor + 1;
@@ -275,22 +243,101 @@ function tryRedactStructuredValue(
     }
     const ch = input[cursor];
     if (ch === "[" || ch === "{") {
-      depth += 1;
+      stack.push(ch);
     } else if (ch === "]" || ch === "}") {
-      depth -= 1;
-      cursor += 1;
-      if (depth <= 0) {
-        break;
+      const expectedOpen = ch === "]" ? "[" : "{";
+      if (stack[stack.length - 1] === expectedOpen) {
+        stack.pop();
       }
-      continue;
     }
     cursor += 1;
+  }
+
+  if (stack.length === 0 && !isUnquotedTokenDelimiter(input, cursor)) {
+    cursor = scanUnquotedTokenEnd(input, cursor);
   }
 
   return {
     emitted: `${input.slice(emitStart, startPos)}${REDACT_MARKER}`,
     nextIndex: cursor,
   };
+}
+
+function tryRedactDoubleQuotedStringValue(
+  input: string,
+  i: number,
+  depth: number,
+  isEscapedOpen: boolean,
+  noUnescapedQuoteState: { start: number },
+): ScanStepResult | null {
+  if (
+    depth >= MAX_JSON_STRING_DEPTH ||
+    isEscapedOpen ||
+    input[i] !== '"' ||
+    (noUnescapedQuoteState.start !== -1 && i >= noUnescapedQuoteState.start)
+  ) {
+    return null;
+  }
+
+  let cursor = i + 1;
+  let escaped = false;
+  while (cursor < input.length) {
+    if (escaped) {
+      escaped = false;
+      cursor += 1;
+      continue;
+    }
+    const ch = input[cursor];
+    if (ch === BACKSLASH_CHAR) {
+      escaped = true;
+      cursor += 1;
+      continue;
+    }
+    if (ch === '"') {
+      break;
+    }
+    cursor += 1;
+  }
+
+  if (cursor >= input.length) {
+    noUnescapedQuoteState.start = i;
+    return null;
+  }
+
+  const afterEnd = cursor + 1;
+  const afterWs = skipAllWs(input, afterEnd);
+  // Skip JSON property keys ("foo": ...); let tryRedactKeyValue or normal scan handle them.
+  if (afterWs < input.length && input[afterWs] === ":") {
+    return null;
+  }
+  if (!isClosingDoubleQuoteBoundary(input, afterEnd)) {
+    return null;
+  }
+
+  const rawSlice = input.slice(i, afterEnd);
+  if (rawSlice === '""') {
+    return { emitted: rawSlice, nextIndex: afterEnd };
+  }
+
+  try {
+    const parsed: unknown = JSON.parse(rawSlice);
+    if (typeof parsed !== "string") {
+      return null;
+    }
+    const redacted = redactAtDepth(parsed, depth + 1);
+    return {
+      emitted: redacted === parsed ? rawSlice : JSON.stringify(redacted),
+      nextIndex: afterEnd,
+    };
+  } catch {
+    // Malformed literal (e.g. unescaped newline/control char): isolate inner scan at depth + 1.
+    const rawInner = input.slice(i + 1, cursor);
+    const innerRedacted = redactAtDepth(rawInner, depth + 1);
+    return {
+      emitted: innerRedacted === rawInner ? rawSlice : `"${innerRedacted}"`,
+      nextIndex: afterEnd,
+    };
+  }
 }
 
 function classifySensitiveKey(fullKey: string): SensitiveKeyKind {
@@ -613,6 +660,38 @@ function tryRedactBareToken(input: string, i: number): ScanStepResult | null {
         if (input.startsWith("eyJ", seg2Start)) {
           return { emitted: REDACT_MARKER, nextIndex: seg2End };
         }
+      } else if (
+        seg2End === seg2Start &&
+        seg2End + 1 < input.length &&
+        input[seg2End] === "."
+      ) {
+        // RFC 7516 JWE alg="dir" 5-part compact token (<header>..<iv>.<ct>.<tag>)
+        const seg3Start = seg2End + 1;
+        let seg3End = seg3Start;
+        while (seg3End < input.length && isBase64UrlChar(input[seg3End])) {
+          seg3End += 1;
+        }
+        if (
+          seg3End - seg3Start >= 4 &&
+          seg3End < input.length &&
+          input[seg3End] === "."
+        ) {
+          const seg4Start = seg3End + 1;
+          let seg4End = seg4Start;
+          while (seg4End < input.length && isBase64UrlChar(input[seg4End])) {
+            seg4End += 1;
+          }
+          if (seg4End < input.length && input[seg4End] === ".") {
+            const seg5Start = seg4End + 1;
+            let seg5End = seg5Start;
+            while (seg5End < input.length && isBase64UrlChar(input[seg5End])) {
+              seg5End += 1;
+            }
+            if (seg5End - seg5Start >= 3) {
+              return { emitted: REDACT_MARKER, nextIndex: seg5End };
+            }
+          }
+        }
       }
     }
   }
@@ -737,6 +816,38 @@ function tryRedactKeyValue(
   const inlineWsPos = skipHorizontalWs(input, pos + 1);
   const anyWsPos = skipAllWs(input, pos + 1);
 
+  const lowerCompact = fullKey.toLowerCase().replace(/[-_]/g, "");
+  const isCookieKey =
+    lowerCompact === "cookie" ||
+    lowerCompact === "setcookie" ||
+    lowerCompact.endsWith("cookie");
+
+  // Branch A: unquoted Cookie / Set-Cookie header line (RFC 6265 chars including }, ], ), quotes, [REDACTED]; next=...)
+  if (isCookieKey && !keyWasQuoted) {
+    if (inlineWsPos < input.length && anyWsPos === inlineWsPos) {
+      const lineEnd = scanCookieHeaderLineEnd(input, inlineWsPos);
+      if (lineEnd <= inlineWsPos) {
+        return null;
+      }
+      const trimmedLine = input.slice(inlineWsPos, lineEnd);
+      if (PRESERVED_MARKER_SET.has(trimmedLine)) {
+        return {
+          emitted: `${input.slice(i, inlineWsPos)}${trimmedLine}`,
+          nextIndex: lineEnd,
+        };
+      }
+      return {
+        emitted: `${input.slice(i, inlineWsPos)}${REDACT_MARKER}`,
+        nextIndex: lineEnd,
+      };
+    }
+    const multilineQuoted = tryRedactQuotedValue(input, anyWsPos, i);
+    if (multilineQuoted) {
+      return multilineQuoted;
+    }
+    return null;
+  }
+
   if (keyKind === "secret") {
     const preserved = matchPreservedMarker(input, anyWsPos);
     if (preserved && isUnquotedTokenDelimiter(input, anyWsPos + preserved.length)) {
@@ -751,26 +862,16 @@ function tryRedactKeyValue(
     }
   }
 
-  const lowerCompact = fullKey.toLowerCase().replace(/[-_]/g, "");
-  const isCookieKey =
-    lowerCompact === "cookie" ||
-    lowerCompact === "setcookie" ||
-    lowerCompact.endsWith("cookie");
-
-  if (!isCookieKey || keyWasQuoted) {
-    const quotedStep = tryRedactQuotedValue(input, anyWsPos, i);
-    if (quotedStep) {
-      return quotedStep;
-    }
+  const quotedStep = tryRedactQuotedValue(input, anyWsPos, i);
+  if (quotedStep) {
+    return quotedStep;
   }
 
   if (keyKind !== "secret" || inlineWsPos >= input.length || anyWsPos !== inlineWsPos) {
     return null;
   }
 
-  let valEnd = isCookieKey
-    ? scanCookieHeaderValueEnd(input, inlineWsPos, keyWasQuoted ? null : openQuote)
-    : scanUnquotedTokenEnd(input, inlineWsPos);
+  let valEnd = scanUnquotedTokenEnd(input, inlineWsPos);
   if (valEnd <= inlineWsPos) {
     return null;
   }
@@ -795,19 +896,22 @@ function tryRedactKeyValue(
   };
 }
 
-function scanAndRedactSecrets(input: string): string {
+function scanAndRedactSecrets(input: string, depth = 0): string {
   const len = input.length;
   let out = "";
   let i = 0;
   let openQuote: QuoteState | null = null;
   let trailingBackslashes = 0;
+  const noUnescapedQuoteState = { start: -1 };
 
   while (i < len) {
+    const isEscapedOpen = trailingBackslashes % 2 === 1;
     const step =
       tryRedactProxyKey(input, i) ??
       tryRedactBareToken(input, i) ??
       tryRedactStandaloneAuth(input, i) ??
-      tryRedactKeyValue(input, i, openQuote);
+      tryRedactKeyValue(input, i, openQuote) ??
+      tryRedactDoubleQuotedStringValue(input, i, depth, isEscapedOpen, noUnescapedQuoteState);
 
     if (step) {
       out += step.emitted;
@@ -838,9 +942,13 @@ function scanAndRedactSecrets(input: string): string {
   return out;
 }
 
-export function redactSensitiveUiText(text: string): string {
+function redactAtDepth(text: string, depth: number): string {
   if (!text) return text;
   const pemCleaned = redactPemBlocks(text);
   const dsnCleaned = pemCleaned.replace(DSN_CREDENTIALS_REGEX, DSN_REPLACEMENT);
-  return scanAndRedactSecrets(dsnCleaned);
+  return scanAndRedactSecrets(dsnCleaned, depth);
+}
+
+export function redactSensitiveUiText(text: string): string {
+  return redactAtDepth(text, 0);
 }
