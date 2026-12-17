@@ -423,21 +423,35 @@ export function getAgyRowStatus(
   return "idle";
 }
 
+function parseResetDiffParts(
+  resetAt: string | null | undefined,
+  nowMs: number,
+): { expired: boolean; days: number; hours: number; mins: number } | null {
+  if (!resetAt) return null;
+  const target = Date.parse(resetAt);
+  if (!Number.isFinite(target)) return null;
+  const diffSec = Math.floor((target - nowMs) / 1000);
+  if (diffSec <= 0) {
+    return { expired: true, days: 0, hours: 0, mins: 0 };
+  }
+  return {
+    expired: false,
+    days: Math.floor(diffSec / 86_400),
+    hours: Math.floor((diffSec % 86_400) / 3600),
+    mins: Math.floor((diffSec % 3600) / 60),
+  };
+}
+
 export function formatResetCountdown(
   resetAt: string | null | undefined,
   nowMs = Date.now(),
 ): string {
-  if (!resetAt) return "—";
-  const target = Date.parse(resetAt);
-  if (!Number.isFinite(target)) return "—";
-  const diffSec = Math.floor((target - nowMs) / 1000);
-  if (diffSec <= 0) return "Resetting soon";
-  const days = Math.floor(diffSec / 86_400);
-  const hours = Math.floor((diffSec % 86_400) / 3600);
-  const mins = Math.floor((diffSec % 3600) / 60);
-  if (days > 0) return `Resets in ${days}d ${hours}h`;
-  if (hours > 0) return `Resets in ${hours}h ${mins}m`;
-  return `Resets in ${Math.max(1, mins)}m`;
+  const parts = parseResetDiffParts(resetAt, nowMs);
+  if (!parts) return "—";
+  if (parts.expired) return "Resetting soon";
+  if (parts.days > 0) return `Resets in ${parts.days}d ${parts.hours}h`;
+  if (parts.hours > 0) return `Resets in ${parts.hours}h ${parts.mins}m`;
+  return `Resets in ${Math.max(1, parts.mins)}m`;
 }
 
 export function formatCompactResetCountdown(
@@ -445,19 +459,12 @@ export function formatCompactResetCountdown(
   options?: { showIdleWhenFull?: boolean; nowMs?: number },
 ): string {
   const nowMs = options?.nowMs ?? Date.now();
-  const resetAt = window?.resetAt;
-  if (resetAt) {
-    const target = Date.parse(resetAt);
-    if (Number.isFinite(target)) {
-      const diffSec = Math.floor((target - nowMs) / 1000);
-      if (diffSec <= 0) return "Soon";
-      const days = Math.floor(diffSec / 86_400);
-      const hours = Math.floor((diffSec % 86_400) / 3600);
-      const mins = Math.floor((diffSec % 3600) / 60);
-      if (days > 0) return `${days}d ${hours}h`;
-      if (hours > 0) return `${hours}h ${mins}m`;
-      return `${Math.max(1, mins)}m`;
-    }
+  const parts = parseResetDiffParts(window?.resetAt, nowMs);
+  if (parts) {
+    if (parts.expired) return "Soon";
+    if (parts.days > 0) return `${parts.days}d ${parts.hours}h`;
+    if (parts.hours > 0) return `${parts.hours}h ${parts.mins}m`;
+    return `${Math.max(1, parts.mins)}m`;
   }
   if (options?.showIdleWhenFull && window?.remainingPct === 100) {
     return "Idle";

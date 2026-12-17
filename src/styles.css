@@ -2202,6 +2202,7 @@ input {
 }
 
 .ops-slot-card {
+  min-width: 0;
   padding: 10px 12px;
   border-radius: var(--radius-md);
   border: 1px solid var(--border-subtle);
@@ -2218,6 +2219,15 @@ input {
   gap: 8px;
 }
 
+.ops-slot-identity {
+  flex: 1;
+  min-width: 0;
+}
+
+.ops-slot-top > .btn {
+  flex-shrink: 0;
+}
+
 .ops-slot-email,
 .usage-slot-email {
   font-size: 11px;
@@ -2227,6 +2237,10 @@ input {
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+  max-width: 100%;
+}
+
+.usage-slot-email {
   max-width: 240px;
 }
 

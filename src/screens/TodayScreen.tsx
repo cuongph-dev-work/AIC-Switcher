@@ -722,7 +722,7 @@ export function TodayScreen({
                   return (
                     <div key={slot.accountId} className="ops-slot-card">
                       <div className="ops-slot-top">
-                        <div>
+                        <div className="ops-slot-identity">
                           <strong>{slotLabel}</strong>
                           {slotEmail ? (
                             <div

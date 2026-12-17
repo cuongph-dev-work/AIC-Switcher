@@ -21,6 +21,7 @@ pub const DEFAULT_CODEX_OAUTH_CLIENT_ID: &str = "app_EMoamEEZ73f0CkXaXp7hrann";
 pub const TOKEN_PRE_EXPIRY_SKEW_SECS: i64 = 300;
 const MAX_OAUTH_RESPONSE_BYTES: usize = 1024 * 1024;
 const MAX_JWT_PAYLOAD_B64_BYTES: usize = 64 * 1024;
+const MAX_CODEX_AUTH_FILE_BYTES: u64 = 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RefreshReason {
@@ -110,8 +111,16 @@ fn decode_jwt_payload(token: &str) -> Option<Value> {
     if header.is_empty() {
         return None;
     }
-    let payload_b64 = parts.next()?.trim_end_matches('=');
-    if payload_b64.is_empty() || payload_b64.len() > MAX_JWT_PAYLOAD_B64_BYTES {
+    let raw_payload = parts.next()?;
+    let _sig = parts.next();
+    if parts.next().is_some() {
+        return None;
+    }
+    let payload_b64 = raw_payload.trim_end_matches('=');
+    if raw_payload.len() - payload_b64.len() > 2
+        || payload_b64.is_empty()
+        || payload_b64.len() > MAX_JWT_PAYLOAD_B64_BYTES
+    {
         return None;
     }
     let decoded = URL_SAFE_NO_PAD.decode(payload_b64).ok()?;
@@ -140,10 +149,6 @@ fn extract_jwt_email(token: &str, prefer_profile_claim: bool) -> Option<String> 
     }
 }
 
-pub fn parse_jwt_email(token: &str) -> Option<String> {
-    extract_jwt_email(token, false)
-}
-
 pub fn exp_to_rfc3339(exp: Option<i64>) -> Option<String> {
     exp.and_then(|ts| DateTime::from_timestamp(ts, 0))
         .map(|dt| dt.to_rfc3339())
@@ -151,6 +156,10 @@ pub fn exp_to_rfc3339(exp: Option<i64>) -> Option<String> {
 
 pub fn read_codex_auth_info(config_dir: &Path) -> Option<CodexAuthInfo> {
     let auth_path = config_dir.join("auth.json");
+    let meta = fs::symlink_metadata(&auth_path).ok()?;
+    if !meta.is_file() || meta.len() > MAX_CODEX_AUTH_FILE_BYTES {
+        return None;
+    }
     let bytes = read_file_bytes_retry(&auth_path).ok()??;
     let val: Value = serde_json::from_slice(&bytes).ok()?;
     let tokens = val.get("tokens")?;
@@ -1184,7 +1193,7 @@ mod tests {
         let id_payload = URL_SAFE_NO_PAD.encode(br#"{"email":"  IdUser@Example.COM "}"#);
         let id_jwt_padded = format!("{header}.{id_payload}==.sig");
         assert_eq!(
-            parse_jwt_email(&id_jwt_padded).as_deref(),
+            extract_jwt_email(&id_jwt_padded, false).as_deref(),
             Some("iduser@example.com")
         );
 
@@ -1196,16 +1205,40 @@ mod tests {
             extract_jwt_email(&access_jwt, true).as_deref(),
             Some("access.profile@company.vn")
         );
+
+        // When both top-level `email` and `https://api.openai.com/profile.email` exist:
+        // id_token mode (false) prefers top-level; access_token mode (true) prefers profile claim.
+        let both_payload = URL_SAFE_NO_PAD.encode(
+            br#"{"email":"Top.Email@Company.VN","https://api.openai.com/profile":{"email":"Profile.Email@Company.VN"}}"#,
+        );
+        let both_jwt = format!("{header}.{both_payload}.sig");
+        assert_eq!(
+            extract_jwt_email(&both_jwt, false).as_deref(),
+            Some("top.email@company.vn")
+        );
+        assert_eq!(
+            extract_jwt_email(&both_jwt, true).as_deref(),
+            Some("profile.email@company.vn")
+        );
+
         // Two-part token without signature also decodes cleanly.
         assert_eq!(
-            parse_jwt_email(&format!("{header}.{profile_payload}")).as_deref(),
+            extract_jwt_email(&format!("{header}.{profile_payload}"), false).as_deref(),
             Some("access.profile@company.vn")
         );
 
-        // Oversized or malformed payloads return None without panicking.
+        // Oversized, excessive padding, 4-segment JWE, or malformed payloads return None.
         let huge = format!("{header}.{}.sig", "A".repeat(MAX_JWT_PAYLOAD_B64_BYTES + 10));
-        assert_eq!(parse_jwt_email(&huge), None);
-        assert_eq!(parse_jwt_email("not-a-jwt"), None);
+        assert_eq!(extract_jwt_email(&huge, false), None);
+        assert_eq!(
+            extract_jwt_email(&format!("{header}.{id_payload}===.sig"), false),
+            None
+        );
+        assert_eq!(
+            extract_jwt_email(&format!("{header}.{id_payload}.sig.extra"), false),
+            None
+        );
+        assert_eq!(extract_jwt_email("not-a-jwt", false), None);
 
         let dir = std::env::temp_dir().join(format!("aisw-jwt-email-{}", Uuid::new_v4()));
         fs::create_dir_all(&dir).unwrap();
@@ -1223,6 +1256,46 @@ mod tests {
         let info = read_codex_auth_info(&dir).unwrap();
         // id_token takes priority over access_token
         assert_eq!(info.email.as_deref(), Some("iduser@example.com"));
+
+        // Falls back from id_token["https://api.openai.com/profile"] before checking access_token["email"]
+        let access_top_jwt = format!(
+            "{header}.{}.sig",
+            URL_SAFE_NO_PAD.encode(br#"{"email":"Access.Top@Company.VN"}"#)
+        );
+        fs::write(
+            dir.join("auth.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "tokens": {
+                    "access_token": access_top_jwt,
+                    "id_token": access_jwt
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let id_profile_info = read_codex_auth_info(&dir).unwrap();
+        assert_eq!(
+            id_profile_info.email.as_deref(),
+            Some("access.profile@company.vn")
+        );
+
+        // Falls back to access_token top-level email when id_token has no email claims at all
+        fs::write(
+            dir.join("auth.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "tokens": {
+                    "access_token": access_top_jwt,
+                    "id_token": format!("{header}.{}.sig", URL_SAFE_NO_PAD.encode(br#"{"sub":"123"}"#))
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let access_top_info = read_codex_auth_info(&dir).unwrap();
+        assert_eq!(
+            access_top_info.email.as_deref(),
+            Some("access.top@company.vn")
+        );
 
         // Falls back to access_token profile claim when id_token lacks email
         fs::write(

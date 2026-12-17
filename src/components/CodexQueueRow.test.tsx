@@ -1,7 +1,8 @@
 import { createRef } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
-import type { CodexAccount, ProxyConfig, ProxyStatus } from "../types";
+import { CodexScreen, getCodexClockTickIntervalMs } from "../screens/CodexScreen";
+import type { AppSnapshot, CodexAccount, ProxyConfig, ProxyStatus } from "../types";
 import { CodexQueueRow } from "./CodexQueueRow";
 
 function makeAccount(overrides: Partial<CodexAccount> = {}): CodexAccount {
@@ -157,5 +158,84 @@ describe("CodexQueueRow Option 01B stacked quota & email", () => {
     // Weekly lock greys out 5h (#9AA3B0) and turns low 7d amber (#C2610C)
     expect(html).toContain("background-color:#9AA3B0");
     expect(html).toContain("background-color:#C2610C");
+  });
+
+  it("renders 5-column CodexScreen queue header and keeps clock interval active without cooling accounts", () => {
+    expect(getCodexClockTickIntervalMs(0, false)).toBeNull();
+    expect(getCodexClockTickIntervalMs(2, false)).toBe(60_000);
+    expect(getCodexClockTickIntervalMs(2, true)).toBe(1000);
+
+    const snapshot: AppSnapshot = {
+      codexAccounts: [makeAccount()],
+      antigravityAccounts: [],
+      activeAntigravityAccountId: null,
+      enabledPoolCount: 1,
+      totalCodexCount: 1,
+      proxyConfig: {
+        bindHost: "127.0.0.1",
+        port: 8783,
+        maxBodyBytes: 67_108_864,
+        failoverRemainingPct: 5,
+        keyPrefix: "aisw_",
+        keyLast4: "9c12",
+      },
+      proxyStatus: {
+        state: "running",
+        baseUrl: "http://127.0.0.1:8783/v1",
+        servingAccountId: "cdx_1",
+        servingAccountName: "Machine Default",
+        error: null,
+      },
+      settings: {
+        autoStartProxy: true,
+        autoRefreshCodexOauth: true,
+        launchOnStartup: false,
+        minimizeToTrayOnClose: true,
+      },
+      toolSetups: {
+        codex: {
+          toolId: "codex",
+          binaryPath: null,
+          defaultConfigDir: null,
+          detected: true,
+          version: "0.178.0",
+          source: "default",
+          latestVersion: null,
+          updateAvailable: false,
+          versionCheckedAt: null,
+        },
+        antigravity: {
+          toolId: "antigravity",
+          binaryPath: null,
+          defaultConfigDir: null,
+          detected: false,
+          version: null,
+          source: "default",
+          latestVersion: null,
+          updateAvailable: false,
+          versionCheckedAt: null,
+        },
+      },
+      orphanSummary: { count: 0, totalSizeBytes: 0, totalSizeLabel: "0 B" },
+      warnings: [],
+    };
+
+    const html = renderToStaticMarkup(
+      <CodexScreen
+        snapshot={snapshot}
+        isLoading={false}
+        primingAccountId={null}
+        setPrimingAccountId={() => undefined}
+        loginWatch={null}
+        setLoginWatch={() => undefined}
+        onCommitSnapshot={() => undefined}
+        onPatchSnapshot={() => undefined}
+        onShowAlert={() => undefined}
+      />,
+    );
+    expect(html).toContain("<span>Quota · 5h / 7d</span>");
+    expect(html).not.toContain("<span>5-hour left</span>");
+    expect(html).not.toContain("<span>Weekly left</span>");
+    expect(html).toContain("cuong.work@company.vn");
   });
 });

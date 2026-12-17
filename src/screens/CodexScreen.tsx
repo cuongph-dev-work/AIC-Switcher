@@ -78,6 +78,14 @@ type ActiveModal =
   | { kind: "rotate_key"; triggerEl: HTMLElement | null }
   | null;
 
+export function getCodexClockTickIntervalMs(
+  accountCount: number,
+  hasCoolingAccount: boolean,
+): number | null {
+  if (accountCount <= 0) return null;
+  return hasCoolingAccount ? 1000 : 60_000;
+}
+
 export function CodexScreen({
   snapshot,
   isLoading,
@@ -146,6 +154,10 @@ export function CodexScreen({
     () => sortedAccounts.some((acc) => acc.runtimeState === "coolingDown"),
     [sortedAccounts],
   );
+  const clockIntervalMs = getCodexClockTickIntervalMs(
+    sortedAccounts.length,
+    hasCoolingAccount,
+  );
 
   useEffect(() => {
     mountedRef.current = true;
@@ -155,11 +167,11 @@ export function CodexScreen({
   }, []);
 
   useEffect(() => {
-    if (!hasCoolingAccount) return;
     setNowMs(Date.now());
-    const id = window.setInterval(() => setNowMs(Date.now()), 1000);
+    if (clockIntervalMs == null) return;
+    const id = window.setInterval(() => setNowMs(Date.now()), clockIntervalMs);
     return () => window.clearInterval(id);
-  }, [hasCoolingAccount]);
+  }, [clockIntervalMs, snapshot]);
 
   const handleRefreshAll = async () => {
     if (refreshAllInFlightRef.current) return;

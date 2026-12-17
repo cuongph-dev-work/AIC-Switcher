@@ -118,7 +118,7 @@ async fn quota_ops_projects_only_committed_success_and_keeps_job_epoch() {
             let (signal,gate)=(signal.clone(),gate.clone());async move {
                 signal.notify_one();if matches!(case,"clear"|"removed") {gate.notified().await;}
                 if case=="failure" {return (axum::http::StatusCode::INTERNAL_SERVER_ERROR,"synthetic provider error").into_response();}
-                Json(json!({"plan_type":"plus","email":"ops-private-quota-marker","rate_limit":{"primary_window":{"used_percent":20.0,"limit_window_seconds":18000,"reset_at":1893456000},"secondary_window":{"used_percent":85.0,"limit_window_seconds":604800,"reset_at":1893974400}}})).into_response()
+                Json(json!({"plan_type":"plus","email":"ops-private-quota@example.com","rate_limit":{"primary_window":{"used_percent":20.0,"limit_window_seconds":18000,"reset_at":1893456000},"secondary_window":{"used_percent":85.0,"limit_window_seconds":604800,"reset_at":1893974400}}})).into_response()
             }
         }));
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -250,7 +250,7 @@ async fn quota_ops_projects_only_committed_success_and_keeps_job_epoch() {
                     .with_file_name(format!("ops.db{suffix}")),
             ) {
                 let raw = String::from_utf8_lossy(&bytes);
-                assert!(!raw.contains("ops-private-quota-marker"));
+                assert!(!raw.contains("ops-private-quota@example.com"));
                 assert!(!raw.contains("ops-private-name-marker"));
             }
         }
