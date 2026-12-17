@@ -262,9 +262,10 @@ export function getCodexRowStatus(
 
   if (account.runtimeState === "coolingDown") {
     const parsedUntil = account.cooldownUntil ? Date.parse(account.cooldownUntil) : NaN;
-    const remainingSeconds = Number.isFinite(parsedUntil)
-      ? Math.max(1, Math.ceil((parsedUntil - nowMs) / 1000))
-      : 60;
+    const remainingSeconds =
+      Number.isFinite(parsedUntil) && Number.isFinite(nowMs)
+        ? Math.max(1, Math.ceil((parsedUntil - nowMs) / 1000))
+        : 60;
     return {
       level: 3,
       kind: "cooling-down",
@@ -466,7 +467,7 @@ export function formatCompactResetCountdown(
     if (parts.hours > 0) return `${parts.hours}h ${parts.mins}m`;
     return `${Math.max(1, parts.mins)}m`;
   }
-  if (options?.showIdleWhenFull && window?.remainingPct === 100) {
+  if (options?.showIdleWhenFull && !window?.resetAt && window?.remainingPct === 100) {
     return "Idle";
   }
   return "—";
@@ -476,7 +477,7 @@ export function formatRelativeTime(
   iso: string | null | undefined,
   nowMs = Date.now(),
 ): string {
-  if (!iso) return "Never";
+  if (!iso || !Number.isFinite(nowMs)) return "Never";
   const ts = Date.parse(iso);
   if (!Number.isFinite(ts)) return "Never";
   const diffSec = Math.max(0, Math.floor((nowMs - ts) / 1000));
@@ -500,6 +501,6 @@ export function getCodexClockTickIntervalMs(
   accountCount: number,
   hasCoolingAccount: boolean,
 ): number | null {
-  if (accountCount <= 0) return null;
+  if (!Number.isFinite(accountCount) || accountCount <= 0) return null;
   return hasCoolingAccount ? 1000 : 60_000;
 }

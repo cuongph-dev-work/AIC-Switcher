@@ -525,12 +525,19 @@ describe("getCodexRowStatus 8-level priority order", () => {
     ).toBe("—");
     expect(
       formatCompactResetCountdown(
-        { label: "5-hour left", remainingPct: 80, resetAt: "2026-12-16T07:15:00Z" },
+        { label: "5-hour left", remainingPct: 100, resetAt: "2026-12-16T07:15:00Z" },
         { showIdleWhenFull: true, nowMs: Number.NaN },
+      ),
+    ).toBe("—");
+    expect(
+      formatCompactResetCountdown(
+        { label: "5-hour left", remainingPct: 100, resetAt: "invalid-date" },
+        { showIdleWhenFull: true, nowMs: now },
       ),
     ).toBe("—");
 
     expect(getCodexClockTickIntervalMs(0, false)).toBeNull();
+    expect(getCodexClockTickIntervalMs(Number.NaN, false)).toBeNull();
     expect(getCodexClockTickIntervalMs(2, false)).toBe(60_000);
     expect(getCodexClockTickIntervalMs(2, true)).toBe(1000);
 

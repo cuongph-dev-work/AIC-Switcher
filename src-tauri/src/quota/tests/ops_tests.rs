@@ -243,6 +243,7 @@ async fn quota_ops_projects_only_committed_success_and_keeps_job_epoch() {
                 .codex_accounts
                 .is_empty());
         }
+        assert!(store.ops_db_path().is_file());
         for suffix in ["", "-wal"] {
             if let Ok(bytes) = std::fs::read(
                 store

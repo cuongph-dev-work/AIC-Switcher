@@ -156,7 +156,7 @@ export function CodexScreen({
       sortedAccounts
         .map(
           (a) =>
-            `${a.id}:${a.quota?.updatedAt ?? ""}:${a.quota?.fiveHour.resetAt ?? ""}:${a.quota?.weekly.resetAt ?? ""}:${a.runtimeState}`,
+            `${a.id}:${a.quota?.updatedAt ?? ""}:${a.quota?.fiveHour.resetAt ?? ""}:${a.quota?.weekly.resetAt ?? ""}:${a.runtimeState}:${a.cooldownUntil ?? ""}`,
         )
         .join("|"),
     [sortedAccounts],

@@ -1315,12 +1315,43 @@ mod tests {
             Some("access.profile@company.vn")
         );
 
-        // Reject oversized auth.json exceeding MAX_CODEX_AUTH_FILE_BYTES
-        fs::write(
-            dir.join("auth.json"),
-            vec![b' '; (MAX_CODEX_AUTH_FILE_BYTES as usize) + 16],
-        )
+        // Boundary & mutation-resilient test for MAX_CODEX_AUTH_FILE_BYTES using VALID auth.json payloads
+        let base_json = serde_json::to_vec(&serde_json::json!({
+            "tokens": {
+                "access_token": format!("{header}.{profile_payload}.sig"),
+                "id_token": id_jwt_padded
+            },
+            "pad": ""
+        }))
         .unwrap();
+        let exact_pad_len = (MAX_CODEX_AUTH_FILE_BYTES as usize).saturating_sub(base_json.len());
+        let exact_boundary_json = serde_json::to_vec(&serde_json::json!({
+            "tokens": {
+                "access_token": format!("{header}.{profile_payload}.sig"),
+                "id_token": id_jwt_padded
+            },
+            "pad": "a".repeat(exact_pad_len)
+        }))
+        .unwrap();
+        assert_eq!(exact_boundary_json.len(), MAX_CODEX_AUTH_FILE_BYTES as usize);
+        fs::write(dir.join("auth.json"), &exact_boundary_json).unwrap();
+        assert_eq!(
+            read_codex_auth_info(&dir)
+                .and_then(|i| i.email.clone())
+                .as_deref(),
+            Some("iduser@example.com")
+        );
+
+        let over_limit_json = serde_json::to_vec(&serde_json::json!({
+            "tokens": {
+                "access_token": format!("{header}.{profile_payload}.sig"),
+                "id_token": id_jwt_padded
+            },
+            "pad": "a".repeat(exact_pad_len + 1)
+        }))
+        .unwrap();
+        assert_eq!(over_limit_json.len(), (MAX_CODEX_AUTH_FILE_BYTES as usize) + 1);
+        fs::write(dir.join("auth.json"), &over_limit_json).unwrap();
         assert!(read_codex_auth_info(&dir).is_none());
 
         let _ = fs::remove_dir_all(&dir);
