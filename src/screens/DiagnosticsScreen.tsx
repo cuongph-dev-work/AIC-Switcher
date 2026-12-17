@@ -72,6 +72,70 @@ function StatusBadge({ status }: { status: DiagnosticStatus }) {
   }
 }
 
+export interface ExecuteDiagnosticsRunDeps {
+  accountId: string | null;
+  runningRef: { current: boolean };
+  unauthorizedRef: { current: boolean };
+  mountedRef: { current: boolean };
+  runDiagnostics: (query: { accountId: string | null }) => Promise<DiagnosticReport>;
+  setRunning: (running: boolean) => void;
+  setErrorMessage: (message: string | null) => void;
+  setReport: (report: DiagnosticReport | null) => void;
+  setLocalUnauthorized: (unauthorized: boolean) => void;
+  setSelectedAccountId: (accountId: string) => void;
+  onUnauthorized?: () => void;
+  onClose: () => void;
+}
+
+export async function executeDiagnosticsRun({
+  accountId,
+  runningRef,
+  unauthorizedRef,
+  mountedRef,
+  runDiagnostics,
+  setRunning,
+  setErrorMessage,
+  setReport,
+  setLocalUnauthorized,
+  setSelectedAccountId,
+  onUnauthorized,
+  onClose,
+}: ExecuteDiagnosticsRunDeps): Promise<void> {
+  if (runningRef.current || unauthorizedRef.current) return;
+  runningRef.current = true;
+  setRunning(true);
+  setErrorMessage(null);
+  try {
+    const next = await runDiagnostics({ accountId });
+    if (!mountedRef.current || unauthorizedRef.current) return;
+    setReport(next);
+  } catch (err: unknown) {
+    if (!mountedRef.current) return;
+    const payload = extractErrorPayload(err);
+    if (payload.code === "ERR_UNAUTHORIZED") {
+      unauthorizedRef.current = true;
+      setLocalUnauthorized(true);
+      setReport(null);
+      setErrorMessage(mapOpsErrorToMessage(payload));
+      onUnauthorized?.();
+      onClose();
+      return;
+    }
+    if (unauthorizedRef.current) return;
+    if (payload.code === "ERR_NOT_FOUND") {
+      setErrorMessage(mapOpsErrorToMessage(payload));
+      setSelectedAccountId("");
+      return;
+    }
+    setErrorMessage(mapOpsErrorToMessage(payload));
+  } finally {
+    runningRef.current = false;
+    if (mountedRef.current) {
+      setRunning(false);
+    }
+  }
+}
+
 export function DiagnosticsScreen({
   accounts,
   initialAccountId = null,
@@ -82,15 +146,17 @@ export function DiagnosticsScreen({
   onUnauthorized,
   onClose,
 }: DiagnosticsScreenProps) {
+  const [localUnauthorized, setLocalUnauthorized] = useState(false);
+  const effectiveUnauthorized = opsUnauthorized || localUnauthorized;
   const [selectedAccountId, setSelectedAccountId] = useState<string>(
     initialAccountId ?? "",
   );
   const [report, setReport] = useState<DiagnosticReport | null>(() =>
-    opsUnauthorized ? null : initialReport,
+    effectiveUnauthorized ? null : initialReport,
   );
   const [running, setRunning] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(() =>
-    opsUnauthorized
+    effectiveUnauthorized
       ? mapOpsErrorToMessage({
           code: "ERR_UNAUTHORIZED",
           message: "Unauthorized window",
@@ -100,7 +166,8 @@ export function DiagnosticsScreen({
   const [assistKind, setAssistKind] = useState<AssistanceKind>("troubleshoot");
   const runningRef = useRef(false);
   const mountedRef = useRef(true);
-  const unauthorizedRef = useRef(opsUnauthorized);
+  const unauthorizedRef = useRef(effectiveUnauthorized);
+  unauthorizedRef.current = effectiveUnauthorized;
 
   useEffect(() => {
     mountedRef.current = true;
@@ -110,8 +177,7 @@ export function DiagnosticsScreen({
   }, []);
 
   useEffect(() => {
-    unauthorizedRef.current = opsUnauthorized;
-    if (opsUnauthorized) {
+    if (effectiveUnauthorized) {
       runningRef.current = false;
       setRunning(false);
       setReport(null);
@@ -122,7 +188,7 @@ export function DiagnosticsScreen({
         }),
       );
     }
-  }, [opsUnauthorized]);
+  }, [effectiveUnauthorized]);
 
   useEffect(() => {
     if (selectedAccountId && !accounts.some((a) => a.id === selectedAccountId)) {
@@ -131,40 +197,20 @@ export function DiagnosticsScreen({
   }, [accounts, selectedAccountId]);
 
   const handleRunDiagnostics = async () => {
-    if (runningRef.current || opsUnauthorized) return;
-    runningRef.current = true;
-    setRunning(true);
-    setErrorMessage(null);
-    try {
-      const next = await api.runDiagnostics({
-        accountId: selectedAccountId || null,
-      });
-      if (!mountedRef.current || unauthorizedRef.current) return;
-      setReport(next);
-    } catch (err: unknown) {
-      if (!mountedRef.current) return;
-      const payload = extractErrorPayload(err);
-      if (payload.code === "ERR_UNAUTHORIZED") {
-        unauthorizedRef.current = true;
-        setReport(null);
-        setErrorMessage(mapOpsErrorToMessage(payload));
-        onUnauthorized?.();
-        onClose();
-        return;
-      }
-      if (unauthorizedRef.current) return;
-      if (payload.code === "ERR_NOT_FOUND") {
-        setErrorMessage(mapOpsErrorToMessage(payload));
-        setSelectedAccountId("");
-        return;
-      }
-      setErrorMessage(mapOpsErrorToMessage(payload));
-    } finally {
-      runningRef.current = false;
-      if (mountedRef.current) {
-        setRunning(false);
-      }
-    }
+    await executeDiagnosticsRun({
+      accountId: selectedAccountId || null,
+      runningRef,
+      unauthorizedRef,
+      mountedRef,
+      runDiagnostics: (query) => api.runDiagnostics(query),
+      setRunning,
+      setErrorMessage,
+      setReport,
+      setLocalUnauthorized,
+      setSelectedAccountId,
+      onUnauthorized,
+      onClose,
+    });
   };
 
   return (
@@ -199,7 +245,7 @@ export function DiagnosticsScreen({
               className="select-input"
               data-testid="diagnostics-account-select"
               value={selectedAccountId}
-              disabled={running || opsUnauthorized}
+              disabled={running || effectiveUnauthorized}
               onChange={(e) => setSelectedAccountId(e.target.value)}
             >
               <option value="">Slot đang phục vụ / mặc định</option>
@@ -215,7 +261,7 @@ export function DiagnosticsScreen({
             type="button"
             className="btn btn--primary"
             data-testid="diagnostics-run"
-            disabled={running || opsUnauthorized}
+            disabled={running || effectiveUnauthorized}
             onClick={() => void handleRunDiagnostics()}
           >
             <Play size={13} />
@@ -230,7 +276,7 @@ export function DiagnosticsScreen({
           </div>
         ) : null}
 
-        {report && !opsUnauthorized ? (
+        {report && !effectiveUnauthorized ? (
           <div className="diagnostics-steps" data-testid="diagnostics-steps-list">
             <div className="muted-text tabular">
               Kiểm tra lúc: {formatLocalDateTime(report.checkedAt)}
@@ -274,7 +320,7 @@ export function DiagnosticsScreen({
                 className="select-input"
                 data-testid="diagnostics-ask-kind"
                 value={assistKind}
-                disabled={running || opsUnauthorized}
+                disabled={running || effectiveUnauthorized}
                 onChange={(e) => setAssistKind(e.target.value as AssistanceKind)}
               >
                 {ASSISTANCE_KINDS.map((k) => (
@@ -290,7 +336,7 @@ export function DiagnosticsScreen({
             kind={assistKind}
             accountId={selectedAccountId || null}
             initialPreview={initialAssistancePreview}
-            opsUnauthorized={opsUnauthorized}
+            opsUnauthorized={effectiveUnauthorized}
             onUnauthorized={onUnauthorized}
           />
         </section>

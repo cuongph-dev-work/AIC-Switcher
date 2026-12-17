@@ -1,5 +1,5 @@
 import { renderToStaticMarkup } from "react-dom/server";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { AskAiBox } from "../components/AskAiBox";
 import {
   AddCodexModal,
@@ -10,7 +10,7 @@ import {
 import type { AssistanceKind, CodexAccount, DiagnosticReport } from "../types";
 import { copyPreviewWithFallback } from "../utils/mainWindowPlugins";
 import { runAskAiPreview } from "../utils/opsControllers";
-import { DiagnosticsScreen } from "./DiagnosticsScreen";
+import { DiagnosticsScreen, executeDiagnosticsRun } from "./DiagnosticsScreen";
 
 function makeAccount(): CodexAccount {
   return {
@@ -220,5 +220,94 @@ describe("DiagnosticsScreen & AskAiBox (UI-WIN-06)", () => {
     expect(diagHtml).toContain('data-testid="diagnostics-account-select" disabled=""');
     expect(diagHtml).toContain('data-testid="diagnostics-ask-kind" disabled=""');
     expect(diagHtml).toContain('data-testid="diagnostics-run" disabled=""');
+  });
+
+  it("ignores in-flight diagnostic report once unauthorized flips true and locks locally on ERR_UNAUTHORIZED", async () => {
+    let resolveRun!: (report: DiagnosticReport) => void;
+    const runningRef = { current: false };
+    const unauthorizedRef = { current: false };
+    const mountedRef = { current: true };
+    const setReport = vi.fn();
+    const setErrorMessage = vi.fn();
+    const setLocalUnauthorized = vi.fn();
+    const setRunning = vi.fn();
+    const setSelectedAccountId = vi.fn();
+    const onUnauthorized = vi.fn();
+    const onClose = vi.fn();
+
+    const firstRun = executeDiagnosticsRun({
+      accountId: "cdx_1",
+      runningRef,
+      unauthorizedRef,
+      mountedRef,
+      runDiagnostics: () =>
+        new Promise<DiagnosticReport>((resolve) => {
+          resolveRun = resolve;
+        }),
+      setRunning,
+      setErrorMessage,
+      setReport,
+      setLocalUnauthorized,
+      setSelectedAccountId,
+      onUnauthorized,
+      onClose,
+    });
+    expect(runningRef.current).toBe(true);
+    unauthorizedRef.current = true;
+    resolveRun(makeSampleReport());
+    await firstRun;
+    expect(setReport).not.toHaveBeenCalled();
+    expect(runningRef.current).toBe(false);
+
+    // Separate flow: backend rejects with ERR_UNAUTHORIZED -> local lock + callbacks + short-circuit second call
+    const localAuthRef = { current: false };
+    const runMock = vi.fn().mockRejectedValue({
+      code: "ERR_UNAUTHORIZED",
+      message: "Unauthorized window",
+    });
+    const setReport2 = vi.fn();
+    const setError2 = vi.fn();
+    const setLocalAuth2 = vi.fn((next: boolean) => {
+      localAuthRef.current = next;
+    });
+    const onUnauth2 = vi.fn();
+    const onClose2 = vi.fn();
+
+    await executeDiagnosticsRun({
+      accountId: "cdx_1",
+      runningRef: { current: false },
+      unauthorizedRef: localAuthRef,
+      mountedRef: { current: true },
+      runDiagnostics: runMock,
+      setRunning: vi.fn(),
+      setErrorMessage: setError2,
+      setReport: setReport2,
+      setLocalUnauthorized: setLocalAuth2,
+      setSelectedAccountId: vi.fn(),
+      onUnauthorized: onUnauth2,
+      onClose: onClose2,
+    });
+    expect(localAuthRef.current).toBe(true);
+    expect(setLocalAuth2).toHaveBeenCalledWith(true);
+    expect(setReport2).toHaveBeenCalledWith(null);
+    expect(setError2).toHaveBeenLastCalledWith("Cửa sổ này không được phép.");
+    expect(onUnauth2).toHaveBeenCalledTimes(1);
+    expect(onClose2).toHaveBeenCalledTimes(1);
+
+    await executeDiagnosticsRun({
+      accountId: "cdx_1",
+      runningRef: { current: false },
+      unauthorizedRef: localAuthRef,
+      mountedRef: { current: true },
+      runDiagnostics: runMock,
+      setRunning: vi.fn(),
+      setErrorMessage: setError2,
+      setReport: setReport2,
+      setLocalUnauthorized: setLocalAuth2,
+      setSelectedAccountId: vi.fn(),
+      onUnauthorized: onUnauth2,
+      onClose: onClose2,
+    });
+    expect(runMock).toHaveBeenCalledTimes(1);
   });
 });

@@ -15,7 +15,9 @@ import {
 import {
   createEmptyScheduleRule,
   normalizeScheduleRulesForSave,
+  validateRevisionCounter,
   validateScheduleRules,
+  validateScheduleTime,
   validateUsageModel,
   validateUsageRange,
 } from "./opsValidation";
@@ -387,8 +389,41 @@ describe("opsValidation", () => {
         days: "1,2" as unknown as number[],
         time: 900 as unknown as string,
       },
+      null as unknown as ReturnType<typeof createEmptyScheduleRule>,
     ]);
     expect(coerced[0]).toMatchObject({ days: [], time: "" });
+    expect(coerced[1]).toMatchObject({ id: "", accountId: "", enabled: false, days: [], time: "" });
     expect(validateScheduleRules(coerced, validSlots).ok).toBe(false);
+
+    expect(validateScheduleTime(900 as unknown as string)).toBe(false);
+    expect(validateScheduleTime(null as unknown as string)).toBe(false);
+    expect(validateScheduleRules(null as unknown as [], validSlots).ok).toBe(false);
+    expect(validateScheduleRules([null as unknown as ReturnType<typeof createEmptyScheduleRule>], validSlots).ok).toBe(false);
+    expect(
+      validateScheduleRules(
+        [
+          {
+            ...createEmptyScheduleRule("default-codex"),
+            enabled: "true" as unknown as boolean,
+          },
+        ],
+        validSlots,
+      ).ok,
+    ).toBe(false);
+    expect(
+      validateScheduleRules(
+        [
+          {
+            ...createEmptyScheduleRule("default-codex"),
+            time: 900 as unknown as string,
+          },
+        ],
+        validSlots,
+      ).ok,
+    ).toBe(false);
+    expect(validateRevisionCounter([42] as unknown as string)).toBe(false);
+    expect(validateRevisionCounter({} as unknown as string)).toBe(false);
+    expect(validateUsageRange(123 as unknown as string, "2026-12-17T10:00:00Z").ok).toBe(false);
+    expect(validateUsageModel(123 as unknown as string, ["gpt-5.4"]).ok).toBe(false);
   });
 });

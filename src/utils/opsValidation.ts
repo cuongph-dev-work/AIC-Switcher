@@ -38,6 +38,9 @@ export function createEmptyScheduleRule(accountId: string): ScheduleRule {
 }
 
 export function validateScheduleTime(time: string): boolean {
+  if (typeof time !== "string") {
+    return false;
+  }
   return TIME_24H_RE.test(time.trim());
 }
 
@@ -45,26 +48,47 @@ export function validateRevisionCounter(rev: OpsCounter): boolean {
   if (typeof rev === "number") {
     return Number.isInteger(rev) && rev >= 0 && rev <= Number.MAX_SAFE_INTEGER;
   }
+  if (typeof rev !== "string") {
+    return false;
+  }
   return /^\d+$/.test(rev);
 }
 
 export function normalizeScheduleRulesForSave(
   rules: readonly ScheduleRule[],
 ): ScheduleRule[] {
-  if (!Array.isArray(rules)) return [];
-  return rules.map((rule) => ({
-    id: rule.id,
-    accountId: rule.accountId,
-    enabled: rule.enabled,
-    days: Array.isArray(rule.days) ? [...rule.days] : [],
-    time: typeof rule.time === "string" ? rule.time.trim() : "",
-  }));
+  if (!Array.isArray(rules as unknown)) return [];
+  return rules.map((rule) => {
+    if (!rule || typeof rule !== "object") {
+      return {
+        id: "",
+        accountId: "",
+        enabled: false,
+        days: [],
+        time: "",
+      };
+    }
+    return {
+      id: rule.id,
+      accountId: rule.accountId,
+      enabled: rule.enabled,
+      days: Array.isArray(rule.days as unknown) ? [...rule.days] : [],
+      time: typeof rule.time === "string" ? rule.time.trim() : "",
+    };
+  });
 }
 
 export function validateScheduleRules(
   rules: readonly ScheduleRule[],
   validAccountIds: ReadonlySet<string>,
 ): OpsValidationResult {
+  if (!Array.isArray(rules as unknown)) {
+    return {
+      ok: false,
+      message: "Danh sách lịch không hợp lệ.",
+      fieldSelector: '[data-testid="schedule-save"]',
+    };
+  }
   if (rules.length > MAX_SCHEDULE_RULES) {
     return {
       ok: false,
@@ -78,6 +102,8 @@ export function validateScheduleRules(
 
   for (const rule of rules) {
     if (
+      !rule ||
+      typeof rule !== "object" ||
       typeof rule.id !== "string" ||
       !rule.id ||
       !SAFE_RULE_ID_REGEX.test(rule.id) ||
@@ -92,7 +118,20 @@ export function validateScheduleRules(
     }
     seenIds.add(rule.id);
 
-    if (!rule.accountId || !validAccountIds.has(rule.accountId)) {
+    if (typeof rule.enabled !== "boolean") {
+      return {
+        ok: false,
+        message: "Trạng thái bật/tắt của lịch không hợp lệ.",
+        fieldSelector: '[data-testid="schedule-save"]',
+        ruleId: rule.id,
+      };
+    }
+
+    if (
+      typeof rule.accountId !== "string" ||
+      !rule.accountId ||
+      !validAccountIds.has(rule.accountId)
+    ) {
       return {
         ok: false,
         message: "Mỗi lịch phải chọn một slot Codex hiện có.",
@@ -102,7 +141,7 @@ export function validateScheduleRules(
     }
 
     if (
-      !Array.isArray(rule.days) ||
+      !Array.isArray(rule.days as unknown) ||
       rule.days.length === 0 ||
       rule.days.some((d) => !Number.isInteger(d) || d < 1 || d > 7)
     ) {
@@ -153,6 +192,13 @@ export function validateScheduleRules(
 }
 
 export function validateUsageRange(fromIso: string, toIso: string): OpsValidationResult {
+  if (typeof fromIso !== "string" || typeof toIso !== "string") {
+    return {
+      ok: false,
+      message: "Khoảng thời gian Usage phải dương (mốc bắt đầu trước mốc kết thúc).",
+      fieldSelector: '[data-testid="usage-range-start"]',
+    };
+  }
   const fromMs = Date.parse(fromIso);
   const toMs = Date.parse(toIso);
   if (Number.isNaN(fromMs) || Number.isNaN(toMs) || fromMs >= toMs) {
@@ -176,11 +222,21 @@ export function validateUsageModel(
   model: string | null | undefined,
   observedModels: readonly string[],
 ): { ok: true; value: string | null } | { ok: false; message: string; fieldSelector: string } {
-  if (!model || model.trim() === "") {
+  if (model === null || model === undefined) {
     return { ok: true, value: null };
   }
+  if (typeof model !== "string") {
+    return {
+      ok: false,
+      message: "Chỉ chọn model đã ghi nhận trong danh sách hoặc unknown.",
+      fieldSelector: '[data-testid="usage-model"]',
+    };
+  }
   const trimmed = model.trim();
-  if (trimmed === "unknown" || observedModels.includes(trimmed)) {
+  if (trimmed === "") {
+    return { ok: true, value: null };
+  }
+  if (trimmed === "unknown" || (Array.isArray(observedModels) && observedModels.includes(trimmed))) {
     return { ok: true, value: trimmed };
   }
   return {

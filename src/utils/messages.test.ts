@@ -643,5 +643,60 @@ describe("message catalog, error mapping, and edge helpers", () => {
     expect(redactSensitiveUiText(unclosedQuotes)).toContain("Bearer [REDACTED]");
     expect(redactSensitiveUiText(unclosedQuotes)).not.toContain("tail_sec");
     expect(performance.now() - quoteStressStart).toBeLessThan(250);
+
+    // HTTP obs-fold Cookie / Set-Cookie continuations & preservation boundaries
+    expect(redactSensitiveUiText("Cookie:\n  sid=secret")).toBe("Cookie:\n  [REDACTED]");
+    expect(redactSensitiveUiText("Set-Cookie:\r\n  session=secret; HttpOnly")).toBe(
+      "Set-Cookie:\r\n  [REDACTED]",
+    );
+    expect(redactSensitiveUiText("Cookie: a=1;\r\n  sid=secret")).toBe(
+      "Cookie: [REDACTED]",
+    );
+    expect(redactSensitiveUiText('Cookie:\n  "sid=secret"; auth=xyz')).toBe(
+      "Cookie:\n  [REDACTED]",
+    );
+    expect(redactSensitiveUiText("Cookie: [REDACTED]\n  sid=secret")).toBe(
+      "Cookie: [REDACTED]",
+    );
+    expect(
+      redactSensitiveUiText("  Cookie: [REDACTED]\n  X-Request-Id: req-123"),
+    ).toBe("  Cookie: [REDACTED]\n  X-Request-Id: req-123");
+    expect(redactSensitiveUiText("Cookie:\n\n  safe text")).toBe(
+      "Cookie:\n\n  safe text",
+    );
+
+    // Multiline structured set-cookie alongside single-line RFC 6265 bracket cookie names
+    expect(
+      redactSensitiveUiText('set-cookie: [\n  "session=secret_val",\n  "csrf=tok"\n]'),
+    ).toBe("set-cookie: [REDACTED]");
+    expect(
+      redactSensitiveUiText(
+        'set-cookie:\n  [\n    "session=secret_val",\n    "csrf=tok"\n  ]\nX-Safe: ok',
+      ),
+    ).toBe("set-cookie:\n  [REDACTED]\nX-Safe: ok");
+
+    // Truncated / malformed multi-backslash escaped JSON secrets + long backslash stress test
+    const truncatedDoubleEscaped =
+      '{"outer":"{\\"msg\\":\\"Bearer \\\\\\"my_secret_tok\\\\\\"';
+    const truncatedRedacted = redactSensitiveUiText(truncatedDoubleEscaped);
+    expect(truncatedRedacted).toContain("[REDACTED]");
+    expect(truncatedRedacted).not.toContain("my_secret_tok");
+
+    const malformedNewlineBearer =
+      '{"outer":"line1\n{\\"msg\\":\\"Bearer \\\\\\"my_secret_tok\\\\\\"\\"}"}';
+    const malformedBearerRedacted = redactSensitiveUiText(malformedNewlineBearer);
+    expect(malformedBearerRedacted).toContain("[REDACTED]");
+    expect(malformedBearerRedacted).not.toContain("my_secret_tok");
+
+    const malformedNewlineKey =
+      '{"outer":"line1\n{\\\\\\"access_token\\\\\\":\\\\\\"SECRET\\\\\\"}"}';
+    const malformedKeyRedacted = redactSensitiveUiText(malformedNewlineKey);
+    expect(malformedKeyRedacted).toContain("[REDACTED]");
+    expect(malformedKeyRedacted).not.toContain("SECRET");
+
+    const bsStressStart = performance.now();
+    const longBackslashes = `Bearer ${"\\".repeat(50_000)}x`;
+    expect(redactSensitiveUiText(longBackslashes)).toBe("Bearer [REDACTED]");
+    expect(performance.now() - bsStressStart).toBeLessThan(250);
   });
 });
