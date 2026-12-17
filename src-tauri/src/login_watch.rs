@@ -887,7 +887,10 @@ async fn finalize_codex_login_success(
     let mode = job.mode;
     let acc_id = job.account_id.clone();
     let acc_name = job.account_name.clone();
+    let config_dir = job.config_dir.clone();
     let saved = tokio::task::spawn_blocking(move || {
+        let detected_email =
+            crate::refresh::read_codex_auth_info(&config_dir).and_then(|a| a.email.clone());
         st_save.update_state(|st| {
             match mode {
                 StartCodexLoginMode::NewProfile => {
@@ -896,6 +899,7 @@ async fn finalize_codex_login_success(
                         st.codex_accounts.push(StoredCodexAccount {
                             id: acc_id.clone(),
                             name: acc_name.unwrap_or_else(|| "Codex Account".to_string()),
+                            email: detected_email.clone(),
                             plan: None,
                             is_default: false,
                             order: max_order + 1,
@@ -910,6 +914,9 @@ async fn finalize_codex_login_success(
                 StartCodexLoginMode::Relogin => {
                     if let Some(acc) = st.codex_accounts.iter_mut().find(|a| a.id == acc_id) {
                         acc.state = AccountState::Idle;
+                        if let Some(ref email) = detected_email {
+                            acc.email = Some(email.clone());
+                        }
                     }
                 }
             }
@@ -1405,6 +1412,142 @@ mod tests {
         let events = sink.agy_done.lock().unwrap();
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].status, LoginStatus::Cancelled);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn finalize_codex_login_captures_email_on_new_profile_and_updates_on_relogin() {
+        use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+
+        fn jwt_email(email: &str) -> String {
+            let hdr = URL_SAFE_NO_PAD.encode(br#"{"alg":"RS256"}"#);
+            let pay = URL_SAFE_NO_PAD.encode(
+                serde_json::to_vec(&serde_json::json!({ "email": email })).unwrap(),
+            );
+            format!("{hdr}.{pay}.sig")
+        }
+
+        let dir = std::env::temp_dir().join(format!("aisw-wrk04-email-{}", Uuid::new_v4()));
+        let store = Store::for_test(dir.clone()).unwrap();
+        let state = StoredState::default();
+        store.save_state(&state).unwrap();
+
+        let runtime = Arc::new(ProxyRuntimeState::from_stored(&state, "aisw_test123456".into()));
+        let locks = Arc::new(AppLocks::default());
+        let sink = Arc::new(TestSink::default());
+        let agy_backend: Arc<dyn AgyCliBackend> = Arc::new(MockAgy {
+            email_after_polls: StdMutex::new((0, None)),
+            cred: StdMutex::new(None),
+            usage_res: StdMutex::new(Err(ErrorPayload::new(ErrorCode::ErrUpstream, "unused"))),
+        });
+
+        let acc_dir = store.account_dir(&ToolId::Codex, "cdx_login1").unwrap();
+        fs::create_dir_all(&acc_dir).unwrap();
+        fs::write(
+            acc_dir.join("auth.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "tokens": {
+                    "access_token": "tok1",
+                    "id_token": jwt_email("First.Login@Company.VN")
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        finalize_codex_login_success(
+            &store,
+            &runtime,
+            &locks,
+            sink.as_ref(),
+            &agy_backend,
+            &CodexLoginWatchJob {
+                pending_id: "p1".into(),
+                mode: StartCodexLoginMode::NewProfile,
+                account_id: "cdx_login1".into(),
+                account_name: Some("Login Slot".into()),
+                config_dir: acc_dir.clone(),
+                binary_path: PathBuf::from(r"C:\fake\codex.exe"),
+                timeout: Duration::from_secs(10),
+                poll_interval: Duration::from_secs(1),
+            },
+        )
+        .await;
+
+        let after_new = store.load_state_resilient().unwrap().state;
+        assert_eq!(
+            after_new.codex_accounts[0].email.as_deref(),
+            Some("first.login@company.vn")
+        );
+
+        // Relogin with omitted email preserves previous email; with new email updates it.
+        fs::write(
+            acc_dir.join("auth.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "tokens": { "access_token": "tok2_no_jwt" }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        finalize_codex_login_success(
+            &store,
+            &runtime,
+            &locks,
+            sink.as_ref(),
+            &agy_backend,
+            &CodexLoginWatchJob {
+                pending_id: "p2".into(),
+                mode: StartCodexLoginMode::Relogin,
+                account_id: "cdx_login1".into(),
+                account_name: None,
+                config_dir: acc_dir.clone(),
+                binary_path: PathBuf::from(r"C:\fake\codex.exe"),
+                timeout: Duration::from_secs(10),
+                poll_interval: Duration::from_secs(1),
+            },
+        )
+        .await;
+        let after_relogin_keep = store.load_state_resilient().unwrap().state;
+        assert_eq!(
+            after_relogin_keep.codex_accounts[0].email.as_deref(),
+            Some("first.login@company.vn")
+        );
+
+        fs::write(
+            acc_dir.join("auth.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "tokens": {
+                    "access_token": "tok3",
+                    "id_token": jwt_email("Updated.Login@Company.VN")
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        finalize_codex_login_success(
+            &store,
+            &runtime,
+            &locks,
+            sink.as_ref(),
+            &agy_backend,
+            &CodexLoginWatchJob {
+                pending_id: "p3".into(),
+                mode: StartCodexLoginMode::Relogin,
+                account_id: "cdx_login1".into(),
+                account_name: None,
+                config_dir: acc_dir,
+                binary_path: PathBuf::from(r"C:\fake\codex.exe"),
+                timeout: Duration::from_secs(10),
+                poll_interval: Duration::from_secs(1),
+            },
+        )
+        .await;
+        let after_relogin_update = store.load_state_resilient().unwrap().state;
+        assert_eq!(
+            after_relogin_update.codex_accounts[0].email.as_deref(),
+            Some("updated.login@company.vn")
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

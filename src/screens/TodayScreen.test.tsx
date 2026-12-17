@@ -20,6 +20,7 @@ function makeSnapshot(): AppSnapshot {
       {
         id: "default-codex",
         name: "Machine Default",
+        email: "default.slot@company.vn",
         plan: "Plus",
         isDefault: true,
         order: 1,
@@ -183,6 +184,8 @@ describe("TodayScreen (UI-WIN-05)", () => {
     expect(html).toContain("Chưa xác nhận được, kiểm tra quota");
     expect(html).toContain('data-testid="wake-check-quota-run-unconfirmed"');
     expect(html).toContain('aria-label="Đọc quota cho Machine Default"');
+    expect(html).toContain('data-testid="today-slot-email-default-codex"');
+    expect(html).toContain("default.slot@company.vn");
   });
 
   it("disables schedule edits and wakeup retry when storage is unavailable while keeping Diagnostics enabled", () => {

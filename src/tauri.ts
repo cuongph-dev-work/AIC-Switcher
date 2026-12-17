@@ -439,6 +439,7 @@ function createBrowserDevMock(): { api: ApiClient; listenEvent: ListenEventFn } 
       {
         id: "default-codex",
         name: "Machine Default",
+        email: "cuong.default@company.vn",
         plan: "Plus",
         isDefault: true,
         order: 1,
@@ -471,6 +472,7 @@ function createBrowserDevMock(): { api: ApiClient; listenEvent: ListenEventFn } 
       {
         id: "cdx_a1b2c3d4",
         name: "Codex Work",
+        email: "work.pool@company.vn",
         plan: "Pro",
         isDefault: false,
         order: 2,
@@ -503,6 +505,7 @@ function createBrowserDevMock(): { api: ApiClient; listenEvent: ListenEventFn } 
       {
         id: "cdx_e5f60718",
         name: "Reserve Slot",
+        email: "reserve.slot@company.vn",
         plan: "Plus",
         isDefault: false,
         order: 3,
@@ -947,6 +950,7 @@ function createBrowserDevMock(): { api: ApiClient; listenEvent: ListenEventFn } 
       const newAcc: CodexAccount = {
         id: "default-codex",
         name: check.value,
+        email: "default.mock@company.vn",
         plan: "Plus",
         isDefault: true,
         order: mockState.codexAccounts.length + 1,
@@ -986,6 +990,7 @@ function createBrowserDevMock(): { api: ApiClient; listenEvent: ListenEventFn } 
           const created: CodexAccount = {
             id,
             name: (req.name ?? "Codex Account").trim(),
+            email: "new.profile@company.vn",
             plan: "Plus",
             isDefault: false,
             order: mockState.codexAccounts.length + 1,

@@ -148,6 +148,7 @@ fn codex_slot(id: &str, account_state: AccountState, pool_enabled: bool, five_ho
     StoredCodexAccount {
         id: id.to_string(),
         name: format!("Slot {id}"),
+        email: None,
         plan: Some("Pro".into()),
         is_default: false,
         order: 1,

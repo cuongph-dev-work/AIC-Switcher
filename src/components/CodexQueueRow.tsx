@@ -7,7 +7,7 @@ import {
   codexWeeklyTone,
   getCodexRowStatus,
 } from "../utils/quota";
-import { QuotaBar } from "./QuotaBar";
+import { CodexStackedQuota } from "./CodexStackedQuota";
 
 interface CodexQueueRowProps {
   account: CodexAccount;
@@ -154,6 +154,15 @@ export function CodexQueueRow({
           {account.plan ? <span className="plan-pill">{account.plan}</span> : null}
           {account.isDefault ? <span className="plan-pill">Default</span> : null}
         </div>
+        {account.email ? (
+          <span
+            className="account-email mono"
+            title={account.email}
+            data-testid={`codex-row-${account.id}-email`}
+          >
+            {account.email}
+          </span>
+        ) : null}
         <div className="row-status-line">
           <span className={`status-text--${rowStatus.tone}`}>
             {rowStatus.label}
@@ -189,17 +198,15 @@ export function CodexQueueRow({
         </div>
       </div>
 
-      <QuotaBar
-        presentation={fiveHourPres}
-        window={account.quota?.fiveHour}
+      <CodexStackedQuota
+        accountId={account.id}
+        fiveHourPresentation={fiveHourPres}
+        fiveHourWindow={account.quota?.fiveHour}
+        weeklyPresentation={weeklyPres}
+        weeklyWindow={account.quota?.weekly}
         quotaError={account.quota?.error}
-        markerPct={proxyConfig.failoverRemainingPct}
-      />
-
-      <QuotaBar
-        presentation={weeklyPres}
-        window={account.quota?.weekly}
-        quotaError={account.quota?.error}
+        failoverRemainingPct={proxyConfig.failoverRemainingPct}
+        nowMs={nowMs}
       />
 
       <div>

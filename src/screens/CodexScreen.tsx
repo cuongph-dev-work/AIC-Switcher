@@ -693,8 +693,7 @@ export function CodexScreen({
           <div className="queue-header">
             <span>Order</span>
             <span>Account</span>
-            <span>5-hour left</span>
-            <span>Weekly left</span>
+            <span>Quota · 5h / 7d</span>
             <span>Pool</span>
             <span className="sr-only">Actions</span>
           </div>

@@ -151,6 +151,7 @@ async fn with_quota(app: Router) -> (Arc<AppController>, std::path::PathBuf, Joi
             state.codex_accounts.push(StoredCodexAccount {
                 id: "cdx_fake".into(),
                 name: "Synthetic".into(),
+                email: None,
                 plan: None,
                 is_default: false,
                 order: 1,

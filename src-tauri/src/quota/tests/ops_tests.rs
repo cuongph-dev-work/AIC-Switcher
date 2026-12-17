@@ -31,6 +31,7 @@ async fn older_quota_read_cannot_replace_a_newer_committed_read() {
         state.codex_accounts.push(StoredCodexAccount {
             id: "cdx_order".into(),
             name: "Synthetic".into(),
+            email: None,
             plan: None,
             is_default: false,
             order: 1,
@@ -129,6 +130,7 @@ async fn quota_ops_projects_only_committed_success_and_keeps_job_epoch() {
         state.codex_accounts.push(StoredCodexAccount {
             id: "cdx_ops".into(),
             name: "ops-private-name-marker".into(),
+            email: None,
             plan: None,
             is_default: false,
             order: 1,

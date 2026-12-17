@@ -121,6 +121,7 @@ fn make_slot(id: &str, name: &str, order: u32, five_pct: f64) -> StoredCodexAcco
     StoredCodexAccount {
         id: id.into(),
         name: name.into(),
+        email: None,
         plan: Some("plus".into()),
         is_default: false,
         order,

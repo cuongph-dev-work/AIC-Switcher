@@ -331,6 +331,8 @@ pub struct StoredCodexAccount {
     pub id: String,
     pub name: String,
     #[serde(default)]
+    pub email: Option<String>,
+    #[serde(default)]
     pub plan: Option<String>,
     #[serde(default)]
     pub is_default: bool,
@@ -353,6 +355,8 @@ pub struct StoredCodexAccount {
 pub struct CodexAccount {
     pub id: String,
     pub name: String,
+    #[serde(default)]
+    pub email: Option<String>,
     #[serde(default)]
     pub plan: Option<String>,
     #[serde(default)]
@@ -401,6 +405,7 @@ impl CodexAccount {
         Self {
             id: stored.id.clone(),
             name: stored.name.clone(),
+            email: stored.email.clone(),
             plan: stored.plan.clone(),
             is_default: stored.is_default,
             order: stored.order,
@@ -1156,6 +1161,29 @@ pub fn normalize_failover_pct(pct: u8) -> u8 {
     }
 }
 
+pub fn normalize_optional_email(raw: Option<&str>) -> Option<String> {
+    let trimmed = raw?.trim().to_ascii_lowercase();
+    if trimmed.is_empty()
+        || trimmed.len() > 254
+        || trimmed.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return None;
+    }
+    let (local, domain) = trimmed.split_once('@')?;
+    if local.is_empty()
+        || local.len() > 64
+        || domain.contains('@')
+        || domain.is_empty()
+        || !domain.contains('.')
+        || domain.starts_with('.')
+        || domain.ends_with('.')
+        || domain.contains("..")
+    {
+        return None;
+    }
+    Some(trimmed)
+}
+
 pub fn compute_initials(name_or_email: &str) -> String {
     let trimmed = name_or_email.trim();
     let base = if trimmed.contains('@') && !trimmed.contains(' ') {
@@ -1678,6 +1706,7 @@ mod tests {
                            quota: Option<QuotaInfo>| StoredCodexAccount {
             id: "cdx_1".into(),
             name: "Slot 1".into(),
+            email: Some("slot1@example.com".into()),
             plan: Some("plus".into()),
             is_default: false,
             order: 1,
@@ -1841,6 +1870,7 @@ mod tests {
             CodexAccount {
                 id: "1".into(),
                 name: "A".into(),
+                email: None,
                 plan: None,
                 is_default: true,
                 order: 1,
@@ -1855,6 +1885,7 @@ mod tests {
             CodexAccount {
                 id: "2".into(),
                 name: "B".into(),
+                email: None,
                 plan: None,
                 is_default: false,
                 order: 2,
@@ -1869,6 +1900,7 @@ mod tests {
             CodexAccount {
                 id: "3".into(),
                 name: "C".into(),
+                email: None,
                 plan: None,
                 is_default: false,
                 order: 3,
@@ -2071,5 +2103,35 @@ mod tests {
         assert_eq!(legacy.latest_version, None);
         assert!(!legacy.update_available);
         assert_eq!(legacy.version_checked_at, None);
+    }
+
+    #[test]
+    fn normalize_optional_email_and_stored_codex_account_default_on_missing() {
+        assert_eq!(
+            normalize_optional_email(Some("  Cuong.Work@Company.VN ")),
+            Some("cuong.work@company.vn".to_string())
+        );
+        for bad in [
+            "",
+            "   ",
+            "no-at-sign.com",
+            "a@b@c.com",
+            "@example.com",
+            "user@",
+            "user@localhost",
+            "user@.example.com",
+            "user@example.com.",
+            "user@ex..ample.com",
+            "user\n@example.com",
+            "bad user@example.com",
+        ] {
+            assert_eq!(normalize_optional_email(Some(bad)), None, "bad={bad:?}");
+        }
+        let too_long = format!("{}@example.com", "a".repeat(250));
+        assert_eq!(normalize_optional_email(Some(&too_long)), None);
+
+        let legacy_codex: StoredCodexAccount =
+            serde_json::from_str(r#"{"id":"cdx_legacy","name":"Legacy Slot"}"#).unwrap();
+        assert_eq!(legacy_codex.email, None);
     }
 }

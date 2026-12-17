@@ -7,6 +7,7 @@ import {
   codexFiveHourTone,
   codexWeeklyTone,
   formatQuotaTooltip,
+  formatCompactResetCountdown,
   formatRelativeTime,
   formatRemainingPct,
   formatResetCountdown,
@@ -20,6 +21,7 @@ function makeCodexAccount(overrides: Partial<CodexAccount> = {}): CodexAccount {
   return {
     id: "cdx_1",
     name: "Work Slot",
+    email: "work@example.com",
     plan: "Plus",
     isDefault: false,
     order: 1,
@@ -483,6 +485,43 @@ describe("getCodexRowStatus 8-level priority order", () => {
     expect(formatResetCountdown("2026-12-16T04:59:00Z", now)).toBe("Resetting soon");
     expect(formatResetCountdown("invalid-date", now)).toBe("—");
     expect(formatResetCountdown(null, now)).toBe("—");
+
+    expect(
+      formatCompactResetCountdown(
+        { label: "5-hour left", remainingPct: 68, resetAt: "2026-12-18T08:30:00Z" },
+        { showIdleWhenFull: true, nowMs: now },
+      ),
+    ).toBe("2d 3h");
+    expect(
+      formatCompactResetCountdown(
+        { label: "5-hour left", remainingPct: 68, resetAt: "2026-12-16T07:15:00Z" },
+        { showIdleWhenFull: true, nowMs: now },
+      ),
+    ).toBe("2h 15m");
+    expect(
+      formatCompactResetCountdown(
+        { label: "5-hour left", remainingPct: 68, resetAt: "2026-12-16T05:00:20Z" },
+        { showIdleWhenFull: true, nowMs: now },
+      ),
+    ).toBe("1m");
+    expect(
+      formatCompactResetCountdown(
+        { label: "5-hour left", remainingPct: 68, resetAt: "2026-12-16T04:59:00Z" },
+        { showIdleWhenFull: true, nowMs: now },
+      ),
+    ).toBe("Soon");
+    expect(
+      formatCompactResetCountdown(
+        { label: "5-hour left", remainingPct: 100, resetAt: null },
+        { showIdleWhenFull: true, nowMs: now },
+      ),
+    ).toBe("Idle");
+    expect(
+      formatCompactResetCountdown(
+        { label: "Weekly left", remainingPct: 100, resetAt: null },
+        { showIdleWhenFull: false, nowMs: now },
+      ),
+    ).toBe("—");
 
     expect(formatRelativeTime("2026-12-16T04:59:30Z", now)).toBe("Just now");
     expect(formatRelativeTime("2026-12-16T04:55:00Z", now)).toBe("5m ago");

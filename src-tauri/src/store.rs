@@ -469,6 +469,7 @@ pub fn normalize_stored_state(state: &mut StoredState) {
     });
 
     for account in &mut state.codex_accounts {
+        account.email = crate::models::normalize_optional_email(account.email.as_deref());
         if account.state == AccountState::Active {
             account.state = AccountState::Idle;
         }
@@ -1013,6 +1014,7 @@ mod tests {
                 StoredCodexAccount {
                     id: "../bad".into(),
                     name: "Bad".into(),
+                    email: Some("bad@example.com".into()),
                     plan: None,
                     is_default: false,
                     order: 1,
@@ -1025,6 +1027,7 @@ mod tests {
                 StoredCodexAccount {
                     id: "cdx_a".into(),
                     name: "First A".into(),
+                    email: Some("  First.A@Example.COM ".into()),
                     plan: None,
                     is_default: false,
                     order: 5,
@@ -1037,6 +1040,7 @@ mod tests {
                 StoredCodexAccount {
                     id: "cdx_a".into(),
                     name: "Duplicate A".into(),
+                    email: None,
                     plan: None,
                     is_default: false,
                     order: 1,
@@ -1087,7 +1091,15 @@ mod tests {
         assert_eq!(state.codex_accounts.len(), 1);
         assert_eq!(state.codex_accounts[0].id, "cdx_a");
         assert_eq!(state.codex_accounts[0].name, "First A");
+        assert_eq!(
+            state.codex_accounts[0].email.as_deref(),
+            Some("first.a@example.com")
+        );
         assert_eq!(state.codex_accounts[0].order, 1);
+
+        state.codex_accounts[0].email = Some("bad\nemail@example.com".into());
+        normalize_stored_state(&mut state);
+        assert_eq!(state.codex_accounts[0].email, None);
 
         assert_eq!(state.antigravity_accounts.len(), 1);
         assert_eq!(state.antigravity_accounts[0].id, "agy_11112222");

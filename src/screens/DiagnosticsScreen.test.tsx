@@ -16,6 +16,7 @@ function makeAccount(): CodexAccount {
   return {
     id: "cdx_1",
     name: "Work Slot",
+    email: "work@example.com",
     plan: "Plus",
     isDefault: false,
     order: 1,

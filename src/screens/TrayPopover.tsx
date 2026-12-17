@@ -440,7 +440,10 @@ export function TrayPopover() {
                     >
                       <div className="tray-row-left">
                         <TrayCodexGlyph glyph={status.trayGlyph} />
-                        <span className="tray-row-name" title={acc.name}>
+                        <span
+                          className="tray-row-name"
+                          title={acc.email ? `${acc.name} (${acc.email})` : acc.name}
+                        >
                           {acc.name}
                         </span>
                       </div>

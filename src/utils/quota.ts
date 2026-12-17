@@ -440,6 +440,31 @@ export function formatResetCountdown(
   return `Resets in ${Math.max(1, mins)}m`;
 }
 
+export function formatCompactResetCountdown(
+  window: QuotaWindow | null | undefined,
+  options?: { showIdleWhenFull?: boolean; nowMs?: number },
+): string {
+  const nowMs = options?.nowMs ?? Date.now();
+  const resetAt = window?.resetAt;
+  if (resetAt) {
+    const target = Date.parse(resetAt);
+    if (Number.isFinite(target)) {
+      const diffSec = Math.floor((target - nowMs) / 1000);
+      if (diffSec <= 0) return "Soon";
+      const days = Math.floor(diffSec / 86_400);
+      const hours = Math.floor((diffSec % 86_400) / 3600);
+      const mins = Math.floor((diffSec % 3600) / 60);
+      if (days > 0) return `${days}d ${hours}h`;
+      if (hours > 0) return `${hours}h ${mins}m`;
+      return `${Math.max(1, mins)}m`;
+    }
+  }
+  if (options?.showIdleWhenFull && window?.remainingPct === 100) {
+    return "Idle";
+  }
+  return "—";
+}
+
 export function formatRelativeTime(
   iso: string | null | undefined,
   nowMs = Date.now(),

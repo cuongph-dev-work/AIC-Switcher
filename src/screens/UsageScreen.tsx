@@ -223,11 +223,13 @@ function GroupBreakdownTable({
   testId,
   rows,
   formatKey,
+  formatSubkey,
 }: {
   title: string;
   testId: string;
   rows: readonly UsageGroup[];
   formatKey: (key: string) => string;
+  formatSubkey?: (key: string) => string | null;
 }) {
   return (
     <section className="card ops-section" aria-label={title} data-testid={testId}>
@@ -253,9 +255,18 @@ function GroupBreakdownTable({
               </tr>
             </thead>
             <tbody>
-              {rows.map((row) => (
+              {rows.map((row) => {
+                const subkey = formatSubkey ? formatSubkey(row.key) : null;
+                return (
                 <tr key={row.key}>
-                  <td>{formatKey(row.key)}</td>
+                  <td>
+                    <div>{formatKey(row.key)}</div>
+                    {subkey ? (
+                      <div className="usage-slot-email mono" title={subkey}>
+                        {subkey}
+                      </div>
+                    ) : null}
+                  </td>
                   <td className="mono">{formatOpsCounter(row.stats.requests)}</td>
                   <td className="mono">
                     {formatOpsCounter(row.stats.attempts)} ({formatOpsCounter(row.stats.retries)}/
@@ -273,7 +284,8 @@ function GroupBreakdownTable({
                     {formatDurationMs(row.stats.p95DurationMs)}
                   </td>
                 </tr>
-              ))}
+                );
+              })}
             </tbody>
           </table>
         </div>
@@ -416,6 +428,11 @@ export function UsageScreen({
 
   const slotNamesById = useMemo(
     () => new Map(snapshot.codexAccounts.map((a) => [a.id, a.name])),
+    [snapshot.codexAccounts],
+  );
+
+  const slotEmailsById = useMemo(
+    () => new Map(snapshot.codexAccounts.map((a) => [a.id, a.email])),
     [snapshot.codexAccounts],
   );
 
@@ -1138,6 +1155,7 @@ export function UsageScreen({
             testId="usage-by-slot"
             rows={usageView.bySlot}
             formatKey={(key) => formatSlotLabel(key, slotNamesById)}
+            formatSubkey={(key) => slotEmailsById.get(key) ?? null}
           />
 
           <GroupBreakdownTable
