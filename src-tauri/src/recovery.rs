@@ -66,6 +66,11 @@ fn platform_sample() -> PlatformSample {
     }
 }
 
+pub(crate) fn scheduler_sample() -> (u64, Option<bool>) {
+    let sample = platform_sample();
+    (sample.active_ms, sample.online)
+}
+
 #[derive(Default)]
 struct Signals {
     previous: Option<PlatformSample>,

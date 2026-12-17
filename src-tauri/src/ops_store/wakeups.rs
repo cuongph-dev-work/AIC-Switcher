@@ -1,5 +1,6 @@
 use super::*;
 
+#[derive(Clone)]
 pub struct WakeupJob {
     pub run: Run,
     pub version: StoredRule,
@@ -114,7 +115,7 @@ impl OpsStore {
             ),
             WakeupOutcome::Unconfirmed => (
                 "unconfirmed",
-                None,
+                Some(RunReason::Unknown),
                 "claim_at IS NOT NULL AND status IN ('sending','verifying')",
             ),
             WakeupOutcome::Confirmed => (
@@ -143,9 +144,21 @@ impl OpsStore {
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|_| storage_error())?;
         let before = tx.execute("UPDATE runs SET status='skipped',reason='interrupted',finished_at=?1 WHERE claim_at IS NULL AND status IN ('queued','checking')", [now.timestamp_millis()]).map_err(|_| storage_error())?;
-        let after = tx.execute("UPDATE runs SET status='unconfirmed',reason=NULL,finished_at=?1 WHERE claim_at IS NOT NULL AND status IN ('sending','verifying')", [now.timestamp_millis()]).map_err(|_| storage_error())?;
+        let after = tx.execute("UPDATE runs SET status='unconfirmed',reason='interrupted',finished_at=?1 WHERE claim_at IS NOT NULL AND status IN ('sending','verifying')", [now.timestamp_millis()]).map_err(|_| storage_error())?;
         tx.commit().map_err(|_| storage_error())?;
         Ok(before + after)
+    }
+
+    pub fn settle_abandoned_wakeup(
+        &self,
+        id: &str,
+        timed_out: bool,
+        now: DateTime<Utc>,
+    ) -> Result<bool, ErrorPayload> {
+        self.connection()?.execute(
+            "UPDATE runs SET status=CASE WHEN claim_at IS NULL THEN CASE WHEN ?1 THEN 'failed' ELSE 'skipped' END ELSE 'unconfirmed' END,reason=CASE WHEN claim_at IS NULL AND ?1 THEN 'preflight' WHEN ?1 THEN 'unknown' ELSE 'interrupted' END,finished_at=?2 WHERE id=?3 AND status IN ('queued','checking','sending','verifying')",
+            params![timed_out, now.timestamp_millis(), id],
+        ).map(|changed| changed == 1).map_err(|_| storage_error())
     }
 }
 
@@ -349,6 +362,56 @@ mod tests {
                 assert!(!f.db.claim_wakeup(&job.run.id, &accounts, now).unwrap());
             }
             assert!(!f.db.mark_wakeup_sent(&job.run.id, now).unwrap());
+        }
+    }
+
+    #[test]
+    fn wakeups_abandoned_state_prevents_late_claim_and_preserves_manual_retry_rules() {
+        for timed_out in [false, true] {
+            let f = Fixture::new();
+            let jobs = f.db.queued_wakeups().unwrap();
+            for job in &jobs {
+                f.db.begin_wakeup(&job.run.id, &f.accounts, f.at).unwrap();
+            }
+            f.db.claim_wakeup(&jobs[1].run.id, &f.accounts, f.at)
+                .unwrap();
+            for job in &jobs {
+                assert!(f
+                    .db
+                    .settle_abandoned_wakeup(&job.run.id, timed_out, f.at)
+                    .unwrap());
+            }
+            assert!(!f
+                .db
+                .claim_wakeup(&jobs[0].run.id, &f.accounts, f.at)
+                .unwrap());
+            assert!(!f.db.mark_wakeup_sent(&jobs[1].run.id, f.at).unwrap());
+            for run in f.runs() {
+                if run.id == jobs[0].run.id {
+                    assert_eq!(
+                        run.status,
+                        if timed_out {
+                            RunStatus::Failed
+                        } else {
+                            RunStatus::Skipped
+                        }
+                    );
+                    assert_eq!(
+                        run.reason,
+                        Some(if timed_out {
+                            RunReason::Preflight
+                        } else {
+                            RunReason::Interrupted
+                        })
+                    );
+                    assert_eq!(run.retryable, timed_out);
+                } else {
+                    assert_eq!(run.status, RunStatus::Unconfirmed);
+                    assert!(!run.retryable);
+                    assert!(run.sent_at.is_none());
+                }
+            }
+            assert_eq!(f.db.recover_wakeups(f.at).unwrap(), 0);
         }
     }
 

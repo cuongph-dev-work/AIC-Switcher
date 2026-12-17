@@ -439,6 +439,7 @@ pub fn run() {
             // Background WRK-01 poller (500ms warm-up, then 300s periodic)
             let recovery_controller = Arc::clone(&controller);
             tauri::async_runtime::spawn(crate::recovery::run(recovery_controller));
+            tauri::async_runtime::spawn(crate::scheduler::run(Arc::clone(&controller)));
             let ctrl_poller = Arc::clone(&controller);
             let sink_poller = Arc::clone(&sink);
             tauri::async_runtime::spawn(async move {

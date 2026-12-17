@@ -54,6 +54,7 @@ pub enum QuotaTrigger {
     AccountAdded,
     PrimeConfirm,
     Recovery,
+    ScheduledPrime,
 }
 
 #[derive(Clone, Debug)]
@@ -553,7 +554,7 @@ fn should_check_codex_version(
                 now.signed_duration_since(dt.with_timezone(&Utc))
                     >= ChronoDuration::hours(CODEX_VERSION_CHECK_INTERVAL_HOURS)
             }),
-        QuotaTrigger::Manual | QuotaTrigger::AccountAdded | QuotaTrigger::PrimeConfirm | QuotaTrigger::Recovery => false,
+        QuotaTrigger::Manual | QuotaTrigger::AccountAdded | QuotaTrigger::PrimeConfirm | QuotaTrigger::Recovery | QuotaTrigger::ScheduledPrime => false,
     }
 }
 
@@ -714,7 +715,7 @@ async fn fetch_single_codex_quota(
     let now = Utc::now();
     if matches!(
         trigger,
-        QuotaTrigger::Startup | QuotaTrigger::Timer | QuotaTrigger::Recovery
+        QuotaTrigger::Startup | QuotaTrigger::Timer | QuotaTrigger::Recovery | QuotaTrigger::ScheduledPrime
     ) && !account.is_default
         && auto_refresh_enabled
     {
@@ -1045,7 +1046,7 @@ pub(crate) async fn run_quota_tick_filtered(
                 }
             }
         }
-        QuotaTrigger::AccountAdded | QuotaTrigger::PrimeConfirm => {
+        QuotaTrigger::AccountAdded | QuotaTrigger::PrimeConfirm | QuotaTrigger::ScheduledPrime => {
             run_codex = want_codex;
             run_agy = want_agy && agy_detected && !locks.is_agy_auth_busy();
         }

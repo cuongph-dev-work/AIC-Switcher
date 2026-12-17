@@ -3659,10 +3659,19 @@ mod tests {
     async fn stream_sniffer_incremental_framing_and_non_stream_cancel_on_stop() {
         let dir = std::env::temp_dir().join(format!("aisw-sniffer-{}", Uuid::new_v4()));
         let store = Store::for_test(dir.clone()).unwrap();
-        let runtime = Arc::new(ProxyRuntimeState::from_stored(&StoredState::default(), "aisw_test".into()));
+        let runtime = Arc::new(ProxyRuntimeState::from_stored(
+            &StoredState::default(),
+            "aisw_test".into(),
+        ));
 
         // Incremental split across \r\n\r\n, \r\n\r + \n, and multiple events in single chunk
-        let rec = UsageRecorder::new(store.clone(), Arc::clone(&runtime), "cdx_1".into(), "gpt-5.4".into(), false);
+        let rec = UsageRecorder::new(
+            store.clone(),
+            Arc::clone(&runtime),
+            "cdx_1".into(),
+            "gpt-5.4".into(),
+            false,
+        );
         let mut sniffer = StreamSniffer::new(ClientProtocol::OpenAiChat, "gpt-5.4".into(), rec);
         let part1 = b"data: {\"type\":\"response.output_text.delta\",\"delta\":\"Hi\"}\r\n\r";
         assert!(sniffer.process_chunk(part1).unwrap().is_empty());
@@ -3674,28 +3683,34 @@ mod tests {
 
         // Non-stream cancellation when ProxyServerHandle::stop() fires mid-upstream-body
         let valid_jwt = make_jwt(Utc::now().timestamp() + 3600);
+        let body_ready = Arc::new(tokio::sync::Notify::new());
+        let handler_ready = body_ready.clone();
         let mock_app = Router::new().route(
-            "/backend-api/codex/responses",
-            post(|| async {
-                let slow_stream = futures_util::stream::unfold(0u8, |step| async move {
-                    if step == 0 {
-                        Some((
-                            Ok::<Bytes, std::io::Error>(Bytes::from_static(b"data: {\"type\":\"response.output_text.delta\",\"delta\":\"a\"}\n\n")),
-                            1,
-                        ))
-                    } else {
-                        tokio::time::sleep(Duration::from_secs(30)).await;
-                        None
+                "/backend-api/codex/responses",
+                post(move || {
+                    let ready = handler_ready.clone();
+                    async move {
+                    let slow_stream = futures_util::stream::unfold((0u8, ready), |(step, ready)| async move {
+                        if step == 0 {
+                            ready.notify_one();
+                            Some((
+                                Ok::<Bytes, std::io::Error>(Bytes::from_static(b"data: {\"type\":\"response.output_text.delta\",\"delta\":\"a\"}\n\n")),
+                                (1, ready),
+                            ))
+                        } else {
+                            tokio::time::sleep(Duration::from_secs(30)).await;
+                            None
+                        }
+                    });
+                    (
+                        StatusCode::OK,
+                        [(header::CONTENT_TYPE, "text/event-stream")],
+                        Body::from_stream(slow_stream),
+                    )
+                        .into_response()
                     }
-                });
-                (
-                    StatusCode::OK,
-                    [(header::CONTENT_TYPE, "text/event-stream")],
-                    Body::from_stream(slow_stream),
-                )
-                    .into_response()
-            }),
-        );
+                }),
+            );
         let mock_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let mock_port = mock_listener.local_addr().unwrap().port();
         let mock_srv = tokio::spawn(async move {
@@ -3710,7 +3725,12 @@ mod tests {
         let slots = vec![make_slot("cdx_1", "Slot 1", 1, 90.0)];
         let (pdir, pstore, _rt, _sink, port, mut handle) =
             spawn_proxy_with_endpoints("cancel-nonstream", slots, secret, endpoints).await;
-        write_auth(&pstore.account_dir(&ToolId::Codex, "cdx_1").unwrap(), &valid_jwt, "rt_1", "2026-12-16T00:00:00Z");
+        write_auth(
+            &pstore.account_dir(&ToolId::Codex, "cdx_1").unwrap(),
+            &valid_jwt,
+            "rt_1",
+            "2026-12-16T00:00:00Z",
+        );
 
         let client = reqwest::Client::new();
         let req_task = tokio::spawn(async move {
@@ -3722,7 +3742,9 @@ mod tests {
                 .await
         });
 
-        tokio::time::sleep(Duration::from_millis(80)).await;
+        tokio::time::timeout(Duration::from_secs(5), body_ready.notified())
+            .await
+            .unwrap();
         let stop_started = std::time::Instant::now();
         handle.stop().await;
         assert!(stop_started.elapsed() < Duration::from_secs(2));

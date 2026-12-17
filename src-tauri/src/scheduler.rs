@@ -16,9 +16,13 @@ pub struct SchedulerClock {
 pub struct OccurrencePlanner {
     previous: Option<(SchedulerClock, i32)>,
     continuous_since: Option<DateTime<Utc>>,
+    interrupted: bool,
 }
 
 impl OccurrencePlanner {
+    pub fn continuity_lost(&self) -> bool {
+        self.interrupted
+    }
     pub fn plan<T: TimeZone>(
         &mut self,
         schedule: &ScheduleSnapshot,
@@ -41,6 +45,7 @@ impl OccurrencePlanner {
                     .local_minus_utc()
                     == *offset
         });
+        self.interrupted = self.previous.is_some() && !continuous;
         if !continuous {
             self.continuous_since = Some(clock.at);
         }
@@ -79,6 +84,149 @@ impl OccurrencePlanner {
                 .then_with(|| a.rule_id.cmp(&b.rule_id))
         });
         Ok(result)
+    }
+}
+
+pub(crate) async fn run(controller: std::sync::Arc<crate::app_state::AppController>) {
+    let sampling = controller.clone();
+    run_with_clock(
+        controller,
+        chrono::Local,
+        move || {
+            let (awake_ms, online) = crate::recovery::scheduler_sample();
+            SchedulerClock {
+                at: Utc::now(),
+                awake_ms,
+                interruption: sampling.recovery.interruption_epoch(),
+                online: online.unwrap_or_else(|| sampling.recovery.is_online()),
+            }
+        },
+        Default::default(),
+    )
+    .await;
+}
+
+pub(crate) async fn run_with_clock<T: TimeZone, F: FnMut() -> SchedulerClock>(
+    controller: std::sync::Arc<crate::app_state::AppController>,
+    zone: T,
+    mut sample: F,
+    timing: crate::prime::scheduled::ScheduledTiming,
+) {
+    let Some(db) = controller.ops.db.clone() else {
+        return;
+    };
+    let mut shutdown = controller.runtime.subscribe_shutdown();
+    let mut timer = tokio::time::interval(std::time::Duration::from_secs(15));
+    timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut prepared = controller
+        .ops
+        .wakeup_ready
+        .load(std::sync::atomic::Ordering::Acquire);
+    let mut interruption_pending = false;
+    let mut planner = OccurrencePlanner::default();
+    let mut task: Option<tokio::task::JoinHandle<()>> = None;
+    loop {
+        if *shutdown.borrow() {
+            break;
+        }
+        let finished = if let Some(active) = task.as_mut() {
+            tokio::select! { biased;
+                _=shutdown.changed()=>break,
+                _=active=>true,
+                _=controller.ops.wakeup.notified()=>false,
+                _=timer.tick()=>false,
+            }
+        } else {
+            tokio::select! { biased;
+                _=shutdown.changed()=>break,
+                _=controller.ops.wakeup.notified()=>{},
+                _=timer.tick()=>{},
+            }
+            false
+        };
+        if finished {
+            task = None;
+        }
+        if !prepared {
+            let opening = db.clone();
+            prepared = matches!(
+                tokio::task::spawn_blocking(move || opening.recover_wakeups(Utc::now())).await,
+                Ok(Ok(_))
+            );
+            if !prepared {
+                continue;
+            }
+            controller
+                .ops
+                .wakeup_ready
+                .store(true, std::sync::atomic::Ordering::Release);
+        }
+        let account_guard = controller.ops_account_lock.lock().await;
+        let (store, reading) = (controller.store.clone(), db.clone());
+        let current = tokio::task::spawn_blocking(move || {
+            let state = store
+                .load_state_resilient()
+                .map_err(|_| storage_error())?
+                .state;
+            Ok::<_, ErrorPayload>((state, reading.schedule_snapshot()?))
+        })
+        .await;
+        let mut may_dispatch = false;
+        if let Ok(Ok((state, schedule))) = current {
+            if let Ok(candidates) = planner.plan(&schedule, sample(), &zone) {
+                let writing = db.clone();
+                interruption_pending |= planner.continuity_lost();
+                let interrupted = interruption_pending;
+                let accounts = crate::ops::account_ids(&state);
+                let written = tokio::task::spawn_blocking(move || {
+                    let now = Utc::now();
+                    if interrupted {
+                        writing.interrupt_unclaimed(now)?;
+                    }
+                    for candidate in candidates {
+                        writing.insert_occurrence(&candidate, &accounts, now)?;
+                    }
+                    Ok::<_, ErrorPayload>(())
+                })
+                .await;
+                if matches!(written, Ok(Ok(()))) {
+                    interruption_pending = false;
+                    may_dispatch = true;
+                }
+            }
+        }
+        drop(account_guard);
+        if !may_dispatch {
+            continue;
+        }
+        if task.is_none() {
+            let reading = db.clone();
+            if let Ok(Ok(jobs)) =
+                tokio::task::spawn_blocking(move || reading.queued_wakeups()).await
+            {
+                if let Some(job) = jobs.into_iter().next() {
+                    task = Some(tokio::spawn(crate::prime::scheduled::execute(
+                        controller.clone(),
+                        job,
+                        timing,
+                    )));
+                }
+            }
+        }
+        controller.ops.changed(
+            crate::models::ops::OpsArea::Today,
+            controller.sink.clone(),
+            controller.runtime.clone(),
+        );
+    }
+    if let Some(mut active) = task {
+        if tokio::time::timeout(std::time::Duration::from_secs(2), &mut active)
+            .await
+            .is_err()
+        {
+            active.abort();
+            let _ = active.await;
+        }
     }
 }
 

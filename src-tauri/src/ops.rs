@@ -10,6 +10,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 pub struct OpsRuntime {
+    pub(crate) wakeup: tokio::sync::Notify,
+    pub(crate) wakeup_ready: AtomicBool,
     pub db: Option<Arc<OpsStore>>,
     pub recovery: Mutex<RecoveryState>,
     pub alerts: Mutex<Vec<Alert>>,
@@ -26,7 +28,12 @@ impl OpsRuntime {
         if let (Some(db), Some(state)) = (&db, state) {
             let _ = db.reconcile_accounts(&account_ids(state), Utc::now());
         }
+        let wakeup_ready = db
+            .as_ref()
+            .is_some_and(|db| db.recover_wakeups(Utc::now()).is_ok());
         Self {
+            wakeup: tokio::sync::Notify::new(),
+            wakeup_ready: AtomicBool::new(wakeup_ready),
             db,
             recovery: Mutex::new(RecoveryState::Idle),
             alerts: Mutex::new(Vec::new()),
@@ -271,6 +278,9 @@ impl AppController {
 
     pub async fn retry_wakeup(&self, query: RetryQuery) -> Result<Run, ErrorPayload> {
         validate_ops_id(&query.run_id)?;
+        if !self.ops.wakeup_ready.load(Ordering::Acquire) {
+            return Err(storage_error());
+        }
         let guard = self.ops_account_lock.lock().await;
         let db = self.ops.db.as_ref().cloned().ok_or_else(storage_error)?;
         let store = self.store.clone();
@@ -289,6 +299,7 @@ impl AppController {
             Arc::clone(&self.sink),
             Arc::clone(&self.runtime),
         );
+        self.ops.wakeup.notify_one();
         Ok(run)
     }
 
