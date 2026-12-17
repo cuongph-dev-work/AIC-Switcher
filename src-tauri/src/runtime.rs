@@ -723,6 +723,26 @@ pub fn sync_serving_account(
     sink.emit_auto_switched(&event);
 }
 
+pub(crate) struct AbortOnDrop(pub(crate) Option<tokio::task::JoinHandle<()>>);
+
+impl AbortOnDrop {
+    pub fn is_finished(&self) -> bool {
+        self.0.as_ref().is_some_and(|handle| handle.is_finished())
+    }
+
+    pub fn take(&mut self) -> Option<tokio::task::JoinHandle<()>> {
+        self.0.take()
+    }
+}
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        if let Some(handle) = self.0.take() {
+            handle.abort();
+        }
+    }
+}
+
 pub fn build_no_redirect_http_client(
     connect_timeout: Duration,
     read_timeout: Duration,
@@ -734,6 +754,16 @@ pub fn build_no_redirect_http_client(
         .pool_idle_timeout(Duration::from_secs(90))
         .build()
         .map_err(|e| ErrorPayload::new(ErrorCode::ErrUpstream, format!("Failed building HTTP client: {e}")))
+}
+
+pub fn build_no_proxy_loopback_client(timeout: Duration) -> Result<reqwest::Client, ErrorPayload> {
+    reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(timeout)
+        .pool_idle_timeout(Duration::from_secs(30))
+        .build()
+        .map_err(|e| ErrorPayload::new(ErrorCode::ErrUpstream, format!("Failed building loopback client: {e}")))
 }
 
 pub fn emit_snapshot_and_tray(

@@ -171,11 +171,13 @@ impl DiagnosticBackend for RealDiagnosticBackend {
     fn loopback(&self, mut probe: LoopbackProbe) -> ProbeFuture {
         let (handle, runtime) = (Arc::clone(&self.handle), Arc::clone(&self.runtime));
         Box::pin(async move {
-            let guard = handle.lock().await;
-            probe.owned = guard
-                .as_ref()
-                .is_some_and(|handle| handle.owns_loopback(probe.port))
-                && runtime.is_running();
+            probe.owned = {
+                let guard = handle.lock().await;
+                guard
+                    .as_ref()
+                    .is_some_and(|handle| handle.owns_loopback(probe.port))
+                    && runtime.is_running()
+            };
             let mut shutdown = runtime.subscribe_shutdown();
             if *shutdown.borrow() {
                 return ProbeResult::fail(DiagnosticCode::Stopped);
@@ -201,14 +203,8 @@ async fn probe_loopback(probe: LoopbackProbe) -> ProbeResult {
             Err(_) => ProbeResult::fail(DiagnosticCode::Stopped),
         };
     }
-    let client = match reqwest::Client::builder()
-        .no_proxy()
-        .redirect(reqwest::redirect::Policy::none())
-        .timeout(Duration::from_secs(5))
-        .build()
-    {
-        Ok(client) => client,
-        Err(_) => return ProbeResult::fail(DiagnosticCode::Invalid),
+    let Ok(client) = crate::runtime::build_no_proxy_loopback_client(Duration::from_secs(5)) else {
+        return ProbeResult::fail(DiagnosticCode::Invalid);
     };
     let path = if probe.models {
         "/v1/models"

@@ -36,7 +36,8 @@ impl OpsStore {
         Ok(())
     }
 
-    pub fn finish_telemetry_session(&self) -> Result<(), TelemetryWriteError> {
+    #[cfg(test)]
+    pub(crate) fn finish_telemetry_session(&self) -> Result<(), TelemetryWriteError> {
         self.connection()
             .map_err(|_| TelemetryWriteError::Unavailable)?
             .execute("UPDATE meta SET app_running=0 WHERE id=1", [])?;

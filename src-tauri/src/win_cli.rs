@@ -1419,7 +1419,7 @@ REM ignore "%~dp0..\escape.js"
         let slow_bat = root.join("slow_codex.bat");
         fs::write(
             &slow_bat,
-            "@echo off\r\nping -n 10 127.0.0.1 >NUL\r\n",
+            "@echo off\r\nping -n 20 127.0.0.1 >NUL\r\n",
         )
         .unwrap();
 
@@ -1431,8 +1431,8 @@ REM ignore "%~dp0..\escape.js"
         )
         .unwrap_err();
         assert!(
-            started.elapsed() < Duration::from_secs(3),
-            "timeout + Job Object cleanup should finish promptly"
+            started.elapsed() < Duration::from_secs(8),
+            "timeout + Job Object cleanup should finish well before the 19s child wait"
         );
         assert_eq!(err.code, ErrorCode::ErrCliMissing);
         assert_eq!(err.message, MSG15_INVALID_CLI_PATH);

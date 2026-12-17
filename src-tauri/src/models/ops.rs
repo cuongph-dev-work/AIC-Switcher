@@ -487,6 +487,12 @@ pub struct OpsChanged {
     pub area: OpsArea,
 }
 
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct AlertActivation {
+    pub alert_id: String,
+}
+
 pub fn ops_validation(message: &str) -> ErrorPayload {
     ErrorPayload::new(ErrorCode::ErrValidation, message)
 }
@@ -615,6 +621,12 @@ mod tests {
         assert_eq!(
             serde_json::to_value(event).unwrap(),
             fixtures["ops_changed"]
+        );
+        let activation: AlertActivation =
+            serde_json::from_value(fixtures["ops_toast_activated"].clone()).unwrap();
+        assert_eq!(
+            serde_json::to_value(activation).unwrap(),
+            fixtures["ops_toast_activated"]
         );
     }
 

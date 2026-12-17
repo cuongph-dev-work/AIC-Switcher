@@ -111,6 +111,63 @@ pub fn show_main_window(app: &AppHandle) {
     }
 }
 
+#[cfg(windows)]
+pub(crate) fn show_ops_toast(app: &AppHandle, id: &str, kind: crate::models::ops::AlertKind) {
+    use tauri::Emitter;
+    if crate::models::ops::validate_ops_id(id).is_err() {
+        return;
+    }
+    let Some(controller) = app.try_state::<Arc<AppController>>() else {
+        return;
+    };
+    if *controller.runtime.subscribe_shutdown().borrow() {
+        return;
+    }
+    let runtime = Arc::downgrade(&controller.runtime);
+    let (app_handle, id) = (app.clone(), id.to_string());
+    let worker = tauri::async_runtime::spawn(async move {
+        let _ = tokio::task::spawn_blocking(move || {
+            let Some(current) = runtime.upgrade() else {
+                return;
+            };
+            if *current.subscribe_shutdown().borrow() {
+                return;
+            }
+            let (title, message, hint) = crate::alerts::native_toast_copy(kind);
+            let activated_app = app_handle.clone();
+            let toast = tauri_winrt_notification::Toast::new(&app_handle.config().identifier)
+                .title(title)
+                .text1(message)
+                .text2(hint)
+                .on_activated(move |_| {
+                    let Some(current) = runtime.upgrade() else {
+                        return Ok(());
+                    };
+                    if *current.subscribe_shutdown().borrow() {
+                        return Ok(());
+                    }
+                    let win_app = activated_app.clone();
+                    let alert_id = id.clone();
+                    let _ = activated_app.run_on_main_thread(move || {
+                        show_main_window(&win_app);
+                        let _ = win_app.emit_to(
+                            "main",
+                            "ops-toast-activated",
+                            &crate::models::ops::AlertActivation { alert_id },
+                        );
+                    });
+                    Ok(())
+                });
+            let _ = toast.show();
+        })
+        .await;
+    });
+    controller.register_background_worker(worker);
+}
+
+#[cfg(not(windows))]
+pub(crate) fn show_ops_toast(_app: &AppHandle, _id: &str, _kind: crate::models::ops::AlertKind) {}
+
 pub fn trigger_quit(app: &AppHandle) {
     let app_handle = app.clone();
     tauri::async_runtime::spawn(async move {

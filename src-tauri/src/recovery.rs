@@ -197,10 +197,12 @@ enum Health {
 async fn proxy_health(controller: &AppController, bind_available: &mut bool) -> Health {
     let desired = controller.runtime.proxy_desired.load(Ordering::Acquire);
     let port = controller.runtime.port.load(Ordering::Acquire);
-    let guard = controller.proxy_handle.lock().await;
-    let owned = guard
-        .as_ref()
-        .is_some_and(|handle| handle.owns_loopback(port));
+    let owned = {
+        let guard = controller.proxy_handle.lock().await;
+        guard
+            .as_ref()
+            .is_some_and(|handle| handle.owns_loopback(port))
+    };
     if !desired {
         return if owned {
             Health::Retryable
@@ -209,7 +211,6 @@ async fn proxy_health(controller: &AppController, bind_available: &mut bool) -> 
         };
     }
     if !owned {
-        drop(guard);
         if !*bind_available {
             return Health::Terminal;
         }
@@ -220,22 +221,24 @@ async fn proxy_health(controller: &AppController, bind_available: &mut bool) -> 
         // Recheck ownership and latest intent after asynchronous vault/bind work.
         return Box::pin(proxy_health(controller, bind_available)).await;
     }
-    let client = match reqwest::Client::builder()
-        .no_proxy()
-        .redirect(reqwest::redirect::Policy::none())
-        .timeout(Duration::from_secs(3))
-        .build()
-    {
-        Ok(client) => client,
-        Err(_) => return Health::Terminal,
+    let Ok(client) = crate::runtime::build_no_proxy_loopback_client(Duration::from_secs(3)) else {
+        return Health::Terminal;
     };
     let result = client
         .get(format!("http://127.0.0.1:{port}/health"))
         .send()
         .await;
-    drop(guard);
     if !controller.runtime.proxy_desired.load(Ordering::Acquire) {
         return Health::Healthy;
+    }
+    let still_owned = {
+        let guard = controller.proxy_handle.lock().await;
+        guard
+            .as_ref()
+            .is_some_and(|handle| handle.owns_loopback(port))
+    };
+    if !still_owned {
+        return Health::Retryable;
     }
     match result {
         Ok(response) if response.status().is_success() => Health::Healthy,
@@ -333,6 +336,10 @@ fn restore_if_current(controller: &AppController, interruption: u64) -> bool {
 }
 
 pub(crate) async fn episode(controller: Arc<AppController>, since: Instant) {
+    let mut shutdown = controller.runtime.subscribe_shutdown();
+    if *shutdown.borrow() {
+        return;
+    }
     let interruption = controller.recovery.interruption_epoch();
     set_state(&controller, RecoveryState::Checking);
     let mut bind_available = true;
@@ -346,7 +353,8 @@ pub(crate) async fn episode(controller: Arc<AppController>, since: Instant) {
         .chain(std::iter::once(None))
         .enumerate()
     {
-        if !controller.recovery.is_online()
+        if *shutdown.borrow()
+            || !controller.recovery.is_online()
             || controller.recovery.interruption_epoch() != interruption
         {
             break;
@@ -370,13 +378,18 @@ pub(crate) async fn episode(controller: Arc<AppController>, since: Instant) {
             }
             report
         };
-        let Ok(report) = tokio::time::timeout(ATTEMPT_BUDGET, check).await else {
+        let timed = tokio::select! {
+            biased;
+            _ = shutdown.changed() => return,
+            res = tokio::time::timeout(ATTEMPT_BUDGET, check) => res,
+        };
+        let Ok(report) = timed else {
             break;
         };
         let Some(report) = report else {
             break;
         };
-        if controller.recovery.interruption_epoch() != interruption {
+        if *shutdown.borrow() || controller.recovery.interruption_epoch() != interruption {
             break;
         }
         successful.extend(report.successful);
@@ -399,7 +412,14 @@ pub(crate) async fn episode(controller: Arc<AppController>, since: Instant) {
             break;
         }
         targets = Some(retryable);
-        tokio::time::sleep(wait_after).await;
+        tokio::select! {
+            biased;
+            _ = shutdown.changed() => return,
+            _ = tokio::time::sleep(wait_after) => {}
+        }
+    }
+    if *shutdown.borrow() {
+        return;
     }
     set_state(&controller, RecoveryState::Degraded);
 }
@@ -418,7 +438,7 @@ async fn run_with_samples(
     }
     let mut interval = tokio::time::interval(Duration::from_secs(1));
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    let mut task: Option<JoinHandle<()>> = None;
+    let mut task = crate::runtime::AbortOnDrop(None);
     let mut last_report = None;
     loop {
         tokio::select! { biased; _ = shutdown.changed() => break, _ = interval.tick() => {} }
@@ -435,7 +455,7 @@ async fn run_with_samples(
                 },
             );
         }
-        if task.as_ref().is_some_and(|task| task.is_finished()) {
+        if task.is_finished() {
             if let Some(done) = task.take() {
                 if done.await.is_err() {
                     set_state(&controller, RecoveryState::Degraded);
@@ -445,7 +465,7 @@ async fn run_with_samples(
         }
         if let Some(since) = controller.recovery.claim_episode(Instant::now()) {
             let job = controller.clone();
-            task = Some(tokio::spawn(episode(job, since)));
+            task = crate::runtime::AbortOnDrop(Some(tokio::spawn(episode(job, since))));
         }
         let state = *controller
             .ops
@@ -453,7 +473,7 @@ async fn run_with_samples(
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let (_, report) = controller.runtime.quota_reads.snapshot();
-        if state == RecoveryState::Degraded && task.is_none() && controller.recovery.is_online() {
+        if state == RecoveryState::Degraded && task.0.is_none() && controller.recovery.is_online() {
             if let Some(report) = report.filter(|report| {
                 last_report != Some(report.started)
                     && controller
@@ -472,9 +492,14 @@ async fn run_with_samples(
             }
         }
     }
-    if let Some(task) = task {
-        task.abort();
-        let _ = task.await;
+    if let Some(mut active) = task.take() {
+        if tokio::time::timeout(Duration::from_millis(500), &mut active)
+            .await
+            .is_err()
+        {
+            active.abort();
+            let _ = active.await;
+        }
     }
     controller.recovery.stop_quota().await;
 }

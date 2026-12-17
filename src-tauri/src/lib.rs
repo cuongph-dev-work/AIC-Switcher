@@ -49,7 +49,7 @@ struct TauriEventSink {
 
 impl AppEventSink for TauriEventSink {
     fn notify_ops_alert(&self, id: &str, kind: models::AlertKind) {
-        alerts::show_native(&self.app, id, kind);
+        tray::show_ops_toast(&self.app, id, kind);
     }
     fn emit_ops_changed(&self, event: &models::OpsChanged) {
         let _ = self.app.emit_to("main", "ops-changed", event);
@@ -464,21 +464,24 @@ pub fn run() {
                     return;
                 }
                 let agy_backend: Arc<dyn quota::AgyCliBackend> = Arc::new(RealAgyCliBackend);
-                let _ = run_quota_tick(
-                    &ctrl_poller.store,
-                    &ctrl_poller.runtime,
-                    &ctrl_poller.locks,
-                    sink_poller.as_ref(),
-                    &agy_backend,
-                    WorkerQuotaTickPayload {
-                        tool_id: None,
-                        account_id: None,
-                        trigger: QuotaTrigger::Startup,
-                        force: false,
-                        discover_models: true,
-                    },
-                )
-                .await;
+                tokio::select! {
+                    biased;
+                    _ = shutdown_rx.changed() => return,
+                    _ = run_quota_tick(
+                        &ctrl_poller.store,
+                        &ctrl_poller.runtime,
+                        &ctrl_poller.locks,
+                        sink_poller.as_ref(),
+                        &agy_backend,
+                        WorkerQuotaTickPayload {
+                            tool_id: None,
+                            account_id: None,
+                            trigger: QuotaTrigger::Startup,
+                            force: false,
+                            discover_models: true,
+                        },
+                    ) => {}
+                }
 
                 loop {
                     tokio::select! {
@@ -489,21 +492,24 @@ pub fn run() {
                     if *shutdown_rx.borrow() {
                         break;
                     }
-                    let _ = run_quota_tick(
-                        &ctrl_poller.store,
-                        &ctrl_poller.runtime,
-                        &ctrl_poller.locks,
-                        sink_poller.as_ref(),
-                        &agy_backend,
-                        WorkerQuotaTickPayload {
-                            tool_id: None,
-                            account_id: None,
-                            trigger: QuotaTrigger::Timer,
-                            force: false,
-                            discover_models: false,
-                        },
-                    )
-                    .await;
+                    tokio::select! {
+                        biased;
+                        _ = shutdown_rx.changed() => break,
+                        _ = run_quota_tick(
+                            &ctrl_poller.store,
+                            &ctrl_poller.runtime,
+                            &ctrl_poller.locks,
+                            sink_poller.as_ref(),
+                            &agy_backend,
+                            WorkerQuotaTickPayload {
+                                tool_id: None,
+                                account_id: None,
+                                trigger: QuotaTrigger::Timer,
+                                force: false,
+                                discover_models: false,
+                            },
+                        ) => {}
+                    }
                 }
             }));
 

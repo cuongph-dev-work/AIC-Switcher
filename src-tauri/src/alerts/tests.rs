@@ -294,7 +294,7 @@ async fn alerts_wakeup_retry_closes_alert_and_midnight_closes_yesterday_alert_wh
         .unwrap());
 
     let yday_alert_runs = db.alert_runs(yday, &accounts, due_yday + chrono::Duration::seconds(15)).unwrap();
-    publish(&ctrl, &state, Some(yday_alert_runs), yday);
+    publish(&ctrl, &state, Some(yday_alert_runs.clone()), yday);
     assert!(ctrl
         .ops
         .alerts
@@ -393,6 +393,71 @@ async fn alerts_wakeup_retry_closes_alert_and_midnight_closes_yesterday_alert_wh
         .unwrap()
         .iter()
         .any(|a| a.run_id.as_deref() == Some(&live_job.run.id)));
+
+    // 3. save_schedule (CMD-29) invalidates failed run and immediately clears stale WakeFailed alert in returned TodayView.
+    let rule_cancel = Rule {
+        id: uuid::Uuid::new_v4().to_string(),
+        account_id: "cdx_two".into(),
+        enabled: true,
+        days: vec![1, 2, 3, 4, 5, 6, 7],
+        time: live_local.format("%H:%M").to_string(),
+    };
+    let sched_cancel = db
+        .save_schedule(
+            &ScheduleWrite {
+                expected_revision: live_sched.revision,
+                rules: vec![rule_cancel.clone()],
+            },
+            &accounts,
+            now - chrono::Duration::hours(1),
+        )
+        .unwrap();
+    let cancel_run = db
+        .insert_occurrence(
+            &RunCandidate {
+                revision: sched_cancel.revision,
+                rule_id: rule_cancel.id.clone(),
+                due_at: now,
+                local_date: live_day,
+                missed: false,
+            },
+            &accounts,
+            now,
+        )
+        .unwrap()
+        .expect("cancel run inserted");
+    db.begin_wakeup(&cancel_run.id, &accounts, now).unwrap();
+    assert!(db
+        .finish_wakeup(&cancel_run.id, WakeupOutcome::PreflightFailed, now)
+        .unwrap());
+    refresh(&ctrl).await;
+    assert!(ctrl
+        .ops
+        .alerts
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|a| a.kind == AlertKind::WakeFailed && a.run_id.as_deref() == Some(&cancel_run.id)));
+    let cleared_view = ctrl
+        .save_schedule(ScheduleWrite {
+            expected_revision: sched_cancel.revision,
+            rules: vec![],
+        })
+        .await
+        .unwrap();
+    assert!(!cleared_view
+        .alerts
+        .iter()
+        .any(|a| a.run_id.as_deref() == Some(&cancel_run.id)));
+    assert!(cleared_view
+        .runs
+        .iter()
+        .any(|r| r.id == cancel_run.id && r.status == RunStatus::Skipped));
+
+    // 4. visible_alerts hides yesterday's wake alert across midnight even before the 1s tick runs.
+    publish(&ctrl, &state, Some(yday_alert_runs), yday);
+    let crossed_visible = ctrl.ops.visible_alerts(today_date);
+    assert!(crossed_visible.is_empty());
 
     drop(ctrl);
     std::fs::remove_dir_all(root).unwrap();

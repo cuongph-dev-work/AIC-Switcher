@@ -10,17 +10,21 @@ impl OpsStore {
         let mut connection = self.connection()?;
         let tx = connection.transaction().map_err(|_| storage_error())?;
         let schedule = read_schedule(&tx).map_err(|_| storage_error())?;
-        let ids=tx.prepare("SELECT id FROM runs WHERE local_date=?1 AND status IN ('failed','unconfirmed') ORDER BY due_at,id").map_err(|_|storage_error())?
-            .query_map([date.to_string()],|row|row.get::<_,String>(0)).map_err(|_|storage_error())?
-            .collect::<rusqlite::Result<Vec<_>>>().map_err(|_|storage_error())?;
-        let runs = ids
+        let sql = format!("SELECT {RUN_COLUMNS} FROM runs WHERE local_date=?1 AND status IN ('failed','unconfirmed') ORDER BY due_at,id");
+        let stored = tx
+            .prepare(&sql)
+            .map_err(|_| storage_error())?
+            .query_map([date.to_string()], decode_stored_run)
+            .map_err(|_| storage_error())?
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(|_| storage_error())?;
+        let runs = stored
             .into_iter()
-            .map(|id| {
-                let mut record = read_run(&tx, &id)?;
+            .map(|mut record| {
                 record.run.retryable = record.can_retry(&schedule.rules, accounts, now);
-                Ok(record.run)
+                record.run
             })
-            .collect::<Result<Vec<_>, ErrorPayload>>()?;
+            .collect();
         tx.commit().map_err(|_| storage_error())?;
         Ok(runs)
     }

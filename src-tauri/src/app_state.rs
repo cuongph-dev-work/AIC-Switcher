@@ -247,6 +247,7 @@ pub struct AppController {
     pub cli_detect_backend: Arc<dyn CliDetectBackend>,
     pub cli_update_backend: Arc<dyn CliUpdateBackend>,
     background_workers: std::sync::Mutex<Vec<tauri::async_runtime::JoinHandle<()>>>,
+    telemetry_worker: std::sync::Mutex<Option<tauri::async_runtime::JoinHandle<()>>>,
     shutdown_lock: tokio::sync::Mutex<bool>,
 }
 
@@ -283,8 +284,21 @@ impl AppController {
             cli_detect_backend: Arc::new(RealCliDetectBackend),
             cli_update_backend: Arc::new(RealCliUpdateBackend),
             background_workers: std::sync::Mutex::new(Vec::new()),
+            telemetry_worker: std::sync::Mutex::new(None),
             shutdown_lock: tokio::sync::Mutex::new(false),
         }
+    }
+
+    pub fn register_telemetry_worker(&self, handle: tauri::async_runtime::JoinHandle<()>) {
+        if *self.runtime.subscribe_shutdown().borrow() {
+            handle.abort();
+            return;
+        }
+        let mut slot = self
+            .telemetry_worker
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        *slot = Some(handle);
     }
 
     pub fn register_background_worker(&self, handle: tauri::async_runtime::JoinHandle<()>) {
@@ -710,23 +724,28 @@ impl AppController {
         let locks_bg = Arc::clone(&self.locks);
         let sink_bg = Arc::clone(&self.sink);
         let agy_bg = Arc::clone(&self.agy_backend);
-        tokio::spawn(async move {
-            let _ = run_quota_tick(
-                &store_bg,
-                &runtime_bg,
-                &locks_bg,
-                sink_bg.as_ref(),
-                &agy_bg,
-                WorkerQuotaTickPayload {
-                    tool_id: Some(ToolId::Codex),
-                    account_id: Some("default-codex".to_string()),
-                    trigger: QuotaTrigger::AccountAdded,
-                    force: true,
-                    discover_models: true,
-                },
-            )
-            .await;
-        });
+        let mut shutdown_rx = runtime_bg.subscribe_shutdown();
+        self.register_background_worker(tauri::async_runtime::spawn(async move {
+            tokio::select! {
+                biased;
+                _ = shutdown_rx.changed() => {}
+                _ = run_quota_tick(
+                    &store_bg,
+                    &runtime_bg,
+                    &locks_bg,
+                    sink_bg.as_ref(),
+                    &agy_bg,
+                    WorkerQuotaTickPayload {
+                        tool_id: Some(ToolId::Codex),
+                        account_id: Some("default-codex".to_string()),
+                        trigger: QuotaTrigger::AccountAdded,
+                        force: true,
+                        discover_models: true,
+                    },
+                ) => {}
+            }
+        }));
+        crate::alerts::refresh(self).await;
 
         Ok(snap)
     }
@@ -1018,6 +1037,7 @@ impl AppController {
             false,
             telemetry.as_ref(),
         );
+        crate::alerts::refresh(self).await;
         let snap = build_app_snapshot(&updated, &self.runtime, Vec::new());
         emit_snapshot_and_tray(&updated, &self.runtime, self.sink.as_ref());
         Ok(snap)
@@ -1075,6 +1095,7 @@ impl AppController {
             false,
             telemetry.as_ref(),
         );
+        crate::alerts::refresh(self).await;
         let snap = build_app_snapshot(&updated, &self.runtime, Vec::new());
         emit_snapshot_and_tray(&updated, &self.runtime, self.sink.as_ref());
         Ok(snap)
@@ -1116,18 +1137,26 @@ impl AppController {
             auto_refresh_codex_oauth: state.settings.auto_refresh_codex_oauth,
         };
 
-        tokio::spawn(run_prime_now_job(
-            guard,
-            PrimeJobDeps {
-                store: self.store.clone(),
-                runtime: Arc::clone(&self.runtime),
-                locks: Arc::clone(&self.locks),
-                sink: Arc::clone(&self.sink),
-                agy_backend: Arc::clone(&self.agy_backend),
-            },
-            job,
-            PrimeTimingConfig::default(),
-        ));
+        let mut shutdown_rx = self.runtime.subscribe_shutdown();
+        let deps = PrimeJobDeps {
+            store: self.store.clone(),
+            runtime: Arc::clone(&self.runtime),
+            locks: Arc::clone(&self.locks),
+            sink: Arc::clone(&self.sink),
+            agy_backend: Arc::clone(&self.agy_backend),
+        };
+        self.register_background_worker(tauri::async_runtime::spawn(async move {
+            tokio::select! {
+                biased;
+                _ = shutdown_rx.changed() => {}
+                _ = run_prime_now_job(
+                    guard,
+                    deps,
+                    job,
+                    PrimeTimingConfig::default(),
+                ) => {}
+            }
+        }));
 
         Ok(PrimeNowAcceptedResponse {
             kind: "pending".to_string(),
@@ -1228,7 +1257,6 @@ impl AppController {
                         }
                     })?;
 
-                self.reconcile_ops_accounts(updated.clone()).await;
                 self.runtime.clear_account_runtime(&req.account_id);
                 sync_serving_account(
                     &updated,
@@ -1239,6 +1267,7 @@ impl AppController {
                     false,
                     telemetry.as_ref(),
                 );
+                self.reconcile_ops_accounts(updated.clone()).await;
 
                 if req.delete_profile_data && !was_default {
                     let dir = self.store.account_dir(&ToolId::Codex, &req.account_id)?;
@@ -1966,10 +1995,20 @@ impl AppController {
         let new_port = req.proxy_port.unwrap_or(old_port);
         let port_changed = new_port != old_port;
 
-        // 2. If port changed while proxy is running, bind newListener & build router FIRST before mutating Registry or state.json!
-        let mut handle_guard = self.proxy_handle.lock().await;
-        let is_running = self.runtime.is_running() && handle_guard.is_some();
-        let pending_server_parts = if port_changed && is_running {
+        // 2. If port changed while proxy is running and still desired, bind new listener first under proxy_control_lock.
+        let _control = if port_changed {
+            Some(self.proxy_control_lock.lock().await)
+        } else {
+            None
+        };
+        let should_rebind = port_changed
+            && self.runtime.proxy_desired.load(Ordering::Acquire)
+            && !*self.runtime.subscribe_shutdown().borrow()
+            && {
+                let guard = self.proxy_handle.lock().await;
+                self.runtime.is_running() && guard.is_some()
+            };
+        let pending_server_parts = if should_rebind {
             let listener = ProxyServerHandle::bind_loopback(new_port).await?;
             let router_state = ProxyRouterState::new(
                 self.store.clone(),
@@ -2059,14 +2098,29 @@ impl AppController {
         );
 
         if let Some((new_listener, router_state)) = pending_server_parts {
-            let old_handle = handle_guard.take();
-            let new_handle = ProxyServerHandle::spawn_with_listener(new_listener, router_state);
-            *handle_guard = Some(new_handle);
+            let old_handle = if self.runtime.proxy_desired.load(Ordering::Acquire)
+                && !*self.runtime.subscribe_shutdown().borrow()
+            {
+                let mut handle_guard = self.proxy_handle.lock().await;
+                if self.runtime.is_running() && handle_guard.is_some() {
+                    let old_handle = handle_guard.take();
+                    let new_handle =
+                        ProxyServerHandle::spawn_with_listener(new_listener, router_state);
+                    *handle_guard = Some(new_handle);
+                    old_handle
+                } else {
+                    drop(new_listener);
+                    None
+                }
+            } else {
+                drop(new_listener);
+                None
+            };
             if let Some(mut old) = old_handle {
                 old.stop().await;
             }
         }
-        drop(handle_guard);
+        drop(_control);
 
         let snap = build_app_snapshot(&updated_state, &self.runtime, Vec::new());
         emit_snapshot_and_tray(&updated_state, &self.runtime, self.sink.as_ref());
@@ -2210,23 +2264,48 @@ impl AppController {
         }
 
         let _ = self.stop_codex_proxy().await;
-        let workers = {
+        let mut workers = {
             let mut guard = self
                 .background_workers
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
             std::mem::take(&mut *guard)
         };
-        let worker_deadline = tokio::time::Instant::now() + Duration::from_millis(2500);
-        for mut worker in workers {
-            let remaining = worker_deadline.saturating_duration_since(tokio::time::Instant::now());
-            if remaining.is_zero() || tokio::time::timeout(remaining, &mut worker).await.is_err() {
+        let _ = tokio::time::timeout(
+            Duration::from_millis(2500),
+            futures_util::future::join_all(workers.iter_mut()),
+        )
+        .await;
+        let mut aborted = Vec::new();
+        for worker in workers {
+            if !worker.inner().is_finished() {
                 worker.abort();
-                let _ = worker.await;
+                aborted.push(worker);
             }
+        }
+        if !aborted.is_empty() {
+            let _ = tokio::time::timeout(
+                Duration::from_millis(500),
+                futures_util::future::join_all(aborted),
+            )
+            .await;
         }
         if let Some(telemetry) = self.runtime.telemetry.get() {
             let _ = telemetry.shutdown().await;
+        }
+        let telemetry_writer = self
+            .telemetry_worker
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        if let Some(mut writer) = telemetry_writer {
+            if tokio::time::timeout(Duration::from_millis(500), &mut writer)
+                .await
+                .is_err()
+            {
+                writer.abort();
+                let _ = writer.await;
+            }
         }
         let store = self.store.clone();
         let runtime = Arc::clone(&self.runtime);
@@ -3664,6 +3743,53 @@ mod tests {
         tokio::join!(ctrl.shutdown_gracefully(), ctrl.shutdown_gracefully());
         assert!(*shutdown_rx.borrow_and_update());
         assert!(ctrl.background_workers.lock().unwrap().is_empty());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn shutdown_gracefully_drains_workers_concurrently_without_starvation_and_aborts_children() {
+        let dir = std::env::temp_dir().join(format!("aisw-workers-concurrent-{}", Uuid::new_v4()));
+        let store = Store::for_test(dir.clone()).unwrap();
+        let ctrl = Arc::new(AppController::new(store, Arc::new(TestSink::default())));
+
+        let fast_finished = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let fast_flag = Arc::clone(&fast_finished);
+        let mut fast_shutdown = ctrl.runtime.subscribe_shutdown();
+        let fast_worker = tauri::async_runtime::JoinHandle::Tokio(tokio::spawn(async move {
+            let _ = fast_shutdown.changed().await;
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            fast_flag.store(true, Ordering::Release);
+        }));
+
+        // Stuck first worker must not starve the second worker from finishing concurrently.
+        let slow_worker = tauri::async_runtime::JoinHandle::Tokio(tokio::spawn(async move {
+            futures_util::future::pending::<()>().await;
+        }));
+        ctrl.register_background_worker(slow_worker);
+        ctrl.register_background_worker(fast_worker);
+
+        let (child_aborted_tx, child_aborted_rx) = tokio::sync::oneshot::channel::<()>();
+        struct DropSignal(Option<tokio::sync::oneshot::Sender<()>>);
+        impl Drop for DropSignal {
+            fn drop(&mut self) {
+                if let Some(tx) = self.0.take() {
+                    let _ = tx.send(());
+                }
+            }
+        }
+        let signal = DropSignal(Some(child_aborted_tx));
+        let child_guard = crate::runtime::AbortOnDrop(Some(tokio::spawn(async move {
+            let _keep = signal;
+            futures_util::future::pending::<()>().await;
+        })));
+        drop(child_guard);
+        assert!(tokio::time::timeout(Duration::from_secs(1), child_aborted_rx)
+            .await
+            .is_ok());
+
+        ctrl.shutdown_gracefully().await;
+        assert!(fast_finished.load(Ordering::Acquire));
 
         let _ = fs::remove_dir_all(&dir);
     }

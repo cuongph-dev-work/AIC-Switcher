@@ -17,18 +17,21 @@ pub enum WakeupOutcome {
 impl OpsStore {
     pub fn queued_wakeups(&self) -> Result<Vec<WakeupJob>, ErrorPayload> {
         let connection = self.connection()?;
-        let ids = connection.prepare("SELECT id FROM runs WHERE status='queued' AND claim_at IS NULL ORDER BY due_at,account_id,id LIMIT 100")
-            .map_err(|_| storage_error())?.query_map([], |row| row.get::<_, String>(0))
-            .map_err(|_| storage_error())?.collect::<rusqlite::Result<Vec<_>>>().map_err(|_| storage_error())?;
-        ids.iter()
-            .map(|id| {
-                let record = read_run(&connection, id)?;
-                Ok(WakeupJob {
-                    run: record.run,
-                    version: record.version,
-                })
+        let sql = format!("SELECT {RUN_COLUMNS} FROM runs WHERE status='queued' AND claim_at IS NULL ORDER BY due_at,account_id,id LIMIT 100");
+        let stored = connection
+            .prepare(&sql)
+            .map_err(|_| storage_error())?
+            .query_map([], decode_stored_run)
+            .map_err(|_| storage_error())?
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(|_| storage_error())?;
+        Ok(stored
+            .into_iter()
+            .map(|record| WakeupJob {
+                run: record.run,
+                version: record.version,
             })
-            .collect()
+            .collect())
     }
 
     pub fn begin_wakeup(

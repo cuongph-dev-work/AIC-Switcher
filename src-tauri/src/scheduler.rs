@@ -124,12 +124,12 @@ pub(crate) async fn run_with_clock<T: TimeZone, F: FnMut() -> SchedulerClock>(
         .load(std::sync::atomic::Ordering::Acquire);
     let mut interruption_pending = false;
     let mut planner = OccurrencePlanner::default();
-    let mut task: Option<tokio::task::JoinHandle<()>> = None;
+    let mut task = crate::runtime::AbortOnDrop(None);
     loop {
         if *shutdown.borrow() {
             break;
         }
-        let finished = if let Some(active) = task.as_mut() {
+        let finished = if let Some(active) = task.0.as_mut() {
             tokio::select! { biased;
                 _=shutdown.changed()=>break,
                 _=active=>true,
@@ -145,7 +145,7 @@ pub(crate) async fn run_with_clock<T: TimeZone, F: FnMut() -> SchedulerClock>(
             false
         };
         if finished {
-            task = None;
+            task = crate::runtime::AbortOnDrop(None);
         }
         if !prepared {
             let opening = db.clone();
@@ -199,16 +199,14 @@ pub(crate) async fn run_with_clock<T: TimeZone, F: FnMut() -> SchedulerClock>(
         if !may_dispatch {
             continue;
         }
-        if task.is_none() {
+        if task.0.is_none() {
             let reading = db.clone();
             if let Ok(Ok(jobs)) =
                 tokio::task::spawn_blocking(move || reading.queued_wakeups()).await
             {
                 if let Some(job) = jobs.into_iter().next() {
-                    task = Some(tokio::spawn(crate::prime::scheduled::execute(
-                        controller.clone(),
-                        job,
-                        timing,
+                    task = crate::runtime::AbortOnDrop(Some(tokio::spawn(
+                        crate::prime::scheduled::execute(controller.clone(), job, timing),
                     )));
                 }
             }
@@ -219,7 +217,7 @@ pub(crate) async fn run_with_clock<T: TimeZone, F: FnMut() -> SchedulerClock>(
             controller.runtime.clone(),
         );
     }
-    if let Some(mut active) = task {
+    if let Some(mut active) = task.take() {
         if tokio::time::timeout(std::time::Duration::from_secs(2), &mut active)
             .await
             .is_err()

@@ -123,7 +123,7 @@ fn recovery_spec() -> AlertSpec {
     }
 }
 
-fn wake_alert(kind: AlertKind) -> bool {
+pub(crate) fn wake_alert(kind: AlertKind) -> bool {
     matches!(kind, AlertKind::WakeFailed | AlertKind::WakeUnknown)
 }
 
@@ -300,6 +300,10 @@ pub(crate) async fn refresh(controller: &AppController) {
     if *controller.runtime.subscribe_shutdown().borrow() {
         return;
     }
+    let _refresh_guard = controller.ops.alert_refresh_lock.lock().await;
+    if *controller.runtime.subscribe_shutdown().borrow() {
+        return;
+    }
     let (store, db) = (controller.store.clone(), controller.ops.db.clone());
     let snapshot = tokio::task::spawn_blocking(move || {
         let state = store.load_state_resilient()?.state;
@@ -342,63 +346,6 @@ pub(crate) fn native_toast_copy(kind: AlertKind) -> (&'static str, &'static str,
     };
     ("AI Switcher", message, "Mở Today để kiểm tra.")
 }
-
-#[derive(Clone, serde::Serialize)]
-#[serde(rename_all = "camelCase")]
-struct AlertActivation {
-    alert_id: String,
-}
-
-#[cfg(windows)]
-pub(crate) fn show_native(app: &tauri::AppHandle, id: &str, kind: AlertKind) {
-    use tauri::{Emitter, Manager};
-    if crate::models::ops::validate_ops_id(id).is_err() {
-        return;
-    }
-    let Some(controller) = app.try_state::<Arc<AppController>>() else {
-        return;
-    };
-    let runtime = Arc::downgrade(&controller.runtime);
-    let (app, id) = (app.clone(), id.to_string());
-    tauri::async_runtime::spawn_blocking(move || {
-        let Some(current) = runtime.upgrade() else {
-            return;
-        };
-        if *current.subscribe_shutdown().borrow() {
-            return;
-        }
-        let (title, message, hint) = native_toast_copy(kind);
-        let activated_app = app.clone();
-        let toast = tauri_winrt_notification::Toast::new(&app.config().identifier)
-            .title(title)
-            .text1(message)
-            .text2(hint)
-            .on_activated(move |_| {
-                let Some(current) = runtime.upgrade() else {
-                    return Ok(());
-                };
-                if *current.subscribe_shutdown().borrow() {
-                    return Ok(());
-                }
-                let win_app = activated_app.clone();
-                let _ = activated_app.run_on_main_thread(move || {
-                    crate::tray::show_main_window(&win_app);
-                });
-                let _ = activated_app.emit_to(
-                    "main",
-                    "ops-toast-activated",
-                    &AlertActivation {
-                        alert_id: id.clone(),
-                    },
-                );
-                Ok(())
-            });
-        let _ = toast.show();
-    });
-}
-
-#[cfg(not(windows))]
-pub(crate) fn show_native(_app: &tauri::AppHandle, _id: &str, _kind: AlertKind) {}
 
 #[cfg(test)]
 mod tests;

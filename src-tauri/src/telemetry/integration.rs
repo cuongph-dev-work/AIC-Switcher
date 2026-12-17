@@ -38,5 +38,6 @@ pub fn start_app_worker(controller: &AppController) {
             }
         }
     });
-    tauri::async_runtime::spawn(writer.run(registry, changed));
+    let handle = tauri::async_runtime::spawn(writer.run(registry, changed));
+    controller.register_telemetry_worker(handle);
 }

@@ -330,7 +330,8 @@ impl OpsStore {
         Ok(inserted)
     }
 
-    pub fn mark_telemetry_partial(&self, now: DateTime<Utc>) -> Result<(), TelemetryWriteError> {
+    #[cfg(test)]
+    pub(crate) fn mark_telemetry_partial(&self, now: DateTime<Utc>) -> Result<(), TelemetryWriteError> {
         self.mark_telemetry_partial_for_epoch(self.epoch(), now)
     }
 }

@@ -436,22 +436,22 @@ fn read_day_runs(
     now: DateTime<Utc>,
     rules: &[StoredRule],
 ) -> Result<Vec<Run>, ErrorPayload> {
-    let mut stmt=connection.prepare("SELECT id FROM runs WHERE local_date=?1 OR (status='failed' AND reason='preflight' AND claim_at IS NULL AND retry_count=0 AND due_at<=?2 AND due_at>?3) ORDER BY due_at,id").map_err(|_|storage_error())?;
-    let ids = stmt
+    let sql = format!("SELECT {RUN_COLUMNS} FROM runs WHERE local_date=?1 OR (status='failed' AND reason='preflight' AND claim_at IS NULL AND retry_count=0 AND due_at<=?2 AND due_at>?3) ORDER BY due_at,id");
+    let mut stmt = connection.prepare(&sql).map_err(|_| storage_error())?;
+    let stored = stmt
         .query_map(
             params![
                 date.to_string(),
                 now.timestamp_millis(),
                 (now - Duration::minutes(5)).timestamp_millis()
             ],
-            |r| r.get::<_, String>(0),
+            decode_stored_run,
         )
         .map_err(|_| storage_error())?
         .collect::<rusqlite::Result<Vec<_>>>()
         .map_err(|_| storage_error())?;
-    let mut runs = Vec::new();
-    for id in ids {
-        let mut record = read_run(connection, &id)?;
+    let mut runs = Vec::with_capacity(stored.len());
+    for mut record in stored {
         record.run.retryable = record.can_retry(rules, accounts, now);
         if record.local_date == date || record.run.retryable {
             runs.push(record.run);
@@ -469,12 +469,14 @@ pub struct RunCandidate {
     pub missed: bool,
 }
 
-struct StoredRun {
-    run: Run,
-    local_date: NaiveDate,
-    version: StoredRule,
-    retry_count: u8,
-    claim_at: Option<DateTime<Utc>>,
+pub(crate) const RUN_COLUMNS: &str = "id,rule_id,account_id,due_at,status,reason,sent_at,finished_at,local_date,rule_version,retry_count,claim_at";
+
+pub(crate) struct StoredRun {
+    pub(crate) run: Run,
+    pub(crate) local_date: NaiveDate,
+    pub(crate) version: StoredRule,
+    pub(crate) retry_count: u8,
+    pub(crate) claim_at: Option<DateTime<Utc>>,
 }
 
 impl StoredRun {
@@ -500,22 +502,44 @@ fn decode<T: serde::de::DeserializeOwned>(text: &str) -> rusqlite::Result<T> {
     serde_json::from_str(text).map_err(|_| rusqlite::Error::InvalidQuery)
 }
 
+pub(crate) fn decode_stored_run(row: &rusqlite::Row<'_>) -> rusqlite::Result<StoredRun> {
+    let status: String = row.get(4)?;
+    let reason: Option<String> = row.get(5)?;
+    let local_date: String = row.get(8)?;
+    let version: String = row.get(9)?;
+    Ok(StoredRun {
+        run: Run {
+            id: row.get(0)?,
+            rule_id: row.get(1)?,
+            account_id: row.get(2)?,
+            due_at: timestamp(row.get(3)?)?,
+            status: serde_json::from_value(serde_json::Value::String(status))
+                .map_err(|_| rusqlite::Error::InvalidQuery)?,
+            reason: reason
+                .map(|s| serde_json::from_value(serde_json::Value::String(s)))
+                .transpose()
+                .map_err(|_| rusqlite::Error::InvalidQuery)?,
+            sent_at: row.get::<_, Option<i64>>(6)?.map(timestamp).transpose()?,
+            finished_at: row.get::<_, Option<i64>>(7)?.map(timestamp).transpose()?,
+            retryable: false,
+        },
+        local_date: local_date.parse().map_err(|_| rusqlite::Error::InvalidQuery)?,
+        version: decode(&version)?,
+        retry_count: row.get(10)?,
+        claim_at: row.get::<_, Option<i64>>(11)?.map(timestamp).transpose()?,
+    })
+}
+
 fn read_run(connection: &Connection, id: &str) -> Result<StoredRun, ErrorPayload> {
-    connection.query_row("SELECT rule_id,account_id,due_at,status,reason,sent_at,finished_at,local_date,rule_version,retry_count,claim_at FROM runs WHERE id=?1",[id],|row|{
-        let status:String=row.get(3)?;
-        let reason:Option<String>=row.get(4)?;
-        let local_date:String=row.get(7)?;
-        let version:String=row.get(8)?;
-        Ok(StoredRun {
-            run:Run { id:id.to_string(),rule_id:row.get(0)?,account_id:row.get(1)?,due_at:timestamp(row.get(2)?)?,
-                status:serde_json::from_value(serde_json::Value::String(status)).map_err(|_|rusqlite::Error::InvalidQuery)?,
-                reason:reason.map(|s|serde_json::from_value(serde_json::Value::String(s))).transpose().map_err(|_|rusqlite::Error::InvalidQuery)?,
-                sent_at:row.get::<_,Option<i64>>(5)?.map(timestamp).transpose()?,
-                finished_at:row.get::<_,Option<i64>>(6)?.map(timestamp).transpose()?,retryable:false },
-            local_date:local_date.parse().map_err(|_|rusqlite::Error::InvalidQuery)?,
-            version:decode(&version)?,retry_count:row.get(9)?,claim_at:row.get::<_,Option<i64>>(10)?.map(timestamp).transpose()?,
+    let sql = format!("SELECT {RUN_COLUMNS} FROM runs WHERE id=?1");
+    connection
+        .query_row(&sql, [id], decode_stored_run)
+        .map_err(|error| match error {
+            rusqlite::Error::QueryReturnedNoRows => {
+                ErrorPayload::new(ErrorCode::ErrNotFound, "Wakeup no longer exists")
+            }
+            _ => storage_error(),
         })
-    }).map_err(|error|match error { rusqlite::Error::QueryReturnedNoRows=>ErrorPayload::new(ErrorCode::ErrNotFound,"Wakeup no longer exists"), _=>storage_error() })
 }
 
 fn migrate(connection: &mut Connection) -> rusqlite::Result<()> {

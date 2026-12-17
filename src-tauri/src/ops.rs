@@ -11,6 +11,7 @@ use std::sync::{Arc, Mutex};
 
 pub struct OpsRuntime {
     pub(crate) alert_ledger: Mutex<crate::alerts::AlertLedger>,
+    pub(crate) alert_refresh_lock: tokio::sync::Mutex<()>,
     pub(crate) wakeup: tokio::sync::Notify,
     pub(crate) wakeup_ready: AtomicBool,
     pub db: Option<Arc<OpsStore>>,
@@ -34,12 +35,27 @@ impl OpsRuntime {
             .is_some_and(|db| db.recover_wakeups(Utc::now()).is_ok());
         Self {
             alert_ledger: Mutex::new(crate::alerts::AlertLedger::default()),
+            alert_refresh_lock: tokio::sync::Mutex::new(()),
             wakeup: tokio::sync::Notify::new(),
             wakeup_ready: AtomicBool::new(wakeup_ready),
             db,
             recovery: Mutex::new(RecoveryState::Idle),
             alerts: Mutex::new(Vec::new()),
             pending: std::array::from_fn(|_| AtomicBool::new(false)),
+        }
+    }
+
+    pub(crate) fn visible_alerts(&self, date: NaiveDate) -> Vec<Alert> {
+        let active = self.alerts.lock().unwrap_or_else(|e| e.into_inner());
+        let ledger = self.alert_ledger.lock().unwrap_or_else(|e| e.into_inner());
+        if ledger.day == Some(date) {
+            active.clone()
+        } else {
+            active
+                .iter()
+                .filter(|alert| !crate::alerts::wake_alert(alert.kind))
+                .cloned()
+                .collect()
         }
     }
 
@@ -97,6 +113,16 @@ impl OpsRuntime {
             .map(|a| a.id)
             .collect();
         let serving = runtime.serving_id();
+        let cooldowns = runtime
+            .cooldowns
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let errored_until = runtime
+            .errored_until
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
         let mut slots = Vec::new();
         let mut accounts = state.codex_accounts.clone();
         accounts.sort_by_key(|a| a.order);
@@ -112,18 +138,12 @@ impl OpsRuntime {
                 Some(RunReason::Locked)
             } else if !account.pool_enabled {
                 Some(RunReason::Paused)
-            } else if runtime
-                .cooldowns
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+            } else if cooldowns
                 .get(&account.id)
                 .is_some_and(|until| *until > now)
             {
                 Some(RunReason::Cooldown)
-            } else if runtime
-                .errored_until
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+            } else if errored_until
                 .get(&account.id)
                 .is_some_and(|until| *until > now)
             {
@@ -158,11 +178,7 @@ impl OpsRuntime {
             recovery: *self.recovery.lock().unwrap_or_else(|e| e.into_inner()),
             last_success_at: None,
             recent: vec![],
-            alerts: self
-                .alerts
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .clone(),
+            alerts: self.visible_alerts(date),
             storage: StorageState::Unavailable,
         };
         let data = self.db.as_ref().and_then(|db| {
@@ -327,12 +343,8 @@ impl AppController {
     pub async fn save_schedule(&self, write: ScheduleWrite) -> Result<TodayView, ErrorPayload> {
         write.validate()?;
         let guard = self.ops_account_lock.lock().await;
-        let (store, ops, runtime) = (
-            self.store.clone(),
-            Arc::clone(&self.ops),
-            Arc::clone(&self.runtime),
-        );
-        let view = tokio::task::spawn_blocking(move || {
+        let (store, ops) = (self.store.clone(), Arc::clone(&self.ops));
+        let state = tokio::task::spawn_blocking(move || {
             let state = store
                 .load_state_resilient()
                 .map_err(|_| storage_error())?
@@ -340,7 +352,14 @@ impl AppController {
             let db = ops.db.as_ref().ok_or_else(storage_error)?;
             let now = Utc::now();
             db.save_schedule(&write, &account_ids(&state), now)?;
-            ops.today(&state, &runtime, now, &Local)
+            Ok::<_, ErrorPayload>(state)
+        })
+        .await
+        .map_err(|_| storage_error())??;
+        crate::alerts::refresh(self).await;
+        let (ops, runtime) = (Arc::clone(&self.ops), Arc::clone(&self.runtime));
+        let view = tokio::task::spawn_blocking(move || {
+            ops.today(&state, &runtime, Utc::now(), &Local)
         })
         .await
         .map_err(|_| storage_error())??;

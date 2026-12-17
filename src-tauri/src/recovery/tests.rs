@@ -285,14 +285,16 @@ async fn transient_errors_have_three_attempts_with_five_and_twenty_second_waits(
 #[tokio::test]
 async fn quota_wait_timeout_keeps_the_original_read_and_joins_it() {
     let calls = Arc::new(AtomicUsize::new(0));
+    let entered = Arc::new(tokio::sync::Notify::new());
     let release = Arc::new(tokio::sync::Notify::new());
-    let (count, gate) = (calls.clone(), release.clone());
+    let (count, arrived, gate) = (calls.clone(), entered.clone(), release.clone());
     let app = Router::new().route(
         "/usage",
         get(move || {
-            let (count, gate) = (count.clone(), gate.clone());
+            let (count, arrived, gate) = (count.clone(), arrived.clone(), gate.clone());
             async move {
                 count.fetch_add(1, Ordering::AcqRel);
+                arrived.notify_one();
                 gate.notified().await;
                 Json(good_quota())
             }
@@ -300,6 +302,14 @@ async fn quota_wait_timeout_keeps_the_original_read_and_joins_it() {
     );
     let (controller, dir, server) = with_quota(app).await;
     let since = Instant::now();
+    // Wait deterministically until the spawned read enters `/usage`, then cancel the caller wait
+    // so both subsequent 100ms timeout checks join the same in-flight read without starting a second one.
+    tokio::select! {
+        _ = quota_report(&controller, since, None) => panic!("quota read should stay blocked until gate release"),
+        _ = tokio::time::timeout(Duration::from_secs(5), entered.notified()) => {}
+    }
+    assert_eq!(calls.load(Ordering::Acquire), 1);
+    assert!(controller.runtime.quota_reads.snapshot().0);
     for _ in 0..2 {
         assert!(tokio::time::timeout(
             Duration::from_millis(100),
