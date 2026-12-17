@@ -254,6 +254,13 @@ async fn quota_ops_projects_only_committed_success_and_keeps_job_epoch() {
                 assert!(!raw.contains("ops-private-name-marker"));
             }
         }
+        if case == "success" {
+            let persisted = store.load_state_resilient().unwrap().state;
+            assert_eq!(
+                persisted.codex_accounts[0].email.as_deref(),
+                Some("ops-private-quota@example.com")
+            );
+        }
         server.abort();
         drop(runtime);
         drop(producer);

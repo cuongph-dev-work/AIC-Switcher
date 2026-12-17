@@ -664,7 +664,7 @@ pub fn discover_codex_models_sync(binary_path: &Path) -> Option<Vec<String>> {
     result.filter(|m| !m.is_empty())
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 enum CodexFetchOutcome {
     Ok {
         quota: Box<QuotaInfo>,
@@ -680,6 +680,37 @@ enum CodexFetchOutcome {
         set_cooldown: bool,
         retryable: bool,
     },
+}
+
+impl std::fmt::Debug for CodexFetchOutcome {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Ok { quota, email } => f
+                .debug_struct("Ok")
+                .field("quota", quota)
+                .field("email", &email.as_ref().map(|_| "[REDACTED]"))
+                .finish(),
+            Self::NeedsLogin => f.write_str("NeedsLogin"),
+            Self::RateLimited {
+                retry_after_secs,
+                message,
+            } => f
+                .debug_struct("RateLimited")
+                .field("retry_after_secs", retry_after_secs)
+                .field("message", message)
+                .finish(),
+            Self::TransientError {
+                message,
+                set_cooldown,
+                retryable,
+            } => f
+                .debug_struct("TransientError")
+                .field("message", message)
+                .field("set_cooldown", set_cooldown)
+                .field("retryable", retryable)
+                .finish(),
+        }
+    }
 }
 
 #[derive(Clone, Debug)]

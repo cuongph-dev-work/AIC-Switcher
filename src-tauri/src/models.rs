@@ -350,8 +350,8 @@ pub struct StoredCodexAccount {
     pub last_used_at: Option<String>,
 }
 
-impl std::fmt::Debug for StoredCodexAccount {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl fmt::Debug for StoredCodexAccount {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("StoredCodexAccount")
             .field("id", &self.id)
             .field("name", &self.name)
@@ -397,8 +397,8 @@ pub struct CodexAccount {
     pub last_used_at: Option<String>,
 }
 
-impl std::fmt::Debug for CodexAccount {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl fmt::Debug for CodexAccount {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("CodexAccount")
             .field("id", &self.id)
             .field("name", &self.name)

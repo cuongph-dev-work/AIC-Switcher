@@ -1,7 +1,7 @@
 import { createRef } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
-import { CodexScreen, getCodexClockTickIntervalMs } from "../screens/CodexScreen";
+import { CodexScreen } from "../screens/CodexScreen";
 import type { AppSnapshot, CodexAccount, ProxyConfig, ProxyStatus } from "../types";
 import { CodexQueueRow } from "./CodexQueueRow";
 
@@ -160,10 +160,7 @@ describe("CodexQueueRow Option 01B stacked quota & email", () => {
     expect(html).toContain("background-color:#C2610C");
   });
 
-  it("renders 5-column CodexScreen queue header and keeps clock interval active without cooling accounts", () => {
-    expect(getCodexClockTickIntervalMs(0, false)).toBeNull();
-    expect(getCodexClockTickIntervalMs(2, false)).toBe(60_000);
-    expect(getCodexClockTickIntervalMs(2, true)).toBe(1000);
+  it("renders 5-column CodexScreen queue header without old 2-column quota headers", () => {
 
     const snapshot: AppSnapshot = {
       codexAccounts: [makeAccount()],

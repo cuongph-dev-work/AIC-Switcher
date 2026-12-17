@@ -13,6 +13,7 @@ import {
   formatResetCountdown,
   getAgyBucket,
   getAgyRowStatus,
+  getCodexClockTickIntervalMs,
   getCodexRowStatus,
   sortAntigravityAccounts,
 } from "./quota";
@@ -522,6 +523,16 @@ describe("getCodexRowStatus 8-level priority order", () => {
         { showIdleWhenFull: false, nowMs: now },
       ),
     ).toBe("—");
+    expect(
+      formatCompactResetCountdown(
+        { label: "5-hour left", remainingPct: 80, resetAt: "2026-12-16T07:15:00Z" },
+        { showIdleWhenFull: true, nowMs: Number.NaN },
+      ),
+    ).toBe("—");
+
+    expect(getCodexClockTickIntervalMs(0, false)).toBeNull();
+    expect(getCodexClockTickIntervalMs(2, false)).toBe(60_000);
+    expect(getCodexClockTickIntervalMs(2, true)).toBe(1000);
 
     expect(formatRelativeTime("2026-12-16T04:59:30Z", now)).toBe("Just now");
     expect(formatRelativeTime("2026-12-16T04:55:00Z", now)).toBe("5m ago");

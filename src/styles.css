@@ -2224,6 +2224,13 @@ input {
   min-width: 0;
 }
 
+.ops-slot-identity strong {
+  display: block;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
 .ops-slot-top > .btn {
   flex-shrink: 0;
 }

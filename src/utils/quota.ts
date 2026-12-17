@@ -427,7 +427,7 @@ function parseResetDiffParts(
   resetAt: string | null | undefined,
   nowMs: number,
 ): { expired: boolean; days: number; hours: number; mins: number } | null {
-  if (!resetAt) return null;
+  if (!resetAt || !Number.isFinite(nowMs)) return null;
   const target = Date.parse(resetAt);
   if (!Number.isFinite(target)) return null;
   const diffSec = Math.floor((target - nowMs) / 1000);
@@ -494,4 +494,12 @@ export function getAgyBucket(
   group: AntigravityBucketGroupId,
 ): AntigravityBucketGroup | null {
   return account.quota?.antigravityBuckets?.find((b) => b.group === group) ?? null;
+}
+
+export function getCodexClockTickIntervalMs(
+  accountCount: number,
+  hasCoolingAccount: boolean,
+): number | null {
+  if (accountCount <= 0) return null;
+  return hasCoolingAccount ? 1000 : 60_000;
 }

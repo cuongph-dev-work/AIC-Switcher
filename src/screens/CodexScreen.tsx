@@ -35,6 +35,7 @@ import {
   mapErrorToMessage,
   redactSensitiveUiText,
 } from "../utils/messages";
+import { getCodexClockTickIntervalMs } from "../utils/quota";
 import { useRowActionMenu } from "../utils/useRowActionMenu";
 import { validateFailoverPct, validatePoolEnable } from "../utils/validation";
 
@@ -77,14 +78,6 @@ type ActiveModal =
     }
   | { kind: "rotate_key"; triggerEl: HTMLElement | null }
   | null;
-
-export function getCodexClockTickIntervalMs(
-  accountCount: number,
-  hasCoolingAccount: boolean,
-): number | null {
-  if (accountCount <= 0) return null;
-  return hasCoolingAccount ? 1000 : 60_000;
-}
 
 export function CodexScreen({
   snapshot,
@@ -158,6 +151,16 @@ export function CodexScreen({
     sortedAccounts.length,
     hasCoolingAccount,
   );
+  const codexRefreshKey = useMemo(
+    () =>
+      sortedAccounts
+        .map(
+          (a) =>
+            `${a.id}:${a.quota?.updatedAt ?? ""}:${a.quota?.fiveHour.resetAt ?? ""}:${a.quota?.weekly.resetAt ?? ""}:${a.runtimeState}`,
+        )
+        .join("|"),
+    [sortedAccounts],
+  );
 
   useEffect(() => {
     mountedRef.current = true;
@@ -168,10 +171,13 @@ export function CodexScreen({
 
   useEffect(() => {
     setNowMs(Date.now());
+  }, [codexRefreshKey]);
+
+  useEffect(() => {
     if (clockIntervalMs == null) return;
     const id = window.setInterval(() => setNowMs(Date.now()), clockIntervalMs);
     return () => window.clearInterval(id);
-  }, [clockIntervalMs, snapshot]);
+  }, [clockIntervalMs]);
 
   const handleRefreshAll = async () => {
     if (refreshAllInFlightRef.current) return;

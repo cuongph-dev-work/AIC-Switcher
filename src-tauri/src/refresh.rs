@@ -1315,6 +1315,14 @@ mod tests {
             Some("access.profile@company.vn")
         );
 
+        // Reject oversized auth.json exceeding MAX_CODEX_AUTH_FILE_BYTES
+        fs::write(
+            dir.join("auth.json"),
+            vec![b' '; (MAX_CODEX_AUTH_FILE_BYTES as usize) + 16],
+        )
+        .unwrap();
+        assert!(read_codex_auth_info(&dir).is_none());
+
         let _ = fs::remove_dir_all(&dir);
     }
 }
