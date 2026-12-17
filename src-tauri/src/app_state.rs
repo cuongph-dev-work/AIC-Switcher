@@ -236,7 +236,7 @@ pub struct AppController {
     pub runtime: Arc<ProxyRuntimeState>,
     pub locks: Arc<AppLocks>,
     pub sink: Arc<dyn AppEventSink>,
-    pub proxy_handle: Arc<tokio::sync::Mutex<Option<ProxyServerHandle>>>,
+    pub proxy_handle: Arc<tokio::sync::RwLock<Option<ProxyServerHandle>>>,
     pub(crate) proxy_control_lock: tokio::sync::Mutex<()>,
     pub rotate_key_lock: tokio::sync::Mutex<()>,
     pub startup_warnings: std::sync::Mutex<Vec<String>>,
@@ -262,7 +262,7 @@ impl AppController {
             state_loaded.then_some(&state),
         ));
         let runtime = Arc::new(ProxyRuntimeState::from_stored(&state, String::new()));
-        let proxy_handle = Arc::new(tokio::sync::Mutex::new(None));
+        let proxy_handle = Arc::new(tokio::sync::RwLock::new(None));
         Self {
             store,
             ops,
@@ -298,7 +298,13 @@ impl AppController {
             .telemetry_worker
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        *slot = Some(handle);
+        if *self.runtime.subscribe_shutdown().borrow() {
+            handle.abort();
+            return;
+        }
+        if let Some(previous) = slot.replace(handle) {
+            previous.abort();
+        }
     }
 
     pub fn register_background_worker(&self, handle: tauri::async_runtime::JoinHandle<()>) {
@@ -1337,7 +1343,7 @@ impl AppController {
         if !self.runtime.proxy_desired.load(Ordering::Acquire) {
             return Ok(());
         }
-        let mut handle_guard = self.proxy_handle.lock().await;
+        let mut handle_guard = self.proxy_handle.write().await;
         if self.runtime.is_running()
             && handle_guard
                 .as_ref()
@@ -1415,6 +1421,10 @@ impl AppController {
         );
         self.runtime
             .set_serving_id(eligible.first().map(|a| a.id.clone()));
+        self.runtime.enabled_pool_count.store(
+            crate::models::compute_stored_enabled_pool_count(&state.codex_accounts),
+            Ordering::Release,
+        );
 
         Ok(())
     }
@@ -1438,7 +1448,7 @@ impl AppController {
         if self.runtime.proxy_desired.load(Ordering::Acquire) {
             return self.get_snapshot().await;
         }
-        let mut handle_guard = self.proxy_handle.lock().await;
+        let mut handle_guard = self.proxy_handle.write().await;
         if let Some(mut handle) = handle_guard.take() {
             handle.stop().await;
         }
@@ -2005,7 +2015,7 @@ impl AppController {
             && self.runtime.proxy_desired.load(Ordering::Acquire)
             && !*self.runtime.subscribe_shutdown().borrow()
             && {
-                let guard = self.proxy_handle.lock().await;
+                let guard = self.proxy_handle.read().await;
                 self.runtime.is_running() && guard.is_some()
             };
         let pending_server_parts = if should_rebind {
@@ -2101,7 +2111,7 @@ impl AppController {
             let old_handle = if self.runtime.proxy_desired.load(Ordering::Acquire)
                 && !*self.runtime.subscribe_shutdown().borrow()
             {
-                let mut handle_guard = self.proxy_handle.lock().await;
+                let mut handle_guard = self.proxy_handle.write().await;
                 if self.runtime.is_running() && handle_guard.is_some() {
                     let old_handle = handle_guard.take();
                     let new_handle =

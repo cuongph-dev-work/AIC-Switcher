@@ -1859,9 +1859,13 @@ fn try_redact_uri_credentials(
     }
     let at_rel = bytes[auth_start..auth_end].iter().rposition(|&b| b == b'@')?;
     let userinfo = &input[auth_start..auth_start + at_rel];
-    let colon_rel = userinfo.find(':')?;
+    if userinfo.is_empty() {
+        return None;
+    }
     out.push_str("://");
-    out.push_str(&userinfo[..=colon_rel]);
+    if let Some(colon_rel) = userinfo.find(':') {
+        out.push_str(&userinfo[..=colon_rel]);
+    }
     out.push_str(REDACTED_MARKER);
     out.push('@');
     Some(auth_start + at_rel + 1)
@@ -2271,6 +2275,7 @@ mod tests {
             "key=\"quotedSecret1\" key='quotedSecret2' ",
             "{\"access_token\":\"tok_123\",\"refresh_token\":\"ref_456\"} ",
             "https://:dsnpass@proxy.local:8080/v1 redis://user:pass99@db.local:6379 ",
+            "https://secret_token_only@token.local/v1 redis://bare_pass@cache.local:6379 ",
             "-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBgkqhkiG9w0BAQE\n-----END PRIVATE KEY-----\n",
             "benign key=model Vietnamese: Lỗi kết nối"
         );
@@ -2284,6 +2289,8 @@ mod tests {
             "ref_456",
             "dsnpass",
             "pass99",
+            "secret_token_only",
+            "bare_pass",
             "MIIEvQIBADANBgkqhkiG9w0BAQE",
         ] {
             assert!(!redacted.contains(leaked), "leaked `{leaked}` in `{redacted}`");
@@ -2294,6 +2301,8 @@ mod tests {
         assert!(redacted.contains("key='[REDACTED]'"));
         assert!(redacted.contains("https://:[REDACTED]@proxy.local:8080/v1"));
         assert!(redacted.contains("redis://user:[REDACTED]@db.local:6379"));
+        assert!(redacted.contains("https://[REDACTED]@token.local/v1"));
+        assert!(redacted.contains("redis://[REDACTED]@cache.local:6379"));
         assert!(redacted.contains("[REDACTED_PEM]"));
         assert!(redacted.contains("benign key=model Vietnamese: Lỗi kết nối"));
 

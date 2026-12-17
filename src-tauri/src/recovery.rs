@@ -198,7 +198,7 @@ async fn proxy_health(controller: &AppController, bind_available: &mut bool) -> 
     let desired = controller.runtime.proxy_desired.load(Ordering::Acquire);
     let port = controller.runtime.port.load(Ordering::Acquire);
     let owned = {
-        let guard = controller.proxy_handle.lock().await;
+        let guard = controller.proxy_handle.read().await;
         guard
             .as_ref()
             .is_some_and(|handle| handle.owns_loopback(port))
@@ -232,7 +232,7 @@ async fn proxy_health(controller: &AppController, bind_available: &mut bool) -> 
         return Health::Healthy;
     }
     let still_owned = {
-        let guard = controller.proxy_handle.lock().await;
+        let guard = controller.proxy_handle.read().await;
         guard
             .as_ref()
             .is_some_and(|handle| handle.owns_loopback(port))
@@ -492,15 +492,7 @@ async fn run_with_samples(
             }
         }
     }
-    if let Some(mut active) = task.take() {
-        if tokio::time::timeout(Duration::from_millis(500), &mut active)
-            .await
-            .is_err()
-        {
-            active.abort();
-            let _ = active.await;
-        }
-    }
+    task.shutdown(Duration::from_millis(500)).await;
     controller.recovery.stop_quota().await;
 }
 

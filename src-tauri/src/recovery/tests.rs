@@ -89,7 +89,7 @@ async fn manual_stop_does_not_probe_a_foreign_listener_or_bind() {
             .await
             .is_err()
     );
-    assert!(controller.proxy_handle.lock().await.is_none());
+    assert!(controller.proxy_handle.read().await.is_none());
     assert!(!controller.runtime.proxy_desired.load(Ordering::Acquire));
     drop(controller);
     std::fs::remove_dir_all(dir).unwrap();
@@ -199,7 +199,7 @@ async fn recovery_restores_from_fresh_quota_without_starting_a_stopped_proxy() {
         *controller.ops.recovery.lock().unwrap(),
         RecoveryState::Restored
     );
-    assert!(controller.proxy_handle.lock().await.is_none());
+    assert!(controller.proxy_handle.read().await.is_none());
     assert!(controller.ops.alerts.lock().unwrap().is_empty());
     server.abort();
     let _ = server.await;
@@ -390,7 +390,7 @@ async fn latest_stop_wins_while_recovery_is_waiting_for_the_vault() {
     release.1.notify_one();
     recovering.await.unwrap();
     stopping.await.unwrap();
-    assert!(controller.proxy_handle.lock().await.is_none());
+    assert!(controller.proxy_handle.read().await.is_none());
     assert!(!controller.runtime.is_running());
     drop(controller);
     std::fs::remove_dir_all(dir).unwrap();

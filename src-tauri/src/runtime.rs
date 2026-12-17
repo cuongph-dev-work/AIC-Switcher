@@ -1,8 +1,9 @@
 use crate::models::{
-    compute_initials, compute_enabled_pool_count, derive_snapshot_agy_state, AccountState,
-    AntigravityAccount, AppEventSink, AppSnapshot, CodexAccount, ErrorCode, ErrorPayload,
-    FailoverEvent, FailoverReason, OrphanSummary, ProxyServerState, ProxyStatus,
-    StartCodexLoginMode, StoredCodexAccount, ToolId, DEFAULT_PROXY_BIND_HOST,
+    compute_enabled_pool_count, compute_initials, compute_stored_enabled_pool_count,
+    derive_snapshot_agy_state, AccountState, AntigravityAccount, AppEventSink, AppSnapshot,
+    CodexAccount, ErrorCode, ErrorPayload, FailoverEvent, FailoverReason, OrphanSummary,
+    ProxyServerState, ProxyStatus, StartCodexLoginMode, StoredCodexAccount, ToolId,
+    DEFAULT_PROXY_BIND_HOST,
 };
 use crate::store::{Store, StoredState};
 use crate::win_cli;
@@ -61,6 +62,7 @@ pub struct ProxyRuntimeState {
     pub max_body_bytes: AtomicUsize,
     pub api_key_secret: RwLock<String>,
     pub failover_remaining_pct: AtomicU8,
+    pub enabled_pool_count: AtomicUsize,
     pub minimize_to_tray_on_close: AtomicBool,
     pub status_state: Mutex<ProxyServerState>,
     pub status_error: Mutex<Option<String>>,
@@ -89,6 +91,9 @@ impl ProxyRuntimeState {
             max_body_bytes: AtomicUsize::new(state.proxy_config.max_body_bytes as usize),
             api_key_secret: RwLock::new(secret),
             failover_remaining_pct: AtomicU8::new(state.proxy_config.failover_remaining_pct),
+            enabled_pool_count: AtomicUsize::new(compute_stored_enabled_pool_count(
+                &state.codex_accounts,
+            )),
             minimize_to_tray_on_close: AtomicBool::new(state.settings.minimize_to_tray_on_close),
             status_state: Mutex::new(ProxyServerState::Stopped),
             status_error: Mutex::new(None),
@@ -603,6 +608,9 @@ pub fn build_app_snapshot(
         .collect();
 
     let enabled_pool_count = compute_enabled_pool_count(&codex_accounts);
+    runtime
+        .enabled_pool_count
+        .store(enabled_pool_count, Ordering::Release);
     let total_codex_count = codex_accounts.len();
 
     let serving_account_name = serving_id.as_ref().and_then(|sid| {
@@ -667,6 +675,10 @@ pub fn sync_serving_account(
     force_best_on_reorder: bool,
     telemetry: Option<&crate::telemetry::TelemetryJob>,
 ) {
+    runtime.enabled_pool_count.store(
+        compute_stored_enabled_pool_count(&state.codex_accounts),
+        Ordering::Release,
+    );
     if !runtime.is_running() {
         return;
     }
@@ -732,6 +744,21 @@ impl AbortOnDrop {
 
     pub fn take(&mut self) -> Option<tokio::task::JoinHandle<()>> {
         self.0.take()
+    }
+
+    /// Awaits the inner handle up to `timeout` without disarming `Drop` first,
+    /// so external cancellation of the caller immediately aborts the child task.
+    pub async fn shutdown(mut self, timeout: Duration) {
+        if let Some(handle) = self.0.as_mut() {
+            if tokio::time::timeout(timeout, handle).await.is_ok() {
+                self.0 = None;
+                return;
+            }
+        }
+        if let Some(handle) = self.0.take() {
+            handle.abort();
+            let _ = handle.await;
+        }
     }
 }
 

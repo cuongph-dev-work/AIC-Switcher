@@ -217,15 +217,7 @@ pub(crate) async fn run_with_clock<T: TimeZone, F: FnMut() -> SchedulerClock>(
             controller.runtime.clone(),
         );
     }
-    if let Some(mut active) = task.take() {
-        if tokio::time::timeout(std::time::Duration::from_secs(2), &mut active)
-            .await
-            .is_err()
-        {
-            active.abort();
-            let _ = active.await;
-        }
-    }
+    task.shutdown(std::time::Duration::from_secs(2)).await;
 }
 
 fn first_instant<T: TimeZone>(

@@ -12,10 +12,9 @@ use crate::refresh::{
     RefreshReason, TOKEN_PRE_EXPIRY_SKEW_SECS,
 };
 use crate::runtime::{
-    apply_codex_upstream_headers, build_app_snapshot, build_no_redirect_http_client,
-    eligible_codex_accounts, emit_snapshot_and_tray, parse_retry_after_secs,
-    persist_codex_needs_login, read_response_bytes_bounded, resolve_codex_config_dir, AppLocks,
-    CodexForwardHeaders,
+    apply_codex_upstream_headers, build_no_redirect_http_client, eligible_codex_accounts,
+    emit_snapshot_and_tray, parse_retry_after_secs, persist_codex_needs_login,
+    read_response_bytes_bounded, resolve_codex_config_dir, AppLocks, CodexForwardHeaders,
 };
 use crate::store::{Store, StoredState};
 use axum::body::{Body, Bytes};
@@ -61,6 +60,8 @@ pub struct ProxyRouterState {
     pub client: reqwest::Client,
     pub wham_client: reqwest::Client,
     pub stream_cancel_tx: watch::Sender<bool>,
+    pub decompress_semaphore: Arc<tokio::sync::Semaphore>,
+    pub health_semaphore: Arc<tokio::sync::Semaphore>,
 }
 
 impl ProxyRouterState {
@@ -87,6 +88,8 @@ impl ProxyRouterState {
             client,
             wham_client,
             stream_cancel_tx,
+            decompress_semaphore: Arc::new(tokio::sync::Semaphore::new(4)),
+            health_semaphore: Arc::new(tokio::sync::Semaphore::new(16)),
         })
     }
 }
@@ -352,9 +355,20 @@ fn decompress_bounded(
             read_bounded_decoder(GzDecoder::new(compressed), limit, "Invalid gzip request body")
         }
         BodyEncoding::Zstd => {
-            let decoder = ZstdDecoder::new(compressed).map_err(|_| {
+            let mut decoder = ZstdDecoder::new(compressed).map_err(|_| {
                 ErrorPayload::new(ErrorCode::ErrValidation, "Invalid zstd request body")
             })?;
+            let window_log = limit
+                .max(2 * 1024 * 1024)
+                .checked_next_power_of_two()
+                .map_or(28, usize::trailing_zeros)
+                .clamp(21, 28);
+            if decoder.window_log_max(window_log).is_err() {
+                return Err(ErrorPayload::new(
+                    ErrorCode::ErrValidation,
+                    "Invalid zstd window size",
+                ));
+            }
             read_bounded_decoder(decoder, limit, "Invalid zstd request body")
         }
         BodyEncoding::Identity => Ok(compressed.to_vec()),
@@ -363,6 +377,7 @@ fn decompress_bounded(
 
 async fn read_and_decode_json_body(
     runtime: &ProxyRuntimeState,
+    decompress_semaphore: &tokio::sync::Semaphore,
     headers: &HeaderMap,
     body: Body,
 ) -> Result<(Value, Vec<u8>), ErrorPayload> {
@@ -410,6 +425,13 @@ async fn read_and_decode_json_body(
     let raw_bytes = match encoding {
         BodyEncoding::Identity => compressed,
         BodyEncoding::Gzip | BodyEncoding::Zstd => {
+            let _permit = tokio::time::timeout(
+                Duration::from_secs(5),
+                decompress_semaphore.acquire(),
+            )
+            .await
+            .map_err(|_| ErrorPayload::new(ErrorCode::ErrRateLimited, "Decompression queue busy"))?
+            .map_err(|_| ErrorPayload::new(ErrorCode::ErrUpstream, "Decompression queue closed"))?;
             tokio::task::spawn_blocking(move || {
                 decompress_bounded(&compressed, encoding, limit)
             })
@@ -446,17 +468,25 @@ async fn read_and_decode_json_body(
 }
 
 async fn health_handler(State(state): State<ProxyRouterState>) -> Response {
-    let st_clone = state.store.clone();
-    let Ok(Ok(outcome)) = tokio::task::spawn_blocking(move || st_clone.load_state_resilient()).await else {
-        return openai_error_response(ErrorCode::ErrUpstream, "Failed to load state");
+    let Ok(_permit) = state.health_semaphore.try_acquire() else {
+        return openai_error_response(ErrorCode::ErrRateLimited, "Health check busy");
     };
-    let snapshot = build_app_snapshot(&outcome.state, &state.runtime, Vec::new());
+    let proxy_state = *state
+        .runtime
+        .status_state
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let running = proxy_state == ProxyServerState::Running;
     Json(ProxyHealthResponse {
-        ok: snapshot.proxy_status.state == ProxyServerState::Running,
-        state: snapshot.proxy_status.state,
-        serving_account_id: snapshot.proxy_status.serving_account_id,
-        enabled_pool_count: snapshot.enabled_pool_count,
-        failover_remaining_pct: snapshot.proxy_config.failover_remaining_pct,
+        ok: running,
+        state: proxy_state,
+        serving_account_id: if running {
+            state.runtime.serving_id()
+        } else {
+            None
+        },
+        enabled_pool_count: state.runtime.enabled_pool_count.load(Ordering::Acquire),
+        failover_remaining_pct: state.runtime.failover_remaining_pct.load(Ordering::Acquire),
     })
     .into_response()
 }
@@ -1559,11 +1589,17 @@ async fn handle_codex_inference(
         return openai_error_response(err.code, err.message);
     }
     let admission = TraceAdmission::begin(&state.runtime);
-    let (raw_body, raw_bytes) =
-        match read_and_decode_json_body(&state.runtime, &headers, body).await {
-            Ok(res) => res,
-            Err(err) => return openai_error_response(err.code, err.message),
-        };
+    let (raw_body, raw_bytes) = match read_and_decode_json_body(
+        &state.runtime,
+        &state.decompress_semaphore,
+        &headers,
+        body,
+    )
+    .await
+    {
+        Ok(res) => res,
+        Err(err) => return openai_error_response(err.code, err.message),
+    };
 
     let model = raw_body
         .get("model")
@@ -3995,6 +4031,44 @@ mod tests {
 
         handle.stop().await;
         mock_srv.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn zstd_decompress_bounded_enforces_window_log_max_and_reads_ram_health() {
+        let small = serde_json::json!({"model":"gpt-5.4","input":"hello"}).to_string();
+        let compressed_small = zstd::stream::encode_all(small.as_bytes(), 3).unwrap();
+        let limit = 2 * 1024 * 1024;
+        let decoded = decompress_bounded(&compressed_small, BodyEncoding::Zstd, limit).unwrap();
+        assert_eq!(decoded, small.as_bytes());
+
+        // Frame requesting a 16 MiB window (windowLog = 24) must be rejected under a 2 MiB limit (windowLog <= 21).
+        let mut encoder = zstd::stream::write::Encoder::new(Vec::new(), 3).unwrap();
+        encoder.window_log(24).unwrap();
+        std::io::Write::write_all(&mut encoder, small.as_bytes()).unwrap();
+        let huge_window_frame = encoder.finish().unwrap();
+        let err = decompress_bounded(&huge_window_frame, BodyEncoding::Zstd, limit).unwrap_err();
+        assert_eq!(err.code, ErrorCode::ErrValidation);
+
+        let slots = vec![make_slot("cdx_1", "Slot 1", 1, 90.0)];
+        let (dir, _store, runtime, _sink, port, mut handle) =
+            spawn_proxy("ram-health", slots, "aisw_HealthRamSecret123456", limit as u64).await;
+        // Corrupt on-disk state.json to prove GET /health reads cached RAM without disk I/O.
+        std::fs::write(dir.join("state.json"), b"{not-json").unwrap();
+        runtime.enabled_pool_count.store(3, Ordering::Release);
+        let client = reqwest::Client::new();
+        let health: ProxyHealthResponse = client
+            .get(format!("http://127.0.0.1:{port}/health"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(health.ok);
+        assert_eq!(health.enabled_pool_count, 3);
+        assert_eq!(health.serving_account_id.as_deref(), Some("cdx_1"));
+        handle.stop().await;
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

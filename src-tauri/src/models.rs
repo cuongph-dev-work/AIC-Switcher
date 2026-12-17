@@ -1316,6 +1316,17 @@ pub fn compute_enabled_pool_count(accounts: &[CodexAccount]) -> usize {
         .count()
 }
 
+pub fn compute_stored_enabled_pool_count(accounts: &[StoredCodexAccount]) -> usize {
+    accounts
+        .iter()
+        .filter(|acc| {
+            acc.pool_enabled
+                && acc.state != AccountState::NeedsLogin
+                && !acc.weekly_lock.as_ref().is_some_and(|w| w.enabled && w.locked)
+        })
+        .count()
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum PreIdent {
     Num(u64),

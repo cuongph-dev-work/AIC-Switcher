@@ -70,13 +70,13 @@ pub trait DiagnosticBackend: Send + Sync {
 }
 
 pub struct RealDiagnosticBackend {
-    handle: Arc<tokio::sync::Mutex<Option<crate::proxy::ProxyServerHandle>>>,
+    handle: Arc<tokio::sync::RwLock<Option<crate::proxy::ProxyServerHandle>>>,
     runtime: Arc<crate::runtime::ProxyRuntimeState>,
 }
 
 impl RealDiagnosticBackend {
     pub fn new(
-        handle: Arc<tokio::sync::Mutex<Option<crate::proxy::ProxyServerHandle>>>,
+        handle: Arc<tokio::sync::RwLock<Option<crate::proxy::ProxyServerHandle>>>,
         runtime: Arc<crate::runtime::ProxyRuntimeState>,
     ) -> Self {
         Self { handle, runtime }
@@ -171,15 +171,26 @@ impl DiagnosticBackend for RealDiagnosticBackend {
     fn loopback(&self, mut probe: LoopbackProbe) -> ProbeFuture {
         let (handle, runtime) = (Arc::clone(&self.handle), Arc::clone(&self.runtime));
         Box::pin(async move {
-            probe.owned = {
-                let guard = handle.lock().await;
-                guard
-                    .as_ref()
-                    .is_some_and(|handle| handle.owns_loopback(probe.port))
-                    && runtime.is_running()
-            };
             let mut shutdown = runtime.subscribe_shutdown();
             if *shutdown.borrow() {
+                return ProbeResult::fail(DiagnosticCode::Stopped);
+            }
+            if !probe.owned {
+                return tokio::select! {
+                    biased;
+                    _=shutdown.changed()=>ProbeResult::fail(DiagnosticCode::Stopped),
+                    result=probe_loopback(probe)=>result,
+                };
+            }
+            // Hold the read lock across the loopback request when sending the internal bearer key
+            // so concurrent stop/rebind cannot free the port mid-probe (TOCTOU).
+            let guard = handle.read().await;
+            probe.owned = guard
+                .as_ref()
+                .is_some_and(|handle| handle.owns_loopback(probe.port))
+                && runtime.is_running();
+            if !probe.owned {
+                drop(guard);
                 return ProbeResult::fail(DiagnosticCode::Stopped);
             }
             tokio::select! {
@@ -485,7 +496,7 @@ impl AppController {
         let profile = account
             .as_ref()
             .and_then(|a| resolve_codex_config_dir(&self.store, &state, a).ok());
-        let handle = self.proxy_handle.lock().await;
+        let handle = self.proxy_handle.read().await;
         let port = self.runtime.port.load(Ordering::Acquire);
         let owned = handle
             .as_ref()
@@ -614,7 +625,7 @@ mod tests {
             String::new(),
         ));
         *runtime.status_state.lock().unwrap() = crate::models::ProxyServerState::Running;
-        let guarded = RealDiagnosticBackend::new(Arc::new(tokio::sync::Mutex::new(None)), runtime);
+        let guarded = RealDiagnosticBackend::new(Arc::new(tokio::sync::RwLock::new(None)), runtime);
         let rejected = guarded
             .loopback(LoopbackProbe {
                 port,
@@ -636,7 +647,7 @@ mod tests {
             &crate::store::StoredState::default(),
             String::new(),
         ));
-        let backend = RealDiagnosticBackend::new(Arc::new(tokio::sync::Mutex::new(None)), runtime);
+        let backend = RealDiagnosticBackend::new(Arc::new(tokio::sync::RwLock::new(None)), runtime);
         std::fs::write(root.join("auth.json"), b"CANARY_INVALID_PROFILE").unwrap();
         assert_eq!(
             backend.profile(Some(root.clone())).await.code,

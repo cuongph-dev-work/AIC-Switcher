@@ -112,6 +112,15 @@ pub fn show_main_window(app: &AppHandle) {
 }
 
 #[cfg(windows)]
+const MAX_CONCURRENT_TOASTS: usize = 2;
+
+#[cfg(windows)]
+fn ops_toast_semaphore() -> &'static Arc<tokio::sync::Semaphore> {
+    static SEM: std::sync::OnceLock<Arc<tokio::sync::Semaphore>> = std::sync::OnceLock::new();
+    SEM.get_or_init(|| Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_TOASTS)))
+}
+
+#[cfg(windows)]
 pub(crate) fn show_ops_toast(app: &AppHandle, id: &str, kind: crate::models::ops::AlertKind) {
     use tauri::Emitter;
     if crate::models::ops::validate_ops_id(id).is_err() {
@@ -123,10 +132,14 @@ pub(crate) fn show_ops_toast(app: &AppHandle, id: &str, kind: crate::models::ops
     if *controller.runtime.subscribe_shutdown().borrow() {
         return;
     }
+    let Ok(permit) = Arc::clone(ops_toast_semaphore()).try_acquire_owned() else {
+        return;
+    };
     let runtime = Arc::downgrade(&controller.runtime);
     let (app_handle, id) = (app.clone(), id.to_string());
     let worker = tauri::async_runtime::spawn(async move {
         let _ = tokio::task::spawn_blocking(move || {
+            let _permit = permit;
             let Some(current) = runtime.upgrade() else {
                 return;
             };
@@ -149,6 +162,9 @@ pub(crate) fn show_ops_toast(app: &AppHandle, id: &str, kind: crate::models::ops
                     let win_app = activated_app.clone();
                     let alert_id = id.clone();
                     let _ = activated_app.run_on_main_thread(move || {
+                        if *current.subscribe_shutdown().borrow() {
+                            return;
+                        }
                         show_main_window(&win_app);
                         let _ = win_app.emit_to(
                             "main",

@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 
 const NOTIFICATION_INTERVAL: Duration = Duration::from_secs(15 * 60);
 const MAX_NOTIFICATION_GROUPS: usize = 4096;
+const MAX_TOAST_BURST: usize = 3;
 
 #[derive(Clone)]
 pub(crate) struct AlertSpec {
@@ -131,7 +132,7 @@ fn emit(controller: &AppController, notices: Vec<AlertNotice>) {
     if *controller.runtime.subscribe_shutdown().borrow() {
         return;
     }
-    for notice in notices {
+    for notice in notices.into_iter().take(MAX_TOAST_BURST) {
         controller.sink.notify_ops_alert(&notice.id, notice.kind);
     }
 }
