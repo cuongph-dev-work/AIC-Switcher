@@ -8,6 +8,7 @@ pub mod ops_store;
 pub mod prime;
 pub mod proxy;
 pub mod quota;
+pub mod recovery;
 pub mod redact;
 pub mod refresh;
 pub mod runtime;
@@ -435,6 +436,8 @@ pub fn run() {
             }
 
             // Background WRK-01 poller (500ms warm-up, then 300s periodic)
+            let recovery_controller = Arc::clone(&controller);
+            tauri::async_runtime::spawn(crate::recovery::run(recovery_controller));
             let ctrl_poller = Arc::clone(&controller);
             let sink_poller = Arc::clone(&sink);
             tauri::async_runtime::spawn(async move {

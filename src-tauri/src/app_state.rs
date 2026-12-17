@@ -229,6 +229,7 @@ fn sync_runtime_config_from_state(
 pub struct AppController {
     pub store: Store,
     pub ops: Arc<crate::ops::OpsRuntime>,
+    pub recovery: crate::recovery::Recovery,
     pub ops_account_lock: tokio::sync::Mutex<()>,
     pub diagnostics: crate::diagnostics::Diagnostics,
     pub diagnostic_backend: Option<Arc<dyn crate::diagnostics::DiagnosticBackend>>,
@@ -236,6 +237,7 @@ pub struct AppController {
     pub locks: Arc<AppLocks>,
     pub sink: Arc<dyn AppEventSink>,
     pub proxy_handle: Arc<tokio::sync::Mutex<Option<ProxyServerHandle>>>,
+    pub(crate) proxy_control_lock: tokio::sync::Mutex<()>,
     pub rotate_key_lock: tokio::sync::Mutex<()>,
     pub startup_warnings: std::sync::Mutex<Vec<String>>,
     pub agy_backend: Arc<dyn AgyCliBackend>,
@@ -261,6 +263,7 @@ impl AppController {
         Self {
             store,
             ops,
+            recovery: crate::recovery::Recovery::default(),
             ops_account_lock: tokio::sync::Mutex::new(()),
             diagnostics: crate::diagnostics::Diagnostics::default(),
             diagnostic_backend: None,
@@ -268,6 +271,7 @@ impl AppController {
             locks: Arc::new(AppLocks::default()),
             sink,
             proxy_handle,
+            proxy_control_lock: tokio::sync::Mutex::new(()),
             rotate_key_lock: tokio::sync::Mutex::new(()),
             startup_warnings: std::sync::Mutex::new(initial_warnings),
             agy_backend: Arc::new(RealAgyCliBackend),
@@ -1279,8 +1283,16 @@ impl AppController {
     }
 
     async fn start_proxy_internal(&self, state: &StoredState) -> Result<(), ErrorPayload> {
+        let _control = self.proxy_control_lock.lock().await;
+        if !self.runtime.proxy_desired.load(Ordering::Acquire) {
+            return Ok(());
+        }
         let mut handle_guard = self.proxy_handle.lock().await;
-        if self.runtime.is_running() && handle_guard.is_some() {
+        if self.runtime.is_running()
+            && handle_guard
+                .as_ref()
+                .is_some_and(|handle| handle.owns_loopback(state.proxy_config.port))
+        {
             return Ok(());
         }
 
@@ -1288,9 +1300,10 @@ impl AppController {
             let _rot_guard = self.rotate_key_lock.lock().await;
             let store = self.store.clone();
             let vault_backend = Arc::clone(&self.vault_backend);
-            let key_loaded = tokio::task::spawn_blocking(move || vault_backend.load_or_init(&store))
-                .await
-                .map_err(|e| ErrorPayload::new(ErrorCode::ErrCredentialStore, e.to_string()))?;
+            let key_loaded =
+                tokio::task::spawn_blocking(move || vault_backend.load_or_init(&store))
+                    .await
+                    .map_err(|e| ErrorPayload::new(ErrorCode::ErrCredentialStore, e.to_string()))?;
 
             match key_loaded {
                 Ok(loaded) => {
@@ -1306,9 +1319,10 @@ impl AppController {
 
         let port = state.proxy_config.port;
         self.runtime.port.store(port, Ordering::Release);
-        self.runtime
-            .max_body_bytes
-            .store(state.proxy_config.max_body_bytes as usize, Ordering::Release);
+        self.runtime.max_body_bytes.store(
+            state.proxy_config.max_body_bytes as usize,
+            Ordering::Release,
+        );
         self.runtime
             .failover_remaining_pct
             .store(state.proxy_config.failover_remaining_pct, Ordering::Release);
@@ -1327,6 +1341,9 @@ impl AppController {
             }
         };
 
+        if !self.runtime.proxy_desired.load(Ordering::Acquire) {
+            return Ok(());
+        }
         let listener = match ProxyServerHandle::bind_loopback(port).await {
             Ok(l) => l,
             Err(e) => {
@@ -1354,9 +1371,7 @@ impl AppController {
 
     /// CMD-14: start_codex_proxy
     pub async fn start_codex_proxy(&self) -> Result<AppSnapshot, ErrorPayload> {
-        if self.runtime.is_running() {
-            return self.get_snapshot().await;
-        }
+        self.runtime.proxy_desired.store(true, Ordering::Release);
         let state = self.load_state_async().await?;
 
         let res = self.start_proxy_internal(&state).await;
@@ -1368,6 +1383,11 @@ impl AppController {
 
     /// CMD-15: stop_codex_proxy
     pub async fn stop_codex_proxy(&self) -> Result<AppSnapshot, ErrorPayload> {
+        self.runtime.proxy_desired.store(false, Ordering::Release);
+        let _control = self.proxy_control_lock.lock().await;
+        if self.runtime.proxy_desired.load(Ordering::Acquire) {
+            return self.get_snapshot().await;
+        }
         let mut handle_guard = self.proxy_handle.lock().await;
         if let Some(mut handle) = handle_guard.take() {
             handle.stop().await;
@@ -1382,6 +1402,10 @@ impl AppController {
         Ok(snap)
     }
 
+    pub(crate) async fn recover_proxy_listener(&self) -> Result<(), ErrorPayload> {
+        let state = self.load_state_async().await?;
+        self.start_proxy_internal(&state).await
+    }
     /// CMD-16: set_proxy_failover_threshold
     pub async fn set_proxy_failover_threshold(
         &self,

@@ -59,6 +59,13 @@ pub struct OpsStore {
 }
 
 impl OpsStore {
+    pub fn interrupt_unclaimed(&self, now: DateTime<Utc>) -> Result<usize, ErrorPayload> {
+        self.connection()?.execute(
+            "UPDATE runs SET status='skipped',reason='interrupted',finished_at=?1 WHERE claim_at IS NULL AND status IN ('queued','checking')",
+            [now.timestamp_millis()],
+        ).map_err(|_| storage_error())
+    }
+
     pub fn open(store: &Store) -> Result<Self, ErrorPayload> {
         let path = store.ops_db_path();
         for suffix in ["", "-wal", "-shm"] {
@@ -651,6 +658,30 @@ mod tests {
             .unwrap(),
             0
         );
+    }
+
+    #[test]
+    fn interruption_only_finishes_unclaimed_runs() {
+        let (store, at, write) = fixture();
+        let db = OpsStore::open(&store).unwrap();
+        db.save_schedule(&write, &HashSet::from(["cdx_test".into()]), at).unwrap();
+        let conn = db.connection().unwrap();
+        for (id, status, claim) in [("queued", "queued", None), ("checking", "checking", None),
+            ("sending", "sending", Some(at.timestamp_millis())), ("verifying", "verifying", Some(at.timestamp_millis()))] {
+            conn.execute("INSERT INTO runs(id,rule_id,account_id,due_at,local_date,minute,rule_version,status,claim_at) VALUES(?1,'rule','cdx_test',?2,'2026-12-17',?1,'{}',?3,?4)",
+                params![id, at.timestamp_millis(), status, claim]).unwrap();
+        }
+        drop(conn);
+        assert_eq!(db.interrupt_unclaimed(at).unwrap(), 2);
+        assert_eq!(db.interrupt_unclaimed(at).unwrap(), 0);
+        let conn = db.connection().unwrap();
+        for id in ["queued", "checking"] {
+            let (status, reason, finished): (String, String, i64) = conn.query_row("SELECT status,reason,finished_at FROM runs WHERE id=?1", [id], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?))).unwrap();
+            assert_eq!((status.as_str(),reason.as_str(),finished),("skipped","interrupted",at.timestamp_millis()));
+        }
+        for id in ["sending", "verifying"] {
+            assert_eq!(conn.query_row("SELECT status FROM runs WHERE id=?1", [id], |r| r.get::<_,String>(0)).unwrap(), id);
+        }
     }
 
     #[test]

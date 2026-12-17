@@ -54,6 +54,8 @@ impl Default for EndpointConfig {
 }
 
 pub struct ProxyRuntimeState {
+    pub(crate) quota_reads: Arc<crate::quota::coordination::QuotaReads>,
+    pub(crate) proxy_desired: AtomicBool,
     pub telemetry: OnceLock<Arc<crate::telemetry::Telemetry>>,
     pub port: AtomicU16,
     pub max_body_bytes: AtomicUsize,
@@ -80,6 +82,8 @@ impl ProxyRuntimeState {
     pub fn from_stored(state: &StoredState, secret: String) -> Self {
         let (shutdown_tx, _) = watch::channel(false);
         Self {
+            quota_reads: Arc::new(crate::quota::coordination::QuotaReads::default()),
+            proxy_desired: AtomicBool::new(state.settings.auto_start_proxy),
             telemetry: OnceLock::new(),
             port: AtomicU16::new(state.proxy_config.port),
             max_body_bytes: AtomicUsize::new(state.proxy_config.max_body_bytes as usize),
@@ -846,35 +850,56 @@ pub fn apply_codex_upstream_headers(
     req
 }
 
+pub(crate) struct BoundedReadError {
+    pub error: ErrorPayload,
+    pub retryable: bool,
+}
+
+pub(crate) async fn read_response_bytes_bounded_retryable(
+    resp: reqwest::Response,
+    max_bytes: usize,
+) -> Result<Bytes, BoundedReadError> {
+    Ok(stream_response_bounded(resp, max_bytes, true)
+        .await?
+        .unwrap_or_default())
+}
+
 async fn stream_response_bounded(
     resp: reqwest::Response,
     max_bytes: usize,
     retain_bytes: bool,
-) -> Result<Option<Bytes>, ErrorPayload> {
+) -> Result<Option<Bytes>, BoundedReadError> {
     if let Some(cl) = resp.content_length() {
         if cl > max_bytes as u64 {
-            return Err(ErrorPayload::new(
-                ErrorCode::ErrUpstream,
-                format!("Upstream response exceeded {max_bytes} bytes limit"),
-            ));
+            return Err(BoundedReadError {
+                error: ErrorPayload::new(
+                    ErrorCode::ErrUpstream,
+                    format!("Upstream response exceeded {max_bytes} bytes limit"),
+                ),
+                retryable: false,
+            });
         }
     }
     let mut stream = resp.bytes_stream();
     let mut total = 0usize;
     let mut buf = Vec::new();
     while let Some(chunk_res) = stream.next().await {
-        let chunk = chunk_res.map_err(|e| {
-            ErrorPayload::new(
+        let chunk = chunk_res.map_err(|e| BoundedReadError {
+            error: ErrorPayload::new(
                 ErrorCode::ErrUpstream,
                 format!("Failed reading upstream response body: {e}"),
-            )
+            ),
+            retryable: e.is_timeout() || e.is_body() || e.is_connect(),
         })?;
         total = total.saturating_add(chunk.len());
         if total > max_bytes {
-            return Err(ErrorPayload::new(
-                ErrorCode::ErrUpstream,
-                format!("Upstream response exceeded {max_bytes} bytes limit"),
-            ));
+            return Err(BoundedReadError {
+                error: ErrorPayload::new(
+                    ErrorCode::ErrUpstream,
+                    format!("Upstream response exceeded {max_bytes} bytes limit"),
+                ),
+                retryable: false,
+            });
         }
         if retain_bytes {
             buf.extend_from_slice(&chunk);
@@ -888,7 +913,8 @@ pub async fn read_response_bytes_bounded(
     max_bytes: usize,
 ) -> Result<Bytes, ErrorPayload> {
     Ok(stream_response_bounded(resp, max_bytes, true)
-        .await?
+        .await
+        .map_err(|failure| failure.error)?
         .unwrap_or_default())
 }
 
@@ -896,6 +922,8 @@ pub async fn drain_response_bounded(
     resp: reqwest::Response,
     max_bytes: usize,
 ) -> Result<(), ErrorPayload> {
-    stream_response_bounded(resp, max_bytes, false).await?;
+    stream_response_bounded(resp, max_bytes, false)
+        .await
+        .map_err(|failure| failure.error)?;
     Ok(())
 }
