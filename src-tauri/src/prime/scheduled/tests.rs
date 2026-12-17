@@ -24,6 +24,30 @@ fn sample() -> (u64, Option<bool>) {
         Some(true),
     )
 }
+
+fn interrupt(target: &OnceLock<std::sync::Weak<AppController>>, resume: bool) {
+    let controller = target.get().unwrap().upgrade().unwrap();
+    let observed = |uptime_ms, active_ms, online| crate::recovery::PlatformSample {
+        uptime_ms,
+        active_ms,
+        online: Some(online),
+    };
+    controller
+        .recovery
+        .observe(observed(0, 0, true), Instant::now());
+    if resume {
+        controller
+            .recovery
+            .observe(observed(120_000, 1000, true), Instant::now());
+    } else {
+        controller
+            .recovery
+            .observe(observed(1000, 1000, false), Instant::now());
+        controller
+            .recovery
+            .observe(observed(2000, 2000, true), Instant::now());
+    }
+}
 impl AppEventSink for Sink {
     fn emit_snapshot_changed(&self, _: &AppSnapshot) {}
     fn emit_auto_switched(&self, _: &FailoverEvent) {}
@@ -53,9 +77,16 @@ impl Fixture {
         let oauth = Arc::new(AtomicUsize::new(0));
         let release = Arc::new(tokio::sync::Notify::new());
         let observed = Arc::new(OnceLock::<Arc<OpsStore>>::new());
-        let (count, gate, primed) = (reads.clone(), release.clone(), sends.clone());
+        let interruption = Arc::new(OnceLock::<std::sync::Weak<AppController>>::new());
+        let (count, gate, primed, signal) = (
+            reads.clone(),
+            release.clone(),
+            sends.clone(),
+            interruption.clone(),
+        );
         let usage = get(move || {
-            let (count, gate, primed) = (count.clone(), gate.clone(), primed.clone());
+            let (count, gate, primed, signal) =
+                (count.clone(), gate.clone(), primed.clone(), signal.clone());
             async move {
                 let attempt = count.fetch_add(1, Ordering::AcqRel);
                 if case == "retry" && attempt == 0 {
@@ -63,6 +94,9 @@ impl Fixture {
                         .into_response();
                 }
                 let first = primed.load(Ordering::Acquire) == 0;
+                if !first && case.starts_with("interrupt_verify") {
+                    interrupt(&signal, case.ends_with("resume"));
+                }
                 if case == "preflight_timeout" {
                     gate.notified().await;
                 }
@@ -80,9 +114,19 @@ impl Fixture {
                 Json(value).into_response()
             }
         });
-        let (count, gate, checking) = (sends.clone(), release.clone(), observed.clone());
+        let (count, gate, checking, signal) = (
+            sends.clone(),
+            release.clone(),
+            observed.clone(),
+            interruption.clone(),
+        );
         let send = post(move || {
-            let (count, gate, checking) = (count.clone(), gate.clone(), checking.clone());
+            let (count, gate, checking, signal) = (
+                count.clone(),
+                gate.clone(),
+                checking.clone(),
+                signal.clone(),
+            );
             async move {
                 count.fetch_add(1, Ordering::AcqRel);
                 let db = checking.get().unwrap();
@@ -91,6 +135,9 @@ impl Fixture {
                     durable,
                     "provider must only receive after the durable send boundary"
                 );
+                if case.starts_with("interrupt_send") {
+                    interrupt(&signal, case.ends_with("resume"));
+                }
                 if case == "send_timeout" {
                     gate.notified().await;
                 }
@@ -155,6 +202,7 @@ impl Fixture {
         runtime.endpoints.oauth_token_url = format!("http://127.0.0.1:{port}/oauth");
         runtime.endpoints.allow_test_oauth_origin = true;
         let controller = Arc::new(controller);
+        assert!(interruption.set(Arc::downgrade(&controller)).is_ok());
         let db = controller.ops.db.as_ref().unwrap();
         let due = Utc::now()
             .with_second(0)
@@ -513,4 +561,49 @@ async fn scheduler_loop_admits_once_dispatches_and_stops_on_shutdown() {
     assert_eq!(f.sends.load(Ordering::Acquire), 1);
     assert!(calls.load(Ordering::Acquire) >= 2);
     f.close().await;
+}
+
+#[tokio::test]
+async fn scheduled_prime_interruption_after_claim_is_unconfirmed_even_after_reconnect() {
+    for case in [
+        "interrupt_send_resume",
+        "interrupt_send_network",
+        "interrupt_verify_resume",
+        "interrupt_verify_network",
+    ] {
+        let f = Fixture::new(case).await;
+        let timing = ScheduledTiming {
+            sample,
+            total: Duration::from_secs(10),
+            send: Duration::from_secs(2),
+            verify: PrimeTimingConfig {
+                poll_delay: Duration::from_millis(10),
+                max_polls: 3,
+                wall_budget: Duration::from_secs(2),
+            },
+        };
+        execute(f.controller.clone(), f.job.clone(), timing).await;
+        let run = f
+            .controller
+            .ops
+            .db
+            .as_ref()
+            .unwrap()
+            .runs_for_day(
+                f.job.run.due_at.date_naive(),
+                &std::collections::HashSet::from(["cdx_fake".into()]),
+                Utc::now(),
+            )
+            .unwrap()
+            .remove(0);
+        assert_eq!(run.status, RunStatus::Unconfirmed, "{case}");
+        assert_eq!(f.sends.load(Ordering::Acquire), 1, "{case}");
+        assert!(!run.retryable);
+        assert!(run.sent_at.is_some());
+        assert!(
+            f.controller.recovery.is_online(),
+            "network is back before settlement"
+        );
+        f.close().await;
+    }
 }

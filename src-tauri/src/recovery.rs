@@ -17,9 +17,9 @@ const RETRY_WAITS: [Duration; 2] = [Duration::from_secs(5), Duration::from_secs(
 
 #[derive(Clone, Copy)]
 pub(crate) struct PlatformSample {
-    uptime_ms: u64,
-    active_ms: u64,
-    online: Option<bool>,
+    pub(crate) uptime_ms: u64,
+    pub(crate) active_ms: u64,
+    pub(crate) online: Option<bool>,
 }
 
 fn platform_sample() -> PlatformSample {
@@ -98,6 +98,11 @@ impl Default for Recovery {
 }
 
 impl Recovery {
+    pub(crate) fn with_interruption_fence<R>(&self, operation: impl FnOnce() -> R) -> R {
+        let _signals = self.signals.lock().unwrap_or_else(|e| e.into_inner());
+        operation()
+    }
+
     pub fn is_online(&self) -> bool {
         self.online.load(Ordering::Acquire)
     }
@@ -105,7 +110,7 @@ impl Recovery {
         self.interruption.load(Ordering::Acquire)
     }
 
-    fn observe(&self, sample: PlatformSample, now: Instant) -> bool {
+    pub(crate) fn observe(&self, sample: PlatformSample, now: Instant) -> bool {
         let mut signals = self.signals.lock().unwrap_or_else(|e| e.into_inner());
         let was_online = self.online.load(Ordering::Acquire);
         let online = sample.online.unwrap_or(was_online);

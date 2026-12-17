@@ -340,6 +340,9 @@ async fn inner(
         ),
     )
     .await;
+    if boundary.interrupted(&controller, timing.sample) {
+        return Ok(Some(WakeupOutcome::Unconfirmed));
+    }
     match sent {
         Ok(Ok(200..=299)) => {}
         Ok(Ok(_)) => return Ok(Some(WakeupOutcome::HttpFailed)),
@@ -360,14 +363,21 @@ async fn inner(
             if poll != 0 {
                 tokio::time::sleep(timing.verify.poll_delay).await;
             }
+            if boundary.interrupted(&controller, timing.sample) {
+                return Ok(WakeupOutcome::Unconfirmed);
+            }
             let read_at = Utc::now();
-            if !matches!(
-                read_quota(&controller, &job.run.account_id).await,
-                Ok(SingleRefreshStatus::Success)
-            ) {
+            let reading = read_quota(&controller, &job.run.account_id).await;
+            if boundary.interrupted(&controller, timing.sample) {
+                return Ok(WakeupOutcome::Unconfirmed);
+            }
+            if !matches!(reading, Ok(SingleRefreshStatus::Success)) {
                 continue;
             }
             let current = state(&controller).await?;
+            if boundary.interrupted(&controller, timing.sample) {
+                return Ok(WakeupOutcome::Unconfirmed);
+            }
             let Some(account) = current
                 .codex_accounts
                 .iter()
@@ -428,10 +438,19 @@ pub(crate) async fn execute(
         }
     };
     let id = job.run.id;
-    let timed_out = !*shutdown.borrow() && !boundary.interrupted(&controller, timing.sample);
-    let _ = tokio::task::spawn_blocking(move || match result {
-        Some(outcome) => db.finish_wakeup(&id, outcome, Utc::now()),
-        None => db.settle_abandoned_wakeup(&id, timed_out, Utc::now()),
+    let settling = controller.clone();
+    let _ = tokio::task::spawn_blocking(move || {
+        settling.recovery.with_interruption_fence(|| {
+            let interrupted = *settling.runtime.subscribe_shutdown().borrow()
+                || boundary.interrupted(&settling, timing.sample);
+            if interrupted {
+                return db.settle_abandoned_wakeup(&id, false, Utc::now());
+            }
+            match result {
+                Some(outcome) => db.finish_wakeup(&id, outcome, Utc::now()),
+                None => db.settle_abandoned_wakeup(&id, true, Utc::now()),
+            }
+        })
     })
     .await;
     drop(guard);
