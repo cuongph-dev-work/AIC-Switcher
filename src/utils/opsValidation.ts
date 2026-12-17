@@ -54,6 +54,19 @@ export function validateRevisionCounter(rev: OpsCounter): boolean {
   return /^\d+$/.test(rev);
 }
 
+function hasInvalidScheduleDays(days: readonly unknown[]): boolean {
+  for (let idx = 0; idx < days.length; idx += 1) {
+    if (!(idx in days)) {
+      return true;
+    }
+    const day = days[idx];
+    if (typeof day !== "number" || !Number.isInteger(day) || day < 1 || day > 7) {
+      return true;
+    }
+  }
+  return false;
+}
+
 export function normalizeScheduleRulesForSave(
   rules: readonly ScheduleRule[],
 ): ScheduleRule[] {
@@ -143,7 +156,7 @@ export function validateScheduleRules(
     if (
       !Array.isArray(rule.days as unknown) ||
       rule.days.length === 0 ||
-      rule.days.some((d) => !Number.isInteger(d) || d < 1 || d > 7)
+      hasInvalidScheduleDays(rule.days)
     ) {
       return {
         ok: false,

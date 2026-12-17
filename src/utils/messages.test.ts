@@ -698,5 +698,66 @@ describe("message catalog, error mapping, and edge helpers", () => {
     const longBackslashes = `Bearer ${"\\".repeat(50_000)}x`;
     expect(redactSensitiveUiText(longBackslashes)).toBe("Bearer [REDACTED]");
     expect(performance.now() - bsStressStart).toBeLessThan(250);
+
+    // R6: O(n) backslash stress inside structured values (< 250ms instead of O(n^2))
+    const structBsStart = performance.now();
+    expect(redactSensitiveUiText(`access_token: [${"\\".repeat(50_000)}]`)).toBe(
+      "access_token: [REDACTED]",
+    );
+    expect(redactSensitiveUiText(`set-cookie: {${"\\".repeat(50_000)}}`)).toBe(
+      "set-cookie: [REDACTED]",
+    );
+    expect(performance.now() - structBsStart).toBeLessThan(250);
+
+    // R6: Column-0 & post-blank-line multiline cookies + non-cookie boundary preservation
+    expect(
+      redactSensitiveUiText('set-cookie:\n[\n  "session=secret_val",\n  "csrf=tok"\n]'),
+    ).toBe("set-cookie:\n[REDACTED]");
+    expect(
+      redactSensitiveUiText('cookie:\n{\n  "sid": "secret_val"\n}'),
+    ).toBe("cookie:\n[REDACTED]");
+    expect(
+      redactSensitiveUiText('set-cookie:\n"session=secret_val; HttpOnly"'),
+    ).toBe('set-cookie:\n"[REDACTED]"');
+    expect(
+      redactSensitiveUiText('set-cookie:\n\n"session=secret_val"'),
+    ).toBe('set-cookie:\n\n"[REDACTED]"');
+    expect(redactSensitiveUiText('Cookie:\n"sid=secret"; session=top_secret')).toBe(
+      "Cookie:\n[REDACTED]",
+    );
+    expect(redactSensitiveUiText("Cookie:\n[a]=1; session=top_secret")).toBe(
+      "Cookie:\n[REDACTED]",
+    );
+    expect(redactSensitiveUiText("Cookie:\nAuthorization: Bearer tok")).toBe(
+      "Cookie:\nAuthorization: [REDACTED]",
+    );
+    expect(redactSensitiveUiText("Cookie:\n[REDACTED]\nAuthorization: Bearer tok")).toBe(
+      "Cookie:\n[REDACTED]\nAuthorization: [REDACTED]",
+    );
+    expect(redactSensitiveUiText("Cookie:\n[REDACTED]; session=top_secret")).toBe(
+      "Cookie:\n[REDACTED]",
+    );
+
+    // R6: Even-backslash-prefixed quoted secrets (plain, key=value, Authorization, valid JSON, quoted key)
+    const evenBearer = redactSensitiveUiText('Bearer \\\\"secret\\\\"');
+    expect(evenBearer).toContain("[REDACTED]");
+    expect(evenBearer).not.toContain("secret");
+
+    expect(redactSensitiveUiText('access_token=\\\\"secret\\\\", next=ok')).toBe(
+      'access_token=\\\\"[REDACTED]", next=ok',
+    );
+    const evenAuth = redactSensitiveUiText('Authorization: Bearer \\\\"secret\\\\"');
+    expect(evenAuth).toBe("Authorization: [REDACTED]");
+    expect(evenAuth).not.toContain("secret");
+
+    const jsonEvenBearer = redactSensitiveUiText(
+      JSON.stringify({ error: 'Bearer \\\\"my_secret_tok\\\\"' }),
+    );
+    expect(jsonEvenBearer).toContain("[REDACTED]");
+    expect(jsonEvenBearer).not.toContain("my_secret_tok");
+
+    const evenQuotedKey = redactSensitiveUiText('\\\\"access_token\\\\": \\\\"secret\\\\"');
+    expect(evenQuotedKey).toContain("[REDACTED]");
+    expect(evenQuotedKey).not.toContain("secret");
   });
 });

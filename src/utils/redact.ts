@@ -333,6 +333,12 @@ function tryRedactStructuredValue(
       continue;
     }
     const ch = input[cursor];
+    if (ch === BACKSLASH_CHAR) {
+      while (cursor < input.length && input[cursor] === BACKSLASH_CHAR) {
+        cursor += 1;
+      }
+      continue;
+    }
     if (ch === "[" || ch === "{") {
       stack.push(ch);
     } else if (ch === "]" || ch === "}") {
@@ -568,8 +574,30 @@ function parsePlainQuotedValue(input: string, pos: number): ValueSpan | null {
   return { valStart, valEnd, nextI: valEnd };
 }
 
+function parseEvenBackslashQuotedValue(input: string, pos: number): ValueSpan | null {
+  const len = input.length;
+  let bsEnd = pos;
+  while (bsEnd < len && input[bsEnd] === BACKSLASH_CHAR) {
+    bsEnd += 1;
+  }
+  const bsCount = bsEnd - pos;
+  if (
+    bsCount < 2 ||
+    bsCount % 2 !== 0 ||
+    bsEnd >= len ||
+    !ESCAPABLE_QUOTE_CHARS.has(input[bsEnd])
+  ) {
+    return null;
+  }
+  return parsePlainQuotedValue(input, bsEnd);
+}
+
 function parseQuotedValueSpan(input: string, pos: number): ValueSpan | null {
-  return parseEscapedQuotedValue(input, pos) ?? parsePlainQuotedValue(input, pos);
+  return (
+    parseEscapedQuotedValue(input, pos) ??
+    parseEvenBackslashQuotedValue(input, pos) ??
+    parsePlainQuotedValue(input, pos)
+  );
 }
 
 function isUnquotedTokenDelimiter(input: string, idx: number): boolean {
@@ -883,15 +911,26 @@ function consumeOptionalClosingKeyQuote(
     return pos < input.length && input[pos] === openQuote.q ? pos + 1 : pos;
   }
   const endBackslashes = pos + openQuote.escapeLen;
-  if (endBackslashes >= input.length || input[endBackslashes] !== openQuote.q) {
-    return pos;
-  }
-  for (let k = pos; k < endBackslashes; k += 1) {
-    if (input[k] !== BACKSLASH_CHAR) {
-      return pos;
+  if (endBackslashes < input.length && input[endBackslashes] === openQuote.q) {
+    let matched = true;
+    for (let k = pos; k < endBackslashes; k += 1) {
+      if (input[k] !== BACKSLASH_CHAR) {
+        matched = false;
+        break;
+      }
+    }
+    if (matched) {
+      return endBackslashes + 1;
     }
   }
-  return endBackslashes + 1;
+  if (
+    openQuote.escapeLen % 2 === 0 &&
+    pos < input.length &&
+    input[pos] === openQuote.q
+  ) {
+    return pos + 1;
+  }
+  return pos;
 }
 
 function extendAuthSchemeValueEnd(input: string, valEnd: number): number {
@@ -951,6 +990,44 @@ function tryRedactKeyValue(
     const cookieLineIndent = getLineIndent(input, i);
     const valStart = findCookieValueStart(input, pos + 1, cookieLineIndent);
     if (valStart < 0) {
+      if (anyWsPos >= input.length) {
+        return null;
+      }
+      const nextIndent = getLineIndent(input, anyWsPos);
+      const lineEnd = scanCookieHeaderSpanEnd(input, anyWsPos, nextIndent);
+      const preserved = matchPreservedMarker(input, anyWsPos);
+      if (preserved) {
+        if (anyWsPos + preserved.length >= lineEnd) {
+          return {
+            emitted: `${input.slice(i, anyWsPos)}${preserved}`,
+            nextIndex: anyWsPos + preserved.length,
+          };
+        }
+        return {
+          emitted: `${input.slice(i, anyWsPos)}${REDACT_MARKER}`,
+          nextIndex: lineEnd,
+        };
+      }
+      const structuredStep = tryRedactStructuredValue(input, anyWsPos, i);
+      if (structuredStep) {
+        if (structuredStep.nextIndex < lineEnd) {
+          return {
+            emitted: `${input.slice(i, anyWsPos)}${REDACT_MARKER}`,
+            nextIndex: lineEnd,
+          };
+        }
+        return structuredStep;
+      }
+      const quotedSpan = parseQuotedValueSpan(input, anyWsPos);
+      if (quotedSpan) {
+        if (quotedSpan.nextI < lineEnd) {
+          return {
+            emitted: `${input.slice(i, anyWsPos)}${REDACT_MARKER}`,
+            nextIndex: lineEnd,
+          };
+        }
+        return tryRedactQuotedValue(input, anyWsPos, i);
+      }
       return null;
     }
     const cookieEnd = scanCookieHeaderSpanEnd(input, valStart, cookieLineIndent);
@@ -1061,10 +1138,7 @@ function scanAndRedactSecrets(input: string, depth = 0): string {
       trailingBackslashes += 1;
       openQuote = null;
     } else if (PLAIN_QUOTE_CHARS.has(ch)) {
-      const escapeLen =
-        ESCAPABLE_QUOTE_CHARS.has(ch) && trailingBackslashes % 2 === 1
-          ? trailingBackslashes
-          : 0;
+      const escapeLen = ESCAPABLE_QUOTE_CHARS.has(ch) ? trailingBackslashes : 0;
       trailingBackslashes = 0;
       openQuote = { q: ch, escapeLen };
     } else {

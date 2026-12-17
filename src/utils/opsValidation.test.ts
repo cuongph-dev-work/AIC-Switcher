@@ -425,5 +425,20 @@ describe("opsValidation", () => {
     expect(validateRevisionCounter({} as unknown as string)).toBe(false);
     expect(validateUsageRange(123 as unknown as string, "2026-12-17T10:00:00Z").ok).toBe(false);
     expect(validateUsageModel(123 as unknown as string, ["gpt-5.4"]).ok).toBe(false);
+
+    const sparseDays: number[] = [];
+    sparseDays[0] = 1;
+    sparseDays[2] = 3;
+    expect(
+      validateScheduleRules(
+        [
+          {
+            ...createEmptyScheduleRule("default-codex"),
+            days: sparseDays,
+          },
+        ],
+        validSlots,
+      ).ok,
+    ).toBe(false);
   });
 });
