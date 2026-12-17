@@ -504,3 +504,108 @@ sequenceDiagram
     end
   end
 ```
+
+---
+
+## 6. Recovery LAN & Đồng bộ `lastUsedAt` Nhiều API Key (CR 18/12/2026)
+
+Bổ sung ngày 18/12/2026 theo Change Request đã duyệt (mở rộng [WRK-06](#52-wrk-06--phục-hồi-và-chẩn-đoán) và worker flush `lastUsedAt`) cho cơ chế kiểm tra listener khi Proxy chạy chế độ loopback hoặc LAN, làm mới danh sách IP LAN khi phục hồi mạng, và mở rộng tác vụ nền `60s` / shutdown flush ghi `lastUsedAt` của `proxyConfig.extraKeys[]` mà không làm hồi sinh key đã bị xóa.
+
+> Đồng bộ 1-1 với [API Mục 5](api.md#5-mở-port-lan--quản-lý-nhiều-api-key-cmd-3741-option-k2--cr-18122026) và [UI Mục 8](ui.md#8-mở-port-lan--quản-lý-nhiều-api-key-cr-18122026).
+
+### 6.1. Cập nhật `WRK-06` — Phục hồi kết nối & Chẩn đoán khi Bật LAN
+
+#### I. Kiểm tra Quyền sở hữu Listener (`owns_listener`) & Nhánh `/health`
+- Thay thế kiểm tra cứng loopback (`127.0.0.1`) bằng **`owns_listener(port, allow_lan)`**:
+  - Xác nhận handle listener trong RAM đang giữ chính xác cặp `(expected_bind_ip, port)` với `expected_bind_ip = 0.0.0.0` khi `allowLan == true` hoặc `127.0.0.1` khi `allowLan == false`, đồng thời task `axum::serve` vẫn đang sống (`!is_finished()`).
+  - Cả **Recovery (`WRK-06`)** lẫn **Diagnostics (`CMD-30`)** tiếp tục dùng kiểm tra nội bộ qua `GET http://127.0.0.1:{port}/health` và `GET http://127.0.0.1:{port}/v1/models` (đọc plaintext Primary Key từ RAM `key_ram.api_key_secret` đã được cập nhật nguyên tử dưới cùng write-lock `key_ram` trong `rotate_key_lock` với `CMD-18`, kèm retry `1` lần trong hạn `5s` nếu `CMD-18` vừa xoay khóa gây `401`, và tự động `zeroize` bản clone `api_key_secret` tạm trong `DiagnosticContext` qua `Drop` ngay sau khi hoàn tất kiểm tra) — hoạt động đồng nhất trên cả listener `127.0.0.1:{port}` lẫn `0.0.0.0:{port}`.
+  - **Khi `proxy_intent.desired == false`:** tuyệt đối **bỏ qua bước bind** ([WRK-06 Mục 5.2](#52-wrk-06--phục-hồi-và-chẩn-đoán)). Nếu `!owns_listener(port, allow_lan)` → coi Proxy là `Healthy` (đúng ý định dừng) và đi tiếp sang bước đọc quota `WRK-01` → chỉ `restored` nếu pool có ít nhất `1` slot hợp lệ; nếu `owns_listener` vẫn còn `true` tạm thời trong lúc `CMD-15` đang thực hiện đóng listener (`<= 3s`) → đánh dấu `Retryable` (không tự ý kill hay bind lại, thử lại theo nhịp `5s`, `20s`, hết ngân sách mới đặt `degraded` + Alert).
+  - **Khi `proxy_intent.desired == true`:**
+    - **Nếu `!owns_listener(port, allow_lan)`:** `WRK-06` đọc `(desired == true, my_epoch)` từ `proxy_intent` (không tự tăng `epoch`) và gọi `recover_proxy_listener` (dùng chung `start_proxy_internal` của `CMD-14`, tối đa `1` lần mỗi đợt). Bên trong `proxy_lifecycle_lock`, hàm **kiểm tra lại `proxy_intent.desired == true && proxy_intent.epoch == my_epoch`** rồi giành `rotate_key_lock`, re-check `proxy_intent` và đọc cấu hình `(allowLan, bindHost, port, extraKeys)` mới nhất từ `state.json` mới nạp khóa (`key_ram`) và bind `(bindHost, port)` — nếu `CMD-15` vừa đổi `proxy_intent` thì thoát sạch không bind (chống TOCTOU hồi sinh listener hay tự mở cổng LAN `0.0.0.0`). Tuyệt đối không gửi HTTP probe qua card mạng LAN ngoài loopback và không tự kill tiến trình khác. Nếu bind/vault lỗi → `Terminal` (`degraded` + Alert). Sau khi `recover_proxy_listener` hoàn tất (hoặc phát hiện `proxy_intent` vừa đổi sang `desired == false`), **đánh giá lại toàn bộ nhánh `proxy_health`**: nếu `proxy_intent.desired == false` thì thoát theo quy tắc `desired == false` ở trên; nếu còn `desired == true` thì **đọc lại `(port, allow_lan)` hiện hành từ `lan_state`** (phòng trường hợp `CMD-23` vừa đổi cổng ngay trước khi `recover_proxy_listener` giành `proxy_lifecycle_lock`) rồi mới gọi `GET http://127.0.0.1:{port}/health` (`3s`): `2xx` → `Healthy` (đọc quota `WRK-01` → `restored` khi pool có ít nhất `1` slot hợp lệ), `5xx`/lỗi mạng/timeout → `Retryable` (tối đa 3 lần `5s`/`20s`), `4xx` khác → `Terminal` (`degraded` + Alert).
+    - **Nếu `owns_listener(port, allow_lan) == true`:** gọi `GET http://127.0.0.1:{port}/health` (timeout `3s`): `2xx` → `Healthy` (chuyển sang bước đọc quota `WRK-01` → `restored` khi pool có ít nhất `1` slot hợp lệ); `5xx` hoặc lỗi mạng/timeout → `Retryable` (không kill hay rebind đè listener đang sở hữu; thử lại tối đa 3 lần theo nhịp `5s`, `20s`, hết ngân sách đặt `degraded` + Alert); phản hồi `4xx` khác → `Terminal` (dừng retry, đặt `degraded` + Alert).
+
+#### II. Làm mới Tập Địa chỉ LAN Cho phép (`allowed_lan_ips`) khi Phục hồi
+- Khi `WRK-06` chạy đợt phục hồi (do Windows Resume, mạng chuyển `offline -> online`, hoặc trễ timer > `60s`):
+  1. Trước bước kiểm tra listener, nếu `allowLan == true`, ghi nhận **`scan_started_at = Instant::now()` ngay TRƯỚC khi quét** tập IPv4 RFC 1918 đang hoạt động trên các adapter `IfOperStatusUp` của máy ngoài khóa RAM (cùng cặp `(allow_lan, port)` lúc quét); sau đó giành **write-lock `lan_state`** để kiểm tra **`lan_state.allow_lan == true && lan_state.port == scanned_port && lan_state.last_scan.map_or(true, |prev| scan_started_at >= prev)`** rồi mới cập nhật `allowed_lan_ips`, `lanBaseUrls` và `last_scan = Some(scan_started_at)` (tính cờ `lan_urls_changed`), **nhả write-lock `lan_state` TRƯỚC khi** gọi `build_app_snapshot` hay phát `snapshot-changed` (chống self-deadlock `RwLock` và tránh ghi đè kết quả quét mới hơn từ `CMD-23` hoặc đường khác).
+  2. Chỉ sau khi đã nhả write-lock `lan_state`, nếu `lan_urls_changed == true`, phát sự kiện `snapshot-changed` tới Frontend UI (debounce sạch) để `UI-WIN-01` và `UI-WIN-03` cập nhật danh sách URL mới nhất.
+  3. Lược đồ phản hồi `Step { key, status, code, at }` của `CMD-30` giữ nguyên cấu trúc hiện tại, không làm gãy contract Ops IPC; bước `proxy` dựa vào `owns_listener(port, allow_lan)` và `GET http://127.0.0.1:{port}/health`.
+
+### 6.2. Mở rộng Worker Flush `lastUsedAt` (`60s` & Shutdown) cho `extraKeys[]`
+
+#### I. Nguồn kích hoạt, Đồng bộ RAM Snapshot & Tuần tự hóa Flush (`flush_mutex`)
+- Trên đường request HTTP Proxy (`API-PROXY-01..07`), khi xác thực thành công bằng một key phụ (`keyId`), Proxy chỉ cập nhật timestamp `lastUsedAt` vào map RAM `extra_key_last_used: Map<KeyId, DateTime<Utc>>` dưới khóa ngắn (tuyệt đối không chạm đĩa hay DPAPI trong handler HTTP).
+- Để UI `ProxyKeysModal` (`Last used`) luôn phản ánh tức thì thời điểm dùng mới nhất ngay giữa các chu kỳ `60s`, hàm dựng `build_app_snapshot` ([API Mục 5.1.II](api.md#51-hợp-đồng-lệnh-ipc--thứ-tự-khóa-đồng-bộ)) hợp nhất trực tiếp `extra_key_last_used` với giá trị lưu trong `state.json`.
+- Định kỳ mỗi **`60s`** (cùng task nền ghi `codexAccounts[].lastUsedAt`) và trong luồng **thoát ứng dụng cleanly (`CMD-26 quit_app`)**, worker nền thực hiện một lượt hợp nhất xuống `state.json`.
+- **Tuần tự hóa flush giữa task `60s` và `CMD-26 quit_app`:** cả hai nhánh đều phải giành **`flush_mutex`** (nằm ngoài `STATE_IO_LOCK`) để `CMD-26 quit_app` chờ lượt flush `60s` đang ghi dở kết thúc hoàn toàn `MoveFileExW` trước khi ứng dụng thoát, tránh mất các bản ghi vừa rút khỏi RAM.
+
+#### II. Hợp nhất Dưới Khóa Ngắn (`Merge-Under-Lock`) & Chống Hồi sinh Key Đã Xóa (`CMD-41`)
+1. Dưới `flush_mutex`, **sao chụp (snapshot)** các bản ghi pending `(accountId, flushed_ts)` của `codexAccounts` và `(keyId, flushed_ts)` của `extraKeys` trong RAM mà **giữ nguyên bản sao RAM suốt thời gian ghi đĩa** để `CMD-02` gọi đúng khoảnh khắc giữa chừng không bị nhấp nháy ngược về `Last used` cũ.
+2. Tuân theo đúng thứ tự khóa trong [API Mục 5.1.I](api.md#51-hợp-đồng-lệnh-ipc--thứ-tự-khóa-đồng-bộ): giành **`STATE_IO_LOCK`** ngắn hạn (tuyệt đối không gọi I/O mạng hay DPAPI trong lúc giữ lock), đọc bản `state.json` mới nhất trên đĩa.
+3. Với mỗi `(keyId, flushed_ts)` trong bản sao chụp của `extraKeys`:
+   - Kiểm tra `keyId` **vẫn còn tồn tại** trong `state.json.proxyConfig.extraKeys[]`. Nếu đã bị `CMD-41` (`delete_proxy_extra_key`) xóa trong lúc chờ chu kỳ flush → ghi nhận vào danh sách `removed_ids` để dọn khỏi RAM và **bỏ qua hoàn toàn**, tuyệt đối không tạo lại hay báo lỗi.
+   - Chỉ cập nhật `lastUsedAt` khi `existing.lastUsedAt == null` hoặc sau khi **parse về `DateTime<Utc>`** thỏa `flushed_utc > existing_utc` (tuyệt đối không so sánh chuỗi thuần để tránh sai khác định dạng `.123Z` vs `Z`), đảm bảo đơn điệu thời gian ngay cả ở lần sử dụng đầu tiên.
+4. Nếu có ít nhất 1 thay đổi thật ở `codexAccounts` hoặc `extraKeys`, ghi nguyên tử `state.json` qua `MoveFileExW`. **Nhả `STATE_IO_LOCK` ngay sau khi `MoveFileExW` hoàn tất (hoặc ngay sau khi xác nhận không có thay đổi cần ghi)** để tách bạch hoàn toàn khóa đĩa khỏi khóa RAM pending. Tiếp theo (vẫn trong `flush_mutex`): **nếu `MoveFileExW` thành công hoặc không có thay đổi cần ghi**, dưới khóa ngắn trên map RAM pending (`extra_key_last_used`), xóa các mục đã flush thỏa `ram_ts_utc <= flushed_utc` (giữ lại nếu có request HTTP mới hơn ghi xen trong lúc ghi đĩa) và dọn toàn bộ `removed_ids` (những `keyId`/`accountId` không còn trong `state.json`); nếu `MoveFileExW` thất bại → dữ liệu pending vẫn còn nguyên trong RAM để thử lại ở chu kỳ kế tiếp (chỉ dọn `removed_ids` đã bị xóa khỏi `state.json`). Không chạm tới `proxy-keys.dpapi`, không ghi `secret` hoặc `IP` vào `state.json`, `ops.db` hay log.
+
+### 6.3. Sơ đồ Tuần tự Worker LAN & Flush `lastUsedAt`
+
+```mermaid
+sequenceDiagram
+    participant Net as Timer > 60s / Resume / Online
+    participant R as WRK-06 Recovery
+    participant RAM as ProxyRuntimeState
+    participant UI as Frontend UI
+    participant Flush as Background 60s / CMD-26 quit_app
+    participant Disk as state.json (STATE_IO_LOCK)
+
+    Net->>R: Kích hoạt đợt phục hồi (debounce 10s, single-flight)
+    opt allowLan == true
+        R->>RAM: Chụp scan_started_at -> quét adapter IPv4 RFC 1918 -> write-lock lan_state check (>= prev & port) ghi allowed_lan_ips -> NHẢ lock
+        opt lan_urls_changed == true
+            R-->>UI: Emit snapshot-changed (ngoài write-lock lan_state)
+        end
+    end
+    R->>R: Đọc proxy_intent (desired, my_epoch) & owns_listener(port, allowLan)
+    alt proxy_intent.desired == false
+        alt owns_listener == false
+            R->>R: Bỏ qua bind -> Healthy -> đọc quota WRK-01 (restored nếu pool có >= 1 slot hợp lệ)
+        else owns_listener == true (đang đóng dở từ CMD-15)
+            R->>R: Bỏ qua bind -> Retryable (đợi tối đa 3 lần 5s/20s; hết ngân sách -> degraded + Alert)
+        end
+    else proxy_intent.desired == true và !owns_listener
+        R->>RAM: Gọi recover_proxy_listener (giữ proxy_lifecycle_lock -> rotate_key_lock re-check desired == true & epoch == my_epoch trước bind)
+        alt Bind/vault thất bại
+            R->>UI: Terminal -> degraded + Alert (không kill tiến trình khác)
+        else Bind thành công hoặc proxy_intent vừa đổi
+            R->>R: Đánh giá lại proxy_health (desired == false / đọc port từ lan_state -> GET /health -> WRK-01 / Retryable / Terminal)
+        end
+    else proxy_intent.desired == true và owns_listener == true
+        R->>R: GET http://127.0.0.1:{port}/health (3s)
+        alt 2xx OK
+            R->>R: Healthy -> đọc quota WRK-01 (restored nếu pool có >= 1 slot hợp lệ)
+        else 5xx hoặc timeout/mạng
+            R->>R: Retryable (tối đa 3 lần 5s/20s; hết ngân sách -> degraded + Alert)
+        else 4xx khác
+            R->>UI: Terminal -> degraded + Alert
+        end
+    end
+
+    Note over Flush,Disk: Chu kỳ 60s hoặc CMD-26 quit_app (giữ flush_mutex ngoài STATE_IO_LOCK)
+    Flush->>RAM: Sao chụp pending (keyId, flushed_ts) trong RAM (giữ nguyên map tới khi MoveFileExW xong)
+    Flush->>Disk: Dưới STATE_IO_LOCK, đọc state.json mới nhất
+    loop Từng (keyId, flushed_ts) trong bản sao chụp
+        alt keyId không còn trong state.json.proxyConfig.extraKeys[] (đã CMD-41 xóa)
+            Flush->>Flush: Thêm keyId vào removed_ids (không hồi sinh)
+        else Còn tồn tại và (existing.lastUsedAt == null || parse_utc(flushed_ts) > parse_utc(existing.lastUsedAt))
+            Flush->>Flush: Gán key.lastUsedAt = flushed_ts
+        end
+    end
+    opt Có thay đổi
+        Flush->>Disk: MoveFileExW cập nhật state.json nguyên tử
+    end
+    Flush->>Disk: Nhả STATE_IO_LOCK ngay trước khi chạm map RAM pending
+    alt MoveFileExW thành công hoặc không có thay đổi cần ghi
+        Flush->>RAM: Xóa pending có ram_ts <= flushed_ts và dọn removed_ids
+    else MoveFileExW thất bại
+        Flush->>RAM: Giữ nguyên pending để thử lại (chỉ dọn removed_ids)
+    end
+```
