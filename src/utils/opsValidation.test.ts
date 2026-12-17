@@ -295,6 +295,9 @@ describe("opsValidation", () => {
       from: "invalid",
       to: "invalid",
     });
-    expect(formatDataAge("2026-12-17T00:00:00Z", Number.NaN).stale).toBeTypeOf("boolean");
+    const nanAge = formatDataAge("2026-12-17T00:00:00Z", Number.NaN);
+    expect(nanAge.label).not.toContain("NaN");
+    expect(nanAge.label).toMatch(/^(vừa xong|\d+ phút trước|\d+ giờ trước)$/);
+    expect(nanAge.stale).toBeTypeOf("boolean");
   });
 });

@@ -24,7 +24,6 @@ describe("notifications & toast activation (UI-WIN-05 / Row 4.5)", () => {
   it("opens main without initialTab, navigates to today, and focuses active alert id", async () => {
     const openMain = vi.fn(async () => ({}));
     const onSelectToday = vi.fn();
-    const onTodayLoaded = vi.fn();
     const onFocusAlert = vi.fn();
     const fetchedView = makeTodayView([
       {
@@ -42,7 +41,6 @@ describe("notifications & toast activation (UI-WIN-05 / Row 4.5)", () => {
       openMain,
       fetchToday,
       onSelectToday,
-      onTodayLoaded,
       onFocusAlert,
     });
 
@@ -50,7 +48,6 @@ describe("notifications & toast activation (UI-WIN-05 / Row 4.5)", () => {
     expect(openMain).toHaveBeenCalledWith();
     expect(onSelectToday).toHaveBeenCalledTimes(1);
     expect(fetchToday).toHaveBeenCalledTimes(1);
-    expect(onTodayLoaded).toHaveBeenCalledWith(fetchedView);
     expect(onFocusAlert).toHaveBeenCalledWith("alert-live-1");
     expect(res).toEqual({ focusedAlertId: "alert-live-1", unauthorized: false });
   });

@@ -380,3 +380,45 @@ export async function executeClearTelemetryFlow(
     }
   }
 }
+
+export type UsageClearPhase = "idle" | "clearing" | "reloading";
+
+export type UsageAutoFetchDecision =
+  | { action: "ignore_clearing" }
+  | { action: "skip_post_clear_filter"; clearSkipKey: true }
+  | { action: "defer_refresh_after_clear"; clearSkipKey: boolean }
+  | { action: "skip_initial" }
+  | { action: "fetch"; clearSkipKey: true };
+
+export function decideUsageAutoFetch(params: {
+  clearingPhase: UsageClearPhase;
+  filterKey: string;
+  skipEffectFilterKey: string | null;
+  refreshTick: number;
+  lastHandledRefreshTick: number;
+  initialUsageViewPresent: boolean;
+}): UsageAutoFetchDecision {
+  if (params.clearingPhase === "clearing") {
+    return { action: "ignore_clearing" };
+  }
+  if (params.clearingPhase === "reloading") {
+    if (params.refreshTick > params.lastHandledRefreshTick) {
+      return {
+        action: "defer_refresh_after_clear",
+        clearSkipKey: params.skipEffectFilterKey === params.filterKey,
+      };
+    }
+    return { action: "skip_post_clear_filter", clearSkipKey: true };
+  }
+  if (
+    params.skipEffectFilterKey !== null &&
+    params.skipEffectFilterKey === params.filterKey &&
+    params.lastHandledRefreshTick === params.refreshTick
+  ) {
+    return { action: "skip_post_clear_filter", clearSkipKey: true };
+  }
+  if (params.initialUsageViewPresent && params.refreshTick === 0) {
+    return { action: "skip_initial" };
+  }
+  return { action: "fetch", clearSkipKey: true };
+}

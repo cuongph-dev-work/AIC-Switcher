@@ -4,6 +4,7 @@ import { SwitchDetailModal } from "../components/SwitchDetailModal";
 import type { AppSnapshot, ExportView, SwitchDetail, UsageGroup, UsageView } from "../types";
 import {
   computePostClearFilters,
+  decideUsageAutoFetch,
   executeClearTelemetryFlow,
   mergeObservedModels,
   mergePaginatedSwitches,
@@ -544,5 +545,76 @@ describe("UsageScreen & SwitchDetailModal (UI-WIN-07)", () => {
     ];
     expect(isDailyUtcBucketSeries(hourlyBuckets, 24 * 3600_000)).toBe(false);
     expect(formatUtcBucketAxisLabel(hourlyBuckets[0]!.start, false)).toBe("08:00");
+  });
+
+  it("handles Usage auto-fetch decisions across clearing, reloading, deferred refresh, and fast mock completion", () => {
+    expect(
+      decideUsageAutoFetch({
+        clearingPhase: "clearing",
+        filterKey: "today||",
+        skipEffectFilterKey: null,
+        refreshTick: 2,
+        lastHandledRefreshTick: 1,
+        initialUsageViewPresent: false,
+      }),
+    ).toEqual({ action: "ignore_clearing" });
+
+    // Filter reset commits while post-clear reload is in-flight -> skip duplicate fetch and clear skip key
+    expect(
+      decideUsageAutoFetch({
+        clearingPhase: "reloading",
+        filterKey: "today||",
+        skipEffectFilterKey: "today||",
+        refreshTick: 2,
+        lastHandledRefreshTick: 2,
+        initialUsageViewPresent: false,
+      }),
+    ).toEqual({ action: "skip_post_clear_filter", clearSkipKey: true });
+
+    // New ops-changed or focus arrives while reloading -> defer trailing refresh instead of dropping tick
+    expect(
+      decideUsageAutoFetch({
+        clearingPhase: "reloading",
+        filterKey: "today||",
+        skipEffectFilterKey: "today||",
+        refreshTick: 3,
+        lastHandledRefreshTick: 2,
+        initialUsageViewPresent: false,
+      }),
+    ).toEqual({ action: "defer_refresh_after_clear", clearSkipKey: true });
+
+    // Fast synchronous mock finishes reload before React commits idle state -> still skips duplicate filter refetch
+    expect(
+      decideUsageAutoFetch({
+        clearingPhase: "idle",
+        filterKey: "today||",
+        skipEffectFilterKey: "today||",
+        refreshTick: 2,
+        lastHandledRefreshTick: 2,
+        initialUsageViewPresent: false,
+      }),
+    ).toEqual({ action: "skip_post_clear_filter", clearSkipKey: true });
+
+    // Subsequent user filter or refreshTick change in idle triggers normal fetch
+    expect(
+      decideUsageAutoFetch({
+        clearingPhase: "idle",
+        filterKey: "7d||",
+        skipEffectFilterKey: "today||",
+        refreshTick: 2,
+        lastHandledRefreshTick: 2,
+        initialUsageViewPresent: false,
+      }),
+    ).toEqual({ action: "fetch", clearSkipKey: true });
+    expect(
+      decideUsageAutoFetch({
+        clearingPhase: "idle",
+        filterKey: "today||",
+        skipEffectFilterKey: "today||",
+        refreshTick: 3,
+        lastHandledRefreshTick: 2,
+        initialUsageViewPresent: true,
+      }),
+    ).toEqual({ action: "fetch", clearSkipKey: true });
   });
 });

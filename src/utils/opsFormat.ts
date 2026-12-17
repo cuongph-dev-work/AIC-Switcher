@@ -266,7 +266,7 @@ export function buildUsageRange(
   const fromDate = new Date(s[0], s[1] - 1, s[2], 0, 0, 0, 0);
   // Inclusive end date in machine local timezone converted to UTC half-open [from, to)
   const toDate = new Date(e[0], e[1] - 1, e[2] + 1, 0, 0, 0, 0);
-    return { from: fromDate.toISOString(), to: toDate.toISOString() };
+  return { from: fromDate.toISOString(), to: toDate.toISOString() };
 }
 
 export function isDailyUtcBucketSeries(

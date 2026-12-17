@@ -10,7 +10,7 @@ import { SettingsScreen } from "./screens/SettingsScreen";
 import { TodayScreen } from "./screens/TodayScreen";
 import { UsageScreen } from "./screens/UsageScreen";
 import { api, extractErrorPayload, listenEvent } from "./tauri";
-import type { AppSnapshot, AppTab, TodayView, WindowControlAction } from "./types";
+import type { AppSnapshot, AppTab, WindowControlAction } from "./types";
 import {
   filterVisibleWarnings,
   formatFailoverToast,
@@ -102,10 +102,6 @@ export function App() {
   const [opsAlertCount, setOpsAlertCount] = useState(0);
   const [focusedOpsAlertId, setFocusedOpsAlertId] = useState<string | null>(null);
   const [todayRefreshTick, setTodayRefreshTick] = useState(0);
-  const [syncedTodayView, setSyncedTodayView] = useState<{
-    seq: number;
-    view: TodayView;
-  } | null>(null);
   const [usageRefreshTick, setUsageRefreshTick] = useState(0);
   const [opsUnauthorizedSeq, setOpsUnauthorizedSeq] = useState(0);
   const [pendingScheduleAccountId, setPendingScheduleAccountId] = useState<string | null>(
@@ -124,7 +120,7 @@ export function App() {
   const alertSeqRef = useRef(0);
   const snapshotSeqRef = useRef(0);
   const opsBadgeSeqRef = useRef(0);
-  const toastTodaySeqRef = useRef(0);
+  const toastActivationSeqRef = useRef(0);
   const initialFocusDoneRef = useRef(false);
   const activeTabRef = useRef<AppTab>(activeTab);
   activeTabRef.current = activeTab;
@@ -181,11 +177,11 @@ export function App() {
   );
 
   const handleOpsUnauthorized = useCallback(() => {
+    opsBadgeSeqRef.current += 1;
     setOpsAlertCount(0);
     setFocusedOpsAlertId(null);
     setDiagnosticsModal(null);
     setSwitchDetailModal(null);
-    setSyncedTodayView(null);
     setOpsUnauthorizedSeq((v) => v + 1);
     showAlert(
       mapOpsErrorToMessage({
@@ -196,6 +192,11 @@ export function App() {
       true,
     );
   }, [showAlert]);
+
+  const handleTodayAlertsCountChange = useCallback((count: number) => {
+    opsBadgeSeqRef.current += 1;
+    setOpsAlertCount(count);
+  }, []);
 
   const syncOpsAlertBadge = useCallback(async () => {
     const seq = ++opsBadgeSeqRef.current;
@@ -308,34 +309,31 @@ export function App() {
         }),
         listenEvent("ops-toast-activated", (event) => {
           if (!mounted) return;
+          const activationSeq = ++toastActivationSeqRef.current;
           void resolveOpsToastActivation({
             alertId: event.alertId,
             openMain: () => api.windowControl({ action: "open_main" }),
             fetchToday: () => api.getToday(),
             onSelectToday: () => {
+              if (!mounted || toastActivationSeqRef.current !== activationSeq) {
+                return;
+              }
               setActiveTab("today");
               setDiagnosticsModal(null);
               setSwitchDetailModal(null);
             },
-            onTodayLoaded: (today) => {
-              if (mounted) {
-                toastTodaySeqRef.current += 1;
-                setSyncedTodayView({
-                  seq: toastTodaySeqRef.current,
-                  view: today,
-                });
-                setOpsAlertCount(today.alerts.length);
-              }
-            },
             onFocusAlert: (id) => {
-              if (mounted) {
-                setFocusedOpsAlertId(id);
+              if (!mounted || toastActivationSeqRef.current !== activationSeq) {
+                return;
               }
+              setFocusedOpsAlertId(id);
+              setTodayRefreshTick((v) => v + 1);
             },
             onUnauthorized: () => {
-              if (mounted) {
-                handleOpsUnauthorized();
+              if (!mounted || toastActivationSeqRef.current !== activationSeq) {
+                return;
               }
+              handleOpsUnauthorized();
             },
           });
         }),
@@ -492,7 +490,6 @@ export function App() {
         <TodayScreen
           snapshot={snapshot}
           refreshTick={todayRefreshTick}
-          syncedTodayView={syncedTodayView}
           focusedAlertId={focusedOpsAlertId}
           hasExternalModal={Boolean(diagnosticsModal || switchDetailModal)}
           unauthorizedSignal={opsUnauthorizedSeq}
@@ -513,7 +510,7 @@ export function App() {
           }
           onNavigateTab={(tab) => setActiveTab(tab)}
           onCommitSnapshot={commitSnapshot}
-          onAlertsCountChange={setOpsAlertCount}
+          onAlertsCountChange={handleTodayAlertsCountChange}
           onUnauthorized={handleOpsUnauthorized}
         />
       ) : activeTab === "usage" ? (

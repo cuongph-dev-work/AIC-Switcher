@@ -45,7 +45,6 @@ interface TodayScreenProps {
   snapshot: AppSnapshot;
   refreshTick?: number;
   initialTodayView?: TodayView | null;
-  syncedTodayView?: { seq: number; view: TodayView } | null;
   focusedAlertId?: string | null;
   hasExternalModal?: boolean;
   unauthorizedSignal?: number;
@@ -67,7 +66,6 @@ export function TodayScreen({
   snapshot,
   refreshTick = 0,
   initialTodayView = null,
-  syncedTodayView = null,
   focusedAlertId = null,
   hasExternalModal = false,
   unauthorizedSignal = 0,
@@ -125,7 +123,6 @@ export function TodayScreen({
   onConsumeInitialScheduleAccountRef.current = onConsumeInitialScheduleAccount;
   const refreshTickRef = useRef(refreshTick);
   refreshTickRef.current = refreshTick;
-  const lastSyncedSeqRef = useRef(0);
   const lastUnauthorizedSeqRef = useRef(unauthorizedSignal);
   const lastLocalDateRef = useRef<string>(getMachineLocalDateString());
 
@@ -215,20 +212,6 @@ export function TodayScreen({
     },
     [handleLocalUnauthorized, onAlertsCountChange, onUnauthorized],
   );
-
-  useEffect(() => {
-    if (!syncedTodayView || syncedTodayView.seq <= lastSyncedSeqRef.current) {
-      return;
-    }
-    lastSyncedSeqRef.current = syncedTodayView.seq;
-    requestGuardRef.current.invalidate();
-    setTodayView(syncedTodayView.view);
-    setAppliedRefreshTick((prev) => Math.max(prev, refreshTickRef.current));
-    setLoadError(null);
-    setLoading(false);
-    setRefreshing(false);
-    onAlertsCountChange?.(syncedTodayView.view.alerts.length);
-  }, [onAlertsCountChange, syncedTodayView]);
 
   useEffect(() => {
     if (initialTodayView !== null && refreshTick === 0) {

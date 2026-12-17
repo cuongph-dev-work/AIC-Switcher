@@ -23,10 +23,11 @@ import type {
 } from "../types";
 import { copyPreviewWithFallback } from "../utils/mainWindowPlugins";
 import {
-  computePostClearFilters,
+  decideUsageAutoFetch,
   executeClearTelemetryFlow,
   mergeObservedModels,
   mergePaginatedSwitches,
+  type UsageClearPhase,
 } from "../utils/opsControllers";
 import {
   buildUsageRange,
@@ -336,7 +337,8 @@ export function UsageScreen({
   const activeQueryRef = useRef<Pick<UsageQuery, "from" | "to" | "accountId" | "model"> | null>(
     null,
   );
-  const clearingRef = useRef(false);
+  const clearingPhaseRef = useRef<UsageClearPhase>("idle");
+  const pendingRefreshAfterClearRef = useRef(false);
   const exportingRef = useRef(false);
   const refreshTickRef = useRef(refreshTick);
   refreshTickRef.current = refreshTick;
@@ -548,28 +550,50 @@ export function UsageScreen({
   const filterKey = `${rangePreset}|${customStartDate}|${customEndDate}|${accountFilter}|${modelFilter}`;
 
   useEffect(() => {
-    if (clearingRef.current) {
-      lastHandledRefreshTickRef.current = refreshTick;
-      return;
+    const decision = decideUsageAutoFetch({
+      clearingPhase: clearingPhaseRef.current,
+      filterKey,
+      skipEffectFilterKey: skipEffectFilterKeyRef.current,
+      refreshTick,
+      lastHandledRefreshTick: lastHandledRefreshTickRef.current,
+      initialUsageViewPresent: initialUsageView !== null,
+    });
+    switch (decision.action) {
+      case "ignore_clearing":
+        lastHandledRefreshTickRef.current = refreshTick;
+        return;
+      case "skip_post_clear_filter":
+        skipEffectFilterKeyRef.current = null;
+        return;
+      case "defer_refresh_after_clear":
+        if (decision.clearSkipKey) {
+          skipEffectFilterKeyRef.current = null;
+        }
+        lastHandledRefreshTickRef.current = refreshTick;
+        pendingRefreshAfterClearRef.current = true;
+        return;
+      case "skip_initial":
+        skipEffectFilterKeyRef.current = null;
+        lastHandledRefreshTickRef.current = refreshTick;
+        return;
+      case "fetch":
+        skipEffectFilterKeyRef.current = null;
+        lastHandledRefreshTickRef.current = refreshTick;
+        void fetchUsage(null, false);
+        return;
     }
-    if (
-      skipEffectFilterKeyRef.current !== null &&
-      skipEffectFilterKeyRef.current === filterKey &&
-      lastHandledRefreshTickRef.current === refreshTick
-    ) {
-      skipEffectFilterKeyRef.current = null;
-      return;
-    }
-    skipEffectFilterKeyRef.current = null;
-    lastHandledRefreshTickRef.current = refreshTick;
-    if (initialUsageView !== null && refreshTick === 0) {
-      return;
-    }
-    void fetchUsage(null, false);
   }, [fetchUsage, filterKey, initialUsageView, refreshTick]);
 
+  useEffect(() => {
+    if (!clearing && pendingRefreshAfterClearRef.current) {
+      pendingRefreshAfterClearRef.current = false;
+      skipEffectFilterKeyRef.current = null;
+      void fetchUsage(null, false);
+    }
+  }, [clearing, fetchUsage]);
+
   const handleOpenExport = async (triggerEl: HTMLElement | null) => {
-    if (exportingRef.current || clearingRef.current) return;
+    if (exportingRef.current || clearingPhaseRef.current !== "idle") return;
     const validated = resolveValidatedQuery();
     if (!validated) return;
 
@@ -635,12 +659,13 @@ export function UsageScreen({
       validAccountIds,
       isCurrentRangeValid,
       acquireLock: () => {
-        if (clearingRef.current) return false;
-        clearingRef.current = true;
+        if (clearingPhaseRef.current !== "idle") return false;
+        clearingPhaseRef.current = "clearing";
+        pendingRefreshAfterClearRef.current = false;
         return true;
       },
       releaseLock: () => {
-        clearingRef.current = false;
+        clearingPhaseRef.current = "idle";
       },
       setClearing: (value) => {
         if (mountedRef.current) {
@@ -659,8 +684,10 @@ export function UsageScreen({
         resetRangeToToday,
       }) => {
         if (!mountedRef.current) return;
+        clearingPhaseRef.current = "reloading";
         const nextPreset: UsageRangePreset = resetRangeToToday ? "today" : rangePreset;
-        skipEffectFilterKeyRef.current = `${nextPreset}|${customStartDate}|${customEndDate}|${nextAccountFilter}|${nextModelFilter}`;
+        const nextKey = `${nextPreset}|${customStartDate}|${customEndDate}|${nextAccountFilter}|${nextModelFilter}`;
+        skipEffectFilterKeyRef.current = nextKey !== filterKey ? nextKey : null;
         lastHandledRefreshTickRef.current = refreshTickRef.current;
 
         staleGuardRef.current.invalidate();
@@ -693,7 +720,6 @@ export function UsageScreen({
       },
       finishAndClose: () => {
         if (!mountedRef.current) return;
-        lastHandledRefreshTickRef.current = refreshTickRef.current;
         setClearing(false);
         setClearConfirmOpen(false);
       },
