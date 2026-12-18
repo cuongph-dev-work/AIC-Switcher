@@ -53,6 +53,9 @@ const DECODED_JSON_KEY_NAMESPACE_REGEX = /^[A-Za-z0-9_./:-]+$/;
 const KEY_VALUE_SEPARATORS = new Set(["=", ":"]);
 const HORIZONTAL_WS = new Set([" ", "\t"]);
 const INLINE_WS_CHARS = new Set([" ", "\t", "\v", "\f"]);
+function isInlineWsChar(ch: string): boolean {
+  return INLINE_WS_CHARS.has(ch);
+}
 const LINE_BREAK_CHARS = new Set(["\n", "\r"]);
 const ALL_WS_CHARS = new Set([" ", "\t", "\n", "\r", "\v", "\f"]);
 const PLAIN_QUOTE_CHARS = new Set(['"', "'", "`"]);
@@ -666,7 +669,7 @@ function scanCookieHeaderSpanEnd(
       [],
     );
   }
-  while (end > start && HORIZONTAL_WS.has(input[end - 1])) {
+  while (end > start && isInlineWsChar(input[end - 1])) {
     end -= 1;
   }
   return end;
@@ -1194,6 +1197,65 @@ function outerEnclosingLenForDanglingDoubleQuote(
   return quoteStack.length;
 }
 
+function findMultilineClosingQuoteLen(
+  input: string,
+  nextIndex: number,
+  baseLen: number,
+  ctx: ScanContext,
+): number {
+  const enclosing = ctx.quoteStack.slice(0, baseLen);
+  const matchEnclosingQuote = (pos: number): number => {
+    const opener = detectQuoteOpenerAt(input, pos);
+    if (!opener) return 0;
+    for (let idx = enclosing.length - 1; idx >= 0; idx -= 1) {
+      const entry = enclosing[idx];
+      if (entry.q === opener.q && entry.depth === opener.depth) {
+        return idx + 1;
+      }
+    }
+    return 0;
+  };
+  let closePos = nextIndex;
+  while (
+    closePos < input.length &&
+    (input[closePos] === "}" ||
+      input[closePos] === "]" ||
+      input[closePos] === ")")
+  ) {
+    closePos += 1;
+  }
+  const directPos =
+    closePos > nextIndex ? skipInlineWs(input, closePos) : closePos;
+  const directKeep = matchEnclosingQuote(directPos);
+  if (directKeep > 0) return directKeep;
+  if (baseLen === 0) return 0;
+
+  const state: ContainerScanState = { stack: [], overflowDepth: 0 };
+  for (const frame of ctx.containerStack) {
+    if (
+      frame.quoteDepth === baseLen &&
+      (frame.ch === "{" || frame.ch === "[")
+    ) {
+      if (state.stack.length < MAX_CONTAINER_STACK_DEPTH) {
+        state.stack.push(frame.ch);
+      } else {
+        state.overflowDepth += 1;
+      }
+    }
+  }
+  if (state.stack.length === 0 && state.overflowDepth === 0) return 0;
+  const scan = continueContainerScan(
+    input,
+    nextIndex,
+    enclosing,
+    false,
+    input.length,
+    state,
+  );
+  if (!scan.balanced) return 0;
+  return matchEnclosingQuote(skipInlineWs(input, scan.end));
+}
+
 function syncCtxAfterRange(
   input: string,
   spanFrom: number,
@@ -1209,26 +1271,12 @@ function syncCtxAfterRange(
         ? Math.min(truncateLen, ctx.quoteStack.length)
         : ctx.quoteStack.length) - (popKeyQuote ? 1 : 0),
     );
-    let closePos = nextIndex;
-    while (
-      closePos < input.length &&
-      (input[closePos] === "}" ||
-        input[closePos] === "]" ||
-        input[closePos] === ")")
-    ) {
-      closePos += 1;
-    }
-    const opener = detectQuoteOpenerAt(input, closePos);
-    let keepLen = 0;
-    if (opener) {
-      for (let idx = baseLen - 1; idx >= 0; idx -= 1) {
-        const entry = ctx.quoteStack[idx];
-        if (entry.q === opener.q && entry.depth === opener.depth) {
-          keepLen = idx + 1;
-          break;
-        }
-      }
-    }
+    const keepLen = findMultilineClosingQuoteLen(
+      input,
+      nextIndex,
+      baseLen,
+      ctx,
+    );
     if (keepLen > 0) {
       ctx.quoteStack.length = keepLen;
       pruneContainerStack(ctx.containerStack, keepLen);
@@ -2289,15 +2337,11 @@ function trimTrailingWithEscapedWs(
 }
 
 function trimHorizBridgeWsEnd(slice: string): string {
-  return trimTrailingWithEscapedWs(
-    slice,
-    (ch) => INLINE_WS_CHARS.has(ch),
-    ESCAPED_TAB_LETTERS,
-  );
+  return trimTrailingWithEscapedWs(slice, isInlineWsChar, ESCAPED_TAB_LETTERS);
 }
 
 function trimAllBridgeWsEnd(slice: string): string {
-  return trimTrailingWithEscapedWs(slice, (ch) => INLINE_WS_CHARS.has(ch));
+  return trimTrailingWithEscapedWs(slice, isInlineWsChar);
 }
 
 function isOnlyStructuralWsOrEscapedWs(slice: string): boolean {
@@ -2485,9 +2529,7 @@ function stripTrailingContainerOpeners(slice: string): string | null {
   let end = slice.length;
   let cutAt: number | null = null;
   while (true) {
-    const trimmedEnd = trimTrailingWithEscapedWsEnd(slice, end, (ch) =>
-      INLINE_WS_CHARS.has(ch),
-    );
+    const trimmedEnd = trimTrailingWithEscapedWsEnd(slice, end, isInlineWsChar);
     if (
       trimmedEnd > 0 &&
       (slice[trimmedEnd - 1] === "[" || slice[trimmedEnd - 1] === "{")
@@ -4320,7 +4362,7 @@ function extendCookieStructuredEnd(
   if (finalEnd <= cookieEnd || finalEnd >= input.length) {
     return finalEnd;
   }
-  const tailStart = skipHorizontalWs(input, finalEnd);
+  const tailStart = skipInlineWs(input, finalEnd);
   if (isCookieStopAt(input, tailStart, enclosingQuotes)) {
     return finalEnd;
   }
@@ -4455,13 +4497,19 @@ function tryRedactCookieHeader(
       return null;
     }
     const afterQ = skipInlineWs(input, quotedSpan.nextI);
-    if (
-      quotedSpan.nextI === quotedSpan.valEnd ||
-      afterQ >= input.length ||
-      LINE_BREAK_CHARS.has(input[afterQ])
-    ) {
+    const atLineEnd =
+      afterQ >= input.length || LINE_BREAK_CHARS.has(input[afterQ]);
+    const hasContinuation =
+      afterQ < input.length &&
+      LINE_BREAK_CHARS.has(input[afterQ]) &&
+      isCookieContinuationLine(
+        input,
+        advanceSingleLineBreak(input, afterQ),
+        getLineIndent(input, i),
+      );
+    if ((quotedSpan.nextI === quotedSpan.valEnd || atLineEnd) && !hasContinuation) {
       const replacement = replacementForText(
-        input.slice(valStart, quotedSpan.nextI),
+        input.slice(quotedSpan.valStart, quotedSpan.valEnd),
       );
       return {
         emitted: `${input.slice(i, valStart)}${replacement}`,

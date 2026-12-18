@@ -338,7 +338,7 @@ fn skip_kv_delim_ws_bounded(
         let is_ws = if allow_newlines {
             is_ascii_ws_byte(bytes[pos])
         } else {
-            matches!(bytes[pos], b' ' | b'\t' | 0x0B | 0x0C)
+            is_inline_ascii_ws_byte(bytes[pos])
         };
         if is_ws {
             pos += 1;
@@ -2759,7 +2759,7 @@ fn scan_cookie_header_end(
         let line_val_start = skip_raw_horiz_ws(bytes, next_line);
         end = scan_cookie_single_line_end(bytes, line_val_start, &[]);
     }
-    while end > start && matches!(bytes[end - 1], b' ' | b'\t') {
+    while end > start && is_inline_ascii_ws_byte(bytes[end - 1]) {
         end -= 1;
     }
     end
@@ -2825,7 +2825,7 @@ fn extend_cookie_structured_end(
     if final_end <= cookie_end || final_end >= bytes.len() {
         return final_end;
     }
-    let tail_start = skip_raw_horiz_ws(bytes, final_end);
+    let tail_start = skip_inline_ascii_ws(bytes, final_end);
     if is_cookie_stop_at(bytes, tail_start, val_enclosing) {
         return final_end;
     }
@@ -2933,9 +2933,17 @@ fn try_redact_cookie_header(
         let (qs, qe, q_next) =
             parse_quoted_or_escaped_outer_span(bytes, vs, val_enclosing, container_stack)?;
         let after_q = skip_inline_ascii_ws(bytes, q_next);
-        if q_next == qe || after_q >= bytes.len() || matches!(bytes[after_q], b'\r' | b'\n') {
+        let at_line_end = after_q >= bytes.len() || matches!(bytes[after_q], b'\r' | b'\n');
+        let has_continuation = after_q < bytes.len()
+            && matches!(bytes[after_q], b'\r' | b'\n')
+            && is_cookie_continuation_line(
+                bytes,
+                advance_single_line_break(bytes, after_q),
+                line_indent_at(bytes, i),
+            );
+        if (q_next == qe || at_line_end) && !has_continuation {
             out.push_str(&input[i..vs]);
-            out.push_str(preserved_marker_or_redacted(&input[vs..q_next]));
+            out.push_str(preserved_marker_or_redacted(&input[qs..qe]));
             return Some(q_next);
         }
         return Some(emit_quoted_span(input, i, (qs, qe, q_next), out));
@@ -3823,6 +3831,58 @@ fn outer_enclosing_len_for_dangling_double_quote(quote_stack: &[(u8, usize)]) ->
         .unwrap_or(quote_stack.len())
 }
 
+fn find_multiline_closing_quote_len(
+    bytes: &[u8],
+    next_idx: usize,
+    base_len: usize,
+    ctx: &ScanContext,
+) -> Option<usize> {
+    let enclosing = &ctx.quote_stack[..base_len];
+    let match_enclosing_quote = |pos: usize| {
+        detect_quote_opener_at(bytes, pos).and_then(|(d, q, _)| {
+            enclosing
+                .iter()
+                .rposition(|&x| x == (q, d))
+                .map(|idx| idx + 1)
+        })
+    };
+    let mut close_pos = next_idx;
+    while close_pos < bytes.len() && matches!(bytes[close_pos], b'}' | b']' | b')') {
+        close_pos += 1;
+    }
+    let direct_pos = if close_pos > next_idx {
+        skip_inline_ascii_ws(bytes, close_pos)
+    } else {
+        close_pos
+    };
+    if let Some(len) = match_enclosing_quote(direct_pos) {
+        return Some(len);
+    }
+    if base_len == 0 {
+        return None;
+    }
+    let mut state = ContainerScanState::new();
+    for &(ch, qd) in &ctx.container_stack {
+        if qd == base_len && matches!(ch, b'{' | b'[') {
+            if state.top < MAX_CONTAINER_STACK_DEPTH {
+                state.stack[state.top] = ch;
+                state.top += 1;
+            } else {
+                state.overflow_depth += 1;
+            }
+        }
+    }
+    if state.top == 0 && state.overflow_depth == 0 {
+        return None;
+    }
+    let (end, balanced) =
+        continue_container_scan(bytes, next_idx, enclosing, false, bytes.len(), &mut state);
+    if !balanced {
+        return None;
+    }
+    match_enclosing_quote(skip_inline_ascii_ws(bytes, end))
+}
+
 fn sync_ctx_after_range(
     bytes: &[u8],
     span_from: usize,
@@ -3835,17 +3895,7 @@ fn sync_ctx_after_range(
         let base_len = truncate_len
             .map_or(ctx.quote_stack.len(), |n| n.min(ctx.quote_stack.len()))
             .saturating_sub(pop_count);
-        let mut close_pos = next_idx;
-        while close_pos < bytes.len() && matches!(bytes[close_pos], b'}' | b']' | b')') {
-            close_pos += 1;
-        }
-        let keep_len = detect_quote_opener_at(bytes, close_pos).and_then(|(d, q, _)| {
-            ctx.quote_stack[..base_len]
-                .iter()
-                .rposition(|&x| x == (q, d))
-                .map(|idx| idx + 1)
-        });
-        if let Some(len) = keep_len {
+        if let Some(len) = find_multiline_closing_quote_len(bytes, next_idx, base_len, ctx) {
             ctx.quote_stack.truncate(len);
             prune_container_stack(&mut ctx.container_stack, len);
         } else {
@@ -8474,6 +8524,106 @@ mod tests {
                 "msg=\"missing cookie: \", token=\"s2\"",
                 "msg=\"missing cookie: \", token=\"[REDACTED]\"",
                 &["s2"][..],
+            ),
+            (
+                "prefix \" cookie: \"s2\"\x0b",
+                "prefix \" cookie: [REDACTED]\x0b",
+                &["s2"][..],
+            ),
+            (
+                "prefix \" cookie: \"s2\"\x0c",
+                "prefix \" cookie: [REDACTED]\x0c",
+                &["s2"][..],
+            ),
+            (
+                "prefix \" cookie: \"s2\"\x0b\nnext",
+                "prefix \" cookie: [REDACTED]\x0b\nnext",
+                &["s2"][..],
+            ),
+            (
+                "prefix \" cookie: \"s2\"  \x0c  \nnext",
+                "prefix \" cookie: [REDACTED]  \x0c  \nnext",
+                &["s2"][..],
+            ),
+            (
+                "prefix \" cookie: [\"s1\"]\x0b\" s2",
+                "prefix \" cookie: [REDACTED]\x0b\" s2",
+                &["s1"][..],
+            ),
+            (
+                "prefix \" cookie: \"s2\"\n  safe=ok",
+                "prefix \" cookie: \"[REDACTED]\"\n  safe=ok",
+                &["s2"][..],
+            ),
+            (
+                "prefix \" cookie: \"s2\"\n  token: \"s3\"",
+                "prefix \" cookie: \"[REDACTED]\"\n  token: \"[REDACTED]\"",
+                &["s2", "s3"][..],
+            ),
+            (
+                "prefix \" cookie: \"s2\"\r\n  cookie: \"s3\"",
+                "prefix \" cookie: \"[REDACTED]\"\r\n  cookie: [REDACTED]",
+                &["s2", "s3"][..],
+            ),
+            (
+                "prefix \" cookie: \"s2\n  indented",
+                "prefix \" cookie: \"[REDACTED]\n  indented",
+                &["s2"][..],
+            ),
+            (
+                "prefix \" cookie: \"[REDACTED_KEY]\"",
+                "prefix \" cookie: [REDACTED_KEY]",
+                &[][..],
+            ),
+            (
+                "prefix \" cookie: \"[REDACTED_PEM]\"",
+                "prefix \" cookie: [REDACTED_PEM]",
+                &[][..],
+            ),
+            (
+                "a='{\"k\": \"api_key: [\n  \\\"s1\\\"\n]\", \"m\": \"v\"}' cookie: 's2' safe=ok",
+                "a='{\"k\": \"api_key: [REDACTED]\", \"m\": \"v\"}' cookie: [REDACTED]",
+                &["s1", "s2"][..],
+            ),
+            (
+                "a='{\"k\": \"api_key: [\n  \\\"s1\\\"\n]\" }' cookie: 's2' safe=ok",
+                "a='{\"k\": \"api_key: [REDACTED]\" }' cookie: [REDACTED]",
+                &["s1", "s2"][..],
+            ),
+            (
+                "a='{\"k\": \"api_key: [\n  \\\"s1\\\"\n]\"} ' cookie: ' s2",
+                "a='{\"k\": \"api_key: [REDACTED]\"} ' cookie: [REDACTED]",
+                &["s1", "s2"][..],
+            ),
+            (
+                "a='[\"api_key: [\n  \\\"s1\\\"\n]\"]' cookie: 's2' safe=ok",
+                "a='[\"api_key: [REDACTED]\"]' cookie: [REDACTED]",
+                &["s1", "s2"][..],
+            ),
+            (
+                "a='(\"api_key: [\n  \\\"s1\\\"\n]\")' cookie: 's2' safe=ok",
+                "a='(\"api_key: [REDACTED]\")' cookie: [REDACTED]",
+                &["s1", "s2"][..],
+            ),
+            (
+                "prefix \" cookie: [\"s1\"] ok\n  token: \"s2\"",
+                "prefix \" cookie: [REDACTED]",
+                &["s1", "s2"][..],
+            ),
+            (
+                "prefix \" cookie: [\"s1\"] token: [\x0b{\x0c\" s2",
+                "prefix \" cookie: [REDACTED]",
+                &["s1", "s2"][..],
+            ),
+            (
+                "prefix \" cookie: [\"s1\"] token: [\\t{\x0b\" s2",
+                "prefix \" cookie: [REDACTED]",
+                &["s1", "s2"][..],
+            ),
+            (
+                "cookie: sid=1\n  token:\x0b",
+                "cookie: [REDACTED]\n  token:\x0b",
+                &["sid=1"][..],
             ),
         ];
         for (input, expected, forbidden) in secret_cases {
