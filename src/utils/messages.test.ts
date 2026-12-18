@@ -3715,6 +3715,51 @@ describe("message catalog, error mapping, and edge helpers", () => {
         "a='line1\n{}' cookie: [REDACTED]",
         ["s1", "s2"],
       ],
+      [
+        "a='line1\n{}' cookie: tok='secretA'secretB' tail",
+        "a='line1\n{}' cookie: [REDACTED]",
+        ["secretA", "secretB", "tail"],
+      ],
+      [
+        "a='line1\n{}' cookie: x='don't' s2",
+        "a='line1\n{}' cookie: [REDACTED]",
+        ["don't", "s2"],
+      ],
+      [
+        "a='line1\n{}' cookie: x='=s1's2",
+        "a='line1\n{}' cookie: [REDACTED]",
+        ["=s1", "s2"],
+      ],
+      [
+        "a='line1\n{}' cookie: x='&s1's2",
+        "a='line1\n{}' cookie: [REDACTED]",
+        ["&s1", "s2"],
+      ],
+      [
+        "a='line1\n{}' cookie: x=':s1's2'",
+        "a='line1\n{}' cookie: [REDACTED]",
+        [":s1", "s2"],
+      ],
+      [
+        "a='line1\n{}' cookie: tok='a 's2' s3",
+        "a='line1\n{}' cookie: [REDACTED]",
+        ["s2", "s3"],
+      ],
+      [
+        "a='line1\n{}' {'k': 'v'} cookie: 's1' s2 users'",
+        "a='line1\n{}' {'k': 'v'} cookie: [REDACTED]",
+        ["s1", "s2"],
+      ],
+      [
+        '{"k": "v"}\' safe text \' {\'a\': \'b\'} cookie: \'s1\' s2 users\'',
+        '{"k": "v"}\' safe text \' {\'a\': \'b\'} cookie: [REDACTED]',
+        ["s1", "s2"],
+      ],
+      [
+        '{"k": "v"}\' safe text \' cookie: \' s1 \' s2',
+        '{"k": "v"}\' safe text \' cookie: [REDACTED]',
+        ["s1", "s2"],
+      ],
     ];
     for (const [input, expected, forbidden] of decodedRegressionCases) {
       const out = redactSensitiveUiText(input);

@@ -3280,32 +3280,15 @@ fn scan_quote_parity_in_range(
 struct SqQuoteInfo {
     pos: usize,
     alnum_prev: bool,
-    close_penalty: usize,
+    bad_close: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 struct SqDpScore {
-    close_penalty: usize,
+    bad_closes: usize,
     end_open: bool,
-}
-
-fn single_quote_close_penalty(bytes: &[u8], p: usize, alnum_prev: bool) -> usize {
-    let Some(&next) = bytes.get(p + 1) else {
-        return 0;
-    };
-    if is_closing_quote_after_ws(bytes, p + 1)
-        || (matches!(next, b':' | b'=' | b'&') && p > 0 && !is_ascii_ws_byte(bytes[p - 1]))
-    {
-        return 0;
-    }
-    let opener_prev = p > 0
-        && (is_ascii_ws_byte(bytes[p - 1])
-            || matches!(bytes[p - 1], b':' | b',' | b';' | b'(' | b'[' | b'{'));
-    if opener_prev || (alnum_prev && next.is_ascii_alphanumeric()) {
-        2
-    } else {
-        1
-    }
+    // Larger `first_bad_pos` means the prefix stayed clean longer.
+    first_bad_rev: std::cmp::Reverse<usize>,
 }
 
 fn should_suppress_stray_single_quote(bytes: &[u8], i: usize, ctx: &mut ScanContext) -> bool {
@@ -3319,32 +3302,39 @@ fn should_suppress_stray_single_quote(bytes: &[u8], i: usize, ctx: &mut ScanCont
     let mut quotes = vec![SqQuoteInfo {
         pos: i,
         alnum_prev: false,
-        close_penalty: 0,
+        bad_close: false,
     }];
     let line_end = for_each_quote_on_line(bytes, i + 1, bytes.len(), b'\'', 0, |p, cur_bs| {
         let alnum_prev = cur_bs == 0 && p > 0 && bytes[p - 1].is_ascii_alphanumeric();
-        let close_penalty = single_quote_close_penalty(bytes, p, alnum_prev);
+        let bad_close = !is_closing_quote_after_ws(bytes, p + 1);
         quotes.push(SqQuoteInfo {
             pos: p,
             alnum_prev,
-            close_penalty,
+            bad_close,
         });
     });
-    // Minimize `(close_penalty, end_open)` lexicographically; ties fail-closed (suppress).
+    // Minimize `(bad_closes, end_open, Reverse(first_bad_pos))`; exact ties fail-closed (suppress).
     let mut decisions = vec![(0usize, false); quotes.len()];
     let mut false_score = SqDpScore {
-        close_penalty: 0,
+        bad_closes: 0,
         end_open: false,
+        first_bad_rev: std::cmp::Reverse(line_end),
     };
     let mut true_score = SqDpScore {
-        close_penalty: 0,
+        bad_closes: 0,
         end_open: true,
+        first_bad_rev: std::cmp::Reverse(line_end),
     };
     for (k, &info) in quotes.iter().enumerate().rev() {
         decisions[k] = (info.pos, false_score <= true_score);
         let next_true = SqDpScore {
-            close_penalty: false_score.close_penalty + info.close_penalty,
+            bad_closes: false_score.bad_closes + usize::from(info.bad_close),
             end_open: false_score.end_open,
+            first_bad_rev: if info.bad_close {
+                std::cmp::Reverse(info.pos)
+            } else {
+                false_score.first_bad_rev
+            },
         };
         let next_false = if info.alnum_prev {
             false_score
@@ -3363,7 +3353,7 @@ fn should_suppress_stray_single_quote(bytes: &[u8], i: usize, ctx: &mut ScanCont
     suppress
 }
 
-// Precondition: `i` (and any cached `pos`) points at a matching `(q, depth)` quote; returns whether `[i, line_end)` has odd count of such quotes.
+/// Precondition: `i` (and any cached `pos`) points at a matching `(q, depth)` quote; returns whether `[i, line_end)` has odd count of such quotes.
 fn has_odd_remaining_quotes_on_line(
     bytes: &[u8],
     i: usize,
@@ -9639,6 +9629,51 @@ mod tests {
                 "a='line1\n{}' cookie: [REDACTED]",
                 &["s1", "s2"][..],
             ),
+            (
+                "a='line1\n{}' cookie: tok='secretA'secretB' tail",
+                "a='line1\n{}' cookie: [REDACTED]",
+                &["secretA", "secretB", "tail"][..],
+            ),
+            (
+                "a='line1\n{}' cookie: x='don't' s2",
+                "a='line1\n{}' cookie: [REDACTED]",
+                &["don't", "s2"][..],
+            ),
+            (
+                "a='line1\n{}' cookie: x='=s1's2",
+                "a='line1\n{}' cookie: [REDACTED]",
+                &["=s1", "s2"][..],
+            ),
+            (
+                "a='line1\n{}' cookie: x='&s1's2",
+                "a='line1\n{}' cookie: [REDACTED]",
+                &["&s1", "s2"][..],
+            ),
+            (
+                "a='line1\n{}' cookie: x=':s1's2'",
+                "a='line1\n{}' cookie: [REDACTED]",
+                &[":s1", "s2"][..],
+            ),
+            (
+                "a='line1\n{}' cookie: tok='a 's2' s3",
+                "a='line1\n{}' cookie: [REDACTED]",
+                &["s2", "s3"][..],
+            ),
+            (
+                "a='line1\n{}' {'k': 'v'} cookie: 's1' s2 users'",
+                "a='line1\n{}' {'k': 'v'} cookie: [REDACTED]",
+                &["s1", "s2"][..],
+            ),
+            (
+                "{\"k\": \"v\"}' safe text ' {'a': 'b'} cookie: 's1' s2 users'",
+                "{\"k\": \"v\"}' safe text ' {'a': 'b'} cookie: [REDACTED]",
+                &["s1", "s2"][..],
+            ),
+            (
+                "{\"k\": \"v\"}' safe text ' cookie: ' s1 ' s2",
+                "{\"k\": \"v\"}' safe text ' cookie: [REDACTED]",
+                &["s1", "s2"][..],
+            ),
         ];
         for (input, expected, forbidden) in secret_cases {
             let out = redact_sensitive_text(input);
@@ -10189,10 +10224,6 @@ mod tests {
             Some((4, 8, false))
         );
         let cloned_p_ctx = p_ctx.clone();
-        assert_eq!(
-            cloned_p_ctx.line_quote_parity[SLOT_DQ_D0].map(|e| (e.pos, e.line_end, e.odd)),
-            Some((4, 8, false))
-        );
         assert!(has_odd_remaining_quotes_on_line(parity_input, 13, b'"', 0, &mut p_ctx));
         assert_eq!(
             p_ctx.line_quote_parity[SLOT_DQ_D0].map(|e| (e.pos, e.line_end, e.odd)),
@@ -10203,9 +10234,16 @@ mod tests {
             p_ctx.line_quote_parity[SLOT_DQ_D0].map(|e| (e.pos, e.line_end, e.odd)),
             Some((4, 8, false))
         );
+        assert_eq!(
+            cloned_p_ctx.line_quote_parity[SLOT_DQ_D0].map(|e| (e.pos, e.line_end, e.odd)),
+            Some((4, 8, false))
+        );
 
         let mut dst_ctx = ScanContext::new(16);
         let mut sim_ctx = ScanContext::new(16);
+        sim_ctx.multiline_fail_budget = 7;
+        sim_ctx.multiline_quote_scan_budget = 11;
+        sim_ctx.single_line_fail_budget = 13;
         sim_ctx.line_quote_parity[SLOT_DQ_D3] = Some(LineQuoteParity {
             pos: 2,
             line_end: 10,
@@ -10218,6 +10256,9 @@ mod tests {
         }));
         sim_ctx.unclosed_before_nl_mask = (1u16 << SLOT_DQ_D3) | (1u16 << SLOT_SQ_D0);
         dst_ctx.absorb_lookahead_state(&sim_ctx);
+        assert_eq!(dst_ctx.multiline_fail_budget, 7);
+        assert_eq!(dst_ctx.multiline_quote_scan_budget, 11);
+        assert_eq!(dst_ctx.single_line_fail_budget, 13);
         assert_eq!(
             dst_ctx.line_quote_parity[SLOT_DQ_D3].map(|e| (e.pos, e.line_end, e.odd)),
             Some((2, 10, true))

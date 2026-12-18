@@ -5228,34 +5228,27 @@ function lookupSqDecision(
   return null;
 }
 
-function singleQuoteClosePenalty(
-  input: string,
-  p: number,
-  alnumPrev: boolean,
-): number {
-  if (p + 1 >= input.length) {
-    return 0;
+interface SqQuoteInfo {
+  readonly pos: number;
+  readonly alnumPrev: boolean;
+  readonly badClose: boolean;
+}
+
+interface SqDpScore {
+  readonly badCloses: number;
+  readonly endOpen: boolean;
+  readonly firstBadPos: number;
+}
+
+// Minimize `(badCloses asc, endOpen asc, firstBadPos desc)`; exact ties return true (fail-closed).
+function isSqScoreLe(a: SqDpScore, b: SqDpScore): boolean {
+  if (a.badCloses !== b.badCloses) {
+    return a.badCloses < b.badCloses;
   }
-  const next = input[p + 1];
-  if (
-    isClosingQuoteAfterWs(input, p + 1) ||
-    ((next === ":" || next === "=" || next === "&") &&
-      p > 0 &&
-      !ALL_WS_CHARS.has(input[p - 1]))
-  ) {
-    return 0;
+  if (a.endOpen !== b.endOpen) {
+    return !a.endOpen;
   }
-  const prev = p > 0 ? input[p - 1] : "";
-  const openerPrev =
-    p > 0 &&
-    (ALL_WS_CHARS.has(prev) ||
-      prev === ":" ||
-      prev === "," ||
-      prev === ";" ||
-      prev === "(" ||
-      prev === "[" ||
-      prev === "{");
-  return openerPrev || (alnumPrev && isAsciiAlnumChar(next)) ? 2 : 1;
+  return a.firstBadPos >= b.firstBadPos;
 }
 
 function shouldSuppressStraySingleQuote(
@@ -5270,8 +5263,8 @@ function shouldSuppressStraySingleQuote(
       return found;
     }
   }
-  const quotes: { pos: number; alnumPrev: boolean; closePenalty: number }[] = [
-    { pos: i, alnumPrev: false, closePenalty: 0 },
+  const quotes: SqQuoteInfo[] = [
+    { pos: i, alnumPrev: false, badClose: false },
   ];
   const lineEnd = forEachQuoteOnLine(
     input,
@@ -5282,31 +5275,35 @@ function shouldSuppressStraySingleQuote(
     (p, curBs) => {
       const alnumPrev =
         curBs === 0 && p > 0 && isAsciiAlnumChar(input[p - 1]);
-      const closePenalty = singleQuoteClosePenalty(input, p, alnumPrev);
-      quotes.push({ pos: p, alnumPrev, closePenalty });
+      const badClose = !isClosingQuoteAfterWs(input, p + 1);
+      quotes.push({ pos: p, alnumPrev, badClose });
     },
   );
-  // Minimize `(closePenalty, endOpen)` lexicographically; ties fail-closed (suppress).
   const decisions = new Array<SqLineDecision>(quotes.length);
-  let falsePenalty = 0;
-  let falseOpen = false;
-  let truePenalty = 0;
-  let trueOpen = true;
+  let falseScore: SqDpScore = {
+    badCloses: 0,
+    endOpen: false,
+    firstBadPos: lineEnd,
+  };
+  let trueScore: SqDpScore = {
+    badCloses: 0,
+    endOpen: true,
+    firstBadPos: lineEnd,
+  };
   for (let k = quotes.length - 1; k >= 0; k -= 1) {
-    const q = quotes[k];
-    const suppress =
-      falsePenalty !== truePenalty
-        ? falsePenalty < truePenalty
-        : !falseOpen || trueOpen;
-    decisions[k] = { pos: q.pos, suppress };
-    const nextTruePenalty = falsePenalty + q.closePenalty;
-    const nextTrueOpen: boolean = falseOpen;
-    const nextFalsePenalty = q.alnumPrev ? falsePenalty : truePenalty;
-    const nextFalseOpen: boolean = q.alnumPrev ? falseOpen : trueOpen;
-    falsePenalty = nextFalsePenalty;
-    falseOpen = nextFalseOpen;
-    truePenalty = nextTruePenalty;
-    trueOpen = nextTrueOpen;
+    const info = quotes[k];
+    decisions[k] = {
+      pos: info.pos,
+      suppress: isSqScoreLe(falseScore, trueScore),
+    };
+    const nextTrue: SqDpScore = {
+      badCloses: falseScore.badCloses + (info.badClose ? 1 : 0),
+      endOpen: falseScore.endOpen,
+      firstBadPos: info.badClose ? info.pos : falseScore.firstBadPos,
+    };
+    const nextFalse: SqDpScore = info.alnumPrev ? falseScore : trueScore;
+    falseScore = nextFalse;
+    trueScore = nextTrue;
   }
   ctx.sqLineParity = { start: i, lineEnd, decisions };
   return decisions[0].suppress;
