@@ -2765,13 +2765,16 @@ fn try_redact_cookie_after_newline(
     if any_ws_pos >= bytes.len() {
         return None;
     }
-    let line_end = scan_cookie_header_end(
-        bytes,
-        any_ws_pos,
-        line_indent_at(bytes, any_ws_pos),
-        val_enclosing,
-    );
+    let calc_line_end = || {
+        scan_cookie_header_end(
+            bytes,
+            any_ws_pos,
+            line_indent_at(bytes, any_ws_pos),
+            val_enclosing,
+        )
+    };
     if let Some(m_len) = preserved_marker_len_at(bytes, any_ws_pos) {
+        let line_end = calc_line_end();
         let marker_end = any_ws_pos + m_len;
         let (emitted, next_i) = if marker_end >= line_end {
             (&input[any_ws_pos..marker_end], marker_end)
@@ -2785,6 +2788,7 @@ fn try_redact_cookie_after_newline(
     if let Some(struct_end) =
         scan_structured_container_end(input, bytes, any_ws_pos, val_enclosing, true, None)
     {
+        let line_end = calc_line_end();
         out.push_str(&input[i..any_ws_pos]);
         out.push_str(REDACTED_MARKER);
         return Some(struct_end.max(line_end));
@@ -2792,6 +2796,7 @@ fn try_redact_cookie_after_newline(
     if let Some((qs, qe, q_next)) =
         parse_quoted_or_escaped_outer_span(bytes, any_ws_pos, val_enclosing, container_stack)
     {
+        let line_end = calc_line_end();
         if q_next < line_end {
             out.push_str(&input[i..any_ws_pos]);
             out.push_str(REDACTED_MARKER);
@@ -3067,6 +3072,7 @@ struct ScanContext {
     trailing_backslashes: usize,
     no_unescaped_quote_start: Option<usize>,
     multiline_fail_budget: usize,
+    single_line_fail_budget: usize,
 }
 
 impl ScanContext {
@@ -3078,6 +3084,7 @@ impl ScanContext {
             trailing_backslashes: 0,
             no_unescaped_quote_start: None,
             multiline_fail_budget: len.saturating_mul(2),
+            single_line_fail_budget: len.saturating_mul(2),
         }
     }
 }
@@ -3520,6 +3527,7 @@ fn simulate_non_strict_outer_spans(
         trailing_backslashes: ctx.trailing_backslashes,
         no_unescaped_quote_start: ctx.no_unescaped_quote_start,
         multiline_fail_budget: ctx.multiline_fail_budget,
+        single_line_fail_budget: ctx.single_line_fail_budget,
     };
     let (_, sim_start) = advance_scan_char(input, bytes, i, &mut sim_ctx)?;
     let mut raw_steps = Vec::new();
@@ -3806,17 +3814,23 @@ fn can_close_top_container(state: &ContainerScanState, b: u8) -> bool {
                 )))
 }
 
+#[derive(Clone, Copy)]
+struct DecodedTailOpts {
+    require_comma_or_close: bool,
+    require_balanced: bool,
+}
+
 fn continue_decoded_container_tail(
     input: &str,
     parsed: &str,
     json_spans: &[RedactSpan],
     scan_start: usize,
-    require_comma_or_close: bool,
+    opts: DecodedTailOpts,
     ctx: &mut ScanContext,
 ) -> Option<DecodedContainerTail> {
     let (container_start, mut state) = find_open_container_in_decoded_spans(parsed, json_spans)?;
     let bytes = input.as_bytes();
-    if require_comma_or_close {
+    if opts.require_comma_or_close {
         let next_pos = skip_json_ws(bytes, scan_start);
         if !bytes
             .get(next_pos)
@@ -3847,15 +3861,29 @@ fn continue_decoded_container_tail(
             .multiline_fail_budget
             .saturating_sub(ml_end.saturating_sub(scan_start));
     }
-    if require_comma_or_close
+    if opts.require_comma_or_close
         && !bytes
             .get(skip_json_inline_ws(bytes, scan_start))
             .is_some_and(|&b| b == b',' || can_close_top_container(&state, b))
     {
         return None;
     }
+    if opts.require_balanced && ctx.single_line_fail_budget == 0 {
+        return None;
+    }
+    let sl_limit = if opts.require_balanced {
+        scan_start.saturating_add(ctx.single_line_fail_budget)
+    } else {
+        bytes.len()
+    };
     let (mut end, balanced) =
-        continue_container_scan(bytes, scan_start, enclosing, false, bytes.len(), &mut state);
+        continue_container_scan(bytes, scan_start, enclosing, false, sl_limit, &mut state);
+    if opts.require_balanced && !balanced {
+        ctx.single_line_fail_budget = ctx
+            .single_line_fail_budget
+            .saturating_sub(end.saturating_sub(scan_start));
+        return None;
+    }
     if balanced && end < bytes.len() && !is_unquoted_delimiter(bytes[end]) {
         end = scan_unquoted_token_end(input, bytes, end, enclosing, false);
     }
@@ -4068,6 +4096,7 @@ fn redact_non_strict_with_spans(
         simulate_non_strict_outer_spans(input, input.as_bytes(), span.start, span.cursor, ctx)?;
     // Always preserve consumed lookahead budget across retries so unclosed containers stay O(n).
     ctx.multiline_fail_budget = sim.sim_ctx.multiline_fail_budget;
+    ctx.single_line_fail_budget = sim.sim_ctx.single_line_fail_budget;
     let raw_inner = &input[span.start + 1..span.cursor];
     let maps = build_json_raw_to_parsed_map(raw_inner, parsed);
     let outer_spans = map_outer_steps_to_parsed_spans(raw_inner, parsed, &sim.raw_steps, &maps);
@@ -4079,7 +4108,10 @@ fn redact_non_strict_with_spans(
                 parsed,
                 &json_spans,
                 span.after_end,
-                true,
+                DecodedTailOpts {
+                    require_comma_or_close: true,
+                    require_balanced: false,
+                },
                 ctx,
             ) {
                 return build_decoded_container_tail_result(
@@ -4339,11 +4371,12 @@ fn redact_parsed_json_string_step(
                 parsed,
                 &json_spans,
                 span.after_end,
-                true,
+                DecodedTailOpts {
+                    require_comma_or_close: true,
+                    require_balanced: true,
+                },
                 ctx,
-            )
-            .filter(|t| t.balanced)
-            {
+            ) {
                 if let Some(res) = build_decoded_container_tail_result(
                     input,
                     span,
@@ -4497,7 +4530,10 @@ fn try_redact_double_quoted_json_string(
             &parsed,
             &json_spans,
             span.cursor,
-            false,
+            DecodedTailOpts {
+                require_comma_or_close: false,
+                require_balanced: false,
+            },
             ctx,
         ) {
             build_decoded_container_tail_result(
@@ -7848,6 +7884,36 @@ mod tests {
                 r#"\\\\\\\"token\\\\\\\"=[REDACTED]"#,
                 &["secret"][..],
             ),
+            (
+                r#""foo":token"=secret"#,
+                r#""foo":token"=secret"#,
+                &[][..],
+            ),
+            (
+                r#""foo".token"=secret"#,
+                r#""foo".token"=secret"#,
+                &[][..],
+            ),
+            (
+                r#""foo"/token"=secret"#,
+                r#""foo"/token"=secret"#,
+                &[][..],
+            ),
+            (
+                r#"foo':token'=secret"#,
+                r#"foo':token'=secret"#,
+                &[][..],
+            ),
+            (
+                r#"\"foo\":token\"=secret"#,
+                r#"\"foo\":token\"=secret"#,
+                &[][..],
+            ),
+            (
+                r#""a"token"=secret"#,
+                r#""a"token"=[REDACTED]"#,
+                &["secret"][..],
+            ),
         ];
         for (input, expected, forbidden) in secret_cases {
             let out = redact_sensitive_text(input);
@@ -8975,6 +9041,41 @@ mod tests {
             "redact_sensitive_text took too long on backslash-quote container"
         );
         assert_eq!(container_q_out, "token=[REDACTED]");
+
+        let single_line_decoded_stress = r#"x="token=[a\n","#.repeat(8_000);
+        let single_line_decoded_start = std::time::Instant::now();
+        let single_line_decoded_out = redact_sensitive_text(&single_line_decoded_stress);
+        assert!(
+            single_line_decoded_start.elapsed() < DEBUG_STRESS_BUDGET,
+            "single-line unclosed decoded container stress took too long"
+        );
+        assert_eq!(
+            single_line_decoded_out,
+            r#"x="token=[REDACTED]\n","#.repeat(8_000)
+        );
+        assert_eq!(
+            redact_sensitive_text(&single_line_decoded_out),
+            single_line_decoded_out
+        );
+
+        let mut indented_cookie_stress = String::new();
+        for k in 0..400 {
+            indented_cookie_stress.push_str(&" ".repeat(k));
+            indented_cookie_stress.push_str("cookie:\n");
+            indented_cookie_stress.push_str(&" ".repeat(k));
+            indented_cookie_stress.push_str("x:\n");
+        }
+        let cookie_stress_start = std::time::Instant::now();
+        let cookie_stress_out = redact_sensitive_text(&indented_cookie_stress);
+        assert!(
+            cookie_stress_start.elapsed() < DEBUG_STRESS_BUDGET,
+            "indented cookie newline stress took too long"
+        );
+        assert_eq!(cookie_stress_out, indented_cookie_stress);
+        assert_eq!(
+            redact_sensitive_text(&cookie_stress_out),
+            cookie_stress_out
+        );
 
         assert_eq!(
             sanitize_config_error_detail(r"'C:\Users\Alice'\nPermission denied"),

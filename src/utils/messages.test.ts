@@ -2610,6 +2610,12 @@ describe("message catalog, error mapping, and edge helpers", () => {
         `${"\\".repeat(7)}"token${"\\".repeat(7)}"=[REDACTED]`,
         ["secret"],
       ],
+      ['"foo":token"=secret', '"foo":token"=secret', []],
+      ['"foo".token"=secret', '"foo".token"=secret', []],
+      ['"foo"/token"=secret', '"foo"/token"=secret', []],
+      ["foo':token'=secret", "foo':token'=secret", []],
+      ['\\"foo\\":token\\"=secret', '\\"foo\\":token\\"=secret', []],
+      ['"a"token"=secret', '"a"token"=[REDACTED]', ["secret"]],
     ];
     for (const [input, expected, forbidden] of decodedRegressionCases) {
       const out = redactSensitiveUiText(input);
@@ -2679,6 +2685,29 @@ describe("message catalog, error mapping, and edge helpers", () => {
     expect(performance.now() - decodedMismatchStart).toBeLessThan(
       STRESS_BUDGET_MS,
     );
+
+    const singleLineDecodedStart = performance.now();
+    const singleLineDecodedStress = 'x="token=[a\\n",'.repeat(8_000);
+    const singleLineDecodedOut = redactSensitiveUiText(singleLineDecodedStress);
+    expect(performance.now() - singleLineDecodedStart).toBeLessThan(
+      STRESS_BUDGET_MS,
+    );
+    expect(singleLineDecodedOut).toBe('x="token=[REDACTED]\\n",'.repeat(8_000));
+    expect(redactSensitiveUiText(singleLineDecodedOut)).toBe(
+      singleLineDecodedOut,
+    );
+
+    let indentedCookieStress = "";
+    for (let k = 0; k < 400; k += 1) {
+      indentedCookieStress += `${" ".repeat(k)}cookie:\n${" ".repeat(k)}x:\n`;
+    }
+    const indentedCookieStart = performance.now();
+    const indentedCookieOut = redactSensitiveUiText(indentedCookieStress);
+    expect(performance.now() - indentedCookieStart).toBeLessThan(
+      STRESS_BUDGET_MS,
+    );
+    expect(indentedCookieOut).toBe(indentedCookieStress);
+    expect(redactSensitiveUiText(indentedCookieOut)).toBe(indentedCookieOut);
 
     expect(
       redactSensitiveUiText(

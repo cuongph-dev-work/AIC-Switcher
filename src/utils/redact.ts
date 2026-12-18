@@ -312,6 +312,7 @@ interface ScanContext {
   trailingBackslashes: number;
   noUnescapedQuoteState: { start: number };
   multilineFailBudget: { remaining: number };
+  singleLineFailBudget: { remaining: number };
 }
 
 function isIdentChar(ch: string | undefined): boolean {
@@ -1109,6 +1110,7 @@ function copyScanContext(dst: ScanContext, src: ScanContext): void {
   dst.trailingBackslashes = src.trailingBackslashes;
   dst.noUnescapedQuoteState.start = src.noUnescapedQuoteState.start;
   dst.multilineFailBudget.remaining = src.multilineFailBudget.remaining;
+  dst.singleLineFailBudget.remaining = src.singleLineFailBudget.remaining;
 }
 
 function hasLineBreakInRange(input: string, from: number, to: number): boolean {
@@ -1226,6 +1228,7 @@ function continueDecodedContainerTail(
   jsonSpans: readonly RedactSpan[],
   scanStart: number,
   requireCommaOrClose: boolean,
+  requireBalanced: boolean,
   ctx: ScanContext,
 ): DecodedContainerTail | null {
   const open = findOpenContainerInDecodedSpans(parsed, jsonSpans);
@@ -1277,14 +1280,27 @@ function continueDecodedContainerTail(
       return null;
     }
   }
+  if (requireBalanced && ctx.singleLineFailBudget.remaining <= 0) {
+    return null;
+  }
+  const slLimit = requireBalanced
+    ? scanStart + ctx.singleLineFailBudget.remaining
+    : input.length;
   const singleLine = continueContainerScan(
     input,
     scanStart,
     enclosingQuotes,
     false,
-    input.length,
+    slLimit,
     state,
   );
+  if (requireBalanced && !singleLine.balanced) {
+    ctx.singleLineFailBudget.remaining = Math.max(
+      0,
+      ctx.singleLineFailBudget.remaining - Math.max(0, singleLine.end - scanStart),
+    );
+    return null;
+  }
   let tailEnd = singleLine.end;
   if (
     singleLine.balanced &&
@@ -1512,6 +1528,7 @@ function redactNonStrictWithSpans(
   const sim = simulateNonStrictOuterSpans(input, span.start, span.cursor, ctx);
   // Always preserve consumed lookahead budget across retries so unclosed containers stay O(n).
   ctx.multilineFailBudget.remaining = sim.simCtx.multilineFailBudget.remaining;
+  ctx.singleLineFailBudget.remaining = sim.simCtx.singleLineFailBudget.remaining;
   const rawInner = input.slice(span.start + 1, span.cursor);
   const maps = buildJsonRawToParsedMap(rawInner, parsed.length);
   const outerSpans = mapOuterStepsToParsedSpans(
@@ -1530,6 +1547,7 @@ function redactNonStrictWithSpans(
         jsonSpans,
         afterEnd,
         true,
+        false,
         ctx,
       );
       if (tail) {
@@ -1746,9 +1764,10 @@ function redactParsedJsonStringStep(
       jsonSpans,
       afterEnd,
       true,
+      true,
       ctx,
     );
-    if (tail && tail.balanced) {
+    if (tail) {
       const tailRes = buildDecodedContainerTailResult(
         input,
         span,
@@ -1871,6 +1890,7 @@ function tryRedactDoubleQuotedStringValue(
       parsed,
       jsonSpans,
       cursor,
+      false,
       false,
       ctx,
     );
@@ -4174,17 +4194,25 @@ function tryRedactCookieAfterNewline(
   if (anyWsPos >= input.length) {
     return null;
   }
-  const lineEnd = scanCookieHeaderSpanEnd(
-    input,
-    anyWsPos,
-    getLineIndent(input, anyWsPos),
-    enclosingQuotes,
-  );
+  const getLineEnd = () =>
+    scanCookieHeaderSpanEnd(
+      input,
+      anyWsPos,
+      getLineIndent(input, anyWsPos),
+      enclosingQuotes,
+    );
   const preserved = matchPreservedMarker(input, anyWsPos);
-  if (preserved && anyWsPos + preserved.length >= lineEnd) {
+  if (preserved) {
+    const lineEnd = getLineEnd();
+    if (anyWsPos + preserved.length >= lineEnd) {
+      return {
+        emitted: `${input.slice(i, anyWsPos)}${preserved}`,
+        nextIndex: anyWsPos + preserved.length,
+      };
+    }
     return {
-      emitted: `${input.slice(i, anyWsPos)}${preserved}`,
-      nextIndex: anyWsPos + preserved.length,
+      emitted: `${input.slice(i, anyWsPos)}${REDACT_MARKER}`,
+      nextIndex: lineEnd,
     };
   }
   const structuredStep = tryRedactStructuredValue(
@@ -4194,8 +4222,15 @@ function tryRedactCookieAfterNewline(
     enclosingQuotes,
     true,
   );
-  if (structuredStep && structuredStep.nextIndex >= lineEnd) {
-    return structuredStep;
+  if (structuredStep) {
+    const lineEnd = getLineEnd();
+    if (structuredStep.nextIndex >= lineEnd) {
+      return structuredStep;
+    }
+    return {
+      emitted: `${input.slice(i, anyWsPos)}${REDACT_MARKER}`,
+      nextIndex: lineEnd,
+    };
   }
   const quotedSpan = parseQuotedOrEscapedOuterSpan(
     input,
@@ -4203,16 +4238,17 @@ function tryRedactCookieAfterNewline(
     enclosingQuotes,
     containerStack,
   );
-  if (quotedSpan && quotedSpan.nextI >= lineEnd) {
-    return emitQuotedSpan(input, i, quotedSpan);
+  if (quotedSpan) {
+    const lineEnd = getLineEnd();
+    if (quotedSpan.nextI >= lineEnd) {
+      return emitQuotedSpan(input, i, quotedSpan);
+    }
+    return {
+      emitted: `${input.slice(i, anyWsPos)}${REDACT_MARKER}`,
+      nextIndex: lineEnd,
+    };
   }
-  if (!preserved && !structuredStep && !quotedSpan) {
-    return null;
-  }
-  return {
-    emitted: `${input.slice(i, anyWsPos)}${REDACT_MARKER}`,
-    nextIndex: lineEnd,
-  };
+  return null;
 }
 
 function tryRedactCookieHeader(
@@ -4524,35 +4560,41 @@ function updateEnclosingQuoteStack(
   i: number,
   ch: string,
   depth: number,
+  escapeLen: number,
   quoteStack: EnclosingQuote[],
-): boolean {
+): QuoteState | null {
+  const poppedKeyQuote = (): QuoteState | null =>
+    i + 1 < input.length && !isKeyBoundaryChar(input[i + 1])
+      ? { q: ch, escapeLen, stackDepth: null }
+      : null;
+
   if (ch === "'" && depth === 0) {
     const top = quoteStack.length > 0 ? quoteStack[quoteStack.length - 1] : null;
     if (top !== null && top.q === "'" && top.depth === 0) {
       quoteStack.pop();
-      return false;
+      return poppedKeyQuote();
     }
     if (i > 0 && isAsciiAlnumChar(input[i - 1])) {
-      return false;
+      return poppedKeyQuote();
     }
-    if (quoteStack.length >= MAX_ENCLOSING_QUOTE_DEPTH) {
-      return false;
+    const pushed = quoteStack.length < MAX_ENCLOSING_QUOTE_DEPTH;
+    if (pushed) {
+      quoteStack.push({ q: "'", depth: 0 });
     }
-    quoteStack.push({ q: "'", depth: 0 });
-    return true;
+    return { q: "'", escapeLen, stackDepth: pushed ? 0 : null };
   }
 
   for (let idx = quoteStack.length - 1; idx >= 0; idx -= 1) {
     if (quoteStack[idx].q === ch && quoteStack[idx].depth === depth) {
       quoteStack.length = idx;
-      return false;
+      return poppedKeyQuote();
     }
   }
-  if (quoteStack.length >= MAX_ENCLOSING_QUOTE_DEPTH) {
-    return false;
+  const pushed = quoteStack.length < MAX_ENCLOSING_QUOTE_DEPTH;
+  if (pushed) {
+    quoteStack.push({ q: ch, depth });
   }
-  quoteStack.push({ q: ch, depth });
-  return true;
+  return { q: ch, escapeLen, stackDepth: pushed ? depth : null };
 }
 
 function stepRedactionAt(
@@ -4619,15 +4661,15 @@ function advanceScanChar(input: string, i: number, ctx: ScanContext): number {
     const qDepth = quoteDepthFromBackslashes(ch, bs);
     ctx.trailingBackslashes = 0;
     if (qDepth !== null) {
-      const pushed = updateEnclosingQuoteStack(
+      ctx.openQuote = updateEnclosingQuoteStack(
         input,
         i,
         ch,
         qDepth,
+        escapeLen,
         ctx.quoteStack,
       );
       pruneContainerStack(ctx.containerStack, ctx.quoteStack.length);
-      ctx.openQuote = { q: ch, escapeLen, stackDepth: pushed ? qDepth : null };
     } else {
       ctx.openQuote = null;
     }
@@ -4738,6 +4780,7 @@ function collectSecretSpans(input: string, depth: number): RedactSpan[] {
     trailingBackslashes: 0,
     noUnescapedQuoteState: { start: -1 },
     multilineFailBudget: { remaining: len * 2 },
+    singleLineFailBudget: { remaining: len * 2 },
   };
   runSecretScan(
     input,
@@ -4945,6 +4988,7 @@ function simulateNonStrictOuterSpans(
     trailingBackslashes: ctx.trailingBackslashes,
     noUnescapedQuoteState: { start: ctx.noUnescapedQuoteState.start },
     multilineFailBudget: { remaining: ctx.multilineFailBudget.remaining },
+    singleLineFailBudget: { remaining: ctx.singleLineFailBudget.remaining },
   };
   const simStart = advanceScanChar(input, i, simCtx);
   const rawSteps: RedactSpan[] = [];
@@ -5044,6 +5088,7 @@ function scanAndRedactSecrets(input: string, depth = 0): string {
     trailingBackslashes: 0,
     noUnescapedQuoteState: { start: -1 },
     multilineFailBudget: { remaining: len * 2 },
+    singleLineFailBudget: { remaining: len * 2 },
   };
 
   runSecretScan(
