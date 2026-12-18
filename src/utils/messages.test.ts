@@ -3245,8 +3245,67 @@ describe("message catalog, error mapping, and edge helpers", () => {
         '[(unclosed, "missing cookie: ", "hello"]',
         [],
       ],
+      [
+        'a=\'({"k1": "api_key: [\n  \\"s1\\"\n]"}, {"k2": "api_key: [\n  \\"s2\\"\n]"})\' cookie: \'s3\' s4',
+        'a=\'({"k1": "api_key: [REDACTED]"}, {"k2": "api_key: [REDACTED]"})\' cookie: [REDACTED]',
+        ["s1", "s2", "s3", "s4"],
+      ],
+      [
+        'a=\'(["api_key: [\n  \\"s1\\"\n]", "api_key: [\n  \\"s2\\"\n]", "api_key: [\n  \\"s3\\"\n]", "api_key: [\n  \\"s4\\"\n]"], "t")\' cookie: \'s5\' s6',
+        'a=\'(["api_key: [REDACTED]", "api_key: [REDACTED]", "api_key: [REDACTED]", "api_key: [REDACTED]"], "t")\' cookie: [REDACTED]',
+        ["s1", "s2", "s3", "s4", "s5", "s6"],
+      ],
+      [
+        'a=\'({"k0": "api_key: [\n  \\"s0\\"\n]", "p0": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}, {"k1": "api_key: [\n  \\"s1\\"\n]", "p1": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}, {"k2": "api_key: [\n  \\"s2\\"\n]", "p2": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"})\' api_key=[\n  "SECRET_TAIL"\n]',
+        'a=\'({"k0": "api_key: [REDACTED]", "p0": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}, {"k1": "api_key: [REDACTED]", "p1": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}, {"k2": "api_key: [REDACTED]", "p2": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"})\' api_key=[REDACTED]',
+        ["s0", "s1", "s2", "SECRET_TAIL"],
+      ],
+      [
+        'a=\'"api_key: [\n  \\"s1\\"\n]"   \' cookie: \'s2\' s3',
+        'a=\'"api_key: [REDACTED]"   \' cookie: [REDACTED]',
+        ["s1", "s2", "s3"],
+      ],
+      [
+        'prefix \' cookie: \'s1\'\v\n  safe=ok',
+        'prefix \' cookie: \'[REDACTED]\'\v\n  safe=ok',
+        ["s1"],
+      ],
+      [
+        'prefix \' cookie: \'s1\'\f\n  token: \'s2\'',
+        'prefix \' cookie: \'[REDACTED]\'\f\n  token: \'[REDACTED]\'',
+        ["s1", "s2"],
+      ],
     ];
     for (const [input, expected, forbidden] of decodedRegressionCases) {
+      const out = redactSensitiveUiText(input);
+      expect(out).toBe(expected);
+      expect(redactSensitiveUiText(out)).toBe(out);
+      for (const secret of forbidden) {
+        expect(out).not.toContain(secret);
+      }
+    }
+
+    const pad200 = "x".repeat(200);
+    const starve3 = `a='({"k0": "api_key: [\n  \\"s0\\"\n]", "p0": "${pad200}"}, {"k1": "api_key: [\n  \\"s1\\"\n]", "p1": "${pad200}"}, {"k2": "api_key: [\n  \\"s2\\"\n]", "p2": "${pad200}"})' api_key=[\n  "SECRET_TAIL"\n]`;
+    const expectedStarve3 = `a='({"k0": "api_key: [REDACTED]", "p0": "${pad200}"}, {"k1": "api_key: [REDACTED]", "p1": "${pad200}"}, {"k2": "api_key: [REDACTED]", "p2": "${pad200}"})' api_key=[REDACTED]`;
+    const pureArray6 = `a='([${Array.from({ length: 6 }, (_, idx) => `"api_key: [\n  \\"s${idx}\\"\n]"`).join(", ")}], "t")' cookie: 's9' s8`;
+    const expectedPureArray6 = `a='([${Array.from({ length: 6 }, () => '"api_key: [REDACTED]"').join(", ")}], "t")' cookie: [REDACTED]`;
+    const pad300 = "p".repeat(300);
+    const singleLinePad = `a='(["api_key: [\n  \\"s1\\"\n]", "v${pad300}"], "w")' cookie: 's2' s3 api_key=[\n  "SECRET_TAIL"\n]`;
+    const expectedSingleLinePad = `a='(["api_key: [REDACTED]", "v${pad300}"], "w")' cookie: [REDACTED]\n]`;
+    for (const [input, expected, forbidden] of [
+      [starve3, expectedStarve3, ["s0", "s1", "s2", "SECRET_TAIL"]],
+      [
+        pureArray6,
+        expectedPureArray6,
+        ["s0", "s1", "s2", "s3", "s4", "s5", "s9", "s8"],
+      ],
+      [
+        singleLinePad,
+        expectedSingleLinePad,
+        ["s1", "s2", "s3", "SECRET_TAIL"],
+      ],
+    ] as const) {
       const out = redactSensitiveUiText(input);
       expect(out).toBe(expected);
       expect(redactSensitiveUiText(out)).toBe(out);

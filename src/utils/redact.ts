@@ -312,7 +312,35 @@ interface ScanContext {
   trailingBackslashes: number;
   noUnescapedQuoteState: { start: number };
   multilineFailBudget: { remaining: number };
+  multilineQuoteScanBudget: { remaining: number };
+  multilineQuoteClosePos: (number | null)[];
   singleLineFailBudget: { remaining: number };
+}
+
+function createScanContext(len: number): ScanContext {
+  return {
+    openQuote: null,
+    quoteStack: [],
+    containerStack: [],
+    trailingBackslashes: 0,
+    noUnescapedQuoteState: { start: -1 },
+    multilineFailBudget: { remaining: len * 2 },
+    multilineQuoteScanBudget: { remaining: len * 4 },
+    multilineQuoteClosePos: new Array<number | null>(
+      MAX_ENCLOSING_QUOTE_DEPTH,
+    ).fill(null),
+    singleLineFailBudget: { remaining: len * 2 },
+  };
+}
+
+function clearQuoteCloseCacheFrom(
+  cache: (number | null)[],
+  from: number,
+): void {
+  const start = Math.max(0, Math.min(from, cache.length));
+  for (let idx = start; idx < cache.length; idx += 1) {
+    cache[idx] = null;
+  }
 }
 
 function isIdentChar(ch: string | undefined): boolean {
@@ -818,7 +846,10 @@ function stepContainerQuoteOrBs(
   pos: number,
   enclosingQuotes: readonly EnclosingQuote[],
   allowNewlines = false,
-): { kind: "next"; pos: number } | { kind: "cut"; cut: number } | null {
+):
+  | { kind: "next"; pos: number; unclosedQuote?: boolean }
+  | { kind: "cut"; cut: number; unclosedQuote?: boolean }
+  | null {
   const opener = detectQuoteOpenerAt(input, pos);
   if (opener) {
     const quoted = parseQuotedValueSpan(
@@ -845,15 +876,16 @@ function stepContainerQuoteOrBs(
       allowNewlines,
     );
     if (emptyEnd !== null) {
-      return { kind: "next", pos: emptyEnd };
+      return { kind: "next", pos: emptyEnd, unclosedQuote: true };
     }
     if (sameInEnclosing) {
       return {
         kind: "cut",
         cut: pos + (opener.openLen - 1) - opener.depth,
+        unclosedQuote: true,
       };
     }
-    return { kind: "next", pos: pos + opener.openLen };
+    return { kind: "next", pos: pos + opener.openLen, unclosedQuote: true };
   }
   if (input[pos] === BACKSLASH_CHAR) {
     return {
@@ -868,6 +900,16 @@ interface ContainerScanState {
   stack: string[];
   overflowDepth: number;
   trackParens?: boolean;
+  sawUnclosedQuote?: boolean;
+}
+
+function cloneContainerScanState(state: ContainerScanState): ContainerScanState {
+  return {
+    stack: state.stack.slice(),
+    overflowDepth: state.overflowDepth,
+    trackParens: state.trackParens,
+    sawUnclosedQuote: state.sawUnclosedQuote,
+  };
 }
 
 function pushContainerOpener(state: ContainerScanState, opener: string): void {
@@ -934,6 +976,9 @@ function continueContainerScan(
       allowNewlines,
     );
     if (step) {
+      if (step.unclosedQuote) {
+        state.sawUnclosedQuote = true;
+      }
       if (step.kind === "cut") {
         return { end: step.cut, balanced: false };
       }
@@ -1201,6 +1246,11 @@ function copyScanContext(dst: ScanContext, src: ScanContext): void {
   dst.trailingBackslashes = src.trailingBackslashes;
   dst.noUnescapedQuoteState.start = src.noUnescapedQuoteState.start;
   dst.multilineFailBudget.remaining = src.multilineFailBudget.remaining;
+  dst.multilineQuoteScanBudget.remaining =
+    src.multilineQuoteScanBudget.remaining;
+  for (let idx = 0; idx < dst.multilineQuoteClosePos.length; idx += 1) {
+    dst.multilineQuoteClosePos[idx] = src.multilineQuoteClosePos[idx];
+  }
   dst.singleLineFailBudget.remaining = src.singleLineFailBudget.remaining;
 }
 
@@ -1227,8 +1277,7 @@ function outerEnclosingLenForDanglingDoubleQuote(
 function advanceClosingWrappers(
   input: string,
   start: number,
-  skipWsWithoutCloser: boolean,
-): number {
+): { pos: number; sawCloser: boolean } {
   let pos = start;
   let sawCloser = false;
   while (true) {
@@ -1243,7 +1292,20 @@ function advanceClosingWrappers(
       break;
     }
   }
-  return sawCloser || skipWsWithoutCloser ? skipInlineWs(input, pos) : start;
+  return { pos, sawCloser };
+}
+
+function isClosingQuoteAfterWs(input: string, quoteEnd: number): boolean {
+  if (quoteEnd >= input.length) return true;
+  const ch = input[quoteEnd];
+  return (
+    ALL_WS_CHARS.has(ch) ||
+    ch === "," ||
+    ch === ";" ||
+    ch === ")" ||
+    ch === "]" ||
+    ch === "}"
+  );
 }
 
 function findMultilineClosingQuoteLen(
@@ -1253,9 +1315,18 @@ function findMultilineClosingQuoteLen(
   ctx: ScanContext,
 ): number {
   if (baseLen === 0) return 0;
-  const matchEnclosingQuote = (pos: number): number => {
+  const matchEnclosingQuote = (
+    pos: number,
+    requireClosingBoundary: boolean,
+  ): number => {
     const opener = detectQuoteOpenerAt(input, pos);
     if (!opener) return 0;
+    if (
+      requireClosingBoundary &&
+      !isClosingQuoteAfterWs(input, pos + opener.openLen)
+    ) {
+      return 0;
+    }
     for (let idx = baseLen - 1; idx >= 0; idx -= 1) {
       const entry = ctx.quoteStack[idx];
       if (entry.q === opener.q && entry.depth === opener.depth) {
@@ -1264,21 +1335,31 @@ function findMultilineClosingQuoteLen(
     }
     return 0;
   };
-  const directKeep = matchEnclosingQuote(
-    advanceClosingWrappers(input, nextIndex, false),
-  );
-  if (directKeep > 0) return directKeep;
+  const direct = advanceClosingWrappers(input, nextIndex);
+  if (direct.sawCloser) {
+    const keep = matchEnclosingQuote(skipInlineWs(input, direct.pos), false);
+    if (keep > 0) return keep;
+  } else {
+    const immediate = matchEnclosingQuote(nextIndex, false);
+    if (immediate > 0) return immediate;
+    const wsPos = skipInlineWs(input, nextIndex);
+    if (wsPos > nextIndex) {
+      const keep = matchEnclosingQuote(wsPos, true);
+      if (keep > 0) return keep;
+    }
+  }
+  const cachedClose =
+    baseLen <= ctx.multilineQuoteClosePos.length
+      ? ctx.multilineQuoteClosePos[baseLen - 1]
+      : null;
+  if (cachedClose !== null && nextIndex <= cachedClose) {
+    return baseLen;
+  }
 
   const bracketSeed: ContainerScanState = { stack: [], overflowDepth: 0 };
-  const allSeed: ContainerScanState = {
-    stack: [],
-    overflowDepth: 0,
-    trackParens: true,
-  };
   let hasParen = false;
   for (const frame of ctx.containerStack) {
     if (frame.quoteDepth === baseLen) {
-      pushContainerOpener(allSeed, frame.ch);
       if (frame.ch === "(") {
         hasParen = true;
       } else {
@@ -1290,13 +1371,11 @@ function findMultilineClosingQuoteLen(
     baseLen < ctx.quoteStack.length
       ? ctx.quoteStack.slice(0, baseLen)
       : ctx.quoteStack;
-  const scanSeed = (seed: ContainerScanState): number => {
-    if (isContainerScanEmpty(seed)) return 0;
-    const singleState: ContainerScanState = {
-      stack: seed.stack.slice(),
-      overflowDepth: seed.overflowDepth,
-      trackParens: seed.trackParens,
-    };
+  const scanSeed = (
+    seed: ContainerScanState,
+  ): { keepLen: number; closePos: number } | null => {
+    if (isContainerScanEmpty(seed)) return null;
+    const singleState = cloneContainerScanState(seed);
     const single = continueContainerScan(
       input,
       nextIndex,
@@ -1306,18 +1385,19 @@ function findMultilineClosingQuoteLen(
       singleState,
     );
     if (single.balanced) {
-      const keep = matchEnclosingQuote(
-        advanceClosingWrappers(input, single.end, true),
-      );
-      if (keep > 0) return keep;
+      const afterW = advanceClosingWrappers(input, single.end).pos;
+      const closePos = skipInlineWs(input, afterW);
+      const keep = matchEnclosingQuote(closePos, false);
+      if (keep > 0) return { keepLen: keep, closePos };
+      if (!singleState.sawUnclosedQuote) return null;
+    } else {
+      const hitNewline =
+        single.end < input.length && LINE_BREAK_CHARS.has(input[single.end]);
+      if (!hitNewline && !singleState.sawUnclosedQuote) return null;
     }
-    if (ctx.multilineFailBudget.remaining <= 0) return 0;
-    const mlState: ContainerScanState = {
-      stack: seed.stack.slice(),
-      overflowDepth: seed.overflowDepth,
-      trackParens: seed.trackParens,
-    };
-    const limit = nextIndex + ctx.multilineFailBudget.remaining;
+    if (ctx.multilineQuoteScanBudget.remaining <= 0) return null;
+    const mlState = cloneContainerScanState(seed);
+    const limit = nextIndex + ctx.multilineQuoteScanBudget.remaining;
     const ml = continueContainerScan(
       input,
       nextIndex,
@@ -1326,16 +1406,40 @@ function findMultilineClosingQuoteLen(
       limit,
       mlState,
     );
-    ctx.multilineFailBudget.remaining = Math.max(
+    ctx.multilineQuoteScanBudget.remaining = Math.max(
       0,
-      ctx.multilineFailBudget.remaining - Math.max(0, ml.end - nextIndex),
+      ctx.multilineQuoteScanBudget.remaining - Math.max(0, ml.end - nextIndex),
     );
-    if (!ml.balanced) return 0;
-    return matchEnclosingQuote(advanceClosingWrappers(input, ml.end, true));
+    if (!ml.balanced) return null;
+    const afterW = advanceClosingWrappers(input, ml.end).pos;
+    const closePos = skipInlineWs(input, afterW);
+    const keep = matchEnclosingQuote(closePos, false);
+    return keep > 0 ? { keepLen: keep, closePos } : null;
   };
-  const bracketKeep = scanSeed(bracketSeed);
-  if (bracketKeep > 0) return bracketKeep;
-  return hasParen ? scanSeed(allSeed) : 0;
+  let found = scanSeed(bracketSeed);
+  if (!found && hasParen) {
+    const allSeed: ContainerScanState = {
+      stack: [],
+      overflowDepth: 0,
+      trackParens: true,
+    };
+    for (const frame of ctx.containerStack) {
+      if (frame.quoteDepth === baseLen) {
+        pushContainerOpener(allSeed, frame.ch);
+      }
+    }
+    found = scanSeed(allSeed);
+  }
+  if (found) {
+    if (
+      found.keepLen > 0 &&
+      found.keepLen <= ctx.multilineQuoteClosePos.length
+    ) {
+      ctx.multilineQuoteClosePos[found.keepLen - 1] = found.closePos;
+    }
+    return found.keepLen;
+  }
+  return 0;
 }
 
 function syncCtxAfterRange(
@@ -1366,10 +1470,15 @@ function syncCtxAfterRange(
       ctx.quoteStack.length = 0;
       ctx.containerStack.length = 0;
     }
+    clearQuoteCloseCacheFrom(ctx.multilineQuoteClosePos, ctx.quoteStack.length);
     applyRedactionStep(input, nextIndex, false, ctx);
   } else {
     if (truncateLen !== null) {
       ctx.quoteStack.length = truncateLen;
+      clearQuoteCloseCacheFrom(
+        ctx.multilineQuoteClosePos,
+        ctx.quoteStack.length,
+      );
     }
     applyRedactionStep(input, nextIndex, popKeyQuote, ctx);
   }
@@ -1468,10 +1577,7 @@ function continueDecodedContainerTail(
   const enclosingLen = outerEnclosingLenForDanglingDoubleQuote(ctx.quoteStack);
   const enclosingQuotes = ctx.quoteStack.slice(0, enclosingLen);
   if (ctx.multilineFailBudget.remaining > 0) {
-    const mlState: ContainerScanState = {
-      stack: [...state.stack],
-      overflowDepth: state.overflowDepth,
-    };
+    const mlState = cloneContainerScanState(state);
     const limit = scanStart + ctx.multilineFailBudget.remaining;
     const ml = continueContainerScan(
       input,
@@ -1750,6 +1856,8 @@ function redactNonStrictWithSpans(
   const sim = simulateNonStrictOuterSpans(input, span.start, span.cursor, ctx);
   // Always preserve consumed lookahead budget across retries so unclosed containers stay O(n).
   ctx.multilineFailBudget.remaining = sim.simCtx.multilineFailBudget.remaining;
+  ctx.multilineQuoteScanBudget.remaining =
+    sim.simCtx.multilineQuoteScanBudget.remaining;
   ctx.singleLineFailBudget.remaining = sim.simCtx.singleLineFailBudget.remaining;
   const rawInner = input.slice(span.start + 1, span.cursor);
   const maps = buildJsonRawToParsedMap(rawInner, parsed.length);
@@ -4842,6 +4950,7 @@ function updateContainerStack(
   containerStack: ContainerFrame[],
 ): void {
   if (ch === "[" || ch === "{") {
+    // Evict the oldest '(' when full so JSON '['/'{' slots stay available under deep paren nesting.
     if (containerStack.length === MAX_CONTAINER_STACK_DEPTH) {
       const parenIdx = containerStack.findIndex((frame) => frame.ch === "(");
       if (parenIdx >= 0) {
@@ -4985,6 +5094,7 @@ function applyRedactionStep(
     ctx.quoteStack.pop();
   }
   pruneContainerStack(ctx.containerStack, ctx.quoteStack.length);
+  clearQuoteCloseCacheFrom(ctx.multilineQuoteClosePos, ctx.quoteStack.length);
   ctx.openQuote =
     nextIndex > 0 &&
     nextIndex < input.length &&
@@ -4999,6 +5109,7 @@ function advanceScanChar(input: string, i: number, ctx: ScanContext): number {
   if (LINE_BREAK_CHARS.has(ch)) {
     ctx.quoteStack.length = 0;
     ctx.containerStack.length = 0;
+    clearQuoteCloseCacheFrom(ctx.multilineQuoteClosePos, 0);
     ctx.openQuote = null;
     ctx.trailingBackslashes = 0;
   } else if (ch === BACKSLASH_CHAR) {
@@ -5010,6 +5121,7 @@ function advanceScanChar(input: string, i: number, ctx: ScanContext): number {
     const qDepth = quoteDepthFromBackslashes(ch, bs);
     ctx.trailingBackslashes = 0;
     if (qDepth !== null) {
+      const prevLen = ctx.quoteStack.length;
       ctx.openQuote = updateEnclosingQuoteStack(
         input,
         i,
@@ -5019,6 +5131,10 @@ function advanceScanChar(input: string, i: number, ctx: ScanContext): number {
         ctx.quoteStack,
       );
       pruneContainerStack(ctx.containerStack, ctx.quoteStack.length);
+      clearQuoteCloseCacheFrom(
+        ctx.multilineQuoteClosePos,
+        Math.min(ctx.quoteStack.length, prevLen),
+      );
     } else {
       ctx.openQuote = null;
     }
@@ -5129,15 +5245,7 @@ function runSecretScan(
 function collectSecretSpans(input: string, depth: number): RedactSpan[] {
   const spans: RedactSpan[] = [];
   const len = input.length;
-  const ctx: ScanContext = {
-    openQuote: null,
-    quoteStack: [],
-    containerStack: [],
-    trailingBackslashes: 0,
-    noUnescapedQuoteState: { start: -1 },
-    multilineFailBudget: { remaining: len * 2 },
-    singleLineFailBudget: { remaining: len * 2 },
-  };
+  const ctx = createScanContext(len);
   runSecretScan(
     input,
     { start: 0, end: len, depth },
@@ -5344,6 +5452,10 @@ function simulateNonStrictOuterSpans(
     trailingBackslashes: ctx.trailingBackslashes,
     noUnescapedQuoteState: { start: ctx.noUnescapedQuoteState.start },
     multilineFailBudget: { remaining: ctx.multilineFailBudget.remaining },
+    multilineQuoteScanBudget: {
+      remaining: ctx.multilineQuoteScanBudget.remaining,
+    },
+    multilineQuoteClosePos: [...ctx.multilineQuoteClosePos],
     singleLineFailBudget: { remaining: ctx.singleLineFailBudget.remaining },
   };
   const simStart = advanceScanChar(input, i, simCtx);
@@ -5437,15 +5549,7 @@ function mergeAndApplySpans(
 function scanAndRedactSecrets(input: string, depth = 0): string {
   const len = input.length;
   let out = "";
-  const ctx: ScanContext = {
-    openQuote: null,
-    quoteStack: [],
-    containerStack: [],
-    trailingBackslashes: 0,
-    noUnescapedQuoteState: { start: -1 },
-    multilineFailBudget: { remaining: len * 2 },
-    singleLineFailBudget: { remaining: len * 2 },
-  };
+  const ctx = createScanContext(len);
 
   runSecretScan(
     input,
