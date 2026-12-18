@@ -1649,6 +1649,39 @@ describe("message catalog, error mapping, and edge helpers", () => {
         'api_key=[REDACTED]{token="sk-1"}',
         'api_key=[REDACTED]{token="[REDACTED]"}',
       ],
+      [
+        'bad " near \\n api_key=[", live_secret_val", "other_secret"]',
+        'bad " near \\n api_key=[REDACTED]',
+      ],
+      ['bad " near \\n Bearer " my_secret"', 'bad " near \\n Bearer "[REDACTED]"'],
+      [
+        'bad " near x_token=1 \\n api_key=[", live_secret_val", "other_secret"]',
+        'bad " near x_token=[REDACTED] \\n api_key=[REDACTED]',
+      ],
+      [
+        'bad " near x_token=1 \\n Bearer " my_secret"',
+        'bad " near x_token=[REDACTED] \\n Bearer "[REDACTED]"',
+      ],
+      [
+        'bad " near \\n Authorization: DPoP " my_secret"',
+        'bad " near \\n Authorization: [REDACTED]',
+      ],
+      [
+        'bad " near x_token=1 \\n token="/secret_val"',
+        'bad " near x_token=[REDACTED] \\n token="[REDACTED]"',
+      ],
+      [
+        'bad " near \\" x_token=1 \\n api_key=[", live_secret_val", "other_secret"]',
+        'bad " near \\" x_token=[REDACTED] \\n api_key=[REDACTED]',
+      ],
+      [
+        'bad " near x_token=1 \\\\n Bearer\\\\t" my_secret"',
+        'bad " near x_token=[REDACTED] \\\\n Bearer\\\\t"[REDACTED]"',
+      ],
+      [
+        'Upstream error "token\\u003dmy_secret_123 " ok',
+        'Upstream error "token=[REDACTED] " ok',
+      ],
     ] as const;
 
     for (const [input, expected] of [
@@ -1734,6 +1767,15 @@ describe("message catalog, error mapping, and edge helpers", () => {
       repeatedContainerOut,
     );
     expect(performance.now() - repeatedContainerStart).toBeLessThan(250);
+
+    const tailWsInput = `bad " near api_key=["" "a"${" ".repeat(20_000)}"b" "c"]`;
+    const tailWsStart = performance.now();
+    const tailWsOut = redactSensitiveUiText(tailWsInput);
+    expect(tailWsOut).toBe(
+      `bad " near api_key=[REDACTED]"" "a"${" ".repeat(20_000)}"b" "c"]`,
+    );
+    expect(redactSensitiveUiText(tailWsOut)).toBe(tailWsOut);
+    expect(performance.now() - tailWsStart).toBeLessThan(250);
 
     expect(
       redactSensitiveUiText(

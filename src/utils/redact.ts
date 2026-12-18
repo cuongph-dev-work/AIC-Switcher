@@ -117,6 +117,8 @@ const OPENING_DOUBLE_QUOTE_DELIMS = new Set([
   "]",
   ")",
 ]);
+const STRICT_JSON_STRING_START_DELIMS = new Set([":", ",", "[", "=", "("]);
+const DANGLING_OPENER_DELIMS = new Set(["=", ":", "[", "{", ",", "(", ";"]);
 
 const IDENT_CHAR_REGEX = /^[a-zA-Z0-9_]$/;
 const ASCII_ALPHA_REGEX = /^[a-zA-Z]$/;
@@ -136,6 +138,9 @@ const MAX_JSON_NUMBER_LEN = 32;
 const MAX_NEXT_REDACTION_WRAPPER_SKIP = 8;
 const MAX_KEY_NAMESPACE_SCAN_LEN = 64;
 const MAX_NEXT_REDACTION_WS_SKIP = 8;
+const DANGLING_PROBE_TAIL_CHARS = 256;
+const DANGLING_PROBE_MAX_INDENT = 257;
+const DANGLING_PROBE_QUOTED = '"__aisw_probe__"';
 const BARE_TOKEN_PREFIX_MIN_SUFFIX: ReadonlyArray<readonly [string, number, boolean]> = [
   ["github_pat_", 12, false],
   ["ghp_", 12, false],
@@ -672,18 +677,15 @@ function nextQuotesContinueContainer(
     if (next === null) {
       return false;
     }
-    const afterWs = Math.min(
-      limit,
-      allowNewlines ? skipJsonWs(input, next) : skipJsonInlineWs(input, next),
-    );
+    const afterWs = skipJsonWs(input, next, allowNewlines, limit);
     if (
-      afterWs < input.length &&
+      afterWs < limit &&
       (STRICT_JSON_CONTAINER_DELIMS.has(input[afterWs]) ||
         input[afterWs] === ";")
     ) {
       return true;
     }
-    if (afterWs <= p) {
+    if (afterWs <= p || afterWs >= limit) {
       return false;
     }
     p = afterWs;
@@ -955,14 +957,117 @@ function isStrictJsonStringStart(input: string, i: number): boolean {
     return true;
   }
   const prev = input[j - 1];
+  return STRICT_JSON_STRING_START_DELIMS.has(prev) || LINE_BREAK_CHARS.has(prev);
+}
+
+function endsWithOpenerBeforeQuote(input: string): boolean {
+  if (input.length === 0) {
+    return false;
+  }
+  const last = input[input.length - 1];
   return (
-    prev === ":" ||
-    prev === "," ||
-    prev === "[" ||
-    prev === "=" ||
-    prev === "(" ||
-    LINE_BREAK_CHARS.has(prev)
+    ALL_WS_CHARS.has(last) ||
+    DANGLING_OPENER_DELIMS.has(last) ||
+    hasAnyEscapedWsBefore(input, input.length)
   );
+}
+
+function hasUnclosedContainer(text: string): boolean {
+  let rawBracket = 0;
+  let rawBrace = 0;
+  let qaBracket = 0;
+  let qaBrace = 0;
+  let inDouble = false;
+  let escaped = false;
+  for (let idx = 0; idx < text.length; idx += 1) {
+    const ch = text[idx];
+    if (ch === "[") {
+      rawBracket += 1;
+    } else if (ch === "]") {
+      rawBracket = Math.max(0, rawBracket - 1);
+    } else if (ch === "{") {
+      rawBrace += 1;
+    } else if (ch === "}") {
+      rawBrace = Math.max(0, rawBrace - 1);
+    }
+    if (inDouble) {
+      if (escaped) {
+        escaped = false;
+      } else if (ch === BACKSLASH_CHAR) {
+        escaped = true;
+      } else if (ch === '"') {
+        inDouble = false;
+      }
+    } else if (ch === '"') {
+      inDouble = true;
+      escaped = false;
+    } else if (ch === "[") {
+      qaBracket += 1;
+    } else if (ch === "]") {
+      qaBracket = Math.max(0, qaBracket - 1);
+    } else if (ch === "{") {
+      qaBrace += 1;
+    } else if (ch === "}") {
+      qaBrace = Math.max(0, qaBrace - 1);
+    }
+  }
+  return rawBracket > 0 || rawBrace > 0 || qaBracket > 0 || qaBrace > 0;
+}
+
+function hasDanglingSecretOpenerAtEnd(parsed: string): boolean {
+  if (!endsWithOpenerBeforeQuote(parsed)) {
+    return false;
+  }
+  if (hasUnclosedContainer(parsed)) {
+    return true;
+  }
+
+  let rawWsStart = parsed.length;
+  let lastNl = -1;
+  while (rawWsStart > 0 && ALL_WS_CHARS.has(parsed[rawWsStart - 1])) {
+    rawWsStart -= 1;
+    if (lastNl === -1 && LINE_BREAK_CHARS.has(parsed[rawWsStart])) {
+      lastNl = rawWsStart;
+    }
+  }
+
+  let scanStart = rawWsStart;
+  let trailingEscaped: { isEven: boolean; letter: string } | null = null;
+  while (hasAnyEscapedWsBefore(parsed, scanStart)) {
+    const letter = parsed[scanStart - 1];
+    const bs = countTrailingBackslashes(parsed, scanStart - 1);
+    if (trailingEscaped === null) {
+      trailingEscaped = { isEven: bs % 2 === 0, letter };
+    }
+    scanStart -= 1 + bs;
+  }
+
+  let tailStart = Math.max(0, scanStart - DANGLING_PROBE_TAIL_CHARS);
+  if (tailStart > 0 && tailStart < scanStart) {
+    const code = parsed.charCodeAt(tailStart);
+    if (code >= 0xdc00 && code <= 0xdfff) {
+      tailStart += 1;
+    }
+  }
+
+  let probe = parsed.slice(tailStart, scanStart);
+  if (trailingEscaped !== null) {
+    probe += (trailingEscaped.isEven ? "\\\\" : "\\") + trailingEscaped.letter;
+  }
+  if (lastNl !== -1) {
+    probe +=
+      NEWLINE_CHAR +
+      parsed.slice(
+        lastNl + 1,
+        Math.min(parsed.length, lastNl + 1 + DANGLING_PROBE_MAX_INDENT),
+      );
+  } else if (rawWsStart < parsed.length) {
+    probe += parsed[rawWsStart];
+  }
+  probe += DANGLING_PROBE_QUOTED;
+
+  const probed = scanAndRedactSecrets(probe, MAX_JSON_STRING_DEPTH);
+  return !probed.endsWith(DANGLING_PROBE_QUOTED);
 }
 
 function findDoubleQuotedJsonSpan(
@@ -1007,11 +1112,11 @@ function tryRedactDoubleQuotedStringValue(
   noUnescapedQuoteState: { start: number },
 ): ScanStepResult | null {
   if (
+    input[i] !== '"' ||
     depth >= MAX_JSON_STRING_DEPTH ||
     isEscapedOpen ||
     hasEnclosingQuote(quoteStack, '"', 0) ||
     !isOpeningDoubleQuoteAt(input, i) ||
-    input[i] !== '"' ||
     (noUnescapedQuoteState.start !== -1 && i >= noUnescapedQuoteState.start)
   ) {
     return null;
@@ -1042,18 +1147,32 @@ function tryRedactDoubleQuotedStringValue(
     return null;
   }
 
+  const strictStart = isStrictJsonStringStart(input, i);
   try {
     const parsed: unknown = JSON.parse(rawSlice);
     if (typeof parsed !== "string") {
       return null;
     }
     const redacted = redactAtDepth(parsed, depth + 1);
+    if (redacted === parsed) {
+      if (!strictStart) {
+        return null;
+      }
+      return { emitted: rawSlice, nextIndex: afterEnd };
+    }
+    if (
+      !strictStart &&
+      afterEnd < input.length &&
+      hasDanglingSecretOpenerAtEnd(parsed)
+    ) {
+      return null;
+    }
     return {
-      emitted: redacted === parsed ? rawSlice : JSON.stringify(redacted),
+      emitted: JSON.stringify(redacted),
       nextIndex: afterEnd,
     };
   } catch {
-    if (!isStrictJsonStringStart(input, i)) {
+    if (!strictStart) {
       return null;
     }
     // Malformed literal (e.g. unescaped newline/control char): isolate inner scan at depth + 1.
