@@ -1770,6 +1770,13 @@ fn is_base64url_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')
 }
 
+fn is_jwt_start_boundary(bytes: &[u8], i: usize) -> bool {
+    i == 0
+        || (!is_base64url_byte(bytes[i - 1]) && bytes[i - 1] != b'.')
+        || has_escaped_ws_before(bytes, i)
+        || has_double_escaped_ws_before(bytes, i)
+}
+
 fn scan_base64url_end(bytes: &[u8], start: usize) -> usize {
     let mut end = start;
     while end < bytes.len() && is_base64url_byte(bytes[end]) {
@@ -1779,7 +1786,7 @@ fn scan_base64url_end(bytes: &[u8], start: usize) -> usize {
 }
 
 fn try_redact_jwt(bytes: &[u8], i: usize, out: &mut String) -> Option<usize> {
-    if !is_aisw_boundary_at(bytes, i) || !bytes[i..].starts_with(b"eyJ") {
+    if !is_jwt_start_boundary(bytes, i) || !bytes[i..].starts_with(b"eyJ") {
         return None;
     }
     let seg1_end = scan_base64url_end(bytes, i);
@@ -2335,6 +2342,10 @@ fn find_windows_path_end(bytes: &[u8], body_start: usize) -> usize {
     let mut pending_space_break: Option<usize> = None;
 
     while j < bytes.len() {
+        if let Some(m_len) = preserved_marker_len_at(bytes, j) {
+            j += m_len;
+            continue;
+        }
         let b = bytes[j];
         if b.is_ascii_control()
             || matches!(
@@ -2403,7 +2414,10 @@ fn find_windows_path_end(bytes: &[u8], body_start: usize) -> usize {
 }
 
 fn match_windows_path_prefix(bytes: &[u8], i: usize) -> Option<usize> {
-    let prev_is_alnum = i > 0 && bytes[i - 1].is_ascii_alphanumeric();
+    let prev_is_alnum = i > 0
+        && bytes[i - 1].is_ascii_alphanumeric()
+        && !has_escaped_ws_before(bytes, i)
+        && !has_double_escaped_ws_before(bytes, i);
     if bytes[i..].starts_with(b"\\\\?\\") || bytes[i..].starts_with(b"\\\\.\\") {
         let mut cur = i + 4;
         if bytes.len() >= cur + 4
@@ -4336,41 +4350,118 @@ mod tests {
             "eyJzdWIiOiIxMjM0NTY3ODkwIn0.",
             "SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c"
         );
-        assert_eq!(redact_sensitive_text(&format!("jwt {jwt3}")), "jwt [REDACTED]");
-
         let jwe5 = "eyJhbGciOiJSU0EtT0FFUCJ9.eyJlbmMiOiJBMTI4In0.dGVzdGl2.Y2lwaGVydGV4dA.dGFnMTIz";
-        assert_eq!(redact_sensitive_text(&format!("enc {jwe5}")), "enc [REDACTED]");
-
         let jwe_dir = "eyJhbGciOiJkaXIifQ..dGVzdGl2.Y2lwaGVydGV4dA.dGFnMTIz";
-        assert_eq!(
-            redact_sensitive_text(&format!("dir {jwe_dir}")),
-            "dir [REDACTED]"
-        );
+        let jwt_cases = [
+            (format!("jwt {jwt3}"), "jwt [REDACTED]"),
+            (format!("enc {jwe5}"), "enc [REDACTED]"),
+            (format!("dir {jwe_dir}"), "dir [REDACTED]"),
+            ("pair eyJhbGci.eyJzdWIi end".to_string(), "pair [REDACTED] end"),
+            (
+                "Lỗi xác thực (eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjMifQ.sig1234).".to_string(),
+                "Lỗi xác thực ([REDACTED]).",
+            ),
+            (
+                r#"{"msg":"eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjMifQ.sig1234","api_key":"sk-1"}"#
+                    .to_string(),
+                r#"{"msg":"[REDACTED]","api_key":"[REDACTED]"}"#,
+            ),
+            // Short 3rd segment (< 4) with `eyJ` in 2nd segment still redacts 2-part prefix like TS (`src/utils/redact.ts:813`)
+            ("eyJhbGci.eyJsub12.sig".to_string(), "[REDACTED].sig"),
+        ];
+        for (input, expected) in jwt_cases {
+            let out = redact_sensitive_text(&input);
+            assert_eq!(out, expected, "mismatch for JWT input `{input}`");
+            assert_eq!(
+                redact_sensitive_text(&out),
+                out,
+                "not idempotent for `{input}`"
+            );
+        }
 
-        assert_eq!(
-            redact_sensitive_text("pair eyJhbGci.eyJzdWIi end"),
-            "pair [REDACTED] end"
-        );
+        let safe_jwt_boundaries = [
+            "eyJshort",
+            "fooeyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjMifQ.sig1234",
+            "foo-eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjMifQ.sig1234",
+            "foo.eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjMifQ.sig1234",
+            "eyJhbGci.abcdef12",
+            "eyJhbGci.abcdef12.com",
+            "eyJhbGci..dGVzdGl2.Y2lwaGVy",
+        ];
+        for safe in safe_jwt_boundaries {
+            assert_eq!(
+                redact_sensitive_text(safe),
+                safe,
+                "false positive JWT redaction on `{safe}`"
+            );
+        }
 
-        assert_eq!(redact_sensitive_text("eyJshort"), "eyJshort");
-        let attached = "fooeyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjMifQ.sig1234";
-        assert_eq!(redact_sensitive_text(attached), attached);
+        // O(n) stress guard against quadratic backtracking on `-` / `.` separators
+        let stress_dash = "eyJ-".repeat(20_000);
+        let t0 = std::time::Instant::now();
+        assert_eq!(redact_sensitive_text(&stress_dash), stress_dash);
+        assert!(t0.elapsed() < std::time::Duration::from_millis(500));
+
+        let stress_dot = "eyJaaa.".repeat(10_000);
+        let t1 = std::time::Instant::now();
+        let dot_out = redact_sensitive_text(&stress_dot);
+        assert_eq!(dot_out, "[REDACTED].");
+        assert!(t1.elapsed() < std::time::Duration::from_millis(500));
+
+        let stress_short_seg2 = "eyJaaa.x.".repeat(10_000);
+        let t2 = std::time::Instant::now();
+        assert_eq!(redact_sensitive_text(&stress_short_seg2), stress_short_seg2);
+        assert!(t2.elapsed() < std::time::Duration::from_millis(500));
+
+        // Paths containing secrets/JWT/KV must not truncate at `[` of `[REDACTED]`
+        for secret_path in [
+            r"C:\Users\aisw_AbCdEf123456\AppData\Local\state.json",
+            r"D:\Projects\eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjMifQ.sig1234\John Doe\proxy-keys.dpapi",
+            r"\\fileserver\token=123\John Doe\vault.dpapi",
+        ] {
+            let clean = sanitize_config_error_detail(secret_path);
+            assert_eq!(clean, "[REDACTED]", "path tail leaked in `{clean}`");
+        }
+
+        // Paths after escaped whitespace (`\n`, `\r`, `\t`, `\\n`) must not bypass prefix check
+        for (raw, forbidden) in [
+            (r"open\nD:\Projects\custom dir\proxy-keys.dpapi", "custom dir"),
+            (r"err\t\\fileserver\team\keys.dpapi", "fileserver"),
+            (r"err\rusers\Alice\state.json", "Alice"),
+            (r"open\\nD:\Projects\custom dir\proxy-keys.dpapi", "proxy-keys.dpapi"),
+        ] {
+            let clean = sanitize_config_error_detail(raw);
+            assert!(!clean.contains(forbidden), "escaped ws bypass `{forbidden}` in `{clean}`");
+            assert!(clean.contains("[REDACTED]"), "missing [REDACTED] in `{clean}`");
+        }
 
         let a = crate::models::format_msg40(r"C:\Users\John Doe\AppData\state.json");
-        assert!(!a.contains("John Doe"), "leaked profile path in `{a}`");
-        assert!(!a.contains("state.json"), "leaked filename in `{a}`");
-        assert!(a.contains("[REDACTED]"), "missing [REDACTED] in `{a}`");
+        assert_eq!(
+            a,
+            "Không thể lưu cấu hình cục bộ ([REDACTED]). Mọi thay đổi chưa lưu đã được hoàn tác."
+        );
+        let msg41_a = crate::models::format_msg41(r"C:\Users\John Doe\AppData\state.json");
+        assert_eq!(
+            msg41_a,
+            "Không thể lưu cấu hình cục bộ và hoàn tác hoàn toàn thay đổi ([REDACTED]). Vui lòng kiểm tra lại trạng thái Proxy và Settings."
+        );
 
         let b = crate::models::format_msg40("token bearer nonaisw_token_9876543210abcdef");
         assert!(!b.contains("nonaisw_token_9876543210abcdef"), "leaked bearer in `{b}`");
         assert!(b.contains("[REDACTED]"), "missing [REDACTED] in `{b}`");
 
         let c = crate::models::format_msg40(&format!("jwt {jwt3}"));
-        assert!(!c.contains("eyJhbGci"), "leaked JWT in `{c}`");
-        assert!(c.contains("[REDACTED]"), "missing [REDACTED] in `{c}`");
+        assert_eq!(
+            c,
+            "Không thể lưu cấu hình cục bộ (jwt [REDACTED]). Mọi thay đổi chưa lưu đã được hoàn tác."
+        );
+        assert_eq!(
+            crate::models::format_msg41(&format!("jwt {jwt3}")),
+            "Không thể lưu cấu hình cục bộ và hoàn tác hoàn toàn thay đổi (jwt [REDACTED]). Vui lòng kiểm tra lại trạng thái Proxy và Settings."
+        );
 
         let d = crate::models::format_msg40("key aisw_A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6");
         assert!(!d.contains("A1b2C3d4"), "leaked aisw key in `{d}`");
-        assert!(d.contains("[REDACTED]"), "missing [REDACTED] in `{d}`");
+        assert!(d.contains("aisw_[REDACTED]"), "missing aisw_[REDACTED] in `{d}`");
     }
 }
