@@ -70,6 +70,20 @@ pub fn validate_manual_cli_path(path: &str) -> Result<PathBuf, ErrorPayload> {
             MSG15_INVALID_CLI_PATH,
         ));
     }
+    let canon_parent = fs::canonicalize(&candidate)
+        .ok()
+        .and_then(|canon| canon.parent().map(Path::to_path_buf));
+    for parent in [candidate.parent().map(Path::to_path_buf), canon_parent]
+        .into_iter()
+        .flatten()
+    {
+        if fs::metadata(&parent).is_ok_and(|pm| is_world_writable(&pm)) {
+            return Err(ErrorPayload::new(
+                ErrorCode::ErrValidation,
+                MSG15_INVALID_CLI_PATH,
+            ));
+        }
+    }
     Ok(candidate)
 }
 
@@ -663,6 +677,20 @@ mod tests {
         let ww_inside_bin = world_writable_dir.join("codex");
         fs::write(&ww_inside_bin, "#!/bin/sh\necho ok\n").unwrap();
         fs::set_permissions(&ww_inside_bin, fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(
+            validate_manual_cli_path(ww_inside_bin.to_str().unwrap())
+                .unwrap_err()
+                .code,
+            ErrorCode::ErrValidation
+        );
+        let symlink_to_ww = root.join("link-to-ww");
+        symlink(&ww_inside_bin, &symlink_to_ww).unwrap();
+        assert_eq!(
+            validate_manual_cli_path(symlink_to_ww.to_str().unwrap())
+                .unwrap_err()
+                .code,
+            ErrorCode::ErrValidation
+        );
         let ww_enriched: Vec<PathBuf> =
             env::split_paths(&build_enriched_child_path(&ww_inside_bin)).collect();
         assert!(!ww_enriched.contains(&world_writable_dir));

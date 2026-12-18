@@ -1,6 +1,7 @@
 use crate::models::{ErrorCode, ErrorPayload};
 use crate::platform::types::{read_pipe_bounded, MAX_CLI_OUTPUT_BYTES};
 use crate::redact::redact_and_truncate;
+use std::os::unix::process::CommandExt;
 use std::process::{Child, Command, Output, Stdio};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -10,16 +11,30 @@ pub struct ProcessHandle {
     pgid: libc::pid_t,
 }
 
+fn resolve_live_child_pgid(pid: libc::pid_t, own_pgid: libc::pid_t) -> Option<libc::pid_t> {
+    if pid <= 1 || pid == own_pgid {
+        return None;
+    }
+    let pgid = unsafe { libc::getpgid(pid) };
+    if pgid > 1 && pgid == pid && pgid != own_pgid {
+        Some(pgid)
+    } else if pgid < 0
+        && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+        && process_group_alive(pid)
+    {
+        // On macOS XNU, `getpgid(zombie_pid)` fails with ESRCH even while its `-pid` group
+        // still contains surviving grandchildren.
+        Some(pid)
+    } else {
+        None
+    }
+}
+
 impl ProcessHandle {
     pub fn attach(child: &Child) -> Option<Self> {
-        let pid = i32::try_from(child.id()).ok().filter(|&p| p > 1)?;
-        let pgid = unsafe { libc::getpgid(pid) };
+        let pid = i32::try_from(child.id()).ok()?;
         let own_pgid = unsafe { libc::getpgrp() };
-        if pgid > 1 && pgid == pid && pgid != own_pgid {
-            Some(Self { pgid })
-        } else {
-            None
-        }
+        resolve_live_child_pgid(pid, own_pgid).map(|pgid| Self { pgid })
     }
 
     pub fn terminate_gracefully(&self) {
@@ -120,19 +135,14 @@ fn wait_child_and_group_briefly(
 }
 
 pub fn kill_process_tree(child: &mut Child, handle: Option<&ProcessHandle>) {
+    let child_done = matches!(child.try_wait(), Ok(Some(_)));
     let own_pgid = unsafe { libc::getpgrp() };
     let pid = i32::try_from(child.id()).ok().filter(|&p| p > 1);
     let pgid = handle
         .map(|h| h.pgid)
         .filter(|&p| p > 1 && p != own_pgid)
-        .or_else(|| {
-            pid.and_then(|p| {
-                let g = unsafe { libc::getpgid(p) };
-                (g > 1 && g == p && g != own_pgid).then_some(g)
-            })
-        });
+        .or_else(|| (!child_done).then_some(pid).flatten().and_then(|p| resolve_live_child_pgid(p, own_pgid)));
 
-    let child_done = matches!(child.try_wait(), Ok(Some(_)));
     if child_done && !pgid.is_some_and(process_group_alive) {
         return;
     }
@@ -162,7 +172,8 @@ pub fn kill_process_tree(child: &mut Child, handle: Option<&ProcessHandle>) {
 }
 
 pub fn run_command_with_timeout(mut cmd: Command, timeout: Duration) -> Result<Output, ErrorPayload> {
-    cmd.stdin(Stdio::null())
+    cmd.process_group(0)
+        .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
 
@@ -242,7 +253,6 @@ mod tests {
     use super::*;
     use std::fs;
     use std::os::unix::fs::PermissionsExt;
-    use std::os::unix::process::CommandExt;
     use uuid::Uuid;
 
     #[test]
@@ -316,6 +326,53 @@ mod tests {
         kill_process_tree(&mut child, handle.as_ref());
         assert!(!process_group_alive(handle.as_ref().unwrap().pgid));
         assert_ne!(unsafe { libc::kill(grandchild_pid, 0) }, 0);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn process_group_attaches_zombie_leader_with_surviving_grandchild_and_reaped_child_is_safe() {
+        let dir = std::env::temp_dir().join(format!("aisw-mac-zombie-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let pid_file = dir.join("grandchild.pid");
+        let script = dir.join("fast_exit.sh");
+        fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\nsh -c 'trap \"\" TERM; exec sleep 30' &\necho $! > \"{}\"\nexit 0\n",
+                pid_file.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut cmd = Command::new(&script);
+        cmd.process_group(0)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let mut child = cmd.spawn().unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !pid_file.exists() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        // Give direct leader time to become a zombie before attaching.
+        std::thread::sleep(Duration::from_millis(80));
+        let grandchild_pid: libc::pid_t = fs::read_to_string(&pid_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        assert_eq!(unsafe { libc::kill(grandchild_pid, 0) }, 0);
+
+        let handle = ProcessHandle::attach(&child);
+        assert!(handle.is_some());
+
+        kill_process_tree(&mut child, handle.as_ref());
+        assert_ne!(unsafe { libc::kill(grandchild_pid, 0) }, 0);
+        // Re-invoking on an already-reaped child with handle = None must be a safe no-op.
+        kill_process_tree(&mut child, None);
 
         let _ = fs::remove_dir_all(&dir);
     }

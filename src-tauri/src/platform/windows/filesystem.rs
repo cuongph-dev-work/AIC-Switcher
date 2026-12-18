@@ -6,6 +6,7 @@ use std::io::{self, ErrorKind, Read, Write};
 use std::mem::size_of;
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::fs::OpenOptionsExt;
+use std::os::windows::io::AsRawHandle;
 use std::path::{Component, Path, PathBuf};
 use std::ptr;
 use std::time::{Duration, SystemTime};
@@ -63,20 +64,26 @@ pub fn read_file_bytes_retry(path: &Path) -> Result<Option<Vec<u8>>> {
 
 pub fn read_file_bytes_bounded(path: &Path, max_bytes: usize) -> Result<Option<Vec<u8>>> {
     for attempt in 0..=3 {
-        match OpenOptions::new().read(true).open(path) {
+        match OpenOptions::new()
+            .read(true)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(path)
+        {
             Ok(file) => {
-                let meta = file
-                    .metadata()
-                    .with_context(|| format!("Failed to stat '{}'", path.display()))?;
-                if !meta.is_file() {
+                let hmeta = inspect_handle_meta(file.as_raw_handle() as HANDLE)
+                    .with_context(|| format!("Failed to inspect '{}'", path.display()))?;
+                if hmeta.is_reparse() || hmeta.is_dir() {
                     return Err(io::Error::new(
                         ErrorKind::PermissionDenied,
-                        format!("Path '{}' is not a regular file", path.display()),
+                        format!(
+                            "Refusing reparse point or non-regular file '{}'",
+                            path.display()
+                        ),
                     ))
                     .with_context(|| format!("Failed to read '{}'", path.display()));
                 }
                 let limit = (max_bytes as u64).saturating_add(1);
-                let mut buf = Vec::with_capacity(meta.len().min(max_bytes as u64) as usize);
+                let mut buf = Vec::with_capacity(hmeta.size_bytes.min(max_bytes as u64) as usize);
                 file.take(limit)
                     .read_to_end(&mut buf)
                     .with_context(|| format!("Failed to read '{}'", path.display()))?;
