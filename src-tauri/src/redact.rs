@@ -319,7 +319,7 @@ fn skip_kv_delim_ws_bounded(
         let is_ws = if allow_newlines {
             is_ascii_ws_byte(bytes[pos])
         } else {
-            matches!(bytes[pos], b' ' | b'\t')
+            matches!(bytes[pos], b' ' | b'\t' | 0x0B | 0x0C)
         };
         if is_ws {
             pos += 1;
@@ -2048,44 +2048,78 @@ fn find_pem_footer_end(bytes: &[u8], start: usize) -> usize {
     len
 }
 
-fn redact_pem_blocks(input: &str) -> std::borrow::Cow<'_, str> {
+#[derive(Clone, Debug)]
+struct RedactSpan {
+    start: usize,
+    end: usize,
+    replacement: String,
+}
+
+fn apply_spans(input: &str, spans: &[RedactSpan]) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut pos = 0usize;
+    for span in spans {
+        if pos < span.start {
+            out.push_str(&input[pos..span.start]);
+        }
+        out.push_str(&span.replacement);
+        pos = span.end;
+    }
+    if pos < input.len() {
+        out.push_str(&input[pos..]);
+    }
+    out
+}
+
+fn collect_pem_spans(input: &str) -> Vec<RedactSpan> {
     const PEM_BEGIN_BYTES: &[u8] = b"-----BEGIN ";
     const PEM_END_BYTES: &[u8] = b"-----END ";
     let bytes = input.as_bytes();
     let Some(first) = find_ascii_ignore_case(bytes, 0, PEM_BEGIN_BYTES) else {
-        return std::borrow::Cow::Borrowed(input);
+        return Vec::new();
     };
     let len = bytes.len();
-    let mut out = String::with_capacity(len);
-    out.push_str(&input[..first]);
+    let mut spans = Vec::new();
     let mut i = first;
 
     while i < len {
         if i + PEM_BEGIN_BYTES.len() <= len
             && bytes[i..i + PEM_BEGIN_BYTES.len()].eq_ignore_ascii_case(PEM_BEGIN_BYTES)
         {
-            if let Some(end_pos) =
+            let pem_end = if let Some(end_pos) =
                 find_ascii_ignore_case(bytes, i + PEM_BEGIN_BYTES.len(), PEM_END_BYTES)
             {
-                let pem_end = find_pem_footer_end(bytes, end_pos + PEM_END_BYTES.len());
-                out.push_str(REDACTED_PEM_MARKER);
-                i = pem_end;
-                continue;
+                find_pem_footer_end(bytes, end_pos + PEM_END_BYTES.len())
+            } else {
+                len
+            };
+            spans.push(RedactSpan {
+                start: i,
+                end: pem_end,
+                replacement: REDACTED_PEM_MARKER.to_string(),
+            });
+            if pem_end >= len {
+                break;
             }
-            out.push_str(REDACTED_PEM_MARKER);
-            return std::borrow::Cow::Owned(out);
+            i = pem_end;
+            continue;
         }
-
         if let Some(next_pos) = find_ascii_ignore_case(bytes, i, PEM_BEGIN_BYTES) {
-            out.push_str(&input[i..next_pos]);
             i = next_pos;
         } else {
-            out.push_str(&input[i..]);
             break;
         }
     }
+    spans
+}
 
-    std::borrow::Cow::Owned(out)
+fn redact_pem_blocks(input: &str) -> std::borrow::Cow<'_, str> {
+    let spans = collect_pem_spans(input);
+    if spans.is_empty() {
+        std::borrow::Cow::Borrowed(input)
+    } else {
+        std::borrow::Cow::Owned(apply_spans(input, &spans))
+    }
 }
 
 fn is_base64url_byte(b: u8) -> bool {
@@ -3017,20 +3051,230 @@ fn advance_scan_char(
     Some((ch, i + ch.len_utf8()))
 }
 
-struct NonStrictOuterSim {
-    sim_inner: String,
-    outer_changed: bool,
+fn trim_step_span(orig: &str, emitted: &str, base_start: usize) -> RedactSpan {
+    let orig_bytes = orig.as_bytes();
+    let mut diff = 0usize;
+    for ((bi, oc), ec) in orig.char_indices().zip(emitted.chars()) {
+        if oc != ec {
+            break;
+        }
+        diff = bi + oc.len_utf8();
+    }
+    let mut p = diff;
+    if p > 0 && orig_bytes[p - 1] == b'[' {
+        p -= 1;
+    } else if p > 0 && matches!(orig_bytes[p - 1], b'"' | b'\'' | b'`') {
+        p -= 1;
+        while p > 0 && orig_bytes[p - 1] == b'\\' {
+            p -= 1;
+        }
+    }
+    let mut s = 0usize;
+    for (oc, ec) in orig[p..].chars().rev().zip(emitted[p..].chars().rev()) {
+        if oc != ec || matches!(oc, '"' | '\'' | '`' | '[' | ']' | '}' | '\\') {
+            break;
+        }
+        s += oc.len_utf8();
+    }
+    RedactSpan {
+        start: base_start + p,
+        end: base_start + orig.len() - s,
+        replacement: emitted[p..emitted.len() - s].to_string(),
+    }
+}
+
+fn collect_secret_spans(input: &str, depth: usize, strip_paths: bool) -> Vec<RedactSpan> {
+    let bytes = input.as_bytes();
+    let len = bytes.len();
+    let mut spans = Vec::new();
+    let mut scratch = String::new();
+    let mut i = 0usize;
+    let mut ctx = ScanContext::new(len);
+
+    while i < len {
+        scratch.clear();
+        if let Some((next_i, pop_count)) =
+            step_redaction_at(input, bytes, i, depth, strip_paths, &mut ctx, &mut scratch)
+        {
+            let orig = &input[i..next_i];
+            if scratch != orig {
+                spans.push(trim_step_span(orig, &scratch, i));
+            }
+            apply_redaction_step(bytes, next_i, pop_count, &mut ctx);
+            i = next_i;
+            continue;
+        }
+        let Some((_, next_i)) = advance_scan_char(input, bytes, i, &mut ctx) else {
+            break;
+        };
+        i = next_i;
+    }
+    spans
+}
+
+fn apply_pass_and_map_spans(
+    text: String,
+    orig_starts: Vec<usize>,
+    orig_ends: Vec<usize>,
+    spans: Vec<RedactSpan>,
+    pass_spans: Vec<RedactSpan>,
+) -> (String, Vec<usize>, Vec<usize>, Vec<RedactSpan>) {
+    if pass_spans.is_empty() {
+        return (text, orig_starts, orig_ends, spans);
+    }
+    let mut next_text = String::with_capacity(text.len());
+    let mut next_starts = Vec::with_capacity(orig_starts.len());
+    let mut next_ends = Vec::with_capacity(orig_ends.len());
+    let mut next_spans = Vec::with_capacity(spans.len() + pass_spans.len());
+    let mut span_idx = 0usize;
+    let mut cursor = 0usize;
+
+    for ps in pass_spans {
+        if ps.start >= ps.end {
+            continue;
+        }
+        let mut orig_start = orig_starts[ps.start];
+        let mut orig_end = orig_ends[ps.end - 1];
+        while span_idx < spans.len() && spans[span_idx].end <= orig_start {
+            next_spans.push(spans[span_idx].clone());
+            span_idx += 1;
+        }
+        while span_idx < spans.len() && spans[span_idx].start < orig_end {
+            orig_start = orig_start.min(spans[span_idx].start);
+            orig_end = orig_end.max(spans[span_idx].end);
+            span_idx += 1;
+        }
+        if cursor < ps.start {
+            next_text.push_str(&text[cursor..ps.start]);
+            next_starts.extend_from_slice(&orig_starts[cursor..ps.start]);
+            next_ends.extend_from_slice(&orig_ends[cursor..ps.start]);
+        }
+        let repl_len = ps.replacement.len();
+        next_text.push_str(&ps.replacement);
+        next_starts.extend(std::iter::repeat_n(orig_start, repl_len));
+        next_ends.extend(std::iter::repeat_n(orig_end, repl_len));
+        next_spans.push(RedactSpan {
+            start: orig_start,
+            end: orig_end,
+            replacement: ps.replacement,
+        });
+        cursor = ps.end;
+    }
+    while span_idx < spans.len() {
+        next_spans.push(spans[span_idx].clone());
+        span_idx += 1;
+    }
+    if cursor < text.len() {
+        next_text.push_str(&text[cursor..]);
+        next_starts.extend_from_slice(&orig_starts[cursor..]);
+        next_ends.extend_from_slice(&orig_ends[cursor..]);
+    }
+    (next_text, next_starts, next_ends, next_spans)
+}
+
+fn collect_redact_at_depth_spans(parsed: &str, depth: usize, strip_paths: bool) -> Vec<RedactSpan> {
+    if parsed.is_empty() {
+        return Vec::new();
+    }
+    let n = parsed.len();
+    let mut orig_starts = Vec::with_capacity(n);
+    let mut orig_ends = Vec::with_capacity(n);
+    for (idx, ch) in parsed.char_indices() {
+        let ch_len = ch.len_utf8();
+        orig_starts.extend(std::iter::repeat_n(idx, ch_len));
+        orig_ends.extend(std::iter::repeat_n(idx + ch_len, ch_len));
+    }
+    let mut text = parsed.to_string();
+    let mut spans = Vec::new();
+    if strip_paths {
+        let path_spans = collect_windows_path_spans(&text);
+        (text, orig_starts, orig_ends, spans) =
+            apply_pass_and_map_spans(text, orig_starts, orig_ends, spans, path_spans);
+    }
+    let pem_spans = collect_pem_spans(&text);
+    (text, orig_starts, orig_ends, spans) =
+        apply_pass_and_map_spans(text, orig_starts, orig_ends, spans, pem_spans);
+    let secret_spans = collect_secret_spans(&text, depth, strip_paths);
+    let (_, _, _, spans) =
+        apply_pass_and_map_spans(text, orig_starts, orig_ends, spans, secret_spans);
+    spans
+}
+
+struct JsonOffsetMap {
+    start_map: Vec<usize>,
+    end_map: Vec<usize>,
+}
+
+fn build_json_raw_to_parsed_map(raw_inner: &str, parsed: &str) -> JsonOffsetMap {
+    let rb = raw_inner.as_bytes();
+    let mut start_map = vec![0usize; rb.len() + 1];
+    let mut end_map = vec![0usize; rb.len()];
+    let mut parsed_chars = parsed.char_indices();
+    let mut r = 0usize;
+    while r < rb.len() {
+        let Some((p, ch)) = parsed_chars.next() else {
+            break;
+        };
+        let out_len = ch.len_utf8();
+        let tok_len = if rb[r] == b'\\' {
+            if r + 1 < rb.len() && rb[r + 1] == b'u' {
+                if (ch as u32) > 0xFFFF
+                    && r + 12 <= rb.len()
+                    && rb[r + 6] == b'\\'
+                    && rb[r + 7] == b'u'
+                {
+                    12
+                } else {
+                    6.min(rb.len() - r)
+                }
+            } else {
+                2.min(rb.len() - r)
+            }
+        } else {
+            raw_inner[r..].chars().next().map_or(1, char::len_utf8)
+        };
+        let lim = (r + tok_len).min(rb.len());
+        for k in r..lim {
+            start_map[k] = p;
+            end_map[k] = p + out_len;
+        }
+        r = lim;
+    }
+    start_map[rb.len()] = parsed.len();
+    JsonOffsetMap { start_map, end_map }
+}
+
+fn map_raw_end_to_parsed(
+    raw_end: usize,
+    raw_len: usize,
+    parsed_len: usize,
+    maps: &JsonOffsetMap,
+) -> usize {
+    if raw_end == 0 {
+        return 0;
+    }
+    if raw_end >= raw_len {
+        return parsed_len;
+    }
+    if maps.start_map[raw_end] != maps.start_map[raw_end - 1] {
+        maps.start_map[raw_end]
+    } else {
+        maps.end_map[raw_end - 1]
+    }
+}
+
+struct NonStrictOuterSpans {
+    raw_steps: Vec<RedactSpan>,
     remaining_budget: usize,
 }
 
-fn simulate_non_strict_outer_span(
+fn simulate_non_strict_outer_spans(
     input: &str,
     bytes: &[u8],
     i: usize,
     cursor: usize,
-    strip_paths: bool,
     ctx: &ScanContext,
-) -> Option<NonStrictOuterSim> {
+) -> Option<NonStrictOuterSpans> {
     let mut sim_ctx = ScanContext {
         open_quote: ctx.open_quote,
         quote_stack: ctx.quote_stack.clone(),
@@ -3040,9 +3284,8 @@ fn simulate_non_strict_outer_span(
         multiline_fail_budget: ctx.multiline_fail_budget,
     };
     let (_, mut sim_i) = advance_scan_char(input, bytes, i, &mut sim_ctx)?;
-    let mut sim_inner = String::with_capacity(cursor.saturating_sub(sim_i));
+    let mut raw_steps = Vec::new();
     let mut scratch_out = String::new();
-    let mut outer_changed = false;
     while sim_i < cursor {
         scratch_out.clear();
         if let Some((next_i, pop_count)) = step_redaction_at(
@@ -3050,30 +3293,75 @@ fn simulate_non_strict_outer_span(
             bytes,
             sim_i,
             MAX_JSON_STRING_DEPTH,
-            strip_paths,
+            false,
             &mut sim_ctx,
             &mut scratch_out,
         ) {
             if next_i > cursor {
                 return None;
             }
-            outer_changed = true;
-            sim_inner.push_str(&scratch_out);
+            let orig = &input[sim_i..next_i];
+            if scratch_out != orig {
+                raw_steps.push(trim_step_span(orig, &scratch_out, sim_i - (i + 1)));
+            }
             apply_redaction_step(bytes, next_i, pop_count, &mut sim_ctx);
             sim_i = next_i;
             continue;
         }
-        let Some((ch, next_i)) = advance_scan_char(input, bytes, sim_i, &mut sim_ctx) else {
+        let Some((_, next_i)) = advance_scan_char(input, bytes, sim_i, &mut sim_ctx) else {
             break;
         };
-        sim_inner.push(ch);
         sim_i = next_i;
     }
-    Some(NonStrictOuterSim {
-        sim_inner,
-        outer_changed,
+    Some(NonStrictOuterSpans {
+        raw_steps,
         remaining_budget: sim_ctx.multiline_fail_budget,
     })
+}
+
+fn all_spans_covered_by(inner: &[RedactSpan], cover: &[RedactSpan]) -> bool {
+    let mut c = 0usize;
+    for s in inner {
+        while c < cover.len() && cover[c].end <= s.start {
+            c += 1;
+        }
+        if c >= cover.len() || cover[c].start > s.start || cover[c].end < s.end {
+            return false;
+        }
+    }
+    true
+}
+
+fn merge_and_apply_spans(
+    parsed: &str,
+    json_spans: Vec<RedactSpan>,
+    outer_spans: Vec<RedactSpan>,
+) -> String {
+    let mut combined: Vec<(usize, std::cmp::Reverse<usize>, u8, String)> =
+        Vec::with_capacity(json_spans.len() + outer_spans.len());
+    for s in json_spans {
+        combined.push((s.start, std::cmp::Reverse(s.end), 0, s.replacement));
+    }
+    for s in outer_spans {
+        combined.push((s.start, std::cmp::Reverse(s.end), 1, s.replacement));
+    }
+    combined.sort_unstable_by_key(|a| (a.0, a.1, a.2));
+    let mut merged: Vec<RedactSpan> = Vec::with_capacity(combined.len());
+    for (start, std::cmp::Reverse(end), _, replacement) in combined {
+        if let Some(last) = merged.last_mut().filter(|last| start < last.end) {
+            if end > last.end {
+                last.end = end;
+                last.replacement = REDACTED_MARKER.to_string();
+            }
+        } else {
+            merged.push(RedactSpan {
+                start,
+                end,
+                replacement,
+            });
+        }
+    }
+    apply_spans(parsed, &merged)
 }
 
 fn is_closing_double_quote_boundary(bytes: &[u8], index: usize) -> bool {
@@ -3107,7 +3395,7 @@ fn find_double_quoted_json_span(bytes: &[u8], i: usize) -> Option<(usize, bool)>
     while cursor < bytes.len() {
         let b = bytes[cursor];
         if escaped {
-            if matches!(b, b'"' | b'u' | b'n' | b'r') {
+            if matches!(b, b'"' | b'u' | b'n' | b'r' | b'/' | b'f') {
                 needs_json_isolation = true;
             }
             escaped = false;
@@ -3168,20 +3456,39 @@ fn try_redact_double_quoted_json_string(
     let strict_start = is_strict_json_string_start(bytes, i);
     if let Ok(parsed) = serde_json::from_str::<String>(raw_slice) {
         if !strict_start {
-            let sim = simulate_non_strict_outer_span(input, bytes, i, cursor, strip_paths, ctx)?;
-            let sim_parsed = if sim.outer_changed {
-                let mut sim_quoted = String::with_capacity(sim.sim_inner.len() + 2);
-                sim_quoted.push('"');
-                sim_quoted.push_str(&sim.sim_inner);
-                sim_quoted.push('"');
-                serde_json::from_str::<String>(&sim_quoted).ok()?
-            } else {
-                parsed
-            };
-            let redacted = redact_at_depth(&sim_parsed, depth + 1, strip_paths);
-            if redacted == sim_parsed {
+            let sim = simulate_non_strict_outer_spans(input, bytes, i, cursor, ctx)?;
+            let json_spans = collect_redact_at_depth_spans(&parsed, depth + 1, strip_paths);
+            if json_spans.is_empty() {
                 return None;
             }
+            let mut outer_spans = Vec::new();
+            if !sim.raw_steps.is_empty() {
+                let raw_inner = &input[i + 1..cursor];
+                let maps = build_json_raw_to_parsed_map(raw_inner, &parsed);
+                for rs in &sim.raw_steps {
+                    let p_start = maps.start_map[rs.start];
+                    let p_end = map_raw_end_to_parsed(
+                        rs.end,
+                        raw_inner.len(),
+                        parsed.len(),
+                        &maps,
+                    );
+                    if p_start < p_end {
+                        let repl =
+                            serde_json::from_str::<String>(&format!("\"{}\"", rs.replacement))
+                                .unwrap_or_else(|_| REDACTED_MARKER.to_string());
+                        outer_spans.push(RedactSpan {
+                            start: p_start,
+                            end: p_end,
+                            replacement: repl,
+                        });
+                    }
+                }
+            }
+            if all_spans_covered_by(&json_spans, &outer_spans) {
+                return None;
+            }
+            let redacted = merge_and_apply_spans(&parsed, json_spans, outer_spans);
             ctx.multiline_fail_budget = sim.remaining_budget;
             let encoded = serde_json::to_string(&redacted).unwrap_or_else(|_| raw_slice.to_string());
             out.push_str(&encoded);
@@ -3549,32 +3856,37 @@ fn match_windows_path_prefix(bytes: &[u8], i: usize) -> Option<usize> {
     None
 }
 
-fn strip_windows_paths(s: &str) -> String {
+fn collect_windows_path_spans(s: &str) -> Vec<RedactSpan> {
     let bytes = s.as_bytes();
-    let mut out = String::with_capacity(s.len());
+    let mut spans = Vec::new();
     let mut i = 0usize;
-    let mut copied = 0usize;
 
     while i < bytes.len() {
         if let Some(body_start) = match_windows_path_prefix(bytes, i) {
             let opened_by_single_quote = i > 0 && bytes[i - 1] == b'\'';
             let end = find_windows_path_end(bytes, body_start, opened_by_single_quote);
-            if copied < i {
-                out.push_str(&s[copied..i]);
-            }
-            out.push_str(REDACTED_MARKER);
+            spans.push(RedactSpan {
+                start: i,
+                end,
+                replacement: REDACTED_MARKER.to_string(),
+            });
             i = end;
-            copied = end;
             continue;
         }
         // Step by UTF-8 character so slicing offsets stay on valid char boundaries.
         let ch_len = s[i..].chars().next().map_or(1, char::len_utf8);
         i += ch_len;
     }
-    if copied < bytes.len() {
-        out.push_str(&s[copied..]);
+    spans
+}
+
+fn strip_windows_paths(s: &str) -> String {
+    let spans = collect_windows_path_spans(s);
+    if spans.is_empty() {
+        s.to_string()
+    } else {
+        apply_spans(s, &spans)
     }
-    out
 }
 
 /// Sanitizes local config/registry error details before placing them in `MSG40`/`MSG41`:
@@ -5778,6 +6090,71 @@ mod tests {
                 r#"bad " near api_key=[REDACTED] " ok"#,
                 &["sec1", "sec2"][..],
             ),
+            (
+                r#"bad " near api_key=\u0022my secret\u0022 " ok"#,
+                r#"bad " near api_key=\"[REDACTED]\" " ok"#,
+                &["my secret", "secret"][..],
+            ),
+            (
+                r#"bad " near Authorization: Bearer \u0022my secret\u0022 " ok"#,
+                r#"bad " near Authorization: [REDACTED] " ok"#,
+                &["my secret", "secret"][..],
+            ),
+            (
+                r#"bad " near api_key=\u0027my secret\u0027 " ok"#,
+                r#"bad " near api_key='[REDACTED]' " ok"#,
+                &["my secret", "secret"][..],
+            ),
+            (
+                r#"bad " near \n Authorization: Bearer\f\"my secret\" " ok"#,
+                r#"bad " near \n Authorization: [REDACTED] " ok"#,
+                &["my secret", "secret"][..],
+            ),
+            (
+                r#"bad " near \n Authorization:\f\"my secret\" " ok"#,
+                r#"bad " near \n Authorization:[REDACTED]\"[REDACTED]\" " ok"#,
+                &["my secret", "secret"][..],
+            ),
+            (
+                r#"bad " near \n Bearer\f\"my secret\" " ok"#,
+                r#"bad " near \n Bearer\f\"[REDACTED]\" " ok"#,
+                &["my secret", "secret"][..],
+            ),
+            (
+                r#"bad " near token=\u005b\n  live_secret_val\n\u005d " ok"#,
+                r#"bad " near token=[REDACTED] " ok"#,
+                &["live_secret_val"][..],
+            ),
+            (
+                r#"bad " near token=\u002d----BEGIN PRIVATE KEY-----\nMIIEsecret\n-----END PRIVATE KEY----- " ok"#,
+                r#"bad " near token=[REDACTED_PEM] " ok"#,
+                &["MIIEsecret"][..],
+            ),
+            (
+                r#"bad " near x_token=1 https:\/\/user:secret@proxy.local\/v1 " ok"#,
+                r#"bad " near x_token=[REDACTED] https://user:[REDACTED]@proxy.local/v1 " ok"#,
+                &["secret"][..],
+            ),
+            (
+                r#"bad " near api_key=\u0022my secret\u0022 \n token=[\n  very_long_live_secret_val\n  " msg="ok""#,
+                r#"bad " near api_key=\"[REDACTED]\" \n token=[REDACTED]" msg="ok""#,
+                &["my secret", "very_long_live_secret_val"][..],
+            ),
+            (
+                r#"bad " near token=\u002d----BEGIN PRIVATE KEY-----\nMIIEsecret\n-----END PRIVATE KEY----- \n api_key='secret1\nsecret2' " ok"#,
+                r#"bad " near token=[REDACTED_PEM] \n api_key='[REDACTED]' " ok"#,
+                &["MIIEsecret", "secret1", "secret2"][..],
+            ),
+            (
+                r#"bad " near token=\u005b\n  secretA\n\u005d api_key=[\n  secretB\n  " msg="ok""#,
+                r#"bad " near token=[REDACTED] api_key=[REDACTED]" msg="ok""#,
+                &["secretA", "secretB"][..],
+            ),
+            (
+                r#"bad " near {\"a\":\"token\\u003dmy_secret\"} api_key=[\n  live_secret_val\n  " msg="ok""#,
+                r#"bad " near {\"a\":\"token=[REDACTED]\"} api_key=[REDACTED]" msg="ok""#,
+                &["my_secret", "live_secret_val"][..],
+            ),
         ];
         for (input, expected, forbidden) in secret_cases {
             let out = redact_sensitive_text(input);
@@ -5904,9 +6281,9 @@ mod tests {
         );
         assert!(t_dangling.elapsed() < std::time::Duration::from_millis(500));
 
-        let assert_non_strict_stress = |unit: &str, expected_unit: &str| {
-            let input = format!("{}ok", unit.repeat(1_000));
-            let expected = format!("{}ok", expected_unit.repeat(1_000));
+        let assert_non_strict_stress = |unit: &str, expected_unit: &str, repeats: usize| {
+            let input = format!("{}ok", unit.repeat(repeats));
+            let expected = format!("{}ok", expected_unit.repeat(repeats));
             let started = std::time::Instant::now();
             let out = redact_sensitive_text(&input);
             assert_eq!(out, expected);
@@ -5914,12 +6291,14 @@ mod tests {
             assert!(started.elapsed() < std::time::Duration::from_millis(500));
         };
         assert_non_strict_stress(
-            "bad \" near token\\u003d1 api_key=[\\n  live_secret_val\\n  \"\n a \n ",
-            "bad \" near token=[REDACTED] api_key=[REDACTED]\"\n a \n ",
+            "bad \", near token\\u003d1 api_key=[ \"\na\"\n",
+            "bad \", near token=[REDACTED] api_key=[REDACTED]\"\na\"\n",
+            2_000,
         );
         assert_non_strict_stress(
             r#"bad " near x_token=1 \n api_key=[\n  \"hello\n  ", live_secret_val"\n] "#,
             r#"bad " near x_token=[REDACTED] \n api_key=[REDACTED] "#,
+            1_000,
         );
 
         assert_eq!(
@@ -5992,6 +6371,30 @@ mod tests {
         );
         assert_eq!(nested_unc_path, r#"{"err":"UNC [REDACTED]"}"#);
         assert!(!nested_unc_path.contains("fileserver") && !nested_unc_path.contains("keys.dpapi"));
+
+        let non_strict_u43 =
+            sanitize_config_error_detail(r#"bad " near Bearer \u0043:\\Users\\John Doe\\state.json " ok"#);
+        assert!(
+            !non_strict_u43.contains("John")
+                && !non_strict_u43.contains("Doe")
+                && !non_strict_u43.contains("state.json")
+                && non_strict_u43.contains("[REDACTED]")
+        );
+        let non_strict_slash =
+            sanitize_config_error_detail(r#"bad " near Bearer C:\/Users\/John Doe\/state.json " ok"#);
+        assert!(
+            !non_strict_slash.contains("John")
+                && !non_strict_slash.contains("Doe")
+                && !non_strict_slash.contains("state.json")
+        );
+        let non_strict_path_cut = sanitize_config_error_detail(
+            r#"bad " near Bearer \u0043:\\Users\\John Doe\\state.json \n api_key=[\n  live_secret_val\n  ""#,
+        );
+        assert!(
+            !non_strict_path_cut.contains("Doe")
+                && !non_strict_path_cut.contains("state.json")
+                && !non_strict_path_cut.contains("live_secret_val")
+        );
     }
 
     #[test]

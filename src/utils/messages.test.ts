@@ -1790,6 +1790,58 @@ describe("message catalog, error mapping, and edge helpers", () => {
         'bad " near api_key=sec1\\u0020sec2 " ok',
         'bad " near api_key=[REDACTED] " ok',
       ],
+      [
+        'bad " near api_key=\\u0022my secret\\u0022 " ok',
+        'bad " near api_key=\\"[REDACTED]\\" " ok',
+      ],
+      [
+        'bad " near Authorization: Bearer \\u0022my secret\\u0022 " ok',
+        'bad " near Authorization: [REDACTED] " ok',
+      ],
+      [
+        'bad " near api_key=\\u0027my secret\\u0027 " ok',
+        'bad " near api_key=\'[REDACTED]\' " ok',
+      ],
+      [
+        'bad " near \\n Authorization: Bearer\\f\\"my secret\\" " ok',
+        'bad " near \\n Authorization: [REDACTED] " ok',
+      ],
+      [
+        'bad " near \\n Authorization:\\f\\"my secret\\" " ok',
+        'bad " near \\n Authorization:[REDACTED]\\"[REDACTED]\\" " ok',
+      ],
+      [
+        'bad " near \\n Bearer\\f\\"my secret\\" " ok',
+        'bad " near \\n Bearer\\f\\"[REDACTED]\\" " ok',
+      ],
+      [
+        'bad " near token=\\u005b\\n  live_secret_val\\n\\u005d " ok',
+        'bad " near token=[REDACTED] " ok',
+      ],
+      [
+        'bad " near token=\\u002d----BEGIN PRIVATE KEY-----\\nMIIEsecret\\n-----END PRIVATE KEY----- " ok',
+        'bad " near token=[REDACTED_PEM] " ok',
+      ],
+      [
+        'bad " near x_token=1 https:\\/\\/user:secret@proxy.local\\/v1 " ok',
+        'bad " near x_token=[REDACTED] https://user:[REDACTED]@proxy.local/v1 " ok',
+      ],
+      [
+        'bad " near api_key=\\u0022my secret\\u0022 \\n token=[\\n  very_long_live_secret_val\\n  " msg="ok"',
+        'bad " near api_key=\\"[REDACTED]\\" \\n token=[REDACTED]" msg="ok"',
+      ],
+      [
+        'bad " near token=\\u002d----BEGIN PRIVATE KEY-----\\nMIIEsecret\\n-----END PRIVATE KEY----- \\n api_key=\'secret1\\nsecret2\' " ok',
+        'bad " near token=[REDACTED_PEM] \\n api_key=\'[REDACTED]\' " ok',
+      ],
+      [
+        'bad " near token=\\u005b\\n  secretA\\n\\u005d api_key=[\\n  secretB\\n  " msg="ok"',
+        'bad " near token=[REDACTED] api_key=[REDACTED]" msg="ok"',
+      ],
+      [
+        'bad " near {\\"a\\":\\"token\\\\u003dmy_secret\\"} api_key=[\\n  live_secret_val\\n  " msg="ok"',
+        'bad " near {\\"a\\":\\"token=[REDACTED]\\"} api_key=[REDACTED]" msg="ok"',
+      ],
     ] as const;
 
     for (const [input, expected] of [
@@ -1903,9 +1955,13 @@ describe("message catalog, error mapping, and edge helpers", () => {
     );
     expect(performance.now() - danglingStart).toBeLessThan(250);
 
-    const assertNonStrictStress = (unit: string, expectedUnit: string) => {
-      const input = `${unit.repeat(1_000)}ok`;
-      const expected = `${expectedUnit.repeat(1_000)}ok`;
+    const assertNonStrictStress = (
+      unit: string,
+      expectedUnit: string,
+      repeats: number,
+    ) => {
+      const input = `${unit.repeat(repeats)}ok`;
+      const expected = `${expectedUnit.repeat(repeats)}ok`;
       const started = performance.now();
       const out = redactSensitiveUiText(input);
       expect(out).toBe(expected);
@@ -1913,12 +1969,14 @@ describe("message catalog, error mapping, and edge helpers", () => {
       expect(performance.now() - started).toBeLessThan(250);
     };
     assertNonStrictStress(
-      "bad \" near token\\u003d1 api_key=[\\n  live_secret_val\\n  \"\n a \n ",
-      "bad \" near token=[REDACTED] api_key=[REDACTED]\"\n a \n ",
+      "bad \", near token\\u003d1 api_key=[ \"\na\"\n",
+      "bad \", near token=[REDACTED] api_key=[REDACTED]\"\na\"\n",
+      2_000,
     );
     assertNonStrictStress(
       "bad \" near x_token=1 \\n api_key=[\\n  \\\"hello\\n  \", live_secret_val\"\\n] ",
       "bad \" near x_token=[REDACTED] \\n api_key=[REDACTED] ",
+      1_000,
     );
 
     expect(
@@ -1926,6 +1984,25 @@ describe("message catalog, error mapping, and edge helpers", () => {
         '{"err":"Failed \\u0043:\\\\Users\\\\Alice\\\\state.json"}',
       ),
     ).toBe('{"err":"Failed [REDACTED]"}');
+
+    for (const [pathInput, pathExpected] of [
+      [
+        'bad " near Bearer \\u0043:\\\\Users\\\\John Doe\\\\state.json " ok',
+        'bad " near Bearer [REDACTED] " ok',
+      ],
+      [
+        'bad " near Bearer C:\\/Users\\/John Doe\\/state.json " ok',
+        'bad " near Bearer [REDACTED] " ok',
+      ],
+      [
+        'bad " near Bearer \\u0043:\\\\Users\\\\John Doe\\\\state.json \\n api_key=[\\n  live_secret_val\\n  "',
+        'bad " near Bearer [REDACTED] \\n api_key=[REDACTED]"',
+      ],
+    ] as const) {
+      const pathOut = redactSensitiveUiText(pathInput);
+      expect(pathOut).toBe(pathExpected);
+      expect(redactSensitiveUiText(pathOut)).toBe(pathOut);
+    }
 
     const pathStressStart = performance.now();
     const spaceyUserPath = `C:\\Users\\John${" ".repeat(20_000)}\\file.json (os error 5)`;
