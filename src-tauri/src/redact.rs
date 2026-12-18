@@ -1986,10 +1986,9 @@ fn match_structural_quoted_string_at(
     has_valid_delim.then_some(after)
 }
 
-struct ContainerStep {
-    pos: usize,
-    is_cut: bool,
-    unclosed_quote: bool,
+enum ContainerStep {
+    Next { pos: usize, unclosed_quote: bool },
+    Cut(usize),
 }
 
 fn step_container_quote_or_bs(
@@ -2002,9 +2001,8 @@ fn step_container_quote_or_bs(
         if let Some((_, _, next_i)) =
             parse_quoted_value_span_inner(bytes, pos, enclosing, &[], false, allow_newlines)
         {
-            return Some(ContainerStep {
+            return Some(ContainerStep::Next {
                 pos: next_i.max(pos + 1),
-                is_cut: false,
                 unclosed_quote: false,
             });
         }
@@ -2020,28 +2018,23 @@ fn step_container_quote_or_bs(
             same_in_enclosing,
             allow_newlines,
         ) {
-            return Some(ContainerStep {
+            return Some(ContainerStep::Next {
                 pos: after_empty,
-                is_cut: false,
-                unclosed_quote: true,
+                unclosed_quote: false,
             });
         }
         if same_in_enclosing {
-            return Some(ContainerStep {
-                pos: pos + (qlen - 1).saturating_sub(bs_depth),
-                is_cut: true,
-                unclosed_quote: true,
-            });
+            return Some(ContainerStep::Cut(
+                pos + (qlen - 1).saturating_sub(bs_depth),
+            ));
         }
-        return Some(ContainerStep {
+        return Some(ContainerStep::Next {
             pos: pos + qlen,
-            is_cut: false,
             unclosed_quote: true,
         });
     }
-    (bytes[pos] == b'\\').then(|| ContainerStep {
+    (bytes[pos] == b'\\').then(|| ContainerStep::Next {
         pos: pos + count_leading_backslashes(bytes, pos),
-        is_cut: false,
         unclosed_quote: false,
     })
 }
@@ -2127,14 +2120,22 @@ fn continue_container_scan(
 
     while p < end_limit && (allow_newlines || !matches!(bounded[p], b'\r' | b'\n')) {
         if let Some(step) = step_container_quote_or_bs(bounded, p, enclosing, allow_newlines) {
-            if step.unclosed_quote {
-                state.saw_unclosed_quote = true;
+            match step {
+                ContainerStep::Next {
+                    pos: next,
+                    unclosed_quote,
+                } => {
+                    if unclosed_quote {
+                        state.saw_unclosed_quote = true;
+                    }
+                    p = next;
+                    continue;
+                }
+                ContainerStep::Cut(cut) => {
+                    state.saw_unclosed_quote = true;
+                    return (cut, false);
+                }
             }
-            if step.is_cut {
-                return (step.pos, false);
-            }
-            p = step.pos;
-            continue;
         }
         if matches!(bounded[p], b'{' | b'[') || (state.track_parens && bounded[p] == b'(') {
             state.push_opener(bounded[p]);
@@ -3238,6 +3239,7 @@ fn clear_quote_close_cache_from(
     cache[from.min(MAX_QUOTE_STACK_DEPTH)..].fill(None);
 }
 
+#[derive(Clone)]
 struct ScanContext {
     open_quote: Option<(u8, usize)>,
     quote_stack: Vec<(u8, usize)>,
@@ -3350,10 +3352,12 @@ fn advance_scan_char(
                 &mut ctx.open_quote,
             );
             prune_container_stack(&mut ctx.container_stack, ctx.quote_stack.len());
-            clear_quote_close_cache_from(
-                &mut ctx.multiline_quote_close_pos,
-                ctx.quote_stack.len().min(prev_len),
-            );
+            if ctx.quote_stack.len() < prev_len {
+                clear_quote_close_cache_from(
+                    &mut ctx.multiline_quote_close_pos,
+                    ctx.quote_stack.len(),
+                );
+            }
         } else {
             ctx.open_quote = None;
         }
@@ -3704,17 +3708,7 @@ fn simulate_non_strict_outer_spans(
     cursor: usize,
     ctx: &ScanContext,
 ) -> Option<NonStrictOuterSpans> {
-    let mut sim_ctx = ScanContext {
-        open_quote: ctx.open_quote,
-        quote_stack: ctx.quote_stack.clone(),
-        container_stack: ctx.container_stack.clone(),
-        trailing_backslashes: ctx.trailing_backslashes,
-        no_unescaped_quote_start: ctx.no_unescaped_quote_start,
-        multiline_fail_budget: ctx.multiline_fail_budget,
-        multiline_quote_scan_budget: ctx.multiline_quote_scan_budget,
-        multiline_quote_close_pos: ctx.multiline_quote_close_pos,
-        single_line_fail_budget: ctx.single_line_fail_budget,
-    };
+    let mut sim_ctx = ctx.clone();
     let (_, sim_start) = advance_scan_char(input, bytes, i, &mut sim_ctx)?;
     let mut raw_steps = Vec::new();
     let mut crossing = None;
@@ -3992,6 +3986,8 @@ fn find_multiline_closing_quote_len(
             }
         }
     }
+    let close_quote_pos =
+        |end: usize| skip_inline_ascii_ws(bytes, advance_closing_wrappers(bytes, end).0);
     let scan_seed = |seed: ContainerScanState, budget: &mut usize| -> Option<(usize, usize)> {
         if seed.is_empty() {
             return None;
@@ -4006,8 +4002,7 @@ fn find_multiline_closing_quote_len(
             &mut single_state,
         );
         if balanced {
-            let (after_w, _) = advance_closing_wrappers(bytes, end);
-            let close_pos = skip_inline_ascii_ws(bytes, after_w);
+            let close_pos = close_quote_pos(end);
             if let Some(len) = match_enclosing_quote(close_pos, false) {
                 return Some((len, close_pos));
             }
@@ -4016,7 +4011,7 @@ fn find_multiline_closing_quote_len(
             }
         } else {
             let hit_newline = end < bytes.len() && matches!(bytes[end], b'\r' | b'\n');
-            if !hit_newline && !single_state.saw_unclosed_quote {
+            if end >= bytes.len() || (!hit_newline && !single_state.saw_unclosed_quote) {
                 return None;
             }
         }
@@ -4029,8 +4024,7 @@ fn find_multiline_closing_quote_len(
             continue_container_scan(bytes, next_idx, enclosing, true, limit, &mut ml_state);
         *budget = budget.saturating_sub(ml_end.saturating_sub(next_idx));
         if ml_balanced {
-            let (after_w, _) = advance_closing_wrappers(bytes, ml_end);
-            let close_pos = skip_inline_ascii_ws(bytes, after_w);
+            let close_pos = close_quote_pos(ml_end);
             match_enclosing_quote(close_pos, false).map(|len| (len, close_pos))
         } else {
             None
@@ -4110,11 +4104,13 @@ fn find_open_container_in_decoded_spans(
         let mut p = s.start;
         while p < s.end {
             if let Some(step) = step_container_quote_or_bs(parsed_bytes, p, &[], false) {
-                if step.is_cut {
-                    break;
+                match step {
+                    ContainerStep::Next { pos: next, .. } => {
+                        p = next.max(p + 1);
+                        continue;
+                    }
+                    ContainerStep::Cut(_) => break,
                 }
-                p = step.pos.max(p + 1);
-                continue;
             }
             if matches!(parsed_bytes[p], b'[' | b'{') {
                 let mut state = ContainerScanState::new();
@@ -8904,6 +8900,36 @@ mod tests {
                 "prefix ' cookie: 's1'\x0c\n  token: 's2'",
                 "prefix ' cookie: '[REDACTED]'\x0c\n  token: '[REDACTED]'",
                 &["s1", "s2"][..],
+            ),
+            (
+                "prefix ' api_key: [\n  's1'\n] 'x': 's2' cookie: ' s3'",
+                "prefix ' api_key: [REDACTED] 'x': 's2' cookie: [REDACTED]",
+                &["s1", "s3"][..],
+            ),
+            (
+                "a='\"api_key: [\n  \\\"s1\\\"\n]\"   '\x0bcookie: 's2' s3",
+                "a='\"api_key: [REDACTED]\"   '\x0bcookie: [REDACTED]",
+                &["s1", "s2", "s3"][..],
+            ),
+            (
+                "a='\"api_key: [\n  \\\"s1\\\"\n]\"   '\x0ccookie: 's2' s3",
+                "a='\"api_key: [REDACTED]\"   '\x0ccookie: [REDACTED]",
+                &["s1", "s2", "s3"][..],
+            ),
+            (
+                "a='\"api_key: [\n  \\\"s1\\\"\n]\"\x0b\x0c' cookie: 's2' s3",
+                "a='\"api_key: [REDACTED]\"\x0b\x0c' cookie: [REDACTED]",
+                &["s1", "s2", "s3"][..],
+            ),
+            (
+                "a='{\"k1\": \"api_key: [\n  \\\"s1\\\"\n]\", \"m\": \"x\n  b='api_key: [\n  \\\"s2\\\"\n] cookie: 's3' s4\", \"n\": \"v\"}'",
+                "a='{\"k1\": \"api_key: [REDACTED]\", \"m\": \"x\n  b='api_key: [REDACTED] cookie: [REDACTED]\", \"n\": \"v\"}'",
+                &["s1", "s2", "s3", "s4"][..],
+            ),
+            (
+                "a='([\"api_key: [\n  \\\"s1\\\"\n]\", \"\"], \"w\")' cookie: 's2' s3",
+                "a='([\"api_key: [REDACTED]\", \"\"], \"w\")' cookie: [REDACTED]",
+                &["s1", "s2", "s3"][..],
             ),
         ];
         for (input, expected, forbidden) in secret_cases {

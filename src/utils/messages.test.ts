@@ -3275,6 +3275,36 @@ describe("message catalog, error mapping, and edge helpers", () => {
         'prefix \' cookie: \'[REDACTED]\'\f\n  token: \'[REDACTED]\'',
         ["s1", "s2"],
       ],
+      [
+        'prefix \' api_key: [\n  \'s1\'\n] \'x\': \'s2\' cookie: \' s3\'',
+        'prefix \' api_key: [REDACTED] \'x\': \'s2\' cookie: [REDACTED]',
+        ["s1", "s3"],
+      ],
+      [
+        'a=\'"api_key: [\n  \\"s1\\"\n]"   \'\vcookie: \'s2\' s3',
+        'a=\'"api_key: [REDACTED]"   \'\vcookie: [REDACTED]',
+        ["s1", "s2", "s3"],
+      ],
+      [
+        'a=\'"api_key: [\n  \\"s1\\"\n]"   \'\fcookie: \'s2\' s3',
+        'a=\'"api_key: [REDACTED]"   \'\fcookie: [REDACTED]',
+        ["s1", "s2", "s3"],
+      ],
+      [
+        'a=\'"api_key: [\n  \\"s1\\"\n]"\v\f\' cookie: \'s2\' s3',
+        'a=\'"api_key: [REDACTED]"\v\f\' cookie: [REDACTED]',
+        ["s1", "s2", "s3"],
+      ],
+      [
+        'a=\'{"k1": "api_key: [\n  \\"s1\\"\n]", "m": "x\n  b=\'api_key: [\n  \\"s2\\"\n] cookie: \'s3\' s4", "n": "v"}\'',
+        'a=\'{"k1": "api_key: [REDACTED]", "m": "x\n  b=\'api_key: [REDACTED] cookie: [REDACTED]", "n": "v"}\'',
+        ["s1", "s2", "s3", "s4"],
+      ],
+      [
+        'a=\'(["api_key: [\n  \\"s1\\"\n]", ""], "w")\' cookie: \'s2\' s3',
+        'a=\'(["api_key: [REDACTED]", ""], "w")\' cookie: [REDACTED]',
+        ["s1", "s2", "s3"],
+      ],
     ];
     for (const [input, expected, forbidden] of decodedRegressionCases) {
       const out = redactSensitiveUiText(input);
