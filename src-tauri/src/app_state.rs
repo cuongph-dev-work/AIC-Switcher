@@ -121,6 +121,17 @@ impl Drop for CliUpdateLockGuard<'_> {
     }
 }
 
+#[derive(Debug)]
+struct KeyNotFoundError;
+
+impl std::fmt::Display for KeyNotFoundError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("proxy extra key not found")
+    }
+}
+
+impl std::error::Error for KeyNotFoundError {}
+
 async fn wait_for_lock_release(
     notify: &Notify,
     deadline: tokio::time::Instant,
@@ -1459,15 +1470,15 @@ impl AppController {
         Ok(snap)
     }
 
-    async fn start_proxy_internal(&self, expected_epoch: u64) -> Result<(), ErrorPayload> {
+    async fn start_proxy_internal(&self, expected_epoch: u64) -> Result<bool, ErrorPayload> {
         let _control = self.proxy_control_lock.lock().await;
         if !self.runtime.matches_proxy_intent(true, expected_epoch) {
-            return Ok(());
+            return Ok(false);
         }
 
         let _rot_guard = self.rotate_key_lock.lock().await;
         if !self.runtime.matches_proxy_intent(true, expected_epoch) {
-            return Ok(());
+            return Ok(false);
         }
 
         let state = self.load_state_async().await?;
@@ -1481,7 +1492,7 @@ impl AppController {
                 .as_ref()
                 .is_some_and(|handle| handle.owns_listener(port, allow_lan))
         {
-            return Ok(());
+            return Ok(false);
         }
 
         if let Some(mut old_handle) = handle_guard.take() {
@@ -1520,7 +1531,7 @@ impl AppController {
         };
 
         if !self.runtime.matches_proxy_intent(true, expected_epoch) {
-            return Ok(());
+            return Ok(false);
         }
 
         if allow_lan {
@@ -1566,7 +1577,7 @@ impl AppController {
         };
 
         if !self.runtime.matches_proxy_intent(true, expected_epoch) {
-            return Ok(());
+            return Ok(false);
         }
         let listener = match ProxyServerHandle::bind_for_mode(port, allow_lan).await {
             Ok(l) => l,
@@ -1602,7 +1613,7 @@ impl AppController {
         let server_handle = ProxyServerHandle::spawn_with_listener(listener, router_state);
         *handle_guard = Some(server_handle);
 
-        Ok(())
+        Ok(true)
     }
 
     /// CMD-14: start_codex_proxy
@@ -1612,7 +1623,7 @@ impl AppController {
         let state = self.load_state_async().await?;
         let snap = build_app_snapshot(&state, &self.runtime, Vec::new());
         emit_snapshot_and_tray(&state, &self.runtime, self.sink.as_ref());
-        res?;
+        let _ = res?;
         Ok(snap)
     }
 
@@ -1648,12 +1659,12 @@ impl AppController {
         expected_epoch: u64,
     ) -> Result<(), ErrorPayload> {
         let res = self.start_proxy_internal(expected_epoch).await;
-        if res.is_err() {
+        if matches!(res, Ok(true) | Err(_)) {
             if let Ok(state) = self.load_state_async().await {
                 emit_snapshot_and_tray(&state, &self.runtime, self.sink.as_ref());
             }
         }
-        res
+        res.map(|_| ())
     }
     /// CMD-16: set_proxy_failover_threshold
     pub async fn set_proxy_failover_threshold(
@@ -1866,13 +1877,13 @@ impl AppController {
                         let Some(entry) =
                             st.proxy_config.extra_keys.iter_mut().find(|k| k.id == id_save)
                         else {
-                            return Err(anyhow::anyhow!("not_found"));
+                            return Err(anyhow::Error::new(KeyNotFoundError));
                         };
                         entry.enabled = target_enabled;
                         Ok(st.clone())
                     })
                     .map_err(|e| {
-                        if e.to_string().contains("not_found") {
+                        if e.downcast_ref::<KeyNotFoundError>().is_some() {
                             ErrorPayload::new(ErrorCode::ErrNotFound, MSG20_NOT_FOUND)
                         } else {
                             ErrorPayload::new(ErrorCode::ErrUpstream, format_msg40(&format!("{e:#}")))
@@ -1919,13 +1930,13 @@ impl AppController {
                         let Some(entry) =
                             st.proxy_config.extra_keys.iter_mut().find(|k| k.id == key_id)
                         else {
-                            return Err(anyhow::anyhow!("not_found"));
+                            return Err(anyhow::Error::new(KeyNotFoundError));
                         };
                         entry.name = clean_name;
                         Ok(st.clone())
                     })
                     .map_err(|e| {
-                        if e.to_string().contains("not_found") {
+                        if e.downcast_ref::<KeyNotFoundError>().is_some() {
                             ErrorPayload::new(ErrorCode::ErrNotFound, MSG20_NOT_FOUND)
                         } else {
                             ErrorPayload::new(ErrorCode::ErrUpstream, format_msg40(&format!("{e:#}")))
@@ -2407,7 +2418,10 @@ impl AppController {
             None
         };
 
-        let initial_state = self.load_state_async().await?;
+        let initial_state = self
+            .load_state_async()
+            .await
+            .map_err(|e| ErrorPayload::new(ErrorCode::ErrUpstream, format_msg40(&e.message)))?;
         let codex_patch = req.codex_binary_patch.clone();
         let agy_patch = req.agy_binary_patch.clone();
         let current_setups = initial_state.tool_setups.clone();
@@ -2485,7 +2499,10 @@ impl AppController {
 
         // Hold proxy_control_lock continuously across Steps 2-5.
         let mut _control = self.proxy_control_lock.lock().await;
-        let current_state = self.load_state_async().await?;
+        let current_state = self
+            .load_state_async()
+            .await
+            .map_err(|e| ErrorPayload::new(ErrorCode::ErrUpstream, format_msg40(&e.message)))?;
         let bound_info = {
             let guard = self.proxy_handle.read().await;
             guard.as_ref().and_then(ProxyServerHandle::bound_config)
@@ -2506,7 +2523,8 @@ impl AppController {
                 Arc::clone(&self.runtime),
                 Arc::clone(&self.locks),
                 Arc::clone(&self.sink),
-            )?;
+            )
+            .map_err(|e| ErrorPayload::new(ErrorCode::ErrUpstream, format_msg40(&e.message)))?;
             PendingRebind::PreBoundPortChange {
                 listener,
                 router_state,
@@ -2538,18 +2556,27 @@ impl AppController {
                     router_state,
                 },
                 Err(bind_err) => {
+                    let msg07 = format!(
+                        "Cổng {old_port} đang được tiến trình khác sử dụng. Hãy chọn cổng khác trong Settings."
+                    );
                     let restored = self
-                        .restore_listener_or_mark_errored(
-                            old_port,
-                            old_allow_lan,
-                            &bind_err.message,
-                        )
+                        .restore_listener_or_mark_errored(old_port, old_allow_lan, &msg07)
                         .await;
                     drop(_control);
                     if !restored {
                         emit_snapshot_and_tray(&current_state, &self.runtime, self.sink.as_ref());
                     }
-                    return Err(bind_err);
+                    if bind_err.code == ErrorCode::ErrConflict {
+                        return Err(bind_err);
+                    }
+                    return Err(ErrorPayload::new(
+                        ErrorCode::ErrUpstream,
+                        if restored {
+                            format_msg40(&bind_err.message)
+                        } else {
+                            format_msg41(&bind_err.message)
+                        },
+                    ));
                 }
             }
         } else {
@@ -3256,6 +3283,7 @@ mod tests {
     #[derive(Default)]
     struct TestSink {
         snapshots: StdMutex<Vec<AppSnapshot>>,
+        tray_rebuilds: std::sync::atomic::AtomicUsize,
     }
 
     impl AppEventSink for TestSink {
@@ -3267,7 +3295,9 @@ mod tests {
         fn emit_codex_login_done(&self, _event: &crate::models::LoginDoneEvent) {}
         fn emit_agy_login_done(&self, _event: &crate::models::LoginDoneEvent) {}
         fn emit_navigate_tab(&self, _event: &NavigateTabEvent) {}
-        fn rebuild_tray(&self) {}
+        fn rebuild_tray(&self) {
+            self.tray_rebuilds.fetch_add(1, Ordering::AcqRel);
+        }
     }
 
     struct MockAgy {
@@ -4778,6 +4808,50 @@ mod tests {
         assert!(final_state.proxy_config.extra_keys.is_empty());
         assert!(ctrl.runtime.read_primary_secret_for_diagnostics().is_empty());
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn recover_proxy_listener_emits_snapshot_and_tray_on_success() {
+        let dir = std::env::temp_dir().join(format!("aisw-recover-emit-{}", Uuid::new_v4()));
+        let store = Store::for_test(dir.clone()).unwrap();
+        let free = ProxyServerHandle::bind_loopback(0).await.unwrap();
+        let port = free.local_addr().unwrap().port();
+        drop(free);
+
+        let mut st = StoredState::default();
+        st.proxy_config.port = port;
+        st.proxy_config.allow_lan = false;
+        st.settings.auto_start_proxy = false;
+        store.save_state(&st).unwrap();
+
+        let sink = Arc::new(TestSink::default());
+        let mut ctrl =
+            AppController::new(store.clone(), Arc::clone(&sink) as Arc<dyn AppEventSink>);
+        ctrl.cli_detect_backend = Arc::new(MockCliDetect);
+        ctrl.agy_backend = Arc::new(MockAgy::with_emails(vec![], None));
+
+        let _ = ctrl.load_snapshot().await.unwrap();
+        sink.snapshots.lock().unwrap().clear();
+        sink.tray_rebuilds.store(0, Ordering::Release);
+
+        let epoch = ctrl.runtime.set_proxy_intent(true);
+        ctrl.recover_proxy_listener(epoch).await.unwrap();
+
+        assert!(ctrl.runtime.is_running());
+        let emitted = sink.snapshots.lock().unwrap().clone();
+        assert!(
+            emitted
+                .iter()
+                .any(|snap| snap.proxy_status.state == ProxyServerState::Running),
+            "recover_proxy_listener must emit Running snapshot when listener recovers"
+        );
+        assert!(
+            sink.tray_rebuilds.load(Ordering::Acquire) >= 1,
+            "recover_proxy_listener must rebuild tray when listener recovers"
+        );
+
+        ctrl.shutdown_gracefully().await;
         let _ = fs::remove_dir_all(&dir);
     }
 }

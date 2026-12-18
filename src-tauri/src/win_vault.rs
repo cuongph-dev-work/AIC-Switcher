@@ -635,6 +635,15 @@ pub fn load_keys_for_start_locked(
     let primary_secret = loaded.into_secret();
     let primary_hash = sha256_secret(&primary_secret);
     let primary_key_last4 = extract_key_last4(&primary_secret);
+    let _ = store.update_state_if_changed(|st| {
+        let needs_sync = st.proxy_config.key_prefix != DEFAULT_KEY_PREFIX
+            || st.proxy_config.key_last4 != primary_key_last4;
+        if needs_sync {
+            st.proxy_config.key_prefix = DEFAULT_KEY_PREFIX.to_string();
+            st.proxy_config.key_last4 = primary_key_last4.clone();
+        }
+        Ok((needs_sync, ()))
+    });
     let (extra_hashes, extra_key_warning) =
         compute_extra_keys_read_view(store, configured_extra_keys, true);
 
@@ -1749,6 +1758,12 @@ mod tests {
         assert!(!no_regen.proxy_key_ok);
         assert!(no_regen.proxy_key_warning);
         assert!(!no_regen_store.proxy_key_path().exists());
+
+        // Initializing primary key via load_keys_for_start_locked(..., true, ...) syncs keyPrefix/keyLast4 to state.json.
+        let start_sync = load_keys_for_start_locked(&no_regen_store, true, &[]).unwrap();
+        let synced_state = no_regen_store.load_state_resilient().unwrap().state;
+        assert_eq!(synced_state.proxy_config.key_prefix, start_sync.primary_key_prefix);
+        assert_eq!(synced_state.proxy_config.key_last4, start_sync.primary_key_last4);
 
         let _ = fs::remove_dir_all(&dir);
     }

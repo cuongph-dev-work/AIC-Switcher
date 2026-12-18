@@ -205,5 +205,81 @@ mod tests {
 
         let err = parse_value::<TodayQuery>(serde_json::json!({ "input": {} })).unwrap_err();
         assert_eq!(err.code, ErrorCode::ErrValidation);
+
+        assert_eq!(
+            parse_value::<CreateProxyKeyRequest>(serde_json::json!({ "name": "Laptop" })),
+            Ok(CreateProxyKeyRequest {
+                name: "Laptop".into()
+            })
+        );
+        assert_eq!(
+            parse_value::<ProxyKeyIdRequest>(serde_json::json!({ "keyId": "pkey_0123abcd" })),
+            Ok(ProxyKeyIdRequest {
+                key_id: "pkey_0123abcd".into()
+            })
+        );
+        assert_eq!(
+            parse_value::<SetProxyKeyEnabledRequest>(
+                serde_json::json!({ "keyId": "pkey_0123abcd", "enabled": false })
+            ),
+            Ok(SetProxyKeyEnabledRequest {
+                key_id: "pkey_0123abcd".into(),
+                enabled: false
+            })
+        );
+        assert_eq!(
+            parse_value::<RenameProxyKeyRequest>(
+                serde_json::json!({ "keyId": "pkey_0123abcd", "name": "Desktop" })
+            ),
+            Ok(RenameProxyKeyRequest {
+                key_id: "pkey_0123abcd".into(),
+                name: "Desktop".into()
+            })
+        );
+
+        for invalid in [
+            serde_json::json!({ "input": { "name": "Laptop" } }),
+            serde_json::json!({ "request": { "name": "Laptop" } }),
+            serde_json::json!({ "req": { "name": "Laptop" } }),
+            serde_json::json!({ "name": "Laptop", "extra": 1 }),
+        ] {
+            assert_eq!(
+                parse_value::<CreateProxyKeyRequest>(invalid).unwrap_err().code,
+                ErrorCode::ErrValidation
+            );
+        }
+        for invalid in [
+            serde_json::json!({ "input": { "keyId": "pkey_0123abcd" } }),
+            serde_json::json!({ "request": { "keyId": "pkey_0123abcd" } }),
+            serde_json::json!({ "req": { "keyId": "pkey_0123abcd" } }),
+            serde_json::json!({ "keyId": "pkey_0123abcd", "extra": true }),
+        ] {
+            assert_eq!(
+                parse_value::<ProxyKeyIdRequest>(invalid).unwrap_err().code,
+                ErrorCode::ErrValidation
+            );
+        }
+        for invalid in [
+            serde_json::json!({ "input": { "keyId": "pkey_0123abcd", "enabled": true } }),
+            serde_json::json!({ "request": { "keyId": "pkey_0123abcd", "enabled": true } }),
+            serde_json::json!({ "req": { "keyId": "pkey_0123abcd", "enabled": true } }),
+            serde_json::json!({ "keyId": "pkey_0123abcd", "enabled": true, "extra": 1 }),
+        ] {
+            assert_eq!(
+                parse_value::<SetProxyKeyEnabledRequest>(invalid).unwrap_err().code,
+                ErrorCode::ErrValidation
+            );
+        }
+        for invalid in [
+            serde_json::json!({ "input": { "keyId": "pkey_0123abcd", "name": "Desktop" } }),
+            serde_json::json!({ "request": { "keyId": "pkey_0123abcd", "name": "Desktop" } }),
+            serde_json::json!({ "req": { "keyId": "pkey_0123abcd", "name": "Desktop" } }),
+            serde_json::json!({ "keyId": "pkey_0123abcd", "name": "Desktop", "extra": 1 }),
+        ] {
+            assert_eq!(
+                parse_value::<RenameProxyKeyRequest>(invalid).unwrap_err().code,
+                ErrorCode::ErrValidation
+            );
+        }
     }
 }

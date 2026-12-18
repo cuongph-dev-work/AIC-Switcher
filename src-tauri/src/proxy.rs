@@ -106,6 +106,13 @@ pub struct ProxyServerHandle {
 
 impl ProxyServerHandle {
     pub(crate) fn bound_config(&self) -> Option<(bool, u16)> {
+        if !self
+            .join_handle
+            .as_ref()
+            .is_some_and(|handle| !handle.is_finished())
+        {
+            return None;
+        }
         self.address.map(|addr| {
             let allow_lan = addr.ip() == std::net::IpAddr::V4(Ipv4Addr::UNSPECIFIED);
             (allow_lan, addr.port())
@@ -225,8 +232,7 @@ async fn not_found_handler() -> Response {
 
 fn parse_rfc1918_host_with_port(host_str: &str, expected_port: u16) -> Option<Ipv4Addr> {
     let (ip_part, port_part) = host_str.split_once(':')?;
-    let port = port_part.parse::<u16>().ok()?;
-    if port != expected_port {
+    if port_part != expected_port.to_string() {
         return None;
     }
     let ip = ip_part.parse::<Ipv4Addr>().ok()?;
@@ -4391,6 +4397,14 @@ mod tests {
         );
         assert_eq!(
             parse_rfc1918_host_with_port(&format!("evil.local:{port}"), port),
+            None
+        );
+        assert_eq!(
+            parse_rfc1918_host_with_port(&format!("192.168.1.5:+{port}"), port),
+            None
+        );
+        assert_eq!(
+            parse_rfc1918_host_with_port(&format!("192.168.1.5:0{port}"), port),
             None
         );
 
