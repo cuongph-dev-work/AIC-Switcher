@@ -3305,6 +3305,26 @@ describe("message catalog, error mapping, and edge helpers", () => {
         'a=\'(["api_key: [REDACTED]", ""], "w")\' cookie: [REDACTED]',
         ["s1", "s2", "s3"],
       ],
+      [
+        'a="([api_key: [\n  1\n], "", 2])" cookie: "s2" s3',
+        'a="([api_key: [REDACTED], "", 2])" cookie: [REDACTED]',
+        ["s2", "s3"],
+      ],
+      [
+        'a="({k: api_key: [\n  1\n], cookie: "s2", m: ""\n, n: 2})"',
+        'a="({k: api_key: [REDACTED], cookie: "[REDACTED]", m: ""\n, n: 2})"',
+        ["s2"],
+      ],
+      [
+        'a=\'(["api_key: [\n  \\"s1\\"\n]", "',
+        'a=\'(["api_key: [REDACTED]", "',
+        ["s1"],
+      ],
+      [
+        'a=`{"k": "api_key: [\n  \\"s1\\"\n]", "m": z" ` b=`api_key: [\n  \\"s2\\"\n] cookie: `s3` s4", "n": "v"}`',
+        'a=`{"k": "api_key: [REDACTED]", "m": z" ` b=`api_key: [REDACTED] cookie: [REDACTED]',
+        ["s1", "s2", "s3", "s4"],
+      ],
     ];
     for (const [input, expected, forbidden] of decodedRegressionCases) {
       const out = redactSensitiveUiText(input);

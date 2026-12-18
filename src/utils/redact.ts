@@ -841,15 +841,16 @@ function matchStructuralQuotedStringAt(
   return hasValidDelim ? after : null;
 }
 
+type ContainerStep =
+  | { kind: "next"; pos: number; unclosedQuote?: boolean }
+  | { kind: "cut"; cut: number };
+
 function stepContainerQuoteOrBs(
   input: string,
   pos: number,
   enclosingQuotes: readonly EnclosingQuote[],
   allowNewlines = false,
-):
-  | { kind: "next"; pos: number; unclosedQuote?: boolean }
-  | { kind: "cut"; cut: number; unclosedQuote?: boolean }
-  | null {
+): ContainerStep | null {
   const opener = detectQuoteOpenerAt(input, pos);
   if (opener) {
     const quoted = parseQuotedValueSpan(
@@ -881,7 +882,7 @@ function stepContainerQuoteOrBs(
     if (sameInEnclosing) {
       return {
         kind: "cut",
-        cut: pos + (opener.openLen - 1) - opener.depth,
+        cut: pos + Math.max(0, opener.openLen - 1 - opener.depth),
       };
     }
     return { kind: "next", pos: pos + opener.openLen, unclosedQuote: true };
@@ -1398,11 +1399,10 @@ function findMultilineClosingQuoteLen(
       if (keep > 0) return { keepLen: keep, closePos };
       if (!singleState.sawUnclosedQuote) return null;
     } else {
-      const hitNewline =
-        single.end < input.length && LINE_BREAK_CHARS.has(input[single.end]);
+      if (single.end >= input.length) return null;
       if (
-        single.end >= input.length ||
-        (!hitNewline && !singleState.sawUnclosedQuote)
+        !LINE_BREAK_CHARS.has(input[single.end]) &&
+        !singleState.sawUnclosedQuote
       ) {
         return null;
       }
