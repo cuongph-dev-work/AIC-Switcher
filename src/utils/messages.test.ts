@@ -1229,6 +1229,60 @@ describe("message catalog, error mapping, and edge helpers", () => {
         'api_key="[REDACTED]\\nauth.token="[REDACTED]""',
       ],
       [
+        '{"error":"token=\\\\nBearer my_secret"}',
+        '{"error":"token=\\\\nBearer [REDACTED]"}',
+      ],
+      [
+        "api_key=[1]\\tBearer my_secret",
+        "api_key=[REDACTED]\\tBearer [REDACTED]",
+      ],
+      [
+        "api_key=[1]\\\\napi_key: my_secret",
+        "api_key=[REDACTED]\\\\napi_key: [REDACTED]",
+      ],
+      [
+        'Upstream error "token\\u003dmy_secret_123"',
+        'Upstream error "token=[REDACTED]"',
+      ],
+      [
+        '{"error": "rejected \\"api_key\\\\u003dmy_secret_123\\""}',
+        '{"error": "rejected \\"api_key=[REDACTED]\\""}',
+      ],
+      [
+        '{"error": "bad auth; \\"Authorization\\\\u003a DPoP my_secret\\""}',
+        '{"error": "bad auth; \\"Authorization: [REDACTED]\\""}',
+      ],
+      [
+        '{"error": "bad \\" near api_key=[\\"\\" \\"my_secret\\"]"}',
+        '{"error": "bad \\" near api_key=[REDACTED]"}',
+      ],
+      [
+        '{"error": "bad \\" near api_key=[\\" \\" \\"my_secret\\"]"}',
+        '{"error": "bad \\" near api_key=[REDACTED]"}',
+      ],
+      ["clients'token': 'my_secret'", "clients'token': '[REDACTED]'"],
+      ["user's'api_key':'my_secret'", "user's'api_key':'[REDACTED]'"],
+      [
+        '{"error": "Set-Cookie:\\r\\n  session=super_secret; HttpOnly"}',
+        '{"error": "Set-Cookie:\\r\\n  [REDACTED]"}',
+      ],
+      [
+        '{"error": "Cookie:\\n  sid=super_secret"}',
+        '{"error": "Cookie:\\n  [REDACTED]"}',
+      ],
+      [
+        '{"error": "Cookie: a=1;\\r\\n  sid=super_secret"}',
+        '{"error": "Cookie: [REDACTED]"}',
+      ],
+      [
+        '{"error": "token=\\n  \'my_secret\'"}',
+        '{"error": "token=\\n  \'[REDACTED]\'"}',
+      ],
+      [
+        '{"error": "key:\\n  \'my_secret\'"}',
+        '{"error": "key:\\n  \'[REDACTED]\'"}',
+      ],
+      [
         'token=abc\\\\t\\\\\\\\\\\\\\\\"api_key\\\\\\\\\\\\\\\\": \\\\\\\\\\\\\\\\"secret\\\\\\\\\\\\\\\\"',
         'token=[REDACTED]\\\\t\\\\\\\\\\\\\\\\"api_key\\\\\\\\\\\\\\\\": \\\\\\\\\\\\\\\\"[REDACTED]"',
       ],
@@ -1671,6 +1725,21 @@ describe("message catalog, error mapping, and edge helpers", () => {
     );
     expect(redactSensitiveUiText(budgetCutoffOut)).toBe(budgetCutoffOut);
     expect(performance.now() - budgetCutoffStart).toBeLessThan(250);
+
+    const repeatedContainerStress = `token="${'["a"] '.repeat(40_000)}"a"]`;
+    const repeatedContainerStart = performance.now();
+    const repeatedContainerOut = redactSensitiveUiText(repeatedContainerStress);
+    expect(repeatedContainerOut).toBe('token="[REDACTED]"a"]');
+    expect(redactSensitiveUiText(repeatedContainerOut)).toBe(
+      repeatedContainerOut,
+    );
+    expect(performance.now() - repeatedContainerStart).toBeLessThan(250);
+
+    expect(
+      redactSensitiveUiText(
+        '{"err":"Failed \\u0043:\\\\Users\\\\Alice\\\\state.json"}',
+      ),
+    ).toBe('{"err":"Failed [REDACTED]"}');
 
     const pathStressStart = performance.now();
     const spaceyUserPath = `C:\\Users\\John${" ".repeat(20_000)}\\file.json (os error 5)`;

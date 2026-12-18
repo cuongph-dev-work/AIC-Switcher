@@ -105,15 +105,17 @@ const CLOSING_DOUBLE_QUOTE_BOUNDARY_CHARS = new Set([
   "'",
   ">",
 ]);
-const OPENING_DOUBLE_QUOTE_PREV_CHARS = new Set([
-  "",
+const OPENING_DOUBLE_QUOTE_DELIMS = new Set([
   ":",
   ",",
   "[",
   "=",
   "(",
-  "\n",
-  "\r",
+  ";",
+  "{",
+  "}",
+  "]",
+  ")",
 ]);
 
 const IDENT_CHAR_REGEX = /^[a-zA-Z0-9_]$/;
@@ -657,6 +659,38 @@ function skipStructuralWs(
   return cursor;
 }
 
+function nextQuotesContinueContainer(
+  input: string,
+  start: number,
+  opener: QuoteOpener,
+  allowNewlines: boolean,
+): boolean {
+  const limit = Math.min(input.length, start + MAX_JSON_ARRAY_TAIL_BYTES);
+  let p = start;
+  for (let count = 0; count < MAX_JSON_ARRAY_TAIL_ELEMS; count += 1) {
+    const next = skipJsonStringAt(input, p, opener.depth, opener.q, limit);
+    if (next === null) {
+      return false;
+    }
+    const afterWs = Math.min(
+      limit,
+      allowNewlines ? skipJsonWs(input, next) : skipJsonInlineWs(input, next),
+    );
+    if (
+      afterWs < input.length &&
+      (STRICT_JSON_CONTAINER_DELIMS.has(input[afterWs]) ||
+        input[afterWs] === ";")
+    ) {
+      return true;
+    }
+    if (afterWs <= p) {
+      return false;
+    }
+    p = afterWs;
+  }
+  return false;
+}
+
 function matchStructuralQuotedStringAt(
   input: string,
   p: number,
@@ -695,8 +729,9 @@ function matchStructuralQuotedStringAt(
   const hasValidDelim =
     semiContinuesContainer ||
     (sameInEnclosing
-      ? nextNonWs < input.length &&
-        STRICT_JSON_CONTAINER_DELIMS.has(input[nextNonWs])
+      ? (nextNonWs < input.length &&
+          STRICT_JSON_CONTAINER_DELIMS.has(input[nextNonWs])) ||
+        nextQuotesContinueContainer(input, nextNonWs, opener, allowNewlines)
       : nextNonWs >= input.length ||
         STRICT_JSON_CONTAINER_DELIMS.has(input[nextNonWs]) ||
         LINE_BREAK_CHARS.has(input[nextNonWs]));
@@ -902,6 +937,34 @@ function tryRedactStructuredValue(
   };
 }
 
+function isOpeningDoubleQuoteAt(input: string, i: number): boolean {
+  return (
+    i === 0 ||
+    ALL_WS_CHARS.has(input[i - 1]) ||
+    OPENING_DOUBLE_QUOTE_DELIMS.has(input[i - 1]) ||
+    hasAnyEscapedWsBefore(input, i)
+  );
+}
+
+function isStrictJsonStringStart(input: string, i: number): boolean {
+  let j = i;
+  while (j > 0 && HORIZONTAL_WS.has(input[j - 1])) {
+    j -= 1;
+  }
+  if (j === 0) {
+    return true;
+  }
+  const prev = input[j - 1];
+  return (
+    prev === ":" ||
+    prev === "," ||
+    prev === "[" ||
+    prev === "=" ||
+    prev === "(" ||
+    LINE_BREAK_CHARS.has(prev)
+  );
+}
+
 function findDoubleQuotedJsonSpan(
   input: string,
   i: number,
@@ -912,7 +975,7 @@ function findDoubleQuotedJsonSpan(
   while (cursor < input.length) {
     const ch = input[cursor];
     if (escaped) {
-      if (ch === '"' || ch === "u") {
+      if (ch === '"' || ch === "u" || ch === "n" || ch === "r") {
         needsJsonIsolation = true;
       }
       escaped = false;
@@ -940,13 +1003,14 @@ function tryRedactDoubleQuotedStringValue(
   i: number,
   depth: number,
   isEscapedOpen: boolean,
-  lastNonWsChar: string,
+  quoteStack: readonly EnclosingQuote[],
   noUnescapedQuoteState: { start: number },
 ): ScanStepResult | null {
   if (
     depth >= MAX_JSON_STRING_DEPTH ||
     isEscapedOpen ||
-    !OPENING_DOUBLE_QUOTE_PREV_CHARS.has(lastNonWsChar) ||
+    hasEnclosingQuote(quoteStack, '"', 0) ||
+    !isOpeningDoubleQuoteAt(input, i) ||
     input[i] !== '"' ||
     (noUnescapedQuoteState.start !== -1 && i >= noUnescapedQuoteState.start)
   ) {
@@ -989,6 +1053,9 @@ function tryRedactDoubleQuotedStringValue(
       nextIndex: afterEnd,
     };
   } catch {
+    if (!isStrictJsonStringStart(input, i)) {
+      return null;
+    }
     // Malformed literal (e.g. unescaped newline/control char): isolate inner scan at depth + 1.
     const rawInner = input.slice(i + 1, cursor);
     const innerRedacted = redactAtDepth(rawInner, depth + 1);
@@ -1314,12 +1381,14 @@ function sensitiveKeyAssignmentSpan(
 }
 
 function standaloneAuthWordStart(trimmed: string): number | null {
-  const lower = trimmed.toLowerCase();
   for (const kw of STANDALONE_AUTH_SCHEMES) {
-    if (!lower.endsWith(kw)) {
+    if (trimmed.length < kw.length) {
       continue;
     }
     const prefixLen = trimmed.length - kw.length;
+    if (trimmed.slice(prefixLen).toLowerCase() !== kw) {
+      continue;
+    }
     if (
       prefixLen === 0 ||
       isKeyBoundaryChar(trimmed[prefixLen - 1]) ||
@@ -1421,7 +1490,12 @@ function skipJsonStringAt(
   }
   let k = pos + opener.openLen;
   while (k < limit && !LINE_BREAK_CHARS.has(input[k])) {
-    if (depth === 0 && input[k] === BACKSLASH_CHAR && k + 1 < limit) {
+    if (
+      depth === 0 &&
+      input[k] === BACKSLASH_CHAR &&
+      k + 1 < limit &&
+      !LINE_BREAK_CHARS.has(input[k + 1])
+    ) {
       k += 2;
       continue;
     }
@@ -2536,19 +2610,17 @@ function stepUnquotedBackslash(
     }
     if (
       nextCh === "t" &&
-      end > start &&
       isUnquotedAuthScheme(input, start, end, isAuthHeader)
     ) {
       return { stop: true, pos: end };
     }
-    if (nextCh === "n" || nextCh === "r" || (nextCh === "t" && end > start)) {
+    if (ALL_ESCAPED_WS_LETTERS.has(nextCh)) {
       return { stop: true, pos: runEnd - 1 };
     }
     return { stop: false, pos: runEnd };
   }
   if (
     k >= 2 &&
-    end > start &&
     ALL_ESCAPED_WS_LETTERS.has(nextCh) &&
     runEnd + 1 < input.length &&
     (startsNextRedactionAt(input, runEnd + 1) ||
@@ -3536,7 +3608,6 @@ function scanAndRedactSecrets(input: string, depth = 0): string {
   const quoteStack: EnclosingQuote[] = [];
   const containerStack: ContainerFrame[] = [];
   let trailingBackslashes = 0;
-  let lastNonWsChar = "";
   const noUnescapedQuoteState = { start: -1 };
   const multilineFailBudget = { remaining: len * 2 };
 
@@ -3566,7 +3637,7 @@ function scanAndRedactSecrets(input: string, depth = 0): string {
         i,
         depth,
         isEscapedOpen,
-        lastNonWsChar,
+        quoteStack,
         noUnescapedQuoteState,
       );
 
@@ -3581,9 +3652,6 @@ function scanAndRedactSecrets(input: string, depth = 0): string {
         i > 0 && i < len && !isKeyBoundaryChar(input[i])
           ? classifyQuoteEndingAt(input, i - 1)
           : null;
-      if (i > 0 && !ALL_WS_CHARS.has(input[i - 1])) {
-        lastNonWsChar = input[i - 1];
-      }
       trailingBackslashes = 0;
       continue;
     }
@@ -3594,11 +3662,9 @@ function scanAndRedactSecrets(input: string, depth = 0): string {
       containerStack.length = 0;
       openQuote = null;
       trailingBackslashes = 0;
-      lastNonWsChar = ch;
     } else if (ch === BACKSLASH_CHAR) {
       trailingBackslashes += 1;
       openQuote = null;
-      lastNonWsChar = ch;
     } else if (PLAIN_QUOTE_CHARS.has(ch)) {
       const bs = trailingBackslashes;
       const escapeLen = ESCAPABLE_QUOTE_CHARS.has(ch) ? bs : 0;
@@ -3609,15 +3675,11 @@ function scanAndRedactSecrets(input: string, depth = 0): string {
         updateEnclosingQuoteStack(input, i, ch, qDepth, quoteStack);
       pruneContainerStack(containerStack, quoteStack.length);
       openQuote = { q: ch, escapeLen, stackDepth: pushed ? qDepth : null };
-      lastNonWsChar = ch;
     } else {
       trailingBackslashes = 0;
       updateContainerStack(ch, quoteStack.length, containerStack);
       if (!isKeyNamespaceChar(ch)) {
         openQuote = null;
-      }
-      if (!ALL_WS_CHARS.has(ch)) {
-        lastNonWsChar = ch;
       }
     }
     out += ch;
