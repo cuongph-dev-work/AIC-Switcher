@@ -58,6 +58,22 @@ const ALL_WS_CHARS = new Set([" ", "\t", "\n", "\r", "\v", "\f"]);
 const PLAIN_QUOTE_CHARS = new Set(['"', "'", "`"]);
 const ESCAPABLE_QUOTE_CHARS = new Set(['"', "'"]);
 const TOKEN_STOP_CHARS = new Set(["&", ",", ";", '"', "'", "`", ")", "}", "]"]);
+const CLOSING_QUOTE_CONTINUATION_CHARS: ReadonlySet<string> = new Set([
+  ",",
+  ";",
+  ":",
+  "=",
+  "+",
+  ")",
+  "]",
+  "}",
+  "&",
+  "|",
+  "!",
+  "?",
+  "<",
+  ">",
+]);
 const STRUCTURAL_WS_CHARS: ReadonlySet<string> = new Set([
   " ",
   "\t",
@@ -519,6 +535,26 @@ function looksLikeUnquotedHeaderLine(input: string, pos: number): boolean {
   );
 }
 
+function isDanglingEmptySensitiveHeader(input: string, pos: number): boolean {
+  if (pos >= input.length || !ASCII_ALPHA_REGEX.test(input[pos])) {
+    return false;
+  }
+  let end = pos + 1;
+  while (
+    end < input.length &&
+    (isIdentChar(input[end]) || input[end] === PEM_DASH_CHAR)
+  ) {
+    end += 1;
+  }
+  if (end >= input.length || input[end] !== ":") {
+    return false;
+  }
+  return (
+    classifySensitiveKey(input.slice(pos, end)) !== "none" &&
+    skipHorizontalWs(input, end + 1) >= input.length
+  );
+}
+
 function isCookieContinuationLine(
   input: string,
   lineStart: number,
@@ -529,7 +565,8 @@ function isCookieContinuationLine(
   if (
     contentStart <= lineStart ||
     contentStart >= input.length ||
-    LINE_BREAK_CHARS.has(input[contentStart])
+    LINE_BREAK_CHARS.has(input[contentStart]) ||
+    isDanglingEmptySensitiveHeader(input, contentStart)
   ) {
     return false;
   }
@@ -969,14 +1006,13 @@ function scanStructuredContainerEnd(
   );
 }
 
-function tryRedactStructuredValue(
+function scanStructuredValueEnd(
   input: string,
   startPos: number,
-  emitStart: number,
   enclosingQuotes: readonly EnclosingQuote[] = [],
   allowNewlines = false,
   multilineFailBudget?: { remaining: number },
-): ScanStepResult | null {
+): number | null {
   const container = scanStructuredContainerEnd(
     input,
     startPos,
@@ -990,6 +1026,27 @@ function tryRedactStructuredValue(
   let end = container.end;
   if (container.balanced && !isUnquotedTokenDelimiter(input, end)) {
     end = scanUnquotedTokenEnd(input, end, enclosingQuotes);
+  }
+  return end;
+}
+
+function tryRedactStructuredValue(
+  input: string,
+  startPos: number,
+  emitStart: number,
+  enclosingQuotes: readonly EnclosingQuote[] = [],
+  allowNewlines = false,
+  multilineFailBudget?: { remaining: number },
+): ScanStepResult | null {
+  const end = scanStructuredValueEnd(
+    input,
+    startPos,
+    enclosingQuotes,
+    allowNewlines,
+    multilineFailBudget,
+  );
+  if (end === null) {
+    return null;
   }
   return {
     emitted: `${input.slice(emitStart, startPos)}${REDACT_MARKER}`,
@@ -4188,9 +4245,31 @@ function resolveKvInlineValuePos(
   return allowEvenTab ? candidate : oddTabPos;
 }
 
+function isCookieStopAt(
+  input: string,
+  pos: number,
+  enclosingQuotes: readonly EnclosingQuote[],
+): boolean {
+  if (pos >= input.length) return true;
+  const ch = input[pos];
+  if (LINE_BREAK_CHARS.has(ch)) return false;
+  if (ch === BACKSLASH_CHAR) {
+    const k = countLeadingBackslashes(input, pos);
+    const afterBs = pos + k;
+    if (afterBs >= input.length) return false;
+    const nextCh = input[afterBs];
+    if (nextCh === "n" || nextCh === "r") return true;
+    if (k % 2 === 1 && ESCAPABLE_QUOTE_CHARS.has(nextCh)) {
+      const depth = quoteDepthFromBackslashes(nextCh, k);
+      return depth !== null && hasEnclosingQuote(enclosingQuotes, nextCh, depth);
+    }
+    return false;
+  }
+  return PLAIN_QUOTE_CHARS.has(ch) && hasEnclosingQuote(enclosingQuotes, ch, 0);
+}
+
 function extendCookieStructuredEnd(
   input: string,
-  valStart: number,
   indentAnchor: number,
   cookieEnd: number,
   structEnd: number,
@@ -4201,19 +4280,11 @@ function extendCookieStructuredEnd(
     return finalEnd;
   }
   const tailStart = skipHorizontalWs(input, finalEnd);
-  const atLineBreak =
-    tailStart < input.length && LINE_BREAK_CHARS.has(input[tailStart]);
-  if (
-    !atLineBreak &&
-    scanCookieSingleLineEnd(input, tailStart, enclosingQuotes) <= tailStart
-  ) {
+  if (isCookieStopAt(input, tailStart, enclosingQuotes)) {
     return finalEnd;
   }
-  const tailEnclosing = hasLineBreakInRange(input, valStart, finalEnd)
-    ? []
-    : enclosingQuotes;
   return Math.max(
-    scanCookieHeaderSpanEnd(input, finalEnd, indentAnchor, tailEnclosing),
+    scanCookieHeaderSpanEnd(input, finalEnd, indentAnchor, []),
     finalEnd,
   );
 }
@@ -4244,21 +4315,19 @@ function tryRedactCookieAfterNewline(
       nextIndex: lineEnd,
     };
   }
-  const structuredStep = tryRedactStructuredValue(
+  const structEnd = scanStructuredValueEnd(
     input,
     anyWsPos,
-    i,
     enclosingQuotes,
     true,
   );
-  if (structuredStep) {
+  if (structEnd !== null) {
     const lineEnd = getLineEnd();
     const finalEnd = extendCookieStructuredEnd(
       input,
       anyWsPos,
-      anyWsPos,
       lineEnd,
-      structuredStep.nextIndex,
+      structEnd,
       enclosingQuotes,
     );
     return {
@@ -4316,12 +4385,16 @@ function tryRedactCookieHeader(
       enclosingQuotes,
       containerStack,
     );
-    if (
-      quotedSpan &&
-      quotedSpan.nextI > quotedSpan.valEnd &&
-      !ALL_WS_CHARS.has(input[quotedSpan.valStart])
-    ) {
-      return emitQuotedSpan(input, i, quotedSpan);
+    if (quotedSpan) {
+      const firstNonWs = skipAllWs(input, quotedSpan.valStart);
+      const isClosed = quotedSpan.nextI > quotedSpan.valEnd;
+      const startsValue =
+        firstNonWs < quotedSpan.valEnd &&
+        !CLOSING_QUOTE_CONTINUATION_CHARS.has(input[firstNonWs]) &&
+        (isClosed || firstNonWs === quotedSpan.valStart);
+      if (startsValue) {
+        return emitQuotedSpan(input, i, quotedSpan);
+      }
     }
     return null;
   }
@@ -4336,23 +4409,22 @@ function tryRedactCookieHeader(
       return emitQuotedSpan(input, i, quotedSpan);
     }
   }
-  const structuredStep = tryRedactStructuredValue(
+  const structEnd = scanStructuredValueEnd(
     input,
     valStart,
-    i,
     enclosingQuotes,
     true,
   );
-  const finalEnd = structuredStep
-    ? extendCookieStructuredEnd(
-        input,
-        valStart,
-        i,
-        cookieEnd,
-        structuredStep.nextIndex,
-        enclosingQuotes,
-      )
-    : cookieEnd;
+  const finalEnd =
+    structEnd !== null
+      ? extendCookieStructuredEnd(
+          input,
+          i,
+          cookieEnd,
+          structEnd,
+          enclosingQuotes,
+        )
+      : cookieEnd;
   const replacement = replacementForText(input.slice(valStart, finalEnd));
   return {
     emitted: `${input.slice(i, valStart)}${replacement}`,
@@ -4792,6 +4864,46 @@ interface ScanSlice {
   depth: number;
 }
 
+function syncStepCtx(
+  input: string,
+  spanFrom: number,
+  nextIndex: number,
+  popKeyQuote: boolean | undefined,
+  ctx: ScanContext,
+): void {
+  if (!hasLineBreakInRange(input, spanFrom, nextIndex)) {
+    applyRedactionStep(input, nextIndex, popKeyQuote, ctx);
+    return;
+  }
+  const remainingLen = Math.max(
+    0,
+    ctx.quoteStack.length - (popKeyQuote ? 1 : 0),
+  );
+  const opener = detectQuoteOpenerAt(input, nextIndex);
+  let closingQuote: EnclosingQuote | null = null;
+  if (opener) {
+    const afterPos = nextIndex + opener.openLen;
+    const afterOk =
+      afterPos >= input.length || isKeyBoundaryChar(input[afterPos]);
+    if (
+      afterOk &&
+      hasEnclosingQuote(
+        ctx.quoteStack.slice(0, remainingLen),
+        opener.q,
+        opener.depth,
+      )
+    ) {
+      closingQuote = { q: opener.q, depth: opener.depth };
+    }
+  }
+  ctx.quoteStack.length = 0;
+  ctx.containerStack.length = 0;
+  if (closingQuote) {
+    ctx.quoteStack.push(closingQuote);
+  }
+  applyRedactionStep(input, nextIndex, false, ctx);
+}
+
 function runSecretScan(
   input: string,
   slice: ScanSlice,
@@ -4812,7 +4924,7 @@ function runSecretScan(
         return false;
       }
       if (!step.preserveCtx) {
-        applyRedactionStep(input, step.nextIndex, step.popKeyQuote, ctx);
+        syncStepCtx(input, i, step.nextIndex, step.popKeyQuote, ctx);
       }
       i = step.nextIndex;
       continue;
