@@ -2695,7 +2695,8 @@ fn scan_cookie_single_line_end(
 }
 
 /// Scans an unquoted `Cookie` / `Set-Cookie` header value across single lines and HTTP `obs-fold`
-/// continuations while stopping before escaped `\n`/`\r` or enclosing quotes and trimming trailing spaces.
+/// continuations while stopping before escaped `\n`/`\r`, stopping the first line at enclosing
+/// quotes (continuation lines reset enclosing quotes), and trimming trailing spaces.
 fn scan_cookie_header_end(
     bytes: &[u8],
     start: usize,
@@ -2754,6 +2755,35 @@ fn scan_structured_container_end(
     (cursor > start).then_some(cursor)
 }
 
+fn extend_cookie_structured_end(
+    bytes: &[u8],
+    vs: usize,
+    indent_anchor: usize,
+    cookie_end: usize,
+    struct_end: usize,
+    val_enclosing: &[(u8, usize)],
+) -> usize {
+    let final_end = struct_end.max(cookie_end);
+    if final_end <= cookie_end || final_end >= bytes.len() {
+        return final_end;
+    }
+    let tail_start = skip_raw_horiz_ws(bytes, final_end);
+    let at_line_break = tail_start < bytes.len() && matches!(bytes[tail_start], b'\r' | b'\n');
+    if !at_line_break && scan_cookie_single_line_end(bytes, tail_start, val_enclosing) <= tail_start
+    {
+        return final_end;
+    }
+    let tail_enclosing = if bytes[vs..final_end]
+        .iter()
+        .any(|&b| matches!(b, b'\r' | b'\n'))
+    {
+        &[][..]
+    } else {
+        val_enclosing
+    };
+    scan_cookie_header_end(bytes, final_end, indent_anchor, tail_enclosing).max(final_end)
+}
+
 fn try_redact_cookie_after_newline(
     input: &str,
     i: usize,
@@ -2784,9 +2814,17 @@ fn try_redact_cookie_after_newline(
         scan_structured_container_end(input, bytes, any_ws_pos, val_enclosing, true, None)
     {
         let line_end = calc_line_end();
+        let final_end = extend_cookie_structured_end(
+            bytes,
+            any_ws_pos,
+            any_ws_pos,
+            line_end,
+            struct_end,
+            val_enclosing,
+        );
         out.push_str(&input[i..any_ws_pos]);
         out.push_str(REDACTED_MARKER);
-        return Some(struct_end.max(line_end));
+        return Some(final_end);
     }
     if let Some((qs, qe, q_next)) =
         parse_quoted_or_escaped_outer_span(bytes, any_ws_pos, val_enclosing, container_stack)
@@ -2835,6 +2873,16 @@ fn try_redact_cookie_header(
     };
     let cookie_end = scan_cookie_header_end(bytes, vs, i, val_enclosing);
     if cookie_end <= vs {
+        if let Some((qs, qe, q_next)) =
+            parse_quoted_or_escaped_outer_span(bytes, vs, val_enclosing, container_stack)
+        {
+            if q_next > qe && !is_ascii_ws_byte(bytes[qs]) {
+                out.push_str(&input[i..qs]);
+                out.push_str(preserved_marker_or_redacted(&input[qs..qe]));
+                out.push_str(&input[qe..q_next]);
+                return Some(q_next);
+            }
+        }
         return None;
     }
     if vs > val_pos {
@@ -2850,7 +2898,9 @@ fn try_redact_cookie_header(
         }
     }
     let final_end = scan_structured_container_end(input, bytes, vs, val_enclosing, true, None)
-        .map_or(cookie_end, |s| s.max(cookie_end));
+        .map_or(cookie_end, |s| {
+            extend_cookie_structured_end(bytes, vs, i, cookie_end, s, val_enclosing)
+        });
     out.push_str(&input[i..vs]);
     out.push_str(preserved_marker_or_redacted(&input[vs..final_end]));
     Some(final_end)
@@ -3266,7 +3316,7 @@ where
                 return false;
             }
             if !step.preserve_ctx {
-                sync_ctx_after_range(bytes, i, step.next_idx, None, step.pop_count, ctx);
+                apply_redaction_step(bytes, step.next_idx, step.pop_count, ctx);
             }
             i = step.next_idx;
             continue;
@@ -7942,13 +7992,123 @@ mod tests {
             ),
             (
                 "prefix \" token:\n  \"secret1\" cookie: \"secret2\"",
-                "prefix \" token:\n  \"[REDACTED]\" cookie: [REDACTED]",
+                "prefix \" token:\n  \"[REDACTED]\" cookie: \"[REDACTED]\"",
                 &["secret1", "secret2"][..],
             ),
             (
                 "{\"err\":\"Cookie:\n  \"my_secret\", \"safe\":\"ok\"",
                 "{\"err\":\"Cookie:\n  [REDACTED]",
                 &["my_secret"][..],
+            ),
+            (
+                "msg=\"api_key: [\n  \\\"s1\\\"\n]\" cookie: \"s2\"",
+                "msg=\"api_key: [REDACTED]\" cookie: [REDACTED]",
+                &["s1", "s2"][..],
+            ),
+            (
+                "msg=\"api_key: [\n  \"s1\"\n]\" cookie: \"s2\"",
+                "msg=\"api_key: [REDACTED]\" cookie: [REDACTED]",
+                &["s1", "s2"][..],
+            ),
+            (
+                "msg=\"token:\n  \"s1\"\" cookie: \"s2\"",
+                "msg=\"token:\n  \"[REDACTED]\"\" cookie: [REDACTED]",
+                &["s1", "s2"][..],
+            ),
+            (
+                "msg=\"api_key: [\n  \"s1\"\n]\" set-cookie: \"s2\"",
+                "msg=\"api_key: [REDACTED]\" set-cookie: [REDACTED]",
+                &["s1", "s2"][..],
+            ),
+            (
+                "msg=\"api_key: [\n  \"s1\"\n]\" safe=\"ok\" cookie: \"s2\"",
+                "msg=\"api_key: [REDACTED]\" safe=\"ok\" cookie: [REDACTED]",
+                &["s1", "s2"][..],
+            ),
+            (
+                "prefix \" token: {\"a\": \"s1\"\n  \"b\": \"s2\"}\" cookie: \"s3\"",
+                "prefix \" token: [REDACTED]\" cookie: [REDACTED]",
+                &["s1", "s2", "s3"][..],
+            ),
+            (
+                "prefix \" cookie: {\"a\": \"s1\"\n  \"b\": \"s2\"}\" cookie: \"s3\"",
+                "prefix \" cookie: [REDACTED]\" cookie: [REDACTED]",
+                &["s1", "s2", "s3"][..],
+            ),
+            (
+                "msg='api_key: [\n  's1'\n]' cookie: 's2'",
+                "msg='api_key: [REDACTED]' cookie: [REDACTED]",
+                &["s1", "s2"][..],
+            ),
+            (
+                "msg=`api_key: [\n  `s1`\n]` cookie: `s2`",
+                "msg=`api_key: [REDACTED]` cookie: [REDACTED]",
+                &["s1", "s2"][..],
+            ),
+            (
+                "prefix \\\" token: {\\\"a\\\": \\\"s1\\\"\n  \\\"b\\\": \\\"s2\\\"}\\\" cookie: \\\"s3\\\"",
+                "prefix \\\" token: [REDACTED]\\\" cookie: [REDACTED]",
+                &["s1", "s2", "s3"][..],
+            ),
+            (
+                "prefix \" api_key: \"s1\ns2\" cookie: \"s3\"",
+                "prefix \" api_key: \"[REDACTED]\ns2\" cookie: \"[REDACTED]\"",
+                &["s1", "s3"][..],
+            ),
+            (
+                "prefix \" cookie: \"s2\"",
+                "prefix \" cookie: \"[REDACTED]\"",
+                &["s2"][..],
+            ),
+            (
+                "prefix \\\" cookie: \\\"s2\\\"",
+                "prefix \\\" cookie: \\\"[REDACTED]\\\"",
+                &["s2"][..],
+            ),
+            (
+                "msg=\"missing cookie: \" + \"hello\"",
+                "msg=\"missing cookie: \" + \"hello\"",
+                &[][..],
+            ),
+            (
+                "msg=\"missing cookie: \", safe=ok",
+                "msg=\"missing cookie: \", safe=ok",
+                &[][..],
+            ),
+            (
+                "prefix \" cookie: {\n  \"a\": \"s1\"\n} cookie: \"s2\"",
+                "prefix \" cookie: [REDACTED]",
+                &["s1", "s2"][..],
+            ),
+            (
+                "prefix \" cookie: [\n  \"s1\"\n] cookie: \"s2\"",
+                "prefix \" cookie: [REDACTED]",
+                &["s1", "s2"][..],
+            ),
+            (
+                "set-cookie: [\n  \"session=s1\"\n]\n  extra=s2",
+                "set-cookie: [REDACTED]",
+                &["s1", "s2"][..],
+            ),
+            (
+                "prefix \" cookie:\r\n  \"my_secret\"",
+                "prefix \" cookie:\r\n  \"[REDACTED]\"",
+                &["my_secret"][..],
+            ),
+            (
+                "prefix \" cookie: sid=abc\r\n  \"my_secret\"",
+                "prefix \" cookie: [REDACTED]",
+                &["sid=abc", "my_secret"][..],
+            ),
+            (
+                "prefix \" cookie:\r  \"my_secret\"",
+                "prefix \" cookie:\r  \"[REDACTED]\"",
+                &["my_secret"][..],
+            ),
+            (
+                "prefix \" cookie: sid=abc\r  \"my_secret\"",
+                "prefix \" cookie: [REDACTED]",
+                &["sid=abc", "my_secret"][..],
             ),
         ];
         for (input, expected, forbidden) in secret_cases {

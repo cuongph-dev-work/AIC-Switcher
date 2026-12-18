@@ -4188,6 +4188,36 @@ function resolveKvInlineValuePos(
   return allowEvenTab ? candidate : oddTabPos;
 }
 
+function extendCookieStructuredEnd(
+  input: string,
+  valStart: number,
+  indentAnchor: number,
+  cookieEnd: number,
+  structEnd: number,
+  enclosingQuotes: readonly EnclosingQuote[],
+): number {
+  const finalEnd = Math.max(structEnd, cookieEnd);
+  if (finalEnd <= cookieEnd || finalEnd >= input.length) {
+    return finalEnd;
+  }
+  const tailStart = skipHorizontalWs(input, finalEnd);
+  const atLineBreak =
+    tailStart < input.length && LINE_BREAK_CHARS.has(input[tailStart]);
+  if (
+    !atLineBreak &&
+    scanCookieSingleLineEnd(input, tailStart, enclosingQuotes) <= tailStart
+  ) {
+    return finalEnd;
+  }
+  const tailEnclosing = hasLineBreakInRange(input, valStart, finalEnd)
+    ? []
+    : enclosingQuotes;
+  return Math.max(
+    scanCookieHeaderSpanEnd(input, finalEnd, indentAnchor, tailEnclosing),
+    finalEnd,
+  );
+}
+
 function tryRedactCookieAfterNewline(
   input: string,
   i: number,
@@ -4223,12 +4253,17 @@ function tryRedactCookieAfterNewline(
   );
   if (structuredStep) {
     const lineEnd = getLineEnd();
-    if (structuredStep.nextIndex >= lineEnd) {
-      return structuredStep;
-    }
+    const finalEnd = extendCookieStructuredEnd(
+      input,
+      anyWsPos,
+      anyWsPos,
+      lineEnd,
+      structuredStep.nextIndex,
+      enclosingQuotes,
+    );
     return {
       emitted: `${input.slice(i, anyWsPos)}${REDACT_MARKER}`,
-      nextIndex: lineEnd,
+      nextIndex: finalEnd,
     };
   }
   const quotedSpan = parseQuotedOrEscapedOuterSpan(
@@ -4275,6 +4310,19 @@ function tryRedactCookieHeader(
     enclosingQuotes,
   );
   if (cookieEnd <= valStart) {
+    const quotedSpan = parseQuotedOrEscapedOuterSpan(
+      input,
+      valStart,
+      enclosingQuotes,
+      containerStack,
+    );
+    if (
+      quotedSpan &&
+      quotedSpan.nextI > quotedSpan.valEnd &&
+      !ALL_WS_CHARS.has(input[quotedSpan.valStart])
+    ) {
+      return emitQuotedSpan(input, i, quotedSpan);
+    }
     return null;
   }
   if (valStart > inlineWsPos) {
@@ -4296,7 +4344,14 @@ function tryRedactCookieHeader(
     true,
   );
   const finalEnd = structuredStep
-    ? Math.max(structuredStep.nextIndex, cookieEnd)
+    ? extendCookieStructuredEnd(
+        input,
+        valStart,
+        i,
+        cookieEnd,
+        structuredStep.nextIndex,
+        enclosingQuotes,
+      )
     : cookieEnd;
   const replacement = replacementForText(input.slice(valStart, finalEnd));
   return {
@@ -4757,14 +4812,7 @@ function runSecretScan(
         return false;
       }
       if (!step.preserveCtx) {
-        syncCtxAfterRange(
-          input,
-          i,
-          step.nextIndex,
-          null,
-          Boolean(step.popKeyQuote),
-          ctx,
-        );
+        applyRedactionStep(input, step.nextIndex, step.popKeyQuote, ctx);
       }
       i = step.nextIndex;
       continue;

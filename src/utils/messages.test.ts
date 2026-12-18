@@ -2652,13 +2652,123 @@ describe("message catalog, error mapping, and edge helpers", () => {
       ],
       [
         'prefix " token:\n  "secret1" cookie: "secret2"',
-        'prefix " token:\n  "[REDACTED]" cookie: [REDACTED]',
+        'prefix " token:\n  "[REDACTED]" cookie: "[REDACTED]"',
         ["secret1", "secret2"],
       ],
       [
         '{"err":"Cookie:\n  "my_secret", "safe":"ok"',
         '{"err":"Cookie:\n  [REDACTED]',
         ["my_secret"],
+      ],
+      [
+        'msg="api_key: [\n  \\"s1\\"\n]" cookie: "s2"',
+        'msg="api_key: [REDACTED]" cookie: [REDACTED]',
+        ["s1", "s2"],
+      ],
+      [
+        'msg="api_key: [\n  "s1"\n]" cookie: "s2"',
+        'msg="api_key: [REDACTED]" cookie: [REDACTED]',
+        ["s1", "s2"],
+      ],
+      [
+        'msg="token:\n  "s1"" cookie: "s2"',
+        'msg="token:\n  "[REDACTED]"" cookie: [REDACTED]',
+        ["s1", "s2"],
+      ],
+      [
+        'msg="api_key: [\n  "s1"\n]" set-cookie: "s2"',
+        'msg="api_key: [REDACTED]" set-cookie: [REDACTED]',
+        ["s1", "s2"],
+      ],
+      [
+        'msg="api_key: [\n  "s1"\n]" safe="ok" cookie: "s2"',
+        'msg="api_key: [REDACTED]" safe="ok" cookie: [REDACTED]',
+        ["s1", "s2"],
+      ],
+      [
+        'prefix " token: {"a": "s1"\n  "b": "s2"}" cookie: "s3"',
+        'prefix " token: [REDACTED]" cookie: [REDACTED]',
+        ["s1", "s2", "s3"],
+      ],
+      [
+        'prefix " cookie: {"a": "s1"\n  "b": "s2"}" cookie: "s3"',
+        'prefix " cookie: [REDACTED]" cookie: [REDACTED]',
+        ["s1", "s2", "s3"],
+      ],
+      [
+        "msg='api_key: [\n  's1'\n]' cookie: 's2'",
+        "msg='api_key: [REDACTED]' cookie: [REDACTED]",
+        ["s1", "s2"],
+      ],
+      [
+        "msg=`api_key: [\n  `s1`\n]` cookie: `s2`",
+        "msg=`api_key: [REDACTED]` cookie: [REDACTED]",
+        ["s1", "s2"],
+      ],
+      [
+        'prefix \\" token: {\\"a\\": \\"s1\\"\n  \\"b\\": \\"s2\\"}\\" cookie: \\"s3\\"',
+        'prefix \\" token: [REDACTED]\\" cookie: [REDACTED]',
+        ["s1", "s2", "s3"],
+      ],
+      [
+        'prefix " api_key: "s1\ns2" cookie: "s3"',
+        'prefix " api_key: "[REDACTED]\ns2" cookie: "[REDACTED]"',
+        ["s1", "s3"],
+      ],
+      [
+        'prefix " cookie: "s2"',
+        'prefix " cookie: "[REDACTED]"',
+        ["s2"],
+      ],
+      [
+        'prefix \\" cookie: \\"s2\\"',
+        'prefix \\" cookie: \\"[REDACTED]\\"',
+        ["s2"],
+      ],
+      [
+        'msg="missing cookie: " + "hello"',
+        'msg="missing cookie: " + "hello"',
+        [],
+      ],
+      [
+        'msg="missing cookie: ", safe=ok',
+        'msg="missing cookie: ", safe=ok',
+        [],
+      ],
+      [
+        'prefix " cookie: {\n  "a": "s1"\n} cookie: "s2"',
+        'prefix " cookie: [REDACTED]',
+        ["s1", "s2"],
+      ],
+      [
+        'prefix " cookie: [\n  "s1"\n] cookie: "s2"',
+        'prefix " cookie: [REDACTED]',
+        ["s1", "s2"],
+      ],
+      [
+        'set-cookie: [\n  "session=s1"\n]\n  extra=s2',
+        'set-cookie: [REDACTED]',
+        ["s1", "s2"],
+      ],
+      [
+        'prefix " cookie:\r\n  "my_secret"',
+        'prefix " cookie:\r\n  "[REDACTED]"',
+        ["my_secret"],
+      ],
+      [
+        'prefix " cookie: sid=abc\r\n  "my_secret"',
+        'prefix " cookie: [REDACTED]',
+        ["sid=abc", "my_secret"],
+      ],
+      [
+        'prefix " cookie:\r  "my_secret"',
+        'prefix " cookie:\r  "[REDACTED]"',
+        ["my_secret"],
+      ],
+      [
+        'prefix " cookie: sid=abc\r  "my_secret"',
+        'prefix " cookie: [REDACTED]',
+        ["sid=abc", "my_secret"],
       ],
     ];
     for (const [input, expected, forbidden] of decodedRegressionCases) {
