@@ -942,13 +942,38 @@ describe("message catalog, error mapping, and edge helpers", () => {
         "msg=`Cookie: [REDACTED]`, user='bob'",
       ],
       [
-        '{"outer":"{\\"err\\":\\"line1\nCookie: sid=abc\\", \\"user\\": \\"bob\\"}"}',
-        '{"outer":"{\\"err\\":\\"line1\nCookie: [REDACTED]\\", \\"user\\": \\"bob\\"}"}',
+        '{"outer":"{\\"err\\":\\"line1\\nCookie: sid=abc\\", \\"user\\": \\"bob\\"',
+        '{"outer":"{\\"err\\":\\"line1\\nCookie: [REDACTED]\\", \\"user\\": \\"bob\\"',
       ],
       [
-        '{"error":"line1\nCookie: sid=\\"secret\\"; auth=xyz","user":"bob"}',
-        '{"error":"line1\nCookie: [REDACTED]","user":"bob"}',
+        '{"error":"line1\\nCookie: sid=\\"secret\\"; auth=xyz","user":"bob"',
+        '{"error":"line1\\nCookie: [REDACTED]","user":"bob"',
       ],
+      ["Authorization: Bearer\\\\t my_secret", "Authorization: [REDACTED]"],
+      ["Authorization: Bearer:\\\\t my_secret", "Authorization: [REDACTED]"],
+      ["Authorization: Api-Key\\\\t my_secret", "Authorization: [REDACTED]"],
+      ["Authorization: Basic\\\\t dXNlcjpwYXNz", "Authorization: [REDACTED]"],
+      [
+        "Check clients' Cookie: sid='top_secret_123'",
+        "Check clients' Cookie: [REDACTED]",
+      ],
+      [
+        "unexpected '\nCookie: sid=secret1 'secret2'",
+        "unexpected '\nCookie: [REDACTED]",
+      ],
+      [
+        "msg='unclosed\nCookie: sid='top_secret_123'",
+        "msg='unclosed\nCookie: [REDACTED]",
+      ],
+      [
+        "msg='\\\\\"token\\\\\":123, Cookie: sid=abc', user='bob'",
+        "msg='\\\\\"token\\\\\":[REDACTED], Cookie: [REDACTED]', user='bob'",
+      ],
+      [
+        '{"outer":"{\\"err\\":\\"Cookie: sid=abc\\\\\\\\\\", \\"user\\": \\"bob\\"',
+        '{"outer":"{\\"err\\":\\"Cookie: [REDACTED]\\\\\\\\\\", \\"user\\": \\"bob\\"',
+      ],
+      ["Cookie:\\\\\\t\n\n  safe text", "Cookie:\\\\\\t\n\n  safe text"],
     ] as const) {
       const out = redactSensitiveUiText(tabOrCookieIn);
       expect(out).toBe(tabOrCookieExpected);

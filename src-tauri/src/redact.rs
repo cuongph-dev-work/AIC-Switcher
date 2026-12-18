@@ -289,13 +289,18 @@ fn any_escaped_tab_len(bytes: &[u8], i: usize) -> Option<usize> {
     (k >= 1 && bytes.get(i + k) == Some(&b't')).then_some(k + 1)
 }
 
+fn odd_escaped_tab_len(bytes: &[u8], i: usize) -> Option<usize> {
+    let tab_len = any_escaped_tab_len(bytes, i)?;
+    ((tab_len - 1) % 2 == 1).then_some(tab_len)
+}
+
 fn skip_horiz_ws(bytes: &[u8], mut pos: usize) -> usize {
     let len = bytes.len();
     while pos < len {
         if matches!(bytes[pos], b' ' | b'\t') {
             pos += 1;
-        } else if is_escaped_ws_seq_at(bytes, pos, b"t") {
-            pos += 2;
+        } else if let Some(tab_len) = odd_escaped_tab_len(bytes, pos) {
+            pos += tab_len;
         } else {
             break;
         }
@@ -1550,6 +1555,16 @@ fn split_or_consume_unquoted_quote(
     Err(quote_start)
 }
 
+fn is_unquoted_auth_scheme(
+    input: &str,
+    start: usize,
+    end: usize,
+    is_auth_header: bool,
+) -> bool {
+    let candidate = input[start..end].strip_suffix(':').unwrap_or(&input[start..end]);
+    is_auth_scheme_word(candidate, is_auth_header)
+}
+
 fn step_unquoted_backslash(
     input: &str,
     bytes: &[u8],
@@ -1565,25 +1580,19 @@ fn step_unquoted_backslash(
         if let Some(q @ (b'"' | b'\'')) = next_b {
             return split_or_consume_unquoted_quote(bytes, bs_end, k, q, enclosing);
         }
+        if next_b == Some(b't') && is_unquoted_auth_scheme(input, start, end, is_auth_header) {
+            return Err(end);
+        }
         if matches!(next_b, Some(b'n' | b'r' | b't')) {
-            if next_b == Some(b't') {
-                let candidate = input[start..end].strip_suffix(':').unwrap_or(&input[start..end]);
-                if is_auth_scheme_word(candidate, is_auth_header) {
-                    return Err(end);
-                }
-            }
             return Err(bs_end - 1);
         }
-    } else if k >= 2
-        && k.is_multiple_of(2)
+        return Ok(bs_end);
+    }
+    if k >= 2
         && matches!(next_b, Some(b'n' | b'r' | b't'))
         && bs_end + 1 < bytes.len()
         && (starts_next_line_redaction(input, bytes, bs_end + 1)
-            || (next_b == Some(b't')
-                && is_auth_scheme_word(
-                    input[start..end].strip_suffix(':').unwrap_or(&input[start..end]),
-                    is_auth_header,
-                )))
+            || (next_b == Some(b't') && is_unquoted_auth_scheme(input, start, end, is_auth_header)))
     {
         return Err(end);
     }
@@ -5140,8 +5149,20 @@ mod tests {
             (r"Authorization: Bearer:\\\tmy_secret", "Authorization: [REDACTED]"),
             (r"Authorization: Bearer:\\tmy_secret", "Authorization: [REDACTED]"),
             (r#"token=\\\t"secret_value""#, r#"token=\\\t"[REDACTED]""#),
+            (r"token=\\\tmy_secret", r"token=\\\t[REDACTED]"),
+            (r"Authorization: \\\tmy_secret", r"Authorization: \\\t[REDACTED]"),
             (r"Cookie:\t[REDACTED]", r"Cookie:\t[REDACTED]"),
+            (r"Cookie:\\\t[REDACTED]", r"Cookie:\\\t[REDACTED]"),
             ("Cookie:\\t\n\n  safe text", "Cookie:\\t\n\n  safe text"),
+            ("Cookie:\\\\\\t\n\n  safe text", "Cookie:\\\\\\t\n\n  safe text"),
+            (
+                r#"{"outer":"{\"err\":\"Cookie: sid=abc\\\\\", \"user\": \"bob\"}"}"#,
+                r#"{"outer":"{\"err\":\"Cookie: [REDACTED]\\\\\", \"user\": \"bob\"}"}"#,
+            ),
+            (
+                r#"{"outer":"{\"err\":\"Cookie: sid=abc\\\\\", \"user\": \"bob\""#,
+                r#"{"outer":"{\"err\":\"Cookie: [REDACTED]\\\\\", \"user\": \"bob\""#,
+            ),
         ] {
             let out = redact_sensitive_text(cookie_in);
             assert_eq!(out, cookie_expected, "mismatch for `{cookie_in}`");
