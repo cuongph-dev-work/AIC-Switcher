@@ -411,7 +411,7 @@ describe("message catalog, error mapping, and edge helpers", () => {
       getAgyRowStatus({ id: "agy_1", state: "needs-login" }, "agy_1"),
     ).toBe("needs-login");
 
-    // Step 2.2 security redaction hardening checks:
+    // Multiline JSON keys/values, colon-delimited schemes, and headers:
     const multilineJson = '{\n  "access_token":\n  "ya29.super-secret-value",\n  "user":"ok"\n}';
     expect(redactSensitiveUiText(multilineJson)).toBe(
       '{\n  "access_token":\n  "[REDACTED]",\n  "user":"ok"\n}',
@@ -546,7 +546,7 @@ describe("message catalog, error mapping, and edge helpers", () => {
   });
 
   it("isolates nested JSON strings, handles RFC 6265 cookies, dir-mode JWE, and stays linear under adversarial inputs", () => {
-    // Finding 1: Cookies embedded in JSON ending with =, ;, :, base64 padding, or empty
+    // Cookies embedded in JSON ending with =, ;, :, base64 padding, or empty
     expect(
       redactSensitiveUiText('{"error":"Cookie: sid=","token":"my_secret"}'),
     ).toBe('{"error":"Cookie: [REDACTED]","token":"[REDACTED]"}');
@@ -560,7 +560,7 @@ describe("message catalog, error mapping, and edge helpers", () => {
       redactSensitiveUiText('{"error":"Cookie: sid=YWJj=","access_token":"SECRET_TOKEN_VALUE"}'),
     ).toBe('{"error":"Cookie: [REDACTED]","access_token":"[REDACTED]"}');
 
-    // Finding 2 & Suggestion: Double-escaped JSON with quoted cookie or Bearer token
+    // Double-escaped JSON with quoted cookie or Bearer token
     expect(
       redactSensitiveUiText(
         '{"outer":"{\\"error\\":\\"Cookie: sid=\\\\\\"secret_val\\\\\\"; auth=xyz\\"}"}',
@@ -572,7 +572,7 @@ describe("message catalog, error mapping, and edge helpers", () => {
       ),
     ).toBe('{"outer":"{\\"msg\\":\\"Bearer \\\\\\"[REDACTED]\\\\\\"\\"}"}');
 
-    // Finding 2b: Preserved [REDACTED] / PEM prefix in unquoted cookie header does not leak later cookies
+    // Preserved [REDACTED] / PEM prefix in unquoted cookie header does not leak later cookies
     expect(
       redactSensitiveUiText("Set-Cookie: [REDACTED]; session=secret123; HttpOnly"),
     ).toBe("Set-Cookie: [REDACTED]");
@@ -585,7 +585,7 @@ describe("message catalog, error mapping, and edge helpers", () => {
       "Cookie: [REDACTED]\nAuthorization: [REDACTED]",
     );
 
-    // Finding 4: RFC 6265 cookie values containing }, ], ), JSON objects/arrays, or bracketed names
+    // RFC 6265 cookie values containing }, ], ), JSON objects/arrays, or bracketed names
     expect(
       redactSensitiveUiText("Set-Cookie: data={a:1}; session=top_secret_123; HttpOnly"),
     ).toBe("Set-Cookie: [REDACTED]");
@@ -610,7 +610,7 @@ describe("message catalog, error mapping, and edge helpers", () => {
       'Cookie:\n  "[REDACTED]"',
     );
 
-    // Finding 3 & should_fix: Matched bracket stack, trailing raw secret suffix, JSON isolation
+    // Matched bracket stack, trailing raw secret suffix, JSON isolation
     expect(
       redactSensitiveUiText(
         '{"error": "upstream body: access_token=[sec", "refresh_token": "a]SECRET"}',
@@ -715,7 +715,7 @@ describe("message catalog, error mapping, and edge helpers", () => {
     expect(redactSensitiveUiText(longBackslashes)).toBe("Bearer [REDACTED]");
     expect(performance.now() - bsStressStart).toBeLessThan(STRESS_BUDGET_MS);
 
-    // R6: O(n) backslash stress inside structured values (linear O(n) within STRESS_BUDGET_MS)
+    // Linear O(n) backslash stress inside structured values (within STRESS_BUDGET_MS)
     const structBsStart = performance.now();
     expect(redactSensitiveUiText(`access_token: [${"\\".repeat(50_000)}]`)).toBe(
       "access_token: [REDACTED]",
@@ -725,7 +725,7 @@ describe("message catalog, error mapping, and edge helpers", () => {
     );
     expect(performance.now() - structBsStart).toBeLessThan(STRESS_BUDGET_MS);
 
-    // R6: Column-0 & post-blank-line multiline cookies + non-cookie boundary preservation
+    // Column-0 & post-blank-line multiline cookies + non-cookie boundary preservation
     expect(
       redactSensitiveUiText('set-cookie:\n[\n  "session=secret_val",\n  "csrf=tok"\n]'),
     ).toBe("set-cookie:\n[REDACTED]");
@@ -754,7 +754,7 @@ describe("message catalog, error mapping, and edge helpers", () => {
       "Cookie:\n[REDACTED]",
     );
 
-    // R6: Even-backslash-prefixed quoted secrets (plain, key=value, Authorization, valid JSON, quoted key)
+    // Even-backslash-prefixed quoted secrets (plain, key=value, Authorization, valid JSON, quoted key)
     const evenBearer = redactSensitiveUiText('Bearer \\\\"secret\\\\"');
     expect(evenBearer).toContain("[REDACTED]");
     expect(evenBearer).not.toContain("secret");
@@ -2377,6 +2377,96 @@ describe("message catalog, error mapping, and edge helpers", () => {
         'token=[REDACTED]\\"\\n\\"next=1',
         ["abc"],
       ],
+      [
+        'err="x\\u002dapi\\u002dkey=["1", "LIVE_SECRET"]"',
+        'err="x-api-key=[REDACTED]"',
+        ["LIVE_SECRET"],
+      ],
+      [
+        'err="x\\u002dapi\\u002dkey=["1", "LIVE_SECRET"]" api_key=[1", "OTHER_SECRET"]',
+        'err="x-api-key=[REDACTED]" api_key=[REDACTED]',
+        ["LIVE_SECRET", "OTHER_SECRET"],
+      ],
+      [
+        'err="x\\u002dapi\\u002dkey={"a": "LIVE_SECRET"}"',
+        'err="x-api-key=[REDACTED]"',
+        ["LIVE_SECRET"],
+      ],
+      [
+        'err="x\\u002dapi\\u002dkey=[1, "LIVE_SECRET"]"',
+        'err="x-api-key=[REDACTED]"',
+        ["LIVE_SECRET"],
+      ],
+      [
+        'err="x\\u002dapi\\u002dkey=["1", "LIVE_SECRET"]secret_tail',
+        'err="x-api-key=[REDACTED]',
+        ["LIVE_SECRET", "secret_tail"],
+      ],
+      [
+        'err="x\\u002dapi\\u002dkey=["1", "LIVE_SECRET"',
+        'err="x-api-key=[REDACTED]',
+        ["LIVE_SECRET"],
+      ],
+      [
+        'bad " near "x\\u002dapi\\u002dkey=["1", "LIVE_SECRET"] api_key=[1", "OTHER_SECRET"]',
+        'bad " near "x-api-key=[REDACTED] api_key=[REDACTED]',
+        ["LIVE_SECRET", "OTHER_SECRET"],
+      ],
+      [
+        'err="Authorization\\u003a Bearer [1", "LIVE_SECRET"]"',
+        'err="Authorization: [REDACTED]"[REDACTED]"',
+        ["LIVE_SECRET"],
+      ],
+      [
+        'err="Authorization\\u003a Bearer ["1", "LIVE_SECRET"]"',
+        'err="Authorization: [REDACTED]"',
+        ["LIVE_SECRET"],
+      ],
+      [
+        'err="Authorization\\u003a Bearer [\\n  live_inner\\n  ", "LIVE_SECRET"]"',
+        'err="Authorization: [REDACTED]"[REDACTED]"',
+        ["live_inner", "LIVE_SECRET"],
+      ],
+      [
+        'bad " near "token\\u003d\\"[\\"", "ok"',
+        'bad " near "token=\\"[REDACTED]\\"", "ok"',
+        [],
+      ],
+      [
+        'Bearer "\\nmy_token="LIVE""',
+        'Bearer "\\nmy_token="[REDACTED]""',
+        ["LIVE"],
+      ],
+      [
+        'Bearer "\\tmy_token="LIVE""',
+        'Bearer "\\tmy_token="[REDACTED]""',
+        ["LIVE"],
+      ],
+      [
+        'Bearer "\\rmy_token="LIVE""',
+        'Bearer "\\rmy_token="[REDACTED]""',
+        ["LIVE"],
+      ],
+      [
+        'Bearer "\\nmy_token.api_key="LIVE""',
+        'Bearer "\\nmy_token.api_key="[REDACTED]""',
+        ["LIVE"],
+      ],
+      [
+        '["x\\u002dapi\\u002dkey=[inner_secret", "safe_second_element"]',
+        '["x-api-key=[REDACTED]", "safe_second_element"]',
+        ["inner_secret"],
+      ],
+      [
+        '{"a": "x\\u002dapi\\u002dkey={inner_secret", "public": "ok"}',
+        '{"a": "x-api-key=[REDACTED]", "public": "ok"}',
+        ["inner_secret"],
+      ],
+      [
+        'err="x\\u002dapi\\u002dkey=[1", safe="ok"',
+        'err="x-api-key=[REDACTED]", safe="ok"',
+        [],
+      ],
     ];
     for (const [input, expected, forbidden] of decodedRegressionCases) {
       const out = redactSensitiveUiText(input);
@@ -2385,6 +2475,18 @@ describe("message catalog, error mapping, and edge helpers", () => {
       for (const secret of forbidden) {
         expect(out).not.toContain(secret);
       }
+    }
+
+    const exhaustedPrefix = `${"api_key=[\n".repeat(3)}${"pad ".repeat(200)}`;
+    for (const tail of [
+      'err="x\\u002dapi\\u002dkey=[1"]LIVE_SECRET"',
+      'err="x\\u002dapi\\u002dkey={a:1"}LIVE_SECRET"',
+    ]) {
+      const input = `${exhaustedPrefix}\n${tail}`;
+      const out = redactSensitiveUiText(input);
+      expect(out).not.toContain("LIVE_SECRET");
+      expect(out.endsWith('[REDACTED]"[REDACTED]"')).toBe(true);
+      expect(redactSensitiveUiText(out)).toBe(out);
     }
 
     const decodedMismatchStart = performance.now();

@@ -559,6 +559,13 @@ fn resolve_escaped_key_segment(key_part: &[u8], raw_start: usize) -> Option<(usi
     if is_non_secret_key(raw_key) || stripped.is_some_and(is_non_secret_key) {
         return None;
     }
+    if let Some(stripped_key) = stripped {
+        if is_only_ws_or_escaped_ws(&key_part[..skipped])
+            && classify_sensitive_key(stripped_key) != SensitiveKeyKind::None
+        {
+            return Some((skipped, stripped_key));
+        }
+    }
     if classify_sensitive_key(raw_key) != SensitiveKeyKind::None {
         return Some((raw_start, raw_key));
     }
@@ -567,6 +574,10 @@ fn resolve_escaped_key_segment(key_part: &[u8], raw_start: usize) -> Option<(usi
 }
 
 fn resolve_namespace_start(key_part: &[u8], full_start: usize, raw_start: usize) -> usize {
+    let skipped = skip_escaped_ws_prefix(key_part, full_start);
+    if skipped > full_start && is_only_ws_or_escaped_ws(&key_part[..skipped]) {
+        return skipped;
+    }
     let first_end = key_part[full_start..raw_start]
         .iter()
         .position(|&b| is_key_boundary(b))
@@ -577,7 +588,7 @@ fn resolve_namespace_start(key_part: &[u8], full_start: usize, raw_start: usize)
     if keep_full {
         full_start
     } else {
-        skip_escaped_ws_prefix(key_part, full_start)
+        skipped
     }
 }
 
@@ -3040,18 +3051,19 @@ fn is_opening_double_quote_at(bytes: &[u8], i: usize) -> bool {
         || has_any_escaped_ws_before(bytes, i)
 }
 
-fn is_strict_json_string_start(bytes: &[u8], i: usize) -> bool {
+fn prev_horiz_non_ws_byte(bytes: &[u8], i: usize) -> Option<u8> {
     let mut j = i;
     while j > 0 && matches!(bytes[j - 1], b' ' | b'\t') {
         j -= 1;
     }
-    if j == 0 {
-        return true;
+    j.checked_sub(1).map(|idx| bytes[idx])
+}
+
+fn is_strict_json_string_start(bytes: &[u8], i: usize) -> bool {
+    match prev_horiz_non_ws_byte(bytes, i) {
+        None => true,
+        Some(b) => matches!(b, b':' | b',' | b'[' | b'=' | b'(' | b'\n' | b'\r'),
     }
-    matches!(
-        bytes[j - 1],
-        b':' | b',' | b'[' | b'=' | b'(' | b'\n' | b'\r'
-    )
 }
 
 fn apply_redaction_step(
@@ -3627,11 +3639,12 @@ fn outer_enclosing_len_for_dangling_double_quote(quote_stack: &[(u8, usize)]) ->
         .unwrap_or(quote_stack.len())
 }
 
-fn sync_ctx_after_dangling_span(
+fn sync_ctx_after_range(
     bytes: &[u8],
     span_from: usize,
     next_idx: usize,
-    enclosing_len: usize,
+    truncate_len: Option<usize>,
+    pop_count: usize,
     ctx: &mut ScanContext,
 ) {
     if bytes[span_from..next_idx]
@@ -3640,78 +3653,169 @@ fn sync_ctx_after_dangling_span(
     {
         ctx.quote_stack.clear();
         ctx.container_stack.clear();
+        apply_redaction_step(bytes, next_idx, 0, ctx);
     } else {
-        ctx.quote_stack.truncate(enclosing_len);
+        if let Some(len) = truncate_len {
+            ctx.quote_stack.truncate(len);
+        }
+        apply_redaction_step(bytes, next_idx, pop_count, ctx);
     }
-    apply_redaction_step(bytes, next_idx, 0, ctx);
+}
+
+struct DecodedContainerTail {
+    container_start: usize,
+    scan_start: usize,
+    tail_end: usize,
+    balanced: bool,
+}
+
+fn find_open_container_in_decoded_spans(
+    parsed: &str,
+    json_spans: &[RedactSpan],
+) -> Option<(usize, ContainerScanState)> {
+    let parsed_bytes = parsed.as_bytes();
+    let mut checked_until = 0usize;
+    for s in json_spans {
+        if s.start < checked_until
+            || (s.end != parsed.len() && !matches!(parsed_bytes.get(s.end), Some(b'\r' | b'\n')))
+            || (s.start > 0 && matches!(parsed_bytes[s.start - 1], b'"' | b'\'' | b'`'))
+        {
+            continue;
+        }
+        let mut p = s.start;
+        while p < s.end {
+            if let Some(step) = step_container_quote_or_bs(parsed_bytes, p, &[], false) {
+                match step {
+                    ContainerStep::Next(next) => {
+                        p = next.max(p + 1);
+                        continue;
+                    }
+                    ContainerStep::Cut(_) => break,
+                }
+            }
+            if matches!(parsed_bytes[p], b'[' | b'{') {
+                let mut state = ContainerScanState::new();
+                let (init_end, init_balanced) = continue_container_scan(
+                    parsed_bytes,
+                    p,
+                    &[],
+                    true,
+                    parsed.len(),
+                    &mut state,
+                );
+                checked_until = checked_until.max(init_end);
+                if init_end == parsed.len() && !init_balanced {
+                    return Some((s.start, state));
+                }
+                p = init_end.max(p + 1);
+                continue;
+            }
+            p += 1;
+        }
+    }
+    None
+}
+
+fn can_close_top_container(state: &ContainerScanState, b: u8) -> bool {
+    matches!(b, b']' | b'}')
+        && (state.overflow_depth > 0
+            || (state.top > 0
+                && matches!(
+                    (state.stack[state.top - 1], b),
+                    (b'[', b']') | (b'{', b'}')
+                )))
 }
 
 fn continue_decoded_container_tail(
     input: &str,
-    span: JsonSpanCandidate,
     parsed: &str,
     json_spans: &[RedactSpan],
+    scan_start: usize,
+    require_comma_or_close: bool,
     ctx: &mut ScanContext,
-) -> Option<(usize, usize)> {
-    let parsed_bytes = parsed.as_bytes();
-    let mut checked_until = 0usize;
-    let mut open_container: Option<(usize, ContainerScanState)> = None;
-    for s in json_spans {
-        if s.start < checked_until
-            || !matches!(parsed_bytes.get(s.start), Some(b'[' | b'{'))
-            || (s.end != parsed.len() && !matches!(parsed_bytes.get(s.end), Some(b'\r' | b'\n')))
-        {
-            continue;
-        }
-        let mut state = ContainerScanState::new();
-        let (init_end, init_balanced) = continue_container_scan(
-            parsed_bytes,
-            s.start,
-            &[],
-            true,
-            parsed.len(),
-            &mut state,
-        );
-        checked_until = checked_until.max(init_end);
-        if init_end == parsed.len() && !init_balanced {
-            open_container = Some((s.start, state));
-            break;
-        }
-    }
-    let (container_start, mut state) = open_container?;
+) -> Option<DecodedContainerTail> {
+    let (container_start, mut state) = find_open_container_in_decoded_spans(parsed, json_spans)?;
     let bytes = input.as_bytes();
     let enclosing_len = outer_enclosing_len_for_dangling_double_quote(&ctx.quote_stack);
     let enclosing = &ctx.quote_stack[..enclosing_len];
     if ctx.multiline_fail_budget > 0 {
         let mut ml_state = state;
-        let limit = span.after_end.saturating_add(ctx.multiline_fail_budget);
+        let limit = scan_start.saturating_add(ctx.multiline_fail_budget);
         let (mut ml_end, ml_balanced) =
-            continue_container_scan(bytes, span.after_end, enclosing, true, limit, &mut ml_state);
+            continue_container_scan(bytes, scan_start, enclosing, true, limit, &mut ml_state);
         if ml_balanced {
             if ml_end < bytes.len() && !is_unquoted_delimiter(bytes[ml_end]) {
                 ml_end = scan_unquoted_token_end(input, bytes, ml_end, enclosing, false);
             }
-            return (ml_end > span.after_end).then_some((container_start, ml_end));
+            return (ml_end > scan_start).then_some(DecodedContainerTail {
+                container_start,
+                scan_start,
+                tail_end: ml_end,
+                balanced: true,
+            });
         }
         ctx.multiline_fail_budget = ctx
             .multiline_fail_budget
-            .saturating_sub(ml_end.saturating_sub(span.after_end));
+            .saturating_sub(ml_end.saturating_sub(scan_start));
     }
-    if bytes.get(skip_json_inline_ws(bytes, span.after_end)) != Some(&b',') {
+    if require_comma_or_close
+        && !bytes
+            .get(skip_json_inline_ws(bytes, scan_start))
+            .is_some_and(|&b| b == b',' || can_close_top_container(&state, b))
+    {
         return None;
     }
-    let (mut end, balanced) = continue_container_scan(
-        bytes,
-        span.after_end,
-        enclosing,
-        false,
-        bytes.len(),
-        &mut state,
-    );
+    let (mut end, balanced) =
+        continue_container_scan(bytes, scan_start, enclosing, false, bytes.len(), &mut state);
     if balanced && end < bytes.len() && !is_unquoted_delimiter(bytes[end]) {
         end = scan_unquoted_token_end(input, bytes, end, enclosing, false);
     }
-    (end > span.after_end).then_some((container_start, end))
+    (end > scan_start).then_some(DecodedContainerTail {
+        container_start,
+        scan_start,
+        tail_end: end,
+        balanced,
+    })
+}
+
+fn build_decoded_container_tail_result(
+    input: &str,
+    span: JsonSpanCandidate,
+    parsed: &str,
+    mut json_spans: Vec<RedactSpan>,
+    outer_spans: Vec<RedactSpan>,
+    tail: DecodedContainerTail,
+    ctx: &mut ScanContext,
+) -> Option<NonStrictRedactionResult> {
+    json_spans.push(RedactSpan {
+        start: tail.container_start,
+        end: parsed.len(),
+        replacement: REDACTED_MARKER.to_string(),
+    });
+    let redacted = merge_and_apply_spans(parsed, json_spans, outer_spans);
+    let encoded = serde_json::to_string(&redacted).ok()?;
+    let bytes = input.as_bytes();
+    let had_double_quote = ctx.quote_stack.contains(&(b'"', 0));
+    let enclosing_len = outer_enclosing_len_for_dangling_double_quote(&ctx.quote_stack);
+    let mut next_idx = tail.tail_end;
+    let emitted = if tail.scan_start == span.cursor {
+        let mut prefix = encoded.strip_suffix('"')?.to_string();
+        if !had_double_quote && tail.balanced && bytes.get(next_idx) == Some(&b'"') {
+            prefix.push('"');
+            next_idx += 1;
+        }
+        prefix
+    } else {
+        let mut s = encoded;
+        s.push_str(REDACTED_MARKER);
+        s
+    };
+    sync_ctx_after_range(bytes, tail.scan_start, next_idx, Some(enclosing_len), 0, ctx);
+    Some(NonStrictRedactionResult {
+        emitted,
+        next_idx,
+        preserve_ctx: true,
+    })
 }
 
 fn build_decoded_dangling_bridge_tail(
@@ -3750,7 +3854,7 @@ fn build_decoded_dangling_bridge_tail(
     emitted.push_str(&input[span.cursor..val_start]);
     emitted.push_str(preserved_marker_or_redacted(&input[val_start..val_end]));
     emitted.push_str(&input[val_end..q_next]);
-    sync_ctx_after_dangling_span(bytes, span.cursor, q_next, enclosing_len, ctx);
+    sync_ctx_after_range(bytes, span.cursor, q_next, Some(enclosing_len), 0, ctx);
     Some(NonStrictRedactionResult {
         emitted,
         next_idx: q_next,
@@ -3766,7 +3870,7 @@ fn redact_non_strict_json_string_value(
     strip_paths: bool,
     ctx: &mut ScanContext,
 ) -> Option<NonStrictRedactionResult> {
-    let mut json_spans = collect_redact_at_depth_spans(parsed, depth + 1, strip_paths);
+    let json_spans = collect_redact_at_depth_spans(parsed, depth + 1, strip_paths);
     if json_spans.is_empty() {
         return build_decoded_dangling_bridge_tail(input, span, parsed, ctx, || {
             parsed.to_string()
@@ -3781,31 +3885,23 @@ fn redact_non_strict_json_string_value(
     let outer_spans = map_outer_steps_to_parsed_spans(raw_inner, parsed, &sim.raw_steps, &maps);
 
     let Some(cr) = sim.crossing else {
-        if let Some((container_start, tail_end)) =
-            continue_decoded_container_tail(input, span, parsed, &json_spans, ctx)
-        {
-            json_spans.push(RedactSpan {
-                start: container_start,
-                end: parsed.len(),
-                replacement: REDACTED_MARKER.to_string(),
-            });
-            let redacted = merge_and_apply_spans(parsed, json_spans, outer_spans);
-            let mut emitted = serde_json::to_string(&redacted)
-                .unwrap_or_else(|_| input[span.start..span.after_end].to_string());
-            emitted.push_str(REDACTED_MARKER);
-            let enclosing_len = outer_enclosing_len_for_dangling_double_quote(&ctx.quote_stack);
-            sync_ctx_after_dangling_span(
-                input.as_bytes(),
-                span.after_end,
-                tail_end,
-                enclosing_len,
+        if let Some(tail) = continue_decoded_container_tail(
+            input,
+            parsed,
+            &json_spans,
+            span.after_end,
+            true,
+            ctx,
+        ) {
+            return build_decoded_container_tail_result(
+                input,
+                span,
+                parsed,
+                json_spans,
+                outer_spans,
+                tail,
                 ctx,
             );
-            return Some(NonStrictRedactionResult {
-                emitted,
-                next_idx: tail_end,
-                preserve_ctx: true,
-            });
         }
         if let Some(bridge_res) =
             build_decoded_dangling_bridge_tail(input, span, parsed, ctx, || {
@@ -3914,18 +4010,15 @@ fn redact_non_strict_json_string_value(
     } else {
         emitted.push_str(&input[after_end..cr.end]);
     }
-    let bytes = input.as_bytes();
     *ctx = sim.sim_ctx;
-    if bytes[cr.start..cr.end]
-        .iter()
-        .any(|&b| matches!(b, b'\r' | b'\n'))
-    {
-        ctx.quote_stack.clear();
-        ctx.container_stack.clear();
-        apply_redaction_step(bytes, cr.end, 0, ctx);
-    } else {
-        apply_redaction_step(bytes, cr.end, cr.pop_count, ctx);
-    }
+    sync_ctx_after_range(
+        input.as_bytes(),
+        cr.start,
+        cr.end,
+        None,
+        cr.pop_count,
+        ctx,
+    );
     Some(NonStrictRedactionResult {
         emitted,
         next_idx: cr.end,
@@ -4004,6 +4097,41 @@ fn redact_parsed_json_string_step(
         });
     }
     let redacted = redact_at_depth(parsed, opts.depth + 1, opts.strip_paths);
+    if redacted != parsed && parsed.as_bytes().iter().any(|&b| matches!(b, b'[' | b'{')) {
+        let prev = prev_horiz_non_ws_byte(bytes, span.start);
+        let allow_strict_container_tail = prev == Some(b'=')
+            || (ctx.container_stack.is_empty() && matches!(prev, None | Some(b'\n' | b'\r')));
+        if allow_strict_container_tail {
+            let json_spans = collect_redact_at_depth_spans(parsed, opts.depth + 1, opts.strip_paths);
+            if let Some(tail) = continue_decoded_container_tail(
+                input,
+                parsed,
+                &json_spans,
+                span.after_end,
+                true,
+                ctx,
+            )
+            .filter(|t| t.balanced)
+            {
+                if let Some(res) = build_decoded_container_tail_result(
+                    input,
+                    span,
+                    parsed,
+                    json_spans,
+                    Vec::new(),
+                    tail,
+                    ctx,
+                ) {
+                    out.push_str(&res.emitted);
+                    return Some(RedactionStep {
+                        next_idx: res.next_idx,
+                        pop_count: 0,
+                        preserve_ctx: res.preserve_ctx,
+                    });
+                }
+            }
+        }
+    }
     if redacted == parsed {
         if !opts.emit_unchanged_strict {
             return None;
@@ -4127,9 +4255,29 @@ fn try_redact_double_quoted_json_string(
             return None;
         }
         let parsed = serde_json::from_str::<String>(raw_slice).ok()?;
-        let res = build_decoded_dangling_bridge_tail(input, span, &parsed, ctx, || {
-            redact_at_depth(&parsed, depth + 1, strip_paths)
-        })?;
+        let json_spans = collect_redact_at_depth_spans(&parsed, depth + 1, strip_paths);
+        let res = if let Some(tail) = continue_decoded_container_tail(
+            input,
+            &parsed,
+            &json_spans,
+            span.cursor,
+            false,
+            ctx,
+        ) {
+            build_decoded_container_tail_result(
+                input,
+                span,
+                &parsed,
+                json_spans,
+                Vec::new(),
+                tail,
+                ctx,
+            )?
+        } else {
+            build_decoded_dangling_bridge_tail(input, span, &parsed, ctx, || {
+                apply_spans(&parsed, &json_spans)
+            })?
+        };
         out.push_str(&res.emitted);
         return Some(RedactionStep {
             next_idx: res.next_idx,
@@ -7202,6 +7350,96 @@ mod tests {
                 r#"token=[REDACTED]\"\n\"next=1"#,
                 &["abc"][..],
             ),
+            (
+                r#"err="x\u002dapi\u002dkey=["1", "LIVE_SECRET"]""#,
+                r#"err="x-api-key=[REDACTED]""#,
+                &["LIVE_SECRET"][..],
+            ),
+            (
+                r#"err="x\u002dapi\u002dkey=["1", "LIVE_SECRET"]" api_key=[1", "OTHER_SECRET"]"#,
+                r#"err="x-api-key=[REDACTED]" api_key=[REDACTED]"#,
+                &["LIVE_SECRET", "OTHER_SECRET"][..],
+            ),
+            (
+                r#"err="x\u002dapi\u002dkey={"a": "LIVE_SECRET"}""#,
+                r#"err="x-api-key=[REDACTED]""#,
+                &["LIVE_SECRET"][..],
+            ),
+            (
+                r#"err="x\u002dapi\u002dkey=[1, "LIVE_SECRET"]""#,
+                r#"err="x-api-key=[REDACTED]""#,
+                &["LIVE_SECRET"][..],
+            ),
+            (
+                r#"err="x\u002dapi\u002dkey=["1", "LIVE_SECRET"]secret_tail"#,
+                r#"err="x-api-key=[REDACTED]"#,
+                &["LIVE_SECRET", "secret_tail"][..],
+            ),
+            (
+                r#"err="x\u002dapi\u002dkey=["1", "LIVE_SECRET""#,
+                r#"err="x-api-key=[REDACTED]"#,
+                &["LIVE_SECRET"][..],
+            ),
+            (
+                r#"bad " near "x\u002dapi\u002dkey=["1", "LIVE_SECRET"] api_key=[1", "OTHER_SECRET"]"#,
+                r#"bad " near "x-api-key=[REDACTED] api_key=[REDACTED]"#,
+                &["LIVE_SECRET", "OTHER_SECRET"][..],
+            ),
+            (
+                r#"err="Authorization\u003a Bearer [1", "LIVE_SECRET"]""#,
+                r#"err="Authorization: [REDACTED]"[REDACTED]""#,
+                &["LIVE_SECRET"][..],
+            ),
+            (
+                r#"err="Authorization\u003a Bearer ["1", "LIVE_SECRET"]""#,
+                r#"err="Authorization: [REDACTED]""#,
+                &["LIVE_SECRET"][..],
+            ),
+            (
+                r#"err="Authorization\u003a Bearer [\n  live_inner\n  ", "LIVE_SECRET"]""#,
+                r#"err="Authorization: [REDACTED]"[REDACTED]""#,
+                &["live_inner", "LIVE_SECRET"][..],
+            ),
+            (
+                r#"bad " near "token\u003d\"[\"", "ok""#,
+                r#"bad " near "token=\"[REDACTED]\"", "ok""#,
+                &[][..],
+            ),
+            (
+                r#"Bearer "\nmy_token="LIVE"""#,
+                r#"Bearer "\nmy_token="[REDACTED]"""#,
+                &["LIVE"][..],
+            ),
+            (
+                r#"Bearer "\tmy_token="LIVE"""#,
+                r#"Bearer "\tmy_token="[REDACTED]"""#,
+                &["LIVE"][..],
+            ),
+            (
+                r#"Bearer "\rmy_token="LIVE"""#,
+                r#"Bearer "\rmy_token="[REDACTED]"""#,
+                &["LIVE"][..],
+            ),
+            (
+                r#"Bearer "\nmy_token.api_key="LIVE"""#,
+                r#"Bearer "\nmy_token.api_key="[REDACTED]"""#,
+                &["LIVE"][..],
+            ),
+            (
+                r#"["x\u002dapi\u002dkey=[inner_secret", "safe_second_element"]"#,
+                r#"["x-api-key=[REDACTED]", "safe_second_element"]"#,
+                &["inner_secret"][..],
+            ),
+            (
+                r#"{"a": "x\u002dapi\u002dkey={inner_secret", "public": "ok"}"#,
+                r#"{"a": "x-api-key=[REDACTED]", "public": "ok"}"#,
+                &["inner_secret"][..],
+            ),
+            (
+                r#"err="x\u002dapi\u002dkey=[1", safe="ok""#,
+                r#"err="x-api-key=[REDACTED]", safe="ok""#,
+                &[][..],
+            ),
         ];
         for (input, expected, forbidden) in secret_cases {
             let out = redact_sensitive_text(input);
@@ -7214,6 +7452,17 @@ mod tests {
             for secret in forbidden {
                 assert!(!out.contains(secret), "leaked `{secret}` in `{out}`");
             }
+        }
+        let exhausted_prefix = format!("{}{}", "api_key=[\n".repeat(3), "pad ".repeat(200));
+        for tail in [
+            r#"err="x\u002dapi\u002dkey=[1"]LIVE_SECRET""#,
+            r#"err="x\u002dapi\u002dkey={a:1"}LIVE_SECRET""#,
+        ] {
+            let input = format!("{exhausted_prefix}\n{tail}");
+            let out = redact_sensitive_text(&input);
+            assert!(!out.contains("LIVE_SECRET"), "leaked after exhausted budget: `{out}`");
+            assert!(out.ends_with("[REDACTED]\"[REDACTED]\""), "unexpected `{out}`");
+            assert_eq!(redact_sensitive_text(&out), out);
         }
         let repeated_mismatched_decoded =
             format!("bad \" near \"{}\"", "tok\\u0065n=[\\n}".repeat(5_000));
