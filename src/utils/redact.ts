@@ -999,12 +999,12 @@ function isCamelSensitiveKey(fullKey: string): boolean {
   return false;
 }
 
-function compactKey(key: string): string {
-  return key.toLowerCase().replace(/[-_]/g, "");
+function compactLowerKey(lowerKey: string): string {
+  return lowerKey.replace(/[-_]/g, "");
 }
 
 function isNonSecretKey(key: string): boolean {
-  return NON_SECRET_COMPACT.has(compactKey(key));
+  return NON_SECRET_COMPACT.has(compactLowerKey(key.toLowerCase()));
 }
 
 function isEscapedWsNonSecretKey(
@@ -1034,7 +1034,7 @@ function classifySensitiveKey(fullKey: string): SensitiveKeyKind {
     return "none";
   }
   const lower = fullKey.toLowerCase();
-  const compact = compactKey(fullKey);
+  const compact = compactLowerKey(lower);
   if (NON_SECRET_COMPACT.has(compact)) {
     return "none";
   }
@@ -1245,19 +1245,39 @@ function sensitiveKeyAssignmentSpan(
     idx -= 1;
   }
   const rawStart = idx + 1;
-  if (isNonSecretKey(keyPart.slice(rawStart))) {
+  const rawKey = keyPart.slice(rawStart);
+  if (!rawKey || isNonSecretKey(rawKey)) {
     return null;
   }
-  const segStart = skipEscapedWsPrefix(keyPart, rawStart);
-  const key = keyPart.slice(segStart);
-  if (!key || classifySensitiveKey(key) === "none") {
+  const isEscapedWsPrefixed =
+    rawStart > 0 && hasAnyEscapedWsBefore(keyPart, rawStart + 1);
+  let segStart = rawStart;
+  let key = rawKey;
+  if (isEscapedWsPrefixed) {
+    const stripped = rawKey.slice(1);
+    if (isNonSecretKey(stripped)) {
+      return null;
+    }
+    if (stripped && classifySensitiveKey(stripped) !== "none") {
+      segStart = rawStart + 1;
+      key = stripped;
+    } else if (classifySensitiveKey(rawKey) === "none") {
+      return null;
+    }
+  } else if (classifySensitiveKey(rawKey) === "none") {
     return null;
   }
   let fullStart = rawStart;
   while (fullStart > 0 && isKeyNamespaceChar(keyPart[fullStart - 1])) {
     fullStart -= 1;
   }
-  return { start: skipEscapedWsPrefix(keyPart, fullStart), key };
+  return {
+    start:
+      fullStart === rawStart
+        ? segStart
+        : skipEscapedWsPrefix(keyPart, fullStart),
+    key,
+  };
 }
 
 function standaloneAuthWordStart(trimmed: string): number | null {
@@ -1705,21 +1725,8 @@ function startsWithSensitiveQuotedKey(
   if (delimPos >= input.length || !KEY_VALUE_SEPARATORS.has(input[delimPos])) {
     return false;
   }
-  let pos = nextI;
-  while (pos < k) {
-    if (isKeyBoundaryChar(input[pos])) {
-      pos += 1;
-      continue;
-    }
-    const segStart = pos;
-    while (pos < k && !isKeyBoundaryChar(input[pos])) {
-      pos += 1;
-    }
-    if (segStart > nextI && isEscapedWsNonSecretKey(input, segStart, pos)) {
-      continue;
-    }
-    const seg = input.slice(segStart, pos);
-    if (classifySensitiveKey(seg) !== "none") {
+  for (const seg of input.slice(nextI, k).split(/[^a-zA-Z0-9_-]/)) {
+    if (seg.length > 0 && classifySensitiveKey(seg) !== "none") {
       return true;
     }
   }
@@ -1800,6 +1807,53 @@ function resolveContainerSpanBridge(
   return span;
 }
 
+function hasDanglingBridgeContinuation(
+  input: string,
+  nextI: number,
+  opener: QuoteOpener,
+): boolean {
+  let p = nextI;
+  let lastComma: number | null = null;
+  while (p < input.length) {
+    if (STRUCTURAL_WS_CHARS.has(input[p])) {
+      if (input[p] === ",") {
+        lastComma = p;
+      }
+      p += 1;
+      continue;
+    }
+    const seqLen = escapedWsSeqLenAt(input, p, ALL_ESCAPED_WS_LETTERS);
+    if (seqLen > 0) {
+      p += seqLen;
+      continue;
+    }
+    break;
+  }
+  if (lastComma !== null) {
+    const afterComma = skipJsonWs(input, lastComma + 1);
+    if (
+      findJsonArrayCloseAfterComma(
+        input,
+        afterComma,
+        opener.depth,
+        opener.q,
+        true,
+      ) !== null
+    ) {
+      return true;
+    }
+  }
+  if (p >= input.length || LINE_BREAK_CHARS.has(input[p])) {
+    return false;
+  }
+  const nextOpener = detectQuoteOpenerAt(input, p);
+  return !(
+    nextOpener !== null &&
+    nextOpener.depth === opener.depth &&
+    nextOpener.q === opener.q
+  );
+}
+
 function resolveQuotedSpanBridge(
   input: string,
   span: ValueSpan,
@@ -1855,18 +1909,20 @@ function resolveQuotedSpanBridge(
     span.nextI < input.length &&
     !isClosedJsonValueTail(input, span.nextI, opener.depth, opener.q, false)
   ) {
-    const bridgeRel = danglingSecretBridgeStart(slice);
-    if (bridgeRel !== null) {
-      const bridgePrefix = slice.slice(0, bridgeRel);
-      if (isOnlyStructuralWsOrEscapedWs(bridgePrefix)) {
-        return null;
+    if (hasDanglingBridgeContinuation(input, span.nextI, opener)) {
+      const bridgeRel = danglingSecretBridgeStart(slice);
+      if (bridgeRel !== null) {
+        const bridgePrefix = slice.slice(0, bridgeRel);
+        if (isOnlyStructuralWsOrEscapedWs(bridgePrefix)) {
+          return null;
+        }
+        const delimTrimmed = trimTrailingWithEscapedWs(
+          bridgePrefix,
+          (ch) => HORIZONTAL_WS.has(ch) || ch === "," || ch === ";",
+        );
+        const cut = span.valStart + delimTrimmed.length;
+        return { valStart: span.valStart, valEnd: cut, nextI: cut };
       }
-      const delimTrimmed = trimTrailingWithEscapedWs(
-        bridgePrefix,
-        (ch) => HORIZONTAL_WS.has(ch) || ch === "," || ch === ";",
-      );
-      const cut = span.valStart + delimTrimmed.length;
-      return { valStart: span.valStart, valEnd: cut, nextI: cut };
     }
     if (
       endsWithBridgeDelim(input, span.valStart, span.valEnd) &&
@@ -3238,8 +3294,8 @@ function tryRedactKeyValueBody(
   const enclosingForAny = hasNewlineWs ? [] : enclosingQuotes;
   const containerForAny = hasNewlineWs ? [] : containerStack;
 
-  const lowerCompact = fullKey.toLowerCase().replace(/[-_]/g, "");
-  const isCookieKey = keyKind === "secret" && lowerCompact.endsWith("cookie");
+  const isCookieKey =
+    keyKind === "secret" && fullKey.toLowerCase().endsWith("cookie");
 
   // Branch A: unquoted Cookie / Set-Cookie header line, HTTP obs-fold continuations, or structured arrays/objects
   if (isCookieKey && !keyWasQuoted) {
