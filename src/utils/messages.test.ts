@@ -3530,6 +3530,91 @@ describe("message catalog, error mapping, and edge helpers", () => {
         'line0\nprefix " cookie: "[REDACTED]" safe=ok',
         ["s2"],
       ],
+      [
+        "a='line1\n{}' cookie: 's1' s2 users'",
+        "a='line1\n{}' cookie: [REDACTED]",
+        ["s1", "s2"],
+      ],
+      [
+        "a='line1\n{}' cookie: 's1' s2 workers' rights",
+        "a='line1\n{}' cookie: [REDACTED]",
+        ["s1", "s2"],
+      ],
+      [
+        '{"k": "v"}\' safe text \' cookie: \'s1\' s2 users\'',
+        '{"k": "v"}\' safe text \' cookie: [REDACTED]',
+        ["s1", "s2"],
+      ],
+      [
+        'a="line1"\n" cookie: "s1" safe=ok',
+        'a="line1"\n" cookie: "[REDACTED]" safe=ok',
+        ["s1"],
+      ],
+      [
+        'line0\n""" cookie: "s1" safe=ok',
+        'line0\n""" cookie: "[REDACTED]" safe=ok',
+        ["s1"],
+      ],
+      [
+        'a="line1\n"a": "b"" \n" cookie: "s1" safe=ok',
+        'a="line1\n"a": "b"" \n" cookie: "[REDACTED]" safe=ok',
+        ["s1"],
+      ],
+      [
+        "a='line1\nline2\n' cookie: 's1' s2",
+        "a='line1\nline2\n' cookie: [REDACTED]",
+        ["s1", "s2"],
+      ],
+      [
+        'a=\\\\\\"line1\nbar\\\\\\" cookie: \\\\\\"s1\\\\\\" s2',
+        'a=\\\\\\"line1\nbar\\\\\\" cookie: [REDACTED]',
+        ["s1", "s2"],
+      ],
+      [
+        'a=\\\\\\\\\\\\\\"line1\nbar\\\\\\\\\\\\\\" cookie: \\\\\\\\\\\\\\"s1\\\\\\\\\\\\\\" s2',
+        'a=\\\\\\\\\\\\\\"line1\nbar\\\\\\\\\\\\\\" cookie: [REDACTED]',
+        ["s1", "s2"],
+      ],
+      [
+        "a=\\'line1\nbar\\' cookie: \\'s1\\' s2",
+        "a=\\'line1\nbar\\' cookie: [REDACTED]",
+        ["s1", "s2"],
+      ],
+      [
+        "a=\\\\\\'line1\nbar\\\\\\' cookie: \\\\\\'s1\\\\\\' s2",
+        "a=\\\\\\'line1\nbar\\\\\\' cookie: [REDACTED]",
+        ["s1", "s2"],
+      ],
+      [
+        "a=\\\\\\\\\\\\\\'line1\nbar\\\\\\\\\\\\\\' cookie: \\\\\\\\\\\\\\'s1\\\\\\\\\\\\\\' s2",
+        "a=\\\\\\\\\\\\\\'line1\nbar\\\\\\\\\\\\\\' cookie: [REDACTED]",
+        ["s1", "s2"],
+      ],
+      [
+        'a="line1\nfoo" bar\\" baz\\\\" {"k": "v"}" safe text " cookie: "s1" s2',
+        'a="line1\nfoo" bar\\" baz\\\\" {"k": "v"}" safe text " cookie: [REDACTED]',
+        ["s1", "s2"],
+      ],
+      [
+        'x;"a\\" token=s1"; cookie: \\"s2\\" s3',
+        'x;"a\\" token=[REDACTED]"; cookie: [REDACTED]',
+        ["s1", "s2", "s3"],
+      ],
+      [
+        'x;"a\\" b\\" c\\" token=s1"; cookie: \\"s2\\" s3',
+        'x;"a\\" b\\" c\\" token=[REDACTED]"; cookie: [REDACTED]',
+        ["s1", "s2", "s3"],
+      ],
+      [
+        'x;"{}\' token=s1"; cookie: \'s2\' s3',
+        'x;"{}\' token=[REDACTED]"; cookie: [REDACTED]',
+        ["s1", "s2", "s3"],
+      ],
+      [
+        'x;"{}\' foo\' token=s1"; cookie: \'s2\' s3',
+        'x;"{}\' foo\' token=[REDACTED]"; cookie: [REDACTED]',
+        ["s1", "s2", "s3"],
+      ],
     ];
     for (const [input, expected, forbidden] of decodedRegressionCases) {
       const out = redactSensitiveUiText(input);
@@ -3549,8 +3634,16 @@ describe("message catalog, error mapping, and edge helpers", () => {
     const singleLinePad = `a='(["api_key: [\n  \\"s1\\"\n]", "v${pad300}"], "w")' cookie: 's2' s3 api_key=[\n  "SECRET_TAIL"\n]`;
     const expectedSingleLinePad = `a='(["api_key: [REDACTED]", "v${pad300}"], "w")' cookie: [REDACTED]\n]`;
     const altStrayPrefix = 'a" a\\" '.repeat(200);
-    const altStray = `${altStrayPrefix}cookie: "s1" s2`;
+    const altStray = `${altStrayPrefix}cookie: \\"s1\\" s2`;
     const expectedAltStray = `${altStrayPrefix}cookie: [REDACTED]`;
+    const crossLineD1Prefix = `${'a\\" '.repeat(6)}${"p".repeat(400)}`;
+    const crossLineD1 = `${crossLineD1Prefix}\na=\\"line1\nbar\\" cookie: \\"s1\\" s2`;
+    const expectedCrossLineD1 = `${crossLineD1Prefix}\na=\\"line1\nbar\\" cookie: [REDACTED]`;
+    const nonStrictTail = "a".repeat(10_000);
+    const nonStrictD0Sq = `${'x;"{}\' \\u0074oken=s1";'.repeat(200)}${nonStrictTail}`;
+    const expectedNonStrictD0Sq = `${'x;"{}\' token=[REDACTED]";'.repeat(200)}${nonStrictTail}`;
+    const nonStrictD3Dq = `${'x;"a\\\\\\" \\u0074oken=s1";'.repeat(200)}${nonStrictTail}`;
+    const expectedNonStrictD3Dq = `${'x;"a\\\\\\" token=[REDACTED]";'.repeat(200)}${nonStrictTail}`;
     for (const [input, expected, forbidden] of [
       [starve3, expectedStarve3, ["s0", "s1", "s2", "SECRET_TAIL"]],
       [
@@ -3564,6 +3657,9 @@ describe("message catalog, error mapping, and edge helpers", () => {
         ["s1", "s2", "s3", "SECRET_TAIL"],
       ],
       [altStray, expectedAltStray, ["s1", "s2"]],
+      [crossLineD1, expectedCrossLineD1, ["s1", "s2"]],
+      [nonStrictD0Sq, expectedNonStrictD0Sq, ["s1"]],
+      [nonStrictD3Dq, expectedNonStrictD3Dq, ["s1"]],
     ] as const) {
       const out = redactSensitiveUiText(input);
       expect(out).toBe(expected);

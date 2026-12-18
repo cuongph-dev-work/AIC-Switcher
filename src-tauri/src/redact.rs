@@ -3188,38 +3188,46 @@ fn try_redact_key_value(
     )
 }
 
-fn is_stray_closing_quote_at(bytes: &[u8], quote_start: usize, quote_end: usize) -> bool {
-    quote_start > 0
-        && (bytes[quote_start - 1].is_ascii_alphanumeric()
-            || matches!(
-                bytes[quote_start - 1],
-                b'}' | b']' | b')' | b'"' | b'\'' | b'`' | b'\r' | b'\n'
-            ))
-        && is_closing_quote_after_ws(bytes, quote_end)
-}
+const LINE_PARITY_SLOT_COUNT: usize = 9;
+const SLOT_DQ_D0: usize = 0;
+const SLOT_SQ_D0: usize = 1;
+const SLOT_BT_D0: usize = 2;
+const SLOT_DQ_D1: usize = 3;
+const SLOT_SQ_D1: usize = 4;
+const SLOT_DQ_D3: usize = 5;
+const SLOT_SQ_D3: usize = 6;
+const SLOT_DQ_D7: usize = 7;
+const SLOT_SQ_D7: usize = 8;
 
-fn quote_slot_index(q: u8) -> usize {
-    match q {
-        b'"' => 0,
-        b'\'' => 1,
-        _ => 2,
+fn quote_parity_slot(q: u8, depth: usize) -> Option<usize> {
+    match (q, depth) {
+        (b'"', 0) => Some(SLOT_DQ_D0),
+        (b'\'', 0) => Some(SLOT_SQ_D0),
+        (b'`', 0) => Some(SLOT_BT_D0),
+        (b'"', 1) => Some(SLOT_DQ_D1),
+        (b'\'', 1) => Some(SLOT_SQ_D1),
+        (b'"', 3) => Some(SLOT_DQ_D3),
+        (b'\'', 3) => Some(SLOT_SQ_D3),
+        (b'"', 7) => Some(SLOT_DQ_D7),
+        (b'\'', 7) => Some(SLOT_SQ_D7),
+        _ => None,
     }
 }
 
-fn is_interior_apostrophe_at(
+fn is_stray_closing_quote_at(
     bytes: &[u8],
-    p: usize,
-    q: u8,
-    depth: usize,
-    cur_bs: usize,
+    quote_start: usize,
+    quote_end: usize,
+    allow_quote_or_nl_prev: bool,
 ) -> bool {
-    q == b'\''
-        && depth == 0
-        && cur_bs == 0
-        && p > 0
-        && p + 1 < bytes.len()
-        && bytes[p - 1].is_ascii_alphanumeric()
-        && bytes[p + 1].is_ascii_alphanumeric()
+    if quote_start == 0 {
+        return false;
+    }
+    let prev = bytes[quote_start - 1];
+    let valid_prev = prev.is_ascii_alphanumeric()
+        || matches!(prev, b'}' | b']' | b')')
+        || (allow_quote_or_nl_prev && matches!(prev, b'"' | b'\'' | b'`' | b'\r' | b'\n'));
+    valid_prev && is_closing_quote_after_ws(bytes, quote_end)
 }
 
 fn scan_quote_parity_in_range(
@@ -3244,10 +3252,7 @@ fn scan_quote_parity_in_range(
         }
         let cur_bs = bs;
         bs = 0;
-        if b == q
-            && quote_depth_from_backslashes(b, cur_bs) == Some(depth)
-            && !is_interior_apostrophe_at(bytes, p, b, depth, cur_bs)
-        {
+        if b == q && quote_depth_from_backslashes(b, cur_bs) == Some(depth) {
             odd = !odd;
         }
         p += 1;
@@ -3255,49 +3260,106 @@ fn scan_quote_parity_in_range(
     (odd, p)
 }
 
+fn should_suppress_stray_single_quote(bytes: &[u8], i: usize, ctx: &mut ScanContext) -> bool {
+    if let Some(cached) = ctx.sq_line_parity.as_ref() {
+        if cached.start <= i && i < cached.line_end {
+            if let Ok(idx) = cached.decisions.binary_search_by_key(&i, |&(pos, _)| pos) {
+                return cached.decisions[idx].1;
+            }
+        }
+    }
+    let mut quotes = vec![(i, false)];
+    let mut bs = 0usize;
+    let mut p = i + 1;
+    while p < bytes.len() {
+        let b = bytes[p];
+        if matches!(b, b'\r' | b'\n') {
+            break;
+        }
+        if b == b'\\' {
+            bs += 1;
+            p += 1;
+            continue;
+        }
+        let cur_bs = bs;
+        bs = 0;
+        if b == b'\'' && quote_depth_from_backslashes(b'\'', cur_bs) == Some(0) {
+            let alnum_prev = cur_bs == 0 && p > 0 && bytes[p - 1].is_ascii_alphanumeric();
+            quotes.push((p, alnum_prev));
+        }
+        p += 1;
+    }
+    let line_end = p;
+    let mut decisions = vec![(0usize, false); quotes.len()];
+    let mut false_score = (false, 0usize);
+    let mut true_score = (true, 0usize);
+    for (k, &(pos, alnum_prev)) in quotes.iter().enumerate().rev() {
+        decisions[k] = (pos, false_score < true_score);
+        let next_true = false_score;
+        let next_false = if alnum_prev {
+            (false_score.0, false_score.1 + 1)
+        } else {
+            true_score
+        };
+        false_score = next_false;
+        true_score = next_true;
+    }
+    let suppress = decisions[0].1;
+    ctx.sq_line_parity = Some(std::rc::Rc::new(SqLineParityCache {
+        start: i,
+        line_end,
+        decisions,
+    }));
+    suppress
+}
+
+/// Cached parity entry for `[pos, line_end)` (inclusive of the quote at `pos`).
 fn has_odd_remaining_quotes_on_line(
     bytes: &[u8],
     i: usize,
     q: u8,
     depth: usize,
+    slot_idx: usize,
     ctx: &mut ScanContext,
 ) -> bool {
-    let start = i + 1;
-    if depth == 0 {
-        let slot_idx = quote_slot_index(q);
-        if let Some(cached) = ctx.line_quote_parity[slot_idx] {
-            if cached.pos < i && i < cached.line_end {
-                let (delta_odd, _) = scan_quote_parity_in_range(bytes, cached.pos + 1, i, q, 0);
-                let odd_from_i = cached.odd == delta_odd;
-                ctx.line_quote_parity[slot_idx] = Some(LineQuoteParity {
-                    pos: i,
-                    line_end: cached.line_end,
-                    odd: odd_from_i,
-                });
-                return odd_from_i;
-            }
+    if let Some(cached) = ctx.line_quote_parity[slot_idx] {
+        if cached.pos == i {
+            return cached.odd;
         }
-        let (after_odd, line_end) = scan_quote_parity_in_range(bytes, start, bytes.len(), q, 0);
-        let odd_from_i = !after_odd;
-        ctx.line_quote_parity[slot_idx] = Some(LineQuoteParity {
-            pos: i,
-            line_end,
-            odd: odd_from_i,
-        });
-        return odd_from_i;
+        if cached.pos < i && i < cached.line_end {
+            let (delta_odd, _) = scan_quote_parity_in_range(bytes, cached.pos + 1, i, q, depth);
+            let odd_from_i = cached.odd == delta_odd;
+            ctx.line_quote_parity[slot_idx] = Some(LineQuoteParity {
+                pos: i,
+                line_end: cached.line_end,
+                odd: odd_from_i,
+            });
+            return odd_from_i;
+        }
+        if i < cached.pos {
+            let (delta_odd, end_pos) =
+                scan_quote_parity_in_range(bytes, i + 1, cached.pos, q, depth);
+            let (line_end, odd_from_i) = if end_pos == cached.pos {
+                (cached.line_end, delta_odd == cached.odd)
+            } else {
+                (end_pos, !delta_odd)
+            };
+            ctx.line_quote_parity[slot_idx] = Some(LineQuoteParity {
+                pos: i,
+                line_end,
+                odd: odd_from_i,
+            });
+            return odd_from_i;
+        }
     }
-    if ctx.stray_parity_budget == 0 {
-        return false;
-    }
-    let scan_limit = bytes.len().min(start.saturating_add(ctx.stray_parity_budget));
-    let (after_odd, end_pos) = scan_quote_parity_in_range(bytes, start, scan_limit, q, depth);
-    ctx.stray_parity_budget = ctx
-        .stray_parity_budget
-        .saturating_sub(end_pos.saturating_sub(start));
-    if end_pos < bytes.len() && !matches!(bytes[end_pos], b'\r' | b'\n') {
-        return false;
-    }
-    !after_odd
+    let (after_odd, line_end) = scan_quote_parity_in_range(bytes, i + 1, bytes.len(), q, depth);
+    let odd_from_i = !after_odd;
+    ctx.line_quote_parity[slot_idx] = Some(LineQuoteParity {
+        pos: i,
+        line_end,
+        odd: odd_from_i,
+    });
+    odd_from_i
 }
 
 fn consume_stray_closing_quote(
@@ -3308,8 +3370,23 @@ fn consume_stray_closing_quote(
     bs: usize,
     ctx: &mut ScanContext,
 ) -> bool {
-    is_stray_closing_quote_at(bytes, i.saturating_sub(bs), i + 1)
-        && has_odd_remaining_quotes_on_line(bytes, i, q, depth, ctx)
+    let Some(slot_idx) = quote_parity_slot(q, depth) else {
+        return false;
+    };
+    let mask_bit = 1u16 << slot_idx;
+    let allow_quote_or_nl_prev = (ctx.unclosed_before_nl_mask & mask_bit) != 0;
+    if !is_stray_closing_quote_at(bytes, i.saturating_sub(bs), i + 1, allow_quote_or_nl_prev) {
+        return false;
+    }
+    let should_suppress = if slot_idx == SLOT_SQ_D0 {
+        should_suppress_stray_single_quote(bytes, i, ctx)
+    } else {
+        has_odd_remaining_quotes_on_line(bytes, i, q, depth, slot_idx, ctx)
+    };
+    if should_suppress {
+        ctx.unclosed_before_nl_mask &= !mask_bit;
+    }
+    should_suppress
 }
 
 fn update_quote_stack(
@@ -3367,6 +3444,7 @@ fn clear_quote_close_cache_from(
     cache[from.min(MAX_QUOTE_STACK_DEPTH)..].fill(None);
 }
 
+/// Cached parity entry covering `[pos, line_end)` (inclusive of the quote at `pos`).
 #[derive(Clone, Copy)]
 struct LineQuoteParity {
     pos: usize,
@@ -3374,11 +3452,18 @@ struct LineQuoteParity {
     odd: bool,
 }
 
+struct SqLineParityCache {
+    start: usize,
+    line_end: usize,
+    decisions: Vec<(usize, bool)>,
+}
+
 #[derive(Clone)]
 struct ScanContext {
     open_quote: Option<(u8, usize)>,
-    line_quote_parity: [Option<LineQuoteParity>; 3],
-    stray_parity_budget: usize,
+    line_quote_parity: [Option<LineQuoteParity>; LINE_PARITY_SLOT_COUNT],
+    sq_line_parity: Option<std::rc::Rc<SqLineParityCache>>,
+    unclosed_before_nl_mask: u16,
     quote_stack: Vec<(u8, usize)>,
     container_stack: Vec<(u8, usize)>,
     trailing_backslashes: usize,
@@ -3393,8 +3478,9 @@ impl ScanContext {
     fn new(len: usize) -> Self {
         Self {
             open_quote: None,
-            line_quote_parity: [None; 3],
-            stray_parity_budget: len.saturating_mul(2),
+            line_quote_parity: [None; LINE_PARITY_SLOT_COUNT],
+            sq_line_parity: None,
+            unclosed_before_nl_mask: 0,
             quote_stack: Vec::with_capacity(MAX_QUOTE_STACK_DEPTH),
             container_stack: Vec::with_capacity(MAX_CONTAINER_STACK_DEPTH),
             trailing_backslashes: 0,
@@ -3404,6 +3490,14 @@ impl ScanContext {
             multiline_quote_close_pos: [None; MAX_QUOTE_STACK_DEPTH],
             single_line_fail_budget: len.saturating_mul(2),
         }
+    }
+
+    fn absorb_lookahead_state(&mut self, sim: &ScanContext) {
+        self.multiline_fail_budget = sim.multiline_fail_budget;
+        self.multiline_quote_scan_budget = sim.multiline_quote_scan_budget;
+        self.single_line_fail_budget = sim.single_line_fail_budget;
+        self.line_quote_parity = sim.line_quote_parity;
+        self.sq_line_parity = sim.sq_line_parity.clone();
     }
 }
 
@@ -3469,6 +3563,11 @@ fn advance_scan_char(
 ) -> Option<(char, usize)> {
     let ch = input[i..].chars().next()?;
     if ch == '\r' || ch == '\n' {
+        for &(q, depth) in &ctx.quote_stack {
+            if let Some(slot) = quote_parity_slot(q, depth) {
+                ctx.unclosed_before_nl_mask |= 1u16 << slot;
+            }
+        }
         ctx.quote_stack.clear();
         ctx.container_stack.clear();
         clear_quote_close_cache_from(&mut ctx.multiline_quote_close_pos, 0);
@@ -4559,10 +4658,8 @@ fn redact_non_strict_with_spans(
     }
     let sim =
         simulate_non_strict_outer_spans(input, input.as_bytes(), span.start, span.cursor, ctx)?;
-    // Always preserve consumed lookahead budget across retries so unclosed containers stay O(n).
-    ctx.multiline_fail_budget = sim.sim_ctx.multiline_fail_budget;
-    ctx.multiline_quote_scan_budget = sim.sim_ctx.multiline_quote_scan_budget;
-    ctx.single_line_fail_budget = sim.sim_ctx.single_line_fail_budget;
+    // Always preserve consumed lookahead budgets and parity caches across retries so scans stay O(n).
+    ctx.absorb_lookahead_state(&sim.sim_ctx);
     let raw_inner = &input[span.start + 1..span.cursor];
     let maps = build_json_raw_to_parsed_map(raw_inner, parsed);
     let outer_spans = map_outer_steps_to_parsed_spans(raw_inner, parsed, &sim.raw_steps, &maps);
@@ -9290,6 +9387,91 @@ mod tests {
                 "line0\nprefix \" cookie: \"[REDACTED]\" safe=ok",
                 &["s2"][..],
             ),
+            (
+                "a='line1\n{}' cookie: 's1' s2 users'",
+                "a='line1\n{}' cookie: [REDACTED]",
+                &["s1", "s2"][..],
+            ),
+            (
+                "a='line1\n{}' cookie: 's1' s2 workers' rights",
+                "a='line1\n{}' cookie: [REDACTED]",
+                &["s1", "s2"][..],
+            ),
+            (
+                "{\"k\": \"v\"}' safe text ' cookie: 's1' s2 users'",
+                "{\"k\": \"v\"}' safe text ' cookie: [REDACTED]",
+                &["s1", "s2"][..],
+            ),
+            (
+                "a=\"line1\"\n\" cookie: \"s1\" safe=ok",
+                "a=\"line1\"\n\" cookie: \"[REDACTED]\" safe=ok",
+                &["s1"][..],
+            ),
+            (
+                "line0\n\"\"\" cookie: \"s1\" safe=ok",
+                "line0\n\"\"\" cookie: \"[REDACTED]\" safe=ok",
+                &["s1"][..],
+            ),
+            (
+                "a=\"line1\n\"a\": \"b\"\" \n\" cookie: \"s1\" safe=ok",
+                "a=\"line1\n\"a\": \"b\"\" \n\" cookie: \"[REDACTED]\" safe=ok",
+                &["s1"][..],
+            ),
+            (
+                "a='line1\nline2\n' cookie: 's1' s2",
+                "a='line1\nline2\n' cookie: [REDACTED]",
+                &["s1", "s2"][..],
+            ),
+            (
+                "a=\\\\\\\"line1\nbar\\\\\\\" cookie: \\\\\\\"s1\\\\\\\" s2",
+                "a=\\\\\\\"line1\nbar\\\\\\\" cookie: [REDACTED]",
+                &["s1", "s2"][..],
+            ),
+            (
+                "a=\\\\\\\\\\\\\\\"line1\nbar\\\\\\\\\\\\\\\" cookie: \\\\\\\\\\\\\\\"s1\\\\\\\\\\\\\\\" s2",
+                "a=\\\\\\\\\\\\\\\"line1\nbar\\\\\\\\\\\\\\\" cookie: [REDACTED]",
+                &["s1", "s2"][..],
+            ),
+            (
+                "a=\\'line1\nbar\\' cookie: \\'s1\\' s2",
+                "a=\\'line1\nbar\\' cookie: [REDACTED]",
+                &["s1", "s2"][..],
+            ),
+            (
+                "a=\\\\\\'line1\nbar\\\\\\' cookie: \\\\\\'s1\\\\\\' s2",
+                "a=\\\\\\'line1\nbar\\\\\\' cookie: [REDACTED]",
+                &["s1", "s2"][..],
+            ),
+            (
+                "a=\\\\\\\\\\\\\\'line1\nbar\\\\\\\\\\\\\\' cookie: \\\\\\\\\\\\\\'s1\\\\\\\\\\\\\\' s2",
+                "a=\\\\\\\\\\\\\\'line1\nbar\\\\\\\\\\\\\\' cookie: [REDACTED]",
+                &["s1", "s2"][..],
+            ),
+            (
+                "a=\"line1\nfoo\" bar\\\" baz\\\\\" {\"k\": \"v\"}\" safe text \" cookie: \"s1\" s2",
+                "a=\"line1\nfoo\" bar\\\" baz\\\\\" {\"k\": \"v\"}\" safe text \" cookie: [REDACTED]",
+                &["s1", "s2"][..],
+            ),
+            (
+                "x;\"a\\\" token=s1\"; cookie: \\\"s2\\\" s3",
+                "x;\"a\\\" token=[REDACTED]\"; cookie: [REDACTED]",
+                &["s1", "s2", "s3"][..],
+            ),
+            (
+                "x;\"a\\\" b\\\" c\\\" token=s1\"; cookie: \\\"s2\\\" s3",
+                "x;\"a\\\" b\\\" c\\\" token=[REDACTED]\"; cookie: [REDACTED]",
+                &["s1", "s2", "s3"][..],
+            ),
+            (
+                "x;\"{}' token=s1\"; cookie: 's2' s3",
+                "x;\"{}' token=[REDACTED]\"; cookie: [REDACTED]",
+                &["s1", "s2", "s3"][..],
+            ),
+            (
+                "x;\"{}' foo' token=s1\"; cookie: 's2' s3",
+                "x;\"{}' foo' token=[REDACTED]\"; cookie: [REDACTED]",
+                &["s1", "s2", "s3"][..],
+            ),
         ];
         for (input, expected, forbidden) in secret_cases {
             let out = redact_sensitive_text(input);
@@ -9329,8 +9511,30 @@ mod tests {
             "a='([\"api_key: [REDACTED]\", \"v{pad300}\"], \"w\")' cookie: [REDACTED]\n]"
         );
         let alt_stray_prefix = "a\" a\\\" ".repeat(200);
-        let alt_stray = format!("{alt_stray_prefix}cookie: \"s1\" s2");
+        let alt_stray = format!("{alt_stray_prefix}cookie: \\\"s1\\\" s2");
         let expected_alt_stray = format!("{alt_stray_prefix}cookie: [REDACTED]");
+        let cross_line_d1_prefix = format!("{}{}", "a\\\" ".repeat(6), "p".repeat(400));
+        let cross_line_d1 =
+            format!("{cross_line_d1_prefix}\na=\\\"line1\nbar\\\" cookie: \\\"s1\\\" s2");
+        let expected_cross_line_d1 =
+            format!("{cross_line_d1_prefix}\na=\\\"line1\nbar\\\" cookie: [REDACTED]");
+        let nonstrict_tail = "a".repeat(10_000);
+        let nonstrict_d0_sq = format!(
+            "{}{nonstrict_tail}",
+            "x;\"{}' \\u0074oken=s1\";".repeat(200)
+        );
+        let expected_nonstrict_d0_sq = format!(
+            "{}{nonstrict_tail}",
+            "x;\"{}' token=[REDACTED]\";".repeat(200)
+        );
+        let nonstrict_d3_dq = format!(
+            "{}{nonstrict_tail}",
+            "x;\"a\\\\\\\" \\u0074oken=s1\";".repeat(200)
+        );
+        let expected_nonstrict_d3_dq = format!(
+            "{}{nonstrict_tail}",
+            "x;\"a\\\\\\\" token=[REDACTED]\";".repeat(200)
+        );
         for (input, expected, forbidden) in [
             (
                 starve3.as_str(),
@@ -9351,6 +9555,21 @@ mod tests {
                 alt_stray.as_str(),
                 expected_alt_stray.as_str(),
                 &["s1", "s2"][..],
+            ),
+            (
+                cross_line_d1.as_str(),
+                expected_cross_line_d1.as_str(),
+                &["s1", "s2"][..],
+            ),
+            (
+                nonstrict_d0_sq.as_str(),
+                expected_nonstrict_d0_sq.as_str(),
+                &["s1"][..],
+            ),
+            (
+                nonstrict_d3_dq.as_str(),
+                expected_nonstrict_d3_dq.as_str(),
+                &["s1"][..],
             ),
         ] {
             let out = redact_sensitive_text(input);
@@ -9376,50 +9595,6 @@ mod tests {
             None
         );
         assert_eq!(eof_ctx.multiline_quote_scan_budget, budget_before);
-        let wb_line = "{}' {'k': 'v'}' safe text ' cookie: 's1' s2";
-        let mut wb_ctx = ScanContext::new(wb_line.len());
-        let i1 = wb_line.find("' ").expect("first stray single quote");
-        let i2 = wb_line.find("}' safe").expect("second stray single quote") + 1;
-        assert!(has_odd_remaining_quotes_on_line(
-            wb_line.as_bytes(),
-            i1,
-            b'\'',
-            0,
-            &mut wb_ctx,
-        ));
-        let first_cached = wb_ctx.line_quote_parity[1].expect("populated single-quote cache");
-        assert_eq!(first_cached.pos, i1);
-        assert_eq!(first_cached.line_end, wb_line.len());
-        assert!(first_cached.odd);
-        assert!(!has_odd_remaining_quotes_on_line(
-            wb_line.as_bytes(),
-            i2,
-            b'\'',
-            0,
-            &mut wb_ctx,
-        ));
-        let second_cached = wb_ctx.line_quote_parity[1].expect("advanced single-quote cache");
-        assert_eq!(second_cached.pos, i2);
-        assert_eq!(second_cached.line_end, wb_line.len());
-        assert!(!second_cached.odd);
-        let wb_esc = "bar\\\" cookie: \\\"s1\\\" s2";
-        let wb_esc_pos = wb_esc.find("\\\"").expect("escaped quote") + 1;
-        wb_ctx.stray_parity_budget = 4;
-        assert!(!has_odd_remaining_quotes_on_line(
-            wb_esc.as_bytes(),
-            wb_esc_pos,
-            b'"',
-            1,
-            &mut wb_ctx,
-        ));
-        assert_eq!(wb_ctx.stray_parity_budget, 0);
-        assert!(wb_ctx.line_quote_parity[0].is_none());
-        let cloned_wb = wb_ctx.clone();
-        let cloned_cached = cloned_wb.line_quote_parity[1].expect("cloned single-quote cache");
-        assert_eq!(cloned_cached.pos, i2);
-        assert_eq!(cloned_cached.line_end, wb_line.len());
-        assert!(!cloned_cached.odd);
-        assert_eq!(cloned_wb.stray_parity_budget, 0);
         let exhausted_prefix = format!("{}{}", "api_key=[\n".repeat(3), "pad ".repeat(200));
         for (tail, exp_tail, forbidden) in [
             (

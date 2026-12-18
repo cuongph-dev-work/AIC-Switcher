@@ -305,16 +305,65 @@ interface ScanStepResult {
   preserveCtx?: boolean;
 }
 
+const SLOT_DQ_D0 = 0;
+const SLOT_SQ_D0 = 1;
+const SLOT_BT_D0 = 2;
+const SLOT_DQ_D1 = 3;
+const SLOT_SQ_D1 = 4;
+const SLOT_DQ_D3 = 5;
+const SLOT_SQ_D3 = 6;
+const SLOT_DQ_D7 = 7;
+const SLOT_SQ_D7 = 8;
+
+type LineParitySlotIndex = 0 | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8;
+
+const LINE_PARITY_SLOT_INDICES: readonly LineParitySlotIndex[] = [
+  SLOT_DQ_D0,
+  SLOT_SQ_D0,
+  SLOT_BT_D0,
+  SLOT_DQ_D1,
+  SLOT_SQ_D1,
+  SLOT_DQ_D3,
+  SLOT_SQ_D3,
+  SLOT_DQ_D7,
+  SLOT_SQ_D7,
+];
+
+// `odd` covers `[pos, lineEnd)` inclusive of the quote at `pos`.
 interface LineQuoteParity {
   pos: number;
   lineEnd: number;
   odd: boolean;
 }
 
+type LineQuoteParitySlots = [
+  LineQuoteParity | null,
+  LineQuoteParity | null,
+  LineQuoteParity | null,
+  LineQuoteParity | null,
+  LineQuoteParity | null,
+  LineQuoteParity | null,
+  LineQuoteParity | null,
+  LineQuoteParity | null,
+  LineQuoteParity | null,
+];
+
+interface SqLineDecision {
+  readonly pos: number;
+  readonly suppress: boolean;
+}
+
+interface SqLineParityCache {
+  readonly start: number;
+  readonly lineEnd: number;
+  readonly decisions: readonly SqLineDecision[];
+}
+
 interface ScanContext {
   openQuote: QuoteState | null;
-  lineQuoteParity: (LineQuoteParity | null)[];
-  strayParityBudget: { remaining: number };
+  lineQuoteParity: LineQuoteParitySlots;
+  sqLineParity: SqLineParityCache | null;
+  unclosedBeforeNlMask: number;
   quoteStack: EnclosingQuote[];
   containerStack: ContainerFrame[];
   trailingBackslashes: number;
@@ -328,8 +377,19 @@ interface ScanContext {
 function createScanContext(len: number): ScanContext {
   return {
     openQuote: null,
-    lineQuoteParity: [null, null, null],
-    strayParityBudget: { remaining: len * 2 },
+    lineQuoteParity: [
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+    ],
+    sqLineParity: null,
+    unclosedBeforeNlMask: 0,
     quoteStack: [],
     containerStack: [],
     trailingBackslashes: 0,
@@ -1255,13 +1315,30 @@ function mapOuterStepsToParsedSpans(
   return outerSpans;
 }
 
+function copyLineQuoteParitySlots(
+  dst: LineQuoteParitySlots,
+  src: LineQuoteParitySlots,
+): void {
+  for (const idx of LINE_PARITY_SLOT_INDICES) {
+    const entry = src[idx];
+    dst[idx] = entry ? { ...entry } : null;
+  }
+}
+
+function absorbLookaheadState(dst: ScanContext, src: ScanContext): void {
+  dst.multilineFailBudget.remaining = src.multilineFailBudget.remaining;
+  dst.multilineQuoteScanBudget.remaining =
+    src.multilineQuoteScanBudget.remaining;
+  dst.singleLineFailBudget.remaining = src.singleLineFailBudget.remaining;
+  copyLineQuoteParitySlots(dst.lineQuoteParity, src.lineQuoteParity);
+  dst.sqLineParity = src.sqLineParity;
+}
+
 function copyScanContext(dst: ScanContext, src: ScanContext): void {
   dst.openQuote = src.openQuote;
-  for (let idx = 0; idx < dst.lineQuoteParity.length; idx += 1) {
-    const entry = src.lineQuoteParity[idx];
-    dst.lineQuoteParity[idx] = entry ? { ...entry } : null;
-  }
-  dst.strayParityBudget.remaining = src.strayParityBudget.remaining;
+  copyLineQuoteParitySlots(dst.lineQuoteParity, src.lineQuoteParity);
+  dst.sqLineParity = src.sqLineParity;
+  dst.unclosedBeforeNlMask = src.unclosedBeforeNlMask;
   dst.quoteStack.splice(0, dst.quoteStack.length, ...src.quoteStack);
   dst.containerStack.splice(0, dst.containerStack.length, ...src.containerStack);
   dst.trailingBackslashes = src.trailingBackslashes;
@@ -1885,11 +1962,8 @@ function redactNonStrictWithSpans(
       : null;
   }
   const sim = simulateNonStrictOuterSpans(input, span.start, span.cursor, ctx);
-  // Always preserve consumed lookahead budget across retries so unclosed containers stay O(n).
-  ctx.multilineFailBudget.remaining = sim.simCtx.multilineFailBudget.remaining;
-  ctx.multilineQuoteScanBudget.remaining =
-    sim.simCtx.multilineQuoteScanBudget.remaining;
-  ctx.singleLineFailBudget.remaining = sim.simCtx.singleLineFailBudget.remaining;
+  // Always preserve consumed lookahead budgets and parity caches across retries so scans stay O(n).
+  absorbLookaheadState(ctx, sim.simCtx);
   const rawInner = input.slice(span.start + 1, span.cursor);
   const maps = buildJsonRawToParsedMap(rawInner, parsed.length);
   const outerSpans = mapOuterStepsToParsedSpans(
@@ -5044,44 +5118,50 @@ function classifyQuoteEndingAt(
   };
 }
 
+function quoteParitySlot(
+  ch: string,
+  depth: number,
+): LineParitySlotIndex | null {
+  if (depth === 0) {
+    if (ch === '"') return SLOT_DQ_D0;
+    if (ch === "'") return SLOT_SQ_D0;
+    if (ch === "`") return SLOT_BT_D0;
+    return null;
+  }
+  if (depth === 1) {
+    if (ch === '"') return SLOT_DQ_D1;
+    if (ch === "'") return SLOT_SQ_D1;
+    return null;
+  }
+  if (depth === 3) {
+    if (ch === '"') return SLOT_DQ_D3;
+    if (ch === "'") return SLOT_SQ_D3;
+    return null;
+  }
+  if (depth === 7) {
+    if (ch === '"') return SLOT_DQ_D7;
+    if (ch === "'") return SLOT_SQ_D7;
+    return null;
+  }
+  return null;
+}
+
 function isStrayClosingQuoteAt(
   input: string,
   quoteStart: number,
   quoteEnd: number,
+  allowQuoteOrNlPrev: boolean,
 ): boolean {
   if (quoteStart <= 0) return false;
   const prevCh = input[quoteStart - 1];
-  return (
-    (isAsciiAlnumChar(prevCh) ||
-      prevCh === "}" ||
-      prevCh === "]" ||
-      prevCh === ")" ||
-      PLAIN_QUOTE_CHARS.has(prevCh) ||
-      LINE_BREAK_CHARS.has(prevCh)) &&
-    isClosingQuoteAfterWs(input, quoteEnd)
-  );
-}
-
-function quoteSlotIndex(ch: string): number {
-  return ch === '"' ? 0 : ch === "'" ? 1 : 2;
-}
-
-function isInteriorApostropheAt(
-  input: string,
-  p: number,
-  ch: string,
-  depth: number,
-  curBs: number,
-): boolean {
-  return (
-    ch === "'" &&
-    depth === 0 &&
-    curBs === 0 &&
-    p > 0 &&
-    p + 1 < input.length &&
-    isAsciiAlnumChar(input[p - 1]) &&
-    isAsciiAlnumChar(input[p + 1])
-  );
+  const validPrev =
+    isAsciiAlnumChar(prevCh) ||
+    prevCh === "}" ||
+    prevCh === "]" ||
+    prevCh === ")" ||
+    (allowQuoteOrNlPrev &&
+      (PLAIN_QUOTE_CHARS.has(prevCh) || LINE_BREAK_CHARS.has(prevCh)));
+  return validPrev && isClosingQuoteAfterWs(input, quoteEnd);
 }
 
 function scanQuoteParityInRange(
@@ -5106,11 +5186,7 @@ function scanQuoteParityInRange(
     }
     const curBs = bs;
     bs = 0;
-    if (
-      ch === q &&
-      quoteDepthFromBackslashes(ch, curBs) === depth &&
-      !isInteriorApostropheAt(input, p, ch, depth, curBs)
-    ) {
+    if (ch === q && quoteDepthFromBackslashes(ch, curBs) === depth) {
       odd = !odd;
     }
     p += 1;
@@ -5118,19 +5194,108 @@ function scanQuoteParityInRange(
   return { odd, endPos: p };
 }
 
+function lookupSqDecision(
+  decisions: readonly SqLineDecision[],
+  targetPos: number,
+): boolean | null {
+  let lo = 0;
+  let hi = decisions.length - 1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >>> 1;
+    const pos = decisions[mid].pos;
+    if (pos === targetPos) {
+      return decisions[mid].suppress;
+    }
+    if (pos < targetPos) {
+      lo = mid + 1;
+    } else {
+      hi = mid - 1;
+    }
+  }
+  return null;
+}
+
+function shouldSuppressStraySingleQuote(
+  input: string,
+  i: number,
+  ctx: ScanContext,
+): boolean {
+  const cached = ctx.sqLineParity;
+  if (cached !== null && cached.start <= i && i < cached.lineEnd) {
+    const found = lookupSqDecision(cached.decisions, i);
+    if (found !== null) {
+      return found;
+    }
+  }
+  const quotes: { pos: number; alnumPrev: boolean }[] = [
+    { pos: i, alnumPrev: false },
+  ];
+  let bs = 0;
+  let p = i + 1;
+  while (p < input.length) {
+    const ch = input[p];
+    if (LINE_BREAK_CHARS.has(ch)) {
+      break;
+    }
+    if (ch === BACKSLASH_CHAR) {
+      bs += 1;
+      p += 1;
+      continue;
+    }
+    const curBs = bs;
+    bs = 0;
+    if (ch === "'" && quoteDepthFromBackslashes("'", curBs) === 0) {
+      const alnumPrev = curBs === 0 && p > 0 && isAsciiAlnumChar(input[p - 1]);
+      quotes.push({ pos: p, alnumPrev });
+    }
+    p += 1;
+  }
+  const lineEnd = p;
+  const decisions = new Array<SqLineDecision>(quotes.length);
+  let falseOpen: boolean = false;
+  let falseSkips: number = 0;
+  let trueOpen: boolean = true;
+  let trueSkips: number = 0;
+  for (let k = quotes.length - 1; k >= 0; k -= 1) {
+    const q = quotes[k];
+    const suppress =
+      falseOpen !== trueOpen ? !falseOpen : falseSkips < trueSkips;
+    decisions[k] = { pos: q.pos, suppress };
+    const nextTrueOpen: boolean = falseOpen;
+    const nextTrueSkips: number = falseSkips;
+    const nextFalseOpen: boolean = q.alnumPrev ? falseOpen : trueOpen;
+    const nextFalseSkips: number = q.alnumPrev ? falseSkips + 1 : trueSkips;
+    falseOpen = nextFalseOpen;
+    falseSkips = nextFalseSkips;
+    trueOpen = nextTrueOpen;
+    trueSkips = nextTrueSkips;
+  }
+  ctx.sqLineParity = { start: i, lineEnd, decisions };
+  return decisions[0].suppress;
+}
+
+// Cached parity entry covering `[pos, lineEnd)` (inclusive of the quote at `pos`).
 function hasOddRemainingQuotesOnLine(
   input: string,
   i: number,
   ch: string,
   depth: number,
+  slotIdx: LineParitySlotIndex,
   ctx: ScanContext,
 ): boolean {
-  const start = i + 1;
-  if (depth === 0) {
-    const slotIdx = quoteSlotIndex(ch);
-    const cached = ctx.lineQuoteParity[slotIdx];
-    if (cached !== null && cached.pos < i && i < cached.lineEnd) {
-      const delta = scanQuoteParityInRange(input, cached.pos + 1, i, ch, 0);
+  const cached = ctx.lineQuoteParity[slotIdx];
+  if (cached !== null) {
+    if (cached.pos === i) {
+      return cached.odd;
+    }
+    if (cached.pos < i && i < cached.lineEnd) {
+      const delta = scanQuoteParityInRange(
+        input,
+        cached.pos + 1,
+        i,
+        ch,
+        depth,
+      );
       const oddFromI = cached.odd === delta.odd;
       ctx.lineQuoteParity[slotIdx] = {
         pos: i,
@@ -5139,34 +5304,34 @@ function hasOddRemainingQuotesOnLine(
       };
       return oddFromI;
     }
-    const scanned = scanQuoteParityInRange(input, start, input.length, ch, 0);
-    const oddFromI = !scanned.odd;
-    ctx.lineQuoteParity[slotIdx] = {
-      pos: i,
-      lineEnd: scanned.endPos,
-      odd: oddFromI,
-    };
-    return oddFromI;
+    if (i < cached.pos) {
+      const delta = scanQuoteParityInRange(input, i + 1, cached.pos, ch, depth);
+      if (delta.endPos === cached.pos) {
+        const oddFromI = delta.odd === cached.odd;
+        ctx.lineQuoteParity[slotIdx] = {
+          pos: i,
+          lineEnd: cached.lineEnd,
+          odd: oddFromI,
+        };
+        return oddFromI;
+      }
+      const oddFromI = !delta.odd;
+      ctx.lineQuoteParity[slotIdx] = {
+        pos: i,
+        lineEnd: delta.endPos,
+        odd: oddFromI,
+      };
+      return oddFromI;
+    }
   }
-  if (ctx.strayParityBudget.remaining <= 0) {
-    return false;
-  }
-  const scanLimit = Math.min(
-    input.length,
-    start + ctx.strayParityBudget.remaining,
-  );
-  const scanned = scanQuoteParityInRange(input, start, scanLimit, ch, depth);
-  ctx.strayParityBudget.remaining = Math.max(
-    0,
-    ctx.strayParityBudget.remaining - Math.max(0, scanned.endPos - start),
-  );
-  if (
-    scanned.endPos < input.length &&
-    !LINE_BREAK_CHARS.has(input[scanned.endPos])
-  ) {
-    return false;
-  }
-  return !scanned.odd;
+  const scanned = scanQuoteParityInRange(input, i + 1, input.length, ch, depth);
+  const oddFromI = !scanned.odd;
+  ctx.lineQuoteParity[slotIdx] = {
+    pos: i,
+    lineEnd: scanned.endPos,
+    odd: oddFromI,
+  };
+  return oddFromI;
 }
 
 function consumeStrayClosingQuote(
@@ -5177,10 +5342,23 @@ function consumeStrayClosingQuote(
   bs: number,
   ctx: ScanContext,
 ): boolean {
-  return (
-    isStrayClosingQuoteAt(input, i - bs, i + 1) &&
-    hasOddRemainingQuotesOnLine(input, i, ch, depth, ctx)
-  );
+  const slotIdx = quoteParitySlot(ch, depth);
+  if (slotIdx === null) {
+    return false;
+  }
+  const maskBit = 1 << slotIdx;
+  const allowQuoteOrNlPrev = (ctx.unclosedBeforeNlMask & maskBit) !== 0;
+  if (!isStrayClosingQuoteAt(input, i - bs, i + 1, allowQuoteOrNlPrev)) {
+    return false;
+  }
+  const shouldSuppress =
+    slotIdx === SLOT_SQ_D0
+      ? shouldSuppressStraySingleQuote(input, i, ctx)
+      : hasOddRemainingQuotesOnLine(input, i, ch, depth, slotIdx, ctx);
+  if (shouldSuppress) {
+    ctx.unclosedBeforeNlMask &= ~maskBit;
+  }
+  return shouldSuppress;
 }
 
 function updateEnclosingQuoteStack(
@@ -5285,6 +5463,12 @@ function applyRedactionStep(
 function advanceScanChar(input: string, i: number, ctx: ScanContext): number {
   const ch = input[i];
   if (LINE_BREAK_CHARS.has(ch)) {
+    for (const item of ctx.quoteStack) {
+      const slot = quoteParitySlot(item.q, item.depth);
+      if (slot !== null) {
+        ctx.unclosedBeforeNlMask |= 1 << slot;
+      }
+    }
     ctx.quoteStack.length = 0;
     ctx.containerStack.length = 0;
     clearQuoteCloseCacheFrom(ctx.multilineQuoteClosePos, 0);
