@@ -267,5 +267,42 @@ describe("ProxyControlDeck, ProxyKeysModal, RotateKeyModal & TrayPopover", () =>
     });
     expect(preventNormal).not.toHaveBeenCalled();
     expect(onSubmitNormal).not.toHaveBeenCalled();
+
+    // Enabled state native <form onSubmit> calls preventDefault and invokes submit handler
+    expect(normalTree.type).toBe("form");
+    const onFormSubmit = (normalTree.props as {
+      onSubmit: (evt: { preventDefault: () => void }) => void;
+    }).onSubmit;
+    const preventFormSubmit = vi.fn();
+    onFormSubmit({ preventDefault: preventFormSubmit });
+    expect(preventFormSubmit).toHaveBeenCalledTimes(1);
+    expect(onSubmitNormal).toHaveBeenCalledTimes(1);
+
+    // Creating state (< 20 keys, creating: true -> createDisabled: true) blocks native Enter and routes via onSubmitCreate
+    const onSubmitCreating = vi.fn();
+    const creatingTree = ProxyKeyCreateForm({
+      createName: "Laptop",
+      creating: true,
+      modalFlags: { isAtLimit: false, createDisabled: true },
+      onChangeName: noop,
+      onSubmitCreate: onSubmitCreating,
+    });
+    const inputCreating = findByTestId(creatingTree, "proxy-key-name-input");
+    const onKeyDownCreating = inputCreating?.props.onKeyDown as (evt: {
+      key: string;
+      nativeEvent: { isComposing: boolean };
+      preventDefault: () => void;
+    }) => void;
+    const preventCreating = vi.fn();
+    onKeyDownCreating({
+      key: "Enter",
+      nativeEvent: { isComposing: false },
+      preventDefault: preventCreating,
+    });
+    expect(preventCreating).toHaveBeenCalledTimes(1);
+    expect(onSubmitCreating).toHaveBeenCalledTimes(1);
+    expect(
+      decideCreateProxyKeySubmit({ creating: true, extraKeyCount: 5, rawName: "Laptop" }),
+    ).toEqual({ action: "ignore" });
   });
 });

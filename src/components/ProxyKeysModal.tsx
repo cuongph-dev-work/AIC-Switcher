@@ -10,6 +10,7 @@ import {
   decideCreateProxyKeySubmit,
   decideDeleteErrorOutcome,
   decideProxyKeysEscape,
+  decideRemovedInlineRowEffect,
   decideRenameErrorOutcome,
   executeSessionGuardedReveal,
   resolveCreateButtonLabel,
@@ -204,17 +205,16 @@ export function ProxyKeysModal({
   }, [createdBanner, proxyConfig.extraKeys]);
 
   useEffect(() => {
-    if (
-      inlineMode &&
-      !proxyConfig.extraKeys.some((item) => item.id === inlineMode.keyId)
-    ) {
-      const removedId = inlineMode.keyId;
-      if (inlinePendingRef.current?.keyId === removedId) {
-        inlinePendingRef.current = null;
-      }
-      setInlineMode(null);
-      setInlinePending((prev) => (prev?.keyId === removedId ? null : prev));
-      focusWithinModal('[data-testid="proxy-key-name-input"]');
+    const decision = decideRemovedInlineRowEffect({
+      inlineMode,
+      inlinePending: inlinePendingRef.current,
+      extraKeys: proxyConfig.extraKeys,
+    });
+    if (!decision.closeInlineMode) return;
+    const removedId = inlineMode?.keyId;
+    setInlineMode((prev) => (prev?.keyId === removedId ? null : prev));
+    if (decision.focusSelector) {
+      focusWithinModal(decision.focusSelector);
     }
   }, [inlineMode, proxyConfig.extraKeys, focusWithinModal]);
 
@@ -267,7 +267,7 @@ export function ProxyKeysModal({
   const submitCreateKey = async () => {
     const decision = decideCreateProxyKeySubmit({
       creating: creatingRef.current,
-      extraKeyCount: extraKeysRef.current.length,
+      extraKeyCount: proxyConfig.extraKeys.length,
       rawName: createName,
     });
     if (decision.action === "ignore") return;
@@ -435,9 +435,11 @@ export function ProxyKeysModal({
       });
       onCommitSnapshot(next);
       if (mountedRef.current && sessionIdRef.current === callSessionId) {
-        inlinePendingRef.current = null;
-        setInlinePending(null);
-        setInlineMode(null);
+        if (inlinePendingRef.current?.keyId === keyId) {
+          inlinePendingRef.current = null;
+        }
+        setInlinePending((prev) => (prev?.keyId === keyId ? null : prev));
+        setInlineMode((prev) => (prev?.keyId === keyId ? null : prev));
         onShowAlert(formatMsg("MSG37", { keyName: check.value }), "success");
         focusWithinModal(`[data-testid="proxy-key-rename-${keyId}-btn"]`);
       }
@@ -449,8 +451,10 @@ export function ProxyKeysModal({
         return;
       }
       if (mountedRef.current && sessionIdRef.current === callSessionId) {
-        inlinePendingRef.current = null;
-        setInlinePending(null);
+        if (inlinePendingRef.current?.keyId === keyId) {
+          inlinePendingRef.current = null;
+        }
+        setInlinePending((prev) => (prev?.keyId === keyId ? null : prev));
         const outcome = decideRenameErrorOutcome(
           payload,
           keyId,
@@ -458,14 +462,14 @@ export function ProxyKeysModal({
         );
         setAlertError(outcome.alertMessage);
         if (!outcome.keepInline) {
-          setInlineMode(null);
+          setInlineMode((prev) => (prev?.keyId === keyId ? null : prev));
         }
         focusWithinModal(outcome.focusSelector);
       }
     } finally {
       if (mountedRef.current && inlinePendingRef.current?.keyId === keyId) {
         inlinePendingRef.current = null;
-        setInlinePending(null);
+        setInlinePending((prev) => (prev?.keyId === keyId ? null : prev));
       }
     }
   };
@@ -494,9 +498,11 @@ export function ProxyKeysModal({
     try {
       const next = await api.deleteProxyExtraKey({ keyId });
       if (mountedRef.current && sessionIdRef.current === callSessionId) {
-        inlinePendingRef.current = null;
-        setInlinePending(null);
-        setInlineMode(null);
+        if (inlinePendingRef.current?.keyId === keyId) {
+          inlinePendingRef.current = null;
+        }
+        setInlinePending((prev) => (prev?.keyId === keyId ? null : prev));
+        setInlineMode((prev) => (prev?.keyId === keyId ? null : prev));
         setCreatedBanner((prev) => (prev?.keyId === keyId ? null : prev));
         onShowAlert(formatMsg("MSG38", { keyName: keyMeta.name }), "success");
         focusWithinModal('[data-testid="proxy-key-name-input"]');
@@ -510,8 +516,10 @@ export function ProxyKeysModal({
         return;
       }
       if (mountedRef.current && sessionIdRef.current === callSessionId) {
-        inlinePendingRef.current = null;
-        setInlinePending(null);
+        if (inlinePendingRef.current?.keyId === keyId) {
+          inlinePendingRef.current = null;
+        }
+        setInlinePending((prev) => (prev?.keyId === keyId ? null : prev));
         const outcome = decideDeleteErrorOutcome(
           payload,
           keyId,
@@ -519,14 +527,14 @@ export function ProxyKeysModal({
         );
         setAlertError(outcome.alertMessage);
         if (!outcome.keepInline) {
-          setInlineMode(null);
+          setInlineMode((prev) => (prev?.keyId === keyId ? null : prev));
         }
         focusWithinModal(outcome.focusSelector);
       }
     } finally {
       if (mountedRef.current && inlinePendingRef.current?.keyId === keyId) {
         inlinePendingRef.current = null;
-        setInlinePending(null);
+        setInlinePending((prev) => (prev?.keyId === keyId ? null : prev));
       }
     }
   };

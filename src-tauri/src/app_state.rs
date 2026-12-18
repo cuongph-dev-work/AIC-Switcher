@@ -221,14 +221,6 @@ impl ProxyKeyVaultBackend for RealProxyKeyVaultBackend {
     fn read(&self, store: &Store) -> Result<String, ErrorPayload> {
         read_proxy_key(store)
     }
-    fn load_keys_for_start(
-        &self,
-        store: &Store,
-        allow_init_primary: bool,
-        extra_keys: &[ProxyApiKeyMeta],
-    ) -> Result<StartProxyKeysOutcome, ErrorPayload> {
-        load_keys_for_start_locked(store, allow_init_primary, extra_keys)
-    }
 }
 
 fn is_safe_codex_junction_source(

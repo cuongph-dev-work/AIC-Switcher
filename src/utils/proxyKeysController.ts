@@ -136,12 +136,35 @@ export function resolveCreateButtonLabel(params: {
   creating: boolean;
 }): string {
   if (params.isAtLimit) {
-    return "Limit 20/20 reached";
+    return `Limit ${MAX_PROXY_EXTRA_KEYS}/${MAX_PROXY_EXTRA_KEYS} reached`;
   }
   if (params.creating) {
     return "Creating...";
   }
   return "Create";
+}
+
+export function decideRemovedInlineRowEffect(params: {
+  inlineMode: ProxyKeysInlineMode;
+  inlinePending: ProxyKeysInlinePending;
+  extraKeys: readonly ProxyApiKeyMeta[];
+}): {
+  closeInlineMode: boolean;
+  clearInlinePending: false;
+  focusSelector: string | null;
+} {
+  if (
+    !params.inlineMode ||
+    params.extraKeys.some((item) => item.id === params.inlineMode?.keyId)
+  ) {
+    return { closeInlineMode: false, clearInlinePending: false, focusSelector: null };
+  }
+  const isSameRowPending = params.inlinePending?.keyId === params.inlineMode.keyId;
+  return {
+    closeInlineMode: true,
+    clearInlinePending: false,
+    focusSelector: isSameRowPending ? null : '[data-testid="proxy-key-name-input"]',
+  };
 }
 
 export type ProxyKeysEscapeDecision =

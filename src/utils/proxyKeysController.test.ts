@@ -8,6 +8,7 @@ import {
   decideCreateProxyKeySubmit,
   decideDeleteErrorOutcome,
   decideProxyKeysEscape,
+  decideRemovedInlineRowEffect,
   decideRenameErrorOutcome,
   executeSessionGuardedReveal,
   resolveCreateButtonLabel,
@@ -316,5 +317,58 @@ describe("proxyKeysController", () => {
     );
     expect(resolveCreateButtonLabel({ isAtLimit: false, creating: true })).toBe("Creating...");
     expect(resolveCreateButtonLabel({ isAtLimit: false, creating: false })).toBe("Create");
+  });
+
+  it("keeps inlinePending locked when a removed inline row still has an active IPC in flight", () => {
+    // Still present -> no-op
+    expect(
+      decideRemovedInlineRowEffect({
+        inlineMode: { kind: "rename", keyId: "pkey_1", draftName: "Old" },
+        inlinePending: null,
+        extraKeys: [makeExtraKey("pkey_1")],
+      }),
+    ).toEqual({
+      closeInlineMode: false,
+      clearInlinePending: false,
+      focusSelector: null,
+    });
+
+    // Removed while idle -> close inline form and return focus to create input
+    expect(
+      decideRemovedInlineRowEffect({
+        inlineMode: { kind: "delete", keyId: "pkey_1" },
+        inlinePending: null,
+        extraKeys: [],
+      }),
+    ).toEqual({
+      closeInlineMode: true,
+      clearInlinePending: false,
+      focusSelector: '[data-testid="proxy-key-name-input"]',
+    });
+
+    // Removed by snapshot-changed while CMD-40/41 on pkey_1 is still pending -> close inlineMode only, keep inlinePending locked and defer focus until IPC settles
+    expect(
+      decideRemovedInlineRowEffect({
+        inlineMode: { kind: "delete", keyId: "pkey_1" },
+        inlinePending: { kind: "delete", keyId: "pkey_1" },
+        extraKeys: [],
+      }),
+    ).toEqual({
+      closeInlineMode: true,
+      clearInlinePending: false,
+      focusSelector: null,
+    });
+
+    expect(
+      decideRemovedInlineRowEffect({
+        inlineMode: { kind: "rename", keyId: "pkey_1", draftName: "Renamed" },
+        inlinePending: { kind: "rename", keyId: "pkey_1" },
+        extraKeys: [],
+      }),
+    ).toEqual({
+      closeInlineMode: true,
+      clearInlinePending: false,
+      focusSelector: null,
+    });
   });
 });

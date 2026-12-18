@@ -63,6 +63,7 @@ impl fmt::Debug for ProxyKeyLoaded {
     }
 }
 
+#[cfg(test)]
 #[derive(Clone, PartialEq, Eq)]
 pub struct RotatedProxyKey {
     pub secret: String,
@@ -71,12 +72,14 @@ pub struct RotatedProxyKey {
     pub previous_cipher_bytes: Option<Vec<u8>>,
 }
 
+#[cfg(test)]
 impl RotatedProxyKey {
     pub fn into_secret(mut self) -> String {
         std::mem::take(&mut self.secret)
     }
 }
 
+#[cfg(test)]
 impl Drop for RotatedProxyKey {
     fn drop(&mut self) {
         zeroize_string(&mut self.secret);
@@ -86,6 +89,7 @@ impl Drop for RotatedProxyKey {
     }
 }
 
+#[cfg(test)]
 impl fmt::Debug for RotatedProxyKey {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("RotatedProxyKey")
@@ -546,6 +550,7 @@ fn compute_extra_keys_read_view(
     (hashes, has_warning)
 }
 
+#[cfg(test)]
 pub fn load_or_init_proxy_key(store: &Store) -> Result<ProxyKeyLoaded, ErrorPayload> {
     let _guard = PROXY_KEY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     load_or_init_proxy_key_inner(store, true)
@@ -675,6 +680,7 @@ pub fn read_proxy_key(store: &Store) -> Result<String, ErrorPayload> {
     }
 }
 
+#[cfg(test)]
 pub fn rotate_proxy_key(store: &Store) -> Result<RotatedProxyKey, ErrorPayload> {
     let _guard = PROXY_KEY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let path = store.proxy_key_path();
@@ -701,6 +707,7 @@ pub fn rotate_proxy_key(store: &Store) -> Result<RotatedProxyKey, ErrorPayload> 
     })
 }
 
+#[cfg(test)]
 pub fn restore_proxy_key_bytes(
     store: &Store,
     previous_cipher_bytes: Option<&[u8]>,
