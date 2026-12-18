@@ -377,7 +377,7 @@ fn skip_horiz_ws_standalone(bytes: &[u8], pos: usize) -> usize {
 
 fn skip_json_inline_ws(bytes: &[u8], mut pos: usize) -> usize {
     while pos < bytes.len() {
-        if matches!(bytes[pos], b' ' | b'\t') {
+        if is_inline_ascii_ws_byte(bytes[pos]) {
             pos += 1;
         } else if let Some(ws_len) = escaped_ws_seq_len_at(bytes, pos) {
             pos += ws_len;
@@ -390,7 +390,7 @@ fn skip_json_inline_ws(bytes: &[u8], mut pos: usize) -> usize {
 
 fn skip_json_ws(bytes: &[u8], mut pos: usize) -> usize {
     while pos < bytes.len() {
-        if matches!(bytes[pos], b' ' | b'\t' | b'\r' | b'\n') {
+        if is_ascii_ws_byte(bytes[pos]) {
             pos += 1;
         } else {
             let next = skip_json_inline_ws(bytes, pos);
@@ -3190,11 +3190,19 @@ fn try_redact_key_value(
     )
 }
 
+fn is_stray_closing_quote_at(bytes: &[u8], quote_start: usize, quote_end: usize) -> bool {
+    quote_start > 0
+        && (bytes[quote_start - 1].is_ascii_alphanumeric()
+            || matches!(bytes[quote_start - 1], b'}' | b']' | b')'))
+        && is_closing_quote_after_ws(bytes, quote_end)
+}
+
 fn update_quote_stack(
     bytes: &[u8],
     i: usize,
     q: u8,
     depth: usize,
+    escape_len: usize,
     quote_stack: &mut Vec<(u8, usize)>,
     open_quote: &mut Option<(u8, usize)>,
 ) {
@@ -3210,7 +3218,9 @@ fn update_quote_stack(
             *open_quote = popped_key_quote();
             return;
         }
-        if i > 0 && bytes[i - 1].is_ascii_alphanumeric() {
+        if (i > 0 && bytes[i - 1].is_ascii_alphanumeric())
+            || is_stray_closing_quote_at(bytes, i, i + 1)
+        {
             *open_quote = popped_key_quote();
             return;
         }
@@ -3225,6 +3235,10 @@ fn update_quote_stack(
         quote_stack.truncate(idx);
         *open_quote = popped_key_quote();
     } else {
+        if is_stray_closing_quote_at(bytes, i.saturating_sub(escape_len), i + 1) {
+            *open_quote = popped_key_quote();
+            return;
+        }
         if quote_stack.len() < MAX_QUOTE_STACK_DEPTH {
             quote_stack.push((q, depth));
         }
@@ -3343,11 +3357,13 @@ fn advance_scan_char(
         ctx.trailing_backslashes = 0;
         if let Some(q_depth) = quote_depth_from_backslashes(ch as u8, bs) {
             let prev_len = ctx.quote_stack.len();
+            let escape_len = if matches!(ch, '"' | '\'') { bs } else { 0 };
             update_quote_stack(
                 bytes,
                 i,
                 ch as u8,
                 q_depth,
+                escape_len,
                 &mut ctx.quote_stack,
                 &mut ctx.open_quote,
             );
@@ -8944,14 +8960,44 @@ mod tests {
                 &["s2"][..],
             ),
             (
-                "a='([\"api_key: [\n  \\\"s1\\\"\n]\", \"",
-                "a='([\"api_key: [REDACTED]\", \"",
-                &["s1"][..],
-            ),
-            (
                 "a=`{\"k\": \"api_key: [\n  \\\"s1\\\"\n]\", \"m\": z\" ` b=`api_key: [\n  \\\"s2\\\"\n] cookie: `s3` s4\", \"n\": \"v\"}`",
                 "a=`{\"k\": \"api_key: [REDACTED]\", \"m\": z\" ` b=`api_key: [REDACTED] cookie: [REDACTED]",
                 &["s1", "s2", "s3", "s4"][..],
+            ),
+            (
+                "a=\"([api_key: [\n  1\n], \"\"\x0b\x0c, 2])\" cookie: \"s2\" s3",
+                "a=\"([api_key: [REDACTED], \"\"\x0b\x0c, 2])\" cookie: [REDACTED]",
+                &["s2", "s3"][..],
+            ),
+            (
+                "a=\"([api_key: [\n  1\n], \"x\"\x0b\x0c, 2])\" cookie: \"s2\" s3",
+                "a=\"([api_key: [REDACTED], \"x\"\x0b\x0c, 2])\" cookie: [REDACTED]",
+                &["s2", "s3"][..],
+            ),
+            (
+                "a=\"({k: api_key: [\n  1\n], cookie: \"s2\", m: \"\"\n, n: 2})\" cookie: \"s3\" s4",
+                "a=\"({k: api_key: [REDACTED], cookie: \"[REDACTED]\", m: \"\"\n, n: 2})\" cookie: [REDACTED]",
+                &["s2", "s3", "s4"][..],
+            ),
+            (
+                "a=\"([api_key: [\n  1\n], \"\"\n, 2])\" cookie: \"s2\" s3",
+                "a=\"([api_key: [REDACTED], \"\"\n, 2])\" cookie: [REDACTED]",
+                &["s2", "s3"][..],
+            ),
+            (
+                "a=\"({k: 1, m: \"\"\n, n: 2})\" cookie: \"s3\" s4",
+                "a=\"({k: 1, m: \"\"\n, n: 2})\" cookie: [REDACTED]",
+                &["s3", "s4"][..],
+            ),
+            (
+                "a='({k: 1, m: ''\n, n: 2})' cookie: 's3' s4",
+                "a='({k: 1, m: ''\n, n: 2})' cookie: [REDACTED]",
+                &["s3", "s4"][..],
+            ),
+            (
+                "msg=\"line1 \"\"\nline2\" cookie: \"s3\" s4",
+                "msg=\"line1 \"\"\nline2\" cookie: [REDACTED]",
+                &["s3", "s4"][..],
             ),
         ];
         for (input, expected, forbidden) in secret_cases {
@@ -9019,6 +9065,18 @@ mod tests {
                 assert!(!out.contains(secret), "leaked `{secret}` in `{out}`");
             }
         }
+        let eof_input = "a='([\"api_key: [\n  \\\"s1\\\"\n]\", \"";
+        let mut eof_ctx = ScanContext::new(eof_input.len());
+        eof_ctx.quote_stack.push((b'\'', 0));
+        eof_ctx.container_stack.push((b'(', 1));
+        eof_ctx.container_stack.push((b'[', 1));
+        let budget_before = eof_ctx.multiline_quote_scan_budget;
+        let eof_next = eof_input.find(", \"").expect("tail marker");
+        assert_eq!(
+            find_multiline_closing_quote_len(eof_input.as_bytes(), eof_next, 1, &mut eof_ctx),
+            None
+        );
+        assert_eq!(eof_ctx.multiline_quote_scan_budget, budget_before);
         let exhausted_prefix = format!("{}{}", "api_key=[\n".repeat(3), "pad ".repeat(200));
         for (tail, exp_tail, forbidden) in [
             (

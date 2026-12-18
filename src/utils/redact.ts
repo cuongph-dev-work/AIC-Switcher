@@ -718,7 +718,7 @@ function skipJsonWs(
   let cursor = pos;
   while (cursor < limit) {
     const ch = input[cursor];
-    if (HORIZONTAL_WS.has(ch) || (allowNewlines && LINE_BREAK_CHARS.has(ch))) {
+    if (isInlineWsChar(ch) || (allowNewlines && LINE_BREAK_CHARS.has(ch))) {
       cursor += 1;
       continue;
     }
@@ -842,7 +842,7 @@ function matchStructuralQuotedStringAt(
 }
 
 type ContainerStep =
-  | { kind: "next"; pos: number; unclosedQuote?: boolean }
+  | { kind: "next"; pos: number; unclosedQuote: boolean }
   | { kind: "cut"; cut: number };
 
 function stepContainerQuoteOrBs(
@@ -862,7 +862,11 @@ function stepContainerQuoteOrBs(
       allowNewlines,
     );
     if (quoted) {
-      return { kind: "next", pos: quoted.nextI > pos ? quoted.nextI : pos + 1 };
+      return {
+        kind: "next",
+        pos: quoted.nextI > pos ? quoted.nextI : pos + 1,
+        unclosedQuote: false,
+      };
     }
     const sameInEnclosing = hasEnclosingQuote(
       enclosingQuotes,
@@ -877,7 +881,7 @@ function stepContainerQuoteOrBs(
       allowNewlines,
     );
     if (emptyEnd !== null) {
-      return { kind: "next", pos: emptyEnd };
+      return { kind: "next", pos: emptyEnd, unclosedQuote: false };
     }
     if (sameInEnclosing) {
       return {
@@ -891,6 +895,7 @@ function stepContainerQuoteOrBs(
     return {
       kind: "next",
       pos: pos + countLeadingBackslashes(input, pos),
+      unclosedQuote: false,
     };
   }
   return null;
@@ -5024,6 +5029,22 @@ function classifyQuoteEndingAt(
   };
 }
 
+function isStrayClosingQuoteAt(
+  input: string,
+  quoteStart: number,
+  quoteEnd: number,
+): boolean {
+  if (quoteStart <= 0) return false;
+  const prevCh = input[quoteStart - 1];
+  return (
+    (isAsciiAlnumChar(prevCh) ||
+      prevCh === "}" ||
+      prevCh === "]" ||
+      prevCh === ")") &&
+    isClosingQuoteAfterWs(input, quoteEnd)
+  );
+}
+
 function updateEnclosingQuoteStack(
   input: string,
   i: number,
@@ -5043,7 +5064,10 @@ function updateEnclosingQuoteStack(
       quoteStack.pop();
       return poppedKeyQuote();
     }
-    if (i > 0 && isAsciiAlnumChar(input[i - 1])) {
+    if (
+      (i > 0 && isAsciiAlnumChar(input[i - 1])) ||
+      isStrayClosingQuoteAt(input, i, i + 1)
+    ) {
       return poppedKeyQuote();
     }
     const pushed = quoteStack.length < MAX_ENCLOSING_QUOTE_DEPTH;
@@ -5058,6 +5082,9 @@ function updateEnclosingQuoteStack(
       quoteStack.length = idx;
       return poppedKeyQuote();
     }
+  }
+  if (isStrayClosingQuoteAt(input, i - escapeLen, i + 1)) {
+    return poppedKeyQuote();
   }
   const pushed = quoteStack.length < MAX_ENCLOSING_QUOTE_DEPTH;
   if (pushed) {
