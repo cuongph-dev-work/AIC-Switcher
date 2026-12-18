@@ -1135,6 +1135,17 @@ describe("message catalog, error mapping, and edge helpers", () => {
         '{"ok":"line1\\nmaxToken=100\\rnonSecret=false\\tsecretType=opaque"}',
         '{"ok":"line1\\nmaxToken=100\\rnonSecret=false\\tsecretType=opaque"}',
       ],
+      ['api_key=["\n", user=bob', 'api_key=[REDACTED]\n", user=bob'],
+      ["token=abc\x0Bsafe=1", "token=[REDACTED]\x0Bsafe=1"],
+      ["token=abc\x0Csafe=1", "token=[REDACTED]\x0Csafe=1"],
+      ["-----BEGIN A----------END A-------tail", "[REDACTED_PEM]tail"],
+      [String.raw`D:\app\nonSecret=false`, String.raw`D:\app\nonSecret=false`],
+      [String.raw`D:\app\non_secret=false`, String.raw`D:\app\non_secret=false`],
+      [String.raw`C:\\\nonSecret=false`, String.raw`C:\\\nonSecret=false`],
+      [
+        '{"path":"\\"x\\" C:\\\\nonSecret=false"}',
+        '{"path":"\\"x\\" C:\\\\nonSecret=false"}',
+      ],
       [
         'token=abc\\\\t\\\\\\\\\\\\\\\\"api_key\\\\\\\\\\\\\\\\": \\\\\\\\\\\\\\\\"secret\\\\\\\\\\\\\\\\"',
         'token=[REDACTED]\\\\t\\\\\\\\\\\\\\\\"api_key\\\\\\\\\\\\\\\\": \\\\\\\\\\\\\\\\"[REDACTED]"',
@@ -1570,6 +1581,12 @@ describe("message catalog, error mapping, and edge helpers", () => {
     const containerQuoteStart = performance.now();
     expect(redactSensitiveUiText(containerQuoteStress)).toBe("token=[REDACTED]");
     expect(performance.now() - containerQuoteStart).toBeLessThan(250);
+    const budgetCutoffStress = `${"api_key=[\n\n".repeat(4)}api_key=["\\"${"a".repeat(20_000)}`;
+    const budgetCutoffStart = performance.now();
+    const budgetCutoffOut = redactSensitiveUiText(budgetCutoffStress);
+    expect(budgetCutoffOut).toContain("api_key=[REDACTED]");
+    expect(budgetCutoffOut).not.toContain("aaaa");
+    expect(performance.now() - budgetCutoffStart).toBeLessThan(250);
 
     const pathStressStart = performance.now();
     const spaceyUserPath = `C:\\Users\\John${" ".repeat(20_000)}\\file.json (os error 5)`;

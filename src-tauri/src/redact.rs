@@ -1424,10 +1424,6 @@ fn has_any_escaped_ws_before(bytes: &[u8], i: usize) -> bool {
         && count_trailing_backslashes(bytes, i - 1) >= 1
 }
 
-fn is_boundary_at(bytes: &[u8], i: usize) -> bool {
-    i == 0 || is_key_boundary(bytes[i - 1]) || has_escaped_ws_before(bytes, i)
-}
-
 fn is_aisw_boundary_at(bytes: &[u8], i: usize) -> bool {
     i == 0 || !is_ident_byte(bytes[i - 1]) || has_any_escaped_ws_before(bytes, i)
 }
@@ -1731,7 +1727,7 @@ fn match_structural_quoted_string_at(
     let mut cursor = p + qlen;
     while cursor < bytes.len() {
         if is_structural_ws_byte(bytes[cursor])
-            || (!same_in_enclosing && matches!(bytes[cursor], b'\r' | b'\n'))
+            || (allow_newlines && !same_in_enclosing && matches!(bytes[cursor], b'\r' | b'\n'))
         {
             cursor += 1;
         } else if let Some(seq_len) = escaped_ws_seq_len_at(bytes, cursor) {
@@ -2607,8 +2603,9 @@ fn try_redact_key_value(
     ctx: &mut ScanContext,
     out: &mut String,
 ) -> Option<(usize, usize)> {
-    let double_esc_boundary = has_double_escaped_ws_before(bytes, i);
-    if !is_boundary_at(bytes, i) && !double_esc_boundary {
+    let any_esc_boundary =
+        i > 0 && !is_key_boundary(bytes[i - 1]) && has_any_escaped_ws_before(bytes, i);
+    if i > 0 && !is_key_boundary(bytes[i - 1]) && !any_esc_boundary {
         return None;
     }
     let mut key_end = i;
@@ -2618,7 +2615,7 @@ fn try_redact_key_value(
     if key_end == i {
         return None;
     }
-    if double_esc_boundary && !is_boundary_at(bytes, i) {
+    if any_esc_boundary {
         if let Some(combined_key) = input.get(i - 1..key_end) {
             if is_non_secret_key(combined_key) {
                 return None;
@@ -5086,6 +5083,36 @@ mod tests {
                 r#"[ \" 'missing api_key=\\\''[REDACTED] \""#,
                 &["sk-secret"][..],
             ),
+            (
+                "api_key=[\"\n\", user=bob",
+                "api_key=[REDACTED]\n\", user=bob",
+                &[][..],
+            ),
+            (
+                "token=abc\x0Bsafe=1",
+                "token=[REDACTED]\x0Bsafe=1",
+                &["abc"][..],
+            ),
+            (
+                "token=abc\x0Csafe=1",
+                "token=[REDACTED]\x0Csafe=1",
+                &["abc"][..],
+            ),
+            (
+                "-----BEGIN A----------END A-------tail",
+                "[REDACTED_PEM]tail",
+                &[][..],
+            ),
+            (
+                "api_key=[\n\napi_key=[\n\napi_key=[\"\\\\\\\"abc\", user=bob",
+                "api_key=[REDACTED]\n\napi_key=[REDACTED]\n\napi_key=[REDACTED]",
+                &["abc"][..],
+            ),
+            (
+                "api_key=[\n\napi_key=[\n\napi_key=[\"\\\\\\\"\n\", user=bob",
+                "api_key=[REDACTED]\n\napi_key=[REDACTED]\n\napi_key=[REDACTED]\n\", user=bob",
+                &[][..],
+            ),
         ];
         for (input, expected, forbidden) in secret_cases {
             let out = redact_sensitive_text(input);
@@ -5133,6 +5160,10 @@ mod tests {
             r#"bad \` near key=\\temp"#,
             r#"\"foo\":key=\\temp"#,
             r#"https://host:8080\nsupport@example.com"#,
+            r"D:\app\nonSecret=false",
+            r"D:\app\non_secret=false",
+            r"C:\\\nonSecret=false",
+            r#"{"path":"\"x\" C:\\nonSecret=false"}"#,
         ];
         for safe in safe_cases {
             assert_eq!(
