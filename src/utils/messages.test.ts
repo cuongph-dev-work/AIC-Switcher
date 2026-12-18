@@ -1147,6 +1147,27 @@ describe("message catalog, error mapping, and edge helpers", () => {
         '{"path":"\\"x\\" C:\\\\nonSecret=false"}',
       ],
       [
+        'api_key=[\n\napi_key=[\n\napi_key=["\\\\\\"abc", user=bob',
+        "api_key=[REDACTED]\n\napi_key=[REDACTED]\n\napi_key=[REDACTED]",
+      ],
+      [
+        'api_key=[\n\napi_key=[\n\napi_key=["\\\\\\"\n", user=bob',
+        'api_key=[REDACTED]\n\napi_key=[REDACTED]\n\napi_key=[REDACTED]\n", user=bob',
+      ],
+      ['api_key="\\nonSecret=" "secret"', 'api_key="[REDACTED]" "secret"'],
+      ['Bearer "\\nonSecret=" "secret"', 'Bearer "[REDACTED]" "secret"'],
+      [
+        'api_key="C:\\nonSecret=" "sk-secret"',
+        'api_key="[REDACTED]" "sk-secret"',
+      ],
+      ['api_key="\\non_secret=" "secret"', 'api_key="[REDACTED]" "secret"'],
+      ['api_key="\\\\nonSecret=" "secret"', 'api_key="[REDACTED]" "secret"'],
+      [
+        'api_key="prefix " "\\nmaxToken": 100',
+        'api_key="[REDACTED]" "\\nmaxToken": 100',
+      ],
+      [String.raw`token=abc\\nonSecret=false`, "token=[REDACTED]"],
+      [
         'token=abc\\\\t\\\\\\\\\\\\\\\\"api_key\\\\\\\\\\\\\\\\": \\\\\\\\\\\\\\\\"secret\\\\\\\\\\\\\\\\"',
         'token=[REDACTED]\\\\t\\\\\\\\\\\\\\\\"api_key\\\\\\\\\\\\\\\\": \\\\\\\\\\\\\\\\"[REDACTED]"',
       ],
@@ -1584,8 +1605,10 @@ describe("message catalog, error mapping, and edge helpers", () => {
     const budgetCutoffStress = `${"api_key=[\n\n".repeat(4)}api_key=["\\"${"a".repeat(20_000)}`;
     const budgetCutoffStart = performance.now();
     const budgetCutoffOut = redactSensitiveUiText(budgetCutoffStress);
-    expect(budgetCutoffOut).toContain("api_key=[REDACTED]");
-    expect(budgetCutoffOut).not.toContain("aaaa");
+    expect(budgetCutoffOut).toBe(
+      `${"api_key=[REDACTED]\n\n".repeat(4)}api_key=[REDACTED]`,
+    );
+    expect(redactSensitiveUiText(budgetCutoffOut)).toBe(budgetCutoffOut);
     expect(performance.now() - budgetCutoffStart).toBeLessThan(250);
 
     const pathStressStart = performance.now();

@@ -833,7 +833,6 @@ function scanStructuredContainerEnd(
       startPos,
       enclosingQuotes,
       true,
-      input.length,
     );
   }
   if (multilineFailBudget && multilineFailBudget.remaining > 0) {
@@ -859,7 +858,6 @@ function scanStructuredContainerEnd(
     startPos,
     enclosingQuotes,
     false,
-    input.length,
   );
 }
 
@@ -1001,16 +999,45 @@ function isCamelSensitiveKey(fullKey: string): boolean {
   return false;
 }
 
+function compactKey(key: string): string {
+  return key.toLowerCase().replace(/[-_]/g, "");
+}
+
 function isNonSecretKey(key: string): boolean {
-  return NON_SECRET_COMPACT.has(key.toLowerCase().replace(/[-_]/g, ""));
+  return NON_SECRET_COMPACT.has(compactKey(key));
+}
+
+function isEscapedWsNonSecretKey(
+  input: string,
+  keyStart: number,
+  keyEnd: number,
+): boolean {
+  if (keyStart === 0 || keyStart >= keyEnd) {
+    return false;
+  }
+  if (
+    !isKeyBoundaryChar(input[keyStart - 1]) &&
+    hasAnyEscapedWsBefore(input, keyStart) &&
+    isNonSecretKey(input.slice(keyStart - 1, keyEnd))
+  ) {
+    return true;
+  }
+  return (
+    input[keyStart - 1] === BACKSLASH_CHAR &&
+    ALL_ESCAPED_WS_LETTERS.has(input[keyStart]) &&
+    isNonSecretKey(input.slice(keyStart + 1, keyEnd))
+  );
 }
 
 function classifySensitiveKey(fullKey: string): SensitiveKeyKind {
-  if (!fullKey || isNonSecretKey(fullKey)) {
+  if (!fullKey) {
     return "none";
   }
   const lower = fullKey.toLowerCase();
-  const compact = lower.replace(/[-_]/g, "");
+  const compact = compactKey(fullKey);
+  if (NON_SECRET_COMPACT.has(compact)) {
+    return "none";
+  }
   if (lower === "key") {
     return "quoted_only";
   }
@@ -1218,6 +1245,9 @@ function sensitiveKeyAssignmentSpan(
     idx -= 1;
   }
   const rawStart = idx + 1;
+  if (isNonSecretKey(keyPart.slice(rawStart))) {
+    return null;
+  }
   const segStart = skipEscapedWsPrefix(keyPart, rawStart);
   const key = keyPart.slice(segStart);
   if (!key || classifySensitiveKey(key) === "none") {
@@ -1675,8 +1705,21 @@ function startsWithSensitiveQuotedKey(
   if (delimPos >= input.length || !KEY_VALUE_SEPARATORS.has(input[delimPos])) {
     return false;
   }
-  for (const seg of input.slice(nextI, k).split(/[^a-zA-Z0-9_-]/)) {
-    if (seg.length > 0 && classifySensitiveKey(seg) !== "none") {
+  let pos = nextI;
+  while (pos < k) {
+    if (isKeyBoundaryChar(input[pos])) {
+      pos += 1;
+      continue;
+    }
+    const segStart = pos;
+    while (pos < k && !isKeyBoundaryChar(input[pos])) {
+      pos += 1;
+    }
+    if (segStart > nextI && isEscapedWsNonSecretKey(input, segStart, pos)) {
+      continue;
+    }
+    const seg = input.slice(segStart, pos);
+    if (classifySensitiveKey(seg) !== "none") {
       return true;
     }
   }
@@ -2203,6 +2246,9 @@ function isSensitiveKvAt(
   segEnd: number,
   opener: QuoteState | null,
 ): boolean {
+  if (isEscapedWsNonSecretKey(input, segStart, segEnd)) {
+    return false;
+  }
   const seg = input.slice(segStart, segEnd);
   if (classifySensitiveKey(seg) === "none") {
     return false;
@@ -3101,9 +3147,11 @@ function tryRedactKeyValue(
   containerStack: readonly ContainerFrame[],
   multilineFailBudget: { remaining: number },
 ): ScanStepResult | null {
-  const anyEscBoundary =
-    i > 0 && !isKeyBoundaryChar(input[i - 1]) && hasAnyEscapedWsBefore(input, i);
-  if (i > 0 && !isKeyBoundaryChar(input[i - 1]) && !anyEscBoundary) {
+  if (
+    i > 0 &&
+    !isKeyBoundaryChar(input[i - 1]) &&
+    !hasAnyEscapedWsBefore(input, i)
+  ) {
     return null;
   }
 
@@ -3111,21 +3159,10 @@ function tryRedactKeyValue(
   while (keyEnd < input.length && !isKeyBoundaryChar(input[keyEnd])) {
     keyEnd += 1;
   }
-  if (keyEnd === i) {
-    return null;
-  }
-  if (anyEscBoundary && isNonSecretKey(input.slice(i - 1, keyEnd))) {
+  if (keyEnd === i || isEscapedWsNonSecretKey(input, i, keyEnd)) {
     return null;
   }
   const fullKey = input.slice(i, keyEnd);
-  if (
-    i > 0 &&
-    input[i - 1] === BACKSLASH_CHAR &&
-    ALL_ESCAPED_WS_LETTERS.has(input[i]) &&
-    isNonSecretKey(fullKey.slice(1))
-  ) {
-    return null;
-  }
   const keyKind = classifySensitiveKey(fullKey);
   if (keyKind === "none") {
     return null;

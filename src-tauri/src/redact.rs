@@ -86,6 +86,30 @@ fn is_non_secret_key(key: &str) -> bool {
         .any(|&expected| eq_compact_lowercase(key, expected))
 }
 
+fn is_escaped_ws_non_secret_key(
+    input: &str,
+    bytes: &[u8],
+    key_start: usize,
+    key_end: usize,
+) -> bool {
+    if key_start == 0 || key_start >= key_end {
+        return false;
+    }
+    if !is_key_boundary(bytes[key_start - 1])
+        && has_any_escaped_ws_before(bytes, key_start)
+        && input
+            .get(key_start - 1..key_end)
+            .is_some_and(is_non_secret_key)
+    {
+        return true;
+    }
+    bytes[key_start - 1] == b'\\'
+        && matches!(bytes[key_start], b'n' | b'r' | b't')
+        && input
+            .get(key_start + 1..key_end)
+            .is_some_and(is_non_secret_key)
+}
+
 fn classify_sensitive_key(full_key: &str) -> SensitiveKeyKind {
     if full_key.is_empty() || is_non_secret_key(full_key) {
         return SensitiveKeyKind::None;
@@ -526,8 +550,7 @@ fn is_only_ws_or_escaped_ws(s: &[u8]) -> bool {
 fn skip_escaped_ws_prefix(slice: &[u8], mut seg_start: usize) -> usize {
     if seg_start > 0
         && seg_start < slice.len()
-        && (has_escaped_ws_before(slice, seg_start + 1)
-            || has_double_escaped_ws_before(slice, seg_start + 1))
+        && has_any_escaped_ws_before(slice, seg_start + 1)
     {
         seg_start += 1;
     }
@@ -545,6 +568,10 @@ fn sensitive_key_assignment_span(slice: &[u8]) -> Option<(usize, &str)> {
         .iter()
         .rposition(|&b| is_key_boundary(b))
         .map_or(0, |idx| idx + 1);
+    let raw_key = std::str::from_utf8(&key_part[raw_start..]).ok()?;
+    if is_non_secret_key(raw_key) {
+        return None;
+    }
     let seg_start = skip_escaped_ws_prefix(key_part, raw_start);
     let key = std::str::from_utf8(&key_part[seg_start..]).ok()?;
     if key.is_empty() || classify_sensitive_key(key) == SensitiveKeyKind::None {
@@ -566,8 +593,7 @@ fn standalone_auth_word_start(trimmed: &[u8]) -> Option<usize> {
             let prefix_len = trimmed.len() - kw.len();
             if prefix_len == 0
                 || is_key_boundary(trimmed[prefix_len - 1])
-                || has_escaped_ws_before(trimmed, prefix_len)
-                || has_double_escaped_ws_before(trimmed, prefix_len)
+                || has_any_escaped_ws_before(trimmed, prefix_len)
             {
                 return Some(prefix_len);
             }
@@ -620,8 +646,7 @@ fn strip_trailing_container_openers(slice: &[u8]) -> Option<&[u8]> {
 fn ends_with_bridge_delim(bytes: &[u8], start: usize, end: usize) -> bool {
     end > start
         && (matches!(bytes[end - 1], b' ' | b'\t' | b',' | b'{' | b'[' | b';')
-            || has_escaped_ws_before(bytes, end)
-            || has_double_escaped_ws_before(bytes, end))
+            || has_any_escaped_ws_before(bytes, end))
 }
 
 #[derive(Clone, Copy)]
@@ -1185,10 +1210,31 @@ fn starts_with_sensitive_quoted_key(
     {
         return false;
     }
-    std::str::from_utf8(&bytes[next_i..k]).is_ok_and(|ns| {
-        ns.split(|c: char| is_key_boundary(c as u8))
-            .any(|seg| !seg.is_empty() && classify_sensitive_key(seg) != SensitiveKeyKind::None)
-    })
+    let mut pos = next_i;
+    while pos < k {
+        if is_key_boundary(bytes[pos]) {
+            pos += 1;
+            continue;
+        }
+        let seg_start = pos;
+        while pos < k && !is_key_boundary(bytes[pos]) {
+            pos += 1;
+        }
+        let Ok(seg) = std::str::from_utf8(&bytes[seg_start..pos]) else {
+            continue;
+        };
+        if seg_start > next_i
+            && bytes[seg_start - 1] == b'\\'
+            && matches!(bytes[seg_start], b'n' | b'r' | b't')
+            && is_non_secret_key(&seg[1..])
+        {
+            continue;
+        }
+        if classify_sensitive_key(seg) != SensitiveKeyKind::None {
+            return true;
+        }
+    }
+    false
 }
 
 enum SpanCloseAction {
@@ -1402,10 +1448,6 @@ fn parse_quoted_value_span_inner(
         }
     }
     None
-}
-
-fn has_escaped_ws_before(bytes: &[u8], i: usize) -> bool {
-    i >= 2 && matches!(bytes[i - 1], b'n' | b'r' | b't') && count_trailing_backslashes(bytes, i - 1) % 2 == 1
 }
 
 fn has_double_escaped_ws_before(bytes: &[u8], i: usize) -> bool {
@@ -1662,6 +1704,9 @@ fn is_sensitive_kv_at(
     seg_end: usize,
     key_quote: Option<(u8, usize)>,
 ) -> bool {
+    if is_escaped_ws_non_secret_key(input, bytes, seg_start, seg_end) {
+        return false;
+    }
     let seg = &input[seg_start..seg_end];
     classify_sensitive_key(seg) != SensitiveKeyKind::None
         && resolve_kv_value_pos(
@@ -2603,33 +2648,17 @@ fn try_redact_key_value(
     ctx: &mut ScanContext,
     out: &mut String,
 ) -> Option<(usize, usize)> {
-    let any_esc_boundary =
-        i > 0 && !is_key_boundary(bytes[i - 1]) && has_any_escaped_ws_before(bytes, i);
-    if i > 0 && !is_key_boundary(bytes[i - 1]) && !any_esc_boundary {
+    if i > 0 && !is_key_boundary(bytes[i - 1]) && !has_any_escaped_ws_before(bytes, i) {
         return None;
     }
     let mut key_end = i;
     while key_end < bytes.len() && !is_key_boundary(bytes[key_end]) {
         key_end += 1;
     }
-    if key_end == i {
+    if key_end == i || is_escaped_ws_non_secret_key(input, bytes, i, key_end) {
         return None;
-    }
-    if any_esc_boundary {
-        if let Some(combined_key) = input.get(i - 1..key_end) {
-            if is_non_secret_key(combined_key) {
-                return None;
-            }
-        }
     }
     let full_key = &input[i..key_end];
-    if i > 0
-        && bytes[i - 1] == b'\\'
-        && matches!(bytes[i], b'n' | b'r' | b't')
-        && is_non_secret_key(&full_key[1..])
-    {
-        return None;
-    }
     let key_kind = classify_sensitive_key(full_key);
     if key_kind == SensitiveKeyKind::None {
         return None;
@@ -3568,6 +3597,21 @@ mod tests {
                 "false positive redaction on `{safe}`"
             );
         }
+
+        let budget_cutoff_input = format!(
+            "{}api_key=[\"\\\"{}",
+            "api_key=[\n\n".repeat(4),
+            "a".repeat(20_000)
+        );
+        let budget_cutoff_expected = format!(
+            "{}api_key=[REDACTED]",
+            "api_key=[REDACTED]\n\n".repeat(4)
+        );
+        let t_budget = std::time::Instant::now();
+        let budget_cutoff_out = redact_sensitive_text(&budget_cutoff_input);
+        assert_eq!(budget_cutoff_out, budget_cutoff_expected);
+        assert_eq!(redact_sensitive_text(&budget_cutoff_out), budget_cutoff_out);
+        assert!(t_budget.elapsed() < std::time::Duration::from_millis(500));
 
         let multi_scheme = format!("{}https://:dsnpass@host/v1", "a://".repeat(5_000));
         let start = std::time::Instant::now();
@@ -5113,6 +5157,41 @@ mod tests {
                 "api_key=[REDACTED]\n\napi_key=[REDACTED]\n\napi_key=[REDACTED]\n\", user=bob",
                 &[][..],
             ),
+            (
+                r#"api_key="\nonSecret=" "secret""#,
+                r#"api_key="[REDACTED]" "secret""#,
+                &["nonSecret"][..],
+            ),
+            (
+                r#"Bearer "\nonSecret=" "secret""#,
+                r#"Bearer "[REDACTED]" "secret""#,
+                &["nonSecret"][..],
+            ),
+            (
+                r#"api_key="C:\nonSecret=" "sk-secret""#,
+                r#"api_key="[REDACTED]" "sk-secret""#,
+                &["nonSecret"][..],
+            ),
+            (
+                r#"api_key="\non_secret=" "secret""#,
+                r#"api_key="[REDACTED]" "secret""#,
+                &["non_secret"][..],
+            ),
+            (
+                r#"api_key="\\nonSecret=" "secret""#,
+                r#"api_key="[REDACTED]" "secret""#,
+                &["nonSecret"][..],
+            ),
+            (
+                r#"api_key="prefix " "\nmaxToken": 100"#,
+                r#"api_key="[REDACTED]" "\nmaxToken": 100"#,
+                &["prefix"][..],
+            ),
+            (
+                r"token=abc\\nonSecret=false",
+                "token=[REDACTED]",
+                &["abc"][..],
+            ),
         ];
         for (input, expected, forbidden) in secret_cases {
             let out = redact_sensitive_text(input);
@@ -5172,6 +5251,21 @@ mod tests {
                 "false positive redaction on `{safe}`"
             );
         }
+
+        let budget_cutoff_input = format!(
+            "{}api_key=[\"\\\"{}",
+            "api_key=[\n\n".repeat(4),
+            "a".repeat(20_000)
+        );
+        let budget_cutoff_expected = format!(
+            "{}api_key=[REDACTED]",
+            "api_key=[REDACTED]\n\n".repeat(4)
+        );
+        let t_budget = std::time::Instant::now();
+        let budget_cutoff_out = redact_sensitive_text(&budget_cutoff_input);
+        assert_eq!(budget_cutoff_out, budget_cutoff_expected);
+        assert_eq!(redact_sensitive_text(&budget_cutoff_out), budget_cutoff_out);
+        assert!(t_budget.elapsed() < std::time::Duration::from_millis(500));
 
         assert_eq!(
             redact_and_truncate("token=sk-secret ok", 20),
