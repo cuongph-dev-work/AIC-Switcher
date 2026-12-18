@@ -5228,6 +5228,36 @@ function lookupSqDecision(
   return null;
 }
 
+function singleQuoteClosePenalty(
+  input: string,
+  p: number,
+  alnumPrev: boolean,
+): number {
+  if (p + 1 >= input.length) {
+    return 0;
+  }
+  const next = input[p + 1];
+  if (
+    isClosingQuoteAfterWs(input, p + 1) ||
+    ((next === ":" || next === "=" || next === "&") &&
+      p > 0 &&
+      !ALL_WS_CHARS.has(input[p - 1]))
+  ) {
+    return 0;
+  }
+  const prev = p > 0 ? input[p - 1] : "";
+  const openerPrev =
+    p > 0 &&
+    (ALL_WS_CHARS.has(prev) ||
+      prev === ":" ||
+      prev === "," ||
+      prev === ";" ||
+      prev === "(" ||
+      prev === "[" ||
+      prev === "{");
+  return openerPrev || (alnumPrev && isAsciiAlnumChar(next)) ? 2 : 1;
+}
+
 function shouldSuppressStraySingleQuote(
   input: string,
   i: number,
@@ -5240,8 +5270,8 @@ function shouldSuppressStraySingleQuote(
       return found;
     }
   }
-  const quotes: { pos: number; alnumPrev: boolean; badClose: boolean }[] = [
-    { pos: i, alnumPrev: false, badClose: false },
+  const quotes: { pos: number; alnumPrev: boolean; closePenalty: number }[] = [
+    { pos: i, alnumPrev: false, closePenalty: 0 },
   ];
   const lineEnd = forEachQuoteOnLine(
     input,
@@ -5252,51 +5282,37 @@ function shouldSuppressStraySingleQuote(
     (p, curBs) => {
       const alnumPrev =
         curBs === 0 && p > 0 && isAsciiAlnumChar(input[p - 1]);
-      if (alnumPrev && p + 1 < input.length && isAsciiAlnumChar(input[p + 1])) {
-        return;
-      }
-      const badClose =
-        p + 1 < input.length &&
-        !isClosingQuoteAfterWs(input, p + 1) &&
-        !(input[p + 1] === ":" && p > 0 && !ALL_WS_CHARS.has(input[p - 1]));
-      quotes.push({ pos: p, alnumPrev, badClose });
+      const closePenalty = singleQuoteClosePenalty(input, p, alnumPrev);
+      quotes.push({ pos: p, alnumPrev, closePenalty });
     },
   );
-  // Minimize (badCloses, endOpen, skippedAlnumCount) lexicographically across the line.
+  // Minimize `(closePenalty, endOpen)` lexicographically; ties fail-closed (suppress).
   const decisions = new Array<SqLineDecision>(quotes.length);
-  let falseBad: number = 0;
-  let falseOpen: boolean = false;
-  let falseSkips: number = 0;
-  let trueBad: number = 0;
-  let trueOpen: boolean = true;
-  let trueSkips: number = 0;
+  let falsePenalty = 0;
+  let falseOpen = false;
+  let truePenalty = 0;
+  let trueOpen = true;
   for (let k = quotes.length - 1; k >= 0; k -= 1) {
     const q = quotes[k];
     const suppress =
-      falseBad !== trueBad
-        ? falseBad < trueBad
-        : falseOpen !== trueOpen
-          ? !falseOpen
-          : falseSkips < trueSkips;
+      falsePenalty !== truePenalty
+        ? falsePenalty < truePenalty
+        : !falseOpen || trueOpen;
     decisions[k] = { pos: q.pos, suppress };
-    const nextTrueBad: number = falseBad + (q.badClose ? 1 : 0);
+    const nextTruePenalty = falsePenalty + q.closePenalty;
     const nextTrueOpen: boolean = falseOpen;
-    const nextTrueSkips: number = falseSkips;
-    const nextFalseBad: number = q.alnumPrev ? falseBad : trueBad;
+    const nextFalsePenalty = q.alnumPrev ? falsePenalty : truePenalty;
     const nextFalseOpen: boolean = q.alnumPrev ? falseOpen : trueOpen;
-    const nextFalseSkips: number = q.alnumPrev ? falseSkips + 1 : trueSkips;
-    falseBad = nextFalseBad;
+    falsePenalty = nextFalsePenalty;
     falseOpen = nextFalseOpen;
-    falseSkips = nextFalseSkips;
-    trueBad = nextTrueBad;
+    truePenalty = nextTruePenalty;
     trueOpen = nextTrueOpen;
-    trueSkips = nextTrueSkips;
   }
   ctx.sqLineParity = { start: i, lineEnd, decisions };
   return decisions[0].suppress;
 }
 
-// Returns whether `[i, lineEnd)` contains an odd number of matching `(ch, depth)` quotes, reusing and updating the per-slot cache.
+// Precondition: `i` (and any cached `pos`) points at a matching `(ch, depth)` quote; returns whether `[i, lineEnd)` has odd count of such quotes.
 function hasOddRemainingQuotesOnLine(
   input: string,
   i: number,

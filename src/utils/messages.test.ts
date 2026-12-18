@@ -3685,6 +3685,36 @@ describe("message catalog, error mapping, and edge helpers", () => {
         'a=\\\\\\\\\\\\\\"line1\n\\\\\\\\\\\\\\" cookie: [REDACTED]',
         ["s1", "s2"],
       ],
+      [
+        "a='line1\n{}' cookie: s1 don't s2 users'",
+        "a='line1\n{}' cookie: [REDACTED]",
+        ["s1", "s2"],
+      ],
+      [
+        "a='line1\n{}' cookie: 'tok='s2 users'",
+        "a='line1\n{}' cookie: [REDACTED]",
+        ["tok=", "s2"],
+      ],
+      [
+        "a='line1\n{}' cookie: 'tok='=s2 users'",
+        "a='line1\n{}' cookie: [REDACTED]",
+        ["tok=", "s2"],
+      ],
+      [
+        "a='line1\n{}' cookie: 'tok='&s2 users'",
+        "a='line1\n{}' cookie: [REDACTED]",
+        ["tok=", "s2"],
+      ],
+      [
+        '{"k": "v"}\' safe text \' cookie: \'tok=\'s2 users\'',
+        '{"k": "v"}\' safe text \' cookie: [REDACTED]',
+        ["tok=", "s2"],
+      ],
+      [
+        "a='line1\n{}' cookie: ' s1 ' s2 users'",
+        "a='line1\n{}' cookie: [REDACTED]",
+        ["s1", "s2"],
+      ],
     ];
     for (const [input, expected, forbidden] of decodedRegressionCases) {
       const out = redactSensitiveUiText(input);
@@ -3709,11 +3739,11 @@ describe("message catalog, error mapping, and edge helpers", () => {
     const crossLineD1Prefix = `${'a\\" '.repeat(6)}${"p".repeat(400)}`;
     const crossLineD1 = `${crossLineD1Prefix}\na=\\"line1\nbar\\" cookie: \\"s1\\" s2`;
     const expectedCrossLineD1 = `${crossLineD1Prefix}\na=\\"line1\nbar\\" cookie: [REDACTED]`;
-    const nonStrictTail = "a".repeat(35_000);
-    const nonStrictD0Sq = `${'x;"{}\' \\u0074oken=s1";'.repeat(500)}${nonStrictTail}`;
-    const expectedNonStrictD0Sq = `${'x;"{}\' token=[REDACTED]";'.repeat(500)}${nonStrictTail}`;
-    const nonStrictD3Dq = `${'x;"a\\\\\\" \\u0074oken=s1";'.repeat(500)}${nonStrictTail}`;
-    const expectedNonStrictD3Dq = `${'x;"a\\\\\\" token=[REDACTED]";'.repeat(500)}${nonStrictTail}`;
+    const nonStrictTail = "a".repeat(45_000);
+    const nonStrictD0Sq = `${'x;"{}\' \\u0074oken=s1";'.repeat(600)}${nonStrictTail}`;
+    const expectedNonStrictD0Sq = `${'x;"{}\' token=[REDACTED]";'.repeat(600)}${nonStrictTail}`;
+    const nonStrictD3Dq = `${'x;"a\\\\\\" \\u0074oken=s1";'.repeat(600)}${nonStrictTail}`;
+    const expectedNonStrictD3Dq = `${'x;"a\\\\\\" token=[REDACTED]";'.repeat(600)}${nonStrictTail}`;
     for (const [input, expected, forbidden] of [
       [starve3, expectedStarve3, ["s0", "s1", "s2", "SECRET_TAIL"]],
       [
