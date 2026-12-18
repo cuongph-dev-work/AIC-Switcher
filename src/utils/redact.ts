@@ -366,6 +366,14 @@ function skipHorizontalWs(input: string, pos: number): number {
   return cursor;
 }
 
+function skipInlineWs(input: string, pos: number): number {
+  let cursor = pos;
+  while (cursor < input.length && INLINE_WS_CHARS.has(input[cursor])) {
+    cursor += 1;
+  }
+  return cursor;
+}
+
 function countLeadingBackslashes(
   input: string,
   pos: number,
@@ -529,7 +537,7 @@ function isDanglingEmptySensitiveHeader(input: string, pos: number): boolean {
   if (end < 0) {
     return false;
   }
-  const afterWs = skipHorizontalWs(input, end + 1);
+  const afterWs = skipInlineWs(input, end + 1);
   return (
     classifySensitiveKey(input.slice(pos, end)) !== "none" &&
     (afterWs >= input.length || LINE_BREAK_CHARS.has(input[afterWs]))
@@ -1201,7 +1209,16 @@ function syncCtxAfterRange(
         ? Math.min(truncateLen, ctx.quoteStack.length)
         : ctx.quoteStack.length) - (popKeyQuote ? 1 : 0),
     );
-    const opener = detectQuoteOpenerAt(input, nextIndex);
+    let closePos = nextIndex;
+    while (
+      closePos < input.length &&
+      (input[closePos] === "}" ||
+        input[closePos] === "]" ||
+        input[closePos] === ")")
+    ) {
+      closePos += 1;
+    }
+    const opener = detectQuoteOpenerAt(input, closePos);
     let keepLen = 0;
     if (opener) {
       for (let idx = baseLen - 1; idx >= 0; idx -= 1) {
@@ -2223,19 +2240,41 @@ function stepQuotedBackslash(
   return { kind: "continue", nextPos };
 }
 
-function stripOneTrailingEscapedWs(
+function stripOneTrailingEscapedWsEnd(
   slice: string,
+  end: number,
   escapedLetters: ReadonlySet<string> = ALL_ESCAPED_WS_LETTERS,
-): string | null {
-  if (slice.length < 2) {
+): number | null {
+  if (end < 2) {
     return null;
   }
-  const last = slice[slice.length - 1];
+  const last = slice[end - 1];
   if (!escapedLetters.has(last)) {
     return null;
   }
-  const bs = countTrailingBackslashes(slice, slice.length - 1);
-  return bs >= 1 ? slice.slice(0, slice.length - 1 - bs) : null;
+  const bs = countTrailingBackslashes(slice, end - 1);
+  return bs >= 1 ? end - 1 - bs : null;
+}
+
+function trimTrailingWithEscapedWsEnd(
+  s: string,
+  endLimit: number,
+  charPred: (ch: string) => boolean,
+  escapedLetters: ReadonlySet<string> = ALL_ESCAPED_WS_LETTERS,
+): number {
+  let end = endLimit;
+  while (end > 0) {
+    if (charPred(s[end - 1])) {
+      end -= 1;
+      continue;
+    }
+    const nextEnd = stripOneTrailingEscapedWsEnd(s, end, escapedLetters);
+    if (nextEnd === null) {
+      break;
+    }
+    end = nextEnd;
+  }
+  return end;
 }
 
 function trimTrailingWithEscapedWs(
@@ -2243,31 +2282,22 @@ function trimTrailingWithEscapedWs(
   charPred: (ch: string) => boolean,
   escapedLetters: ReadonlySet<string> = ALL_ESCAPED_WS_LETTERS,
 ): string {
-  let end = s.length;
-  while (end > 0) {
-    if (charPred(s[end - 1])) {
-      end -= 1;
-      continue;
-    }
-    const rest = stripOneTrailingEscapedWs(s.slice(0, end), escapedLetters);
-    if (rest === null) {
-      break;
-    }
-    end = rest.length;
-  }
-  return s.slice(0, end);
+  return s.slice(
+    0,
+    trimTrailingWithEscapedWsEnd(s, s.length, charPred, escapedLetters),
+  );
 }
 
 function trimHorizBridgeWsEnd(slice: string): string {
   return trimTrailingWithEscapedWs(
     slice,
-    (ch) => HORIZONTAL_WS.has(ch),
+    (ch) => INLINE_WS_CHARS.has(ch),
     ESCAPED_TAB_LETTERS,
   );
 }
 
 function trimAllBridgeWsEnd(slice: string): string {
-  return trimTrailingWithEscapedWs(slice, (ch) => HORIZONTAL_WS.has(ch));
+  return trimTrailingWithEscapedWs(slice, (ch) => INLINE_WS_CHARS.has(ch));
 }
 
 function isOnlyStructuralWsOrEscapedWs(slice: string): boolean {
@@ -2429,7 +2459,7 @@ function danglingSecretBridgeCoreStart(slice: string): number | null {
   let idx = trimmed.length - 1;
   while (
     idx >= 0 &&
-    !HORIZONTAL_WS.has(trimmed[idx]) &&
+    !INLINE_WS_CHARS.has(trimmed[idx]) &&
     trimmed[idx] !== "=" &&
     trimmed[idx] !== ":" &&
     trimmed[idx] !== BACKSLASH_CHAR
@@ -2455,9 +2485,14 @@ function stripTrailingContainerOpeners(slice: string): string | null {
   let end = slice.length;
   let cutAt: number | null = null;
   while (true) {
-    const trimmed = trimAllBridgeWsEnd(slice.slice(0, end));
-    if (trimmed.endsWith("[") || trimmed.endsWith("{")) {
-      end = trimmed.length - 1;
+    const trimmedEnd = trimTrailingWithEscapedWsEnd(slice, end, (ch) =>
+      INLINE_WS_CHARS.has(ch),
+    );
+    if (
+      trimmedEnd > 0 &&
+      (slice[trimmedEnd - 1] === "[" || slice[trimmedEnd - 1] === "{")
+    ) {
+      end = trimmedEnd - 1;
       cutAt = end;
     } else {
       break;
@@ -4299,10 +4334,12 @@ function extendCookieStructuredEnd(
       indentAnchor,
       enclosingQuotes,
     );
-    const rawEnclosedEnd = skipHorizontalWs(input, enclosedEnd);
+    const rawEnclosedEnd = skipInlineWs(input, enclosedEnd);
     if (
-      danglingSecretBridgeStart(input.slice(finalEnd, rawEnclosedEnd)) ===
-      null
+      rawEnclosedEnd >= input.length ||
+      LINE_BREAK_CHARS.has(input[rawEnclosedEnd]) ||
+      hasLineBreakInRange(input, finalEnd, enclosedEnd) ||
+      danglingSecretBridgeStart(input.slice(finalEnd, rawEnclosedEnd)) === null
     ) {
       return Math.max(enclosedEnd, finalEnd);
     }
@@ -4414,7 +4451,24 @@ function tryRedactCookieHeader(
       enclosingQuotes,
       containerStack,
     );
-    return quotedSpan ? emitQuotedSpan(input, i, quotedSpan) : null;
+    if (!quotedSpan) {
+      return null;
+    }
+    const afterQ = skipInlineWs(input, quotedSpan.nextI);
+    if (
+      quotedSpan.nextI === quotedSpan.valEnd ||
+      afterQ >= input.length ||
+      LINE_BREAK_CHARS.has(input[afterQ])
+    ) {
+      const replacement = replacementForText(
+        input.slice(valStart, quotedSpan.nextI),
+      );
+      return {
+        emitted: `${input.slice(i, valStart)}${replacement}`,
+        nextIndex: quotedSpan.nextI,
+      };
+    }
+    return emitQuotedSpan(input, i, quotedSpan);
   }
   if (valStart > inlineWsPos) {
     const quotedSpan = parseQuotedOrEscapedOuterSpan(
