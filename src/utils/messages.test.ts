@@ -918,10 +918,42 @@ describe("message catalog, error mapping, and edge helpers", () => {
     );
     expect(
       redactSensitiveUiText('{"error":"line1\ntoken=\\\\tsecret_value"}'),
-    ).not.toContain("secret_value");
+    ).toBe('{"error":"line1\ntoken=[REDACTED]"}');
     expect(redactSensitiveUiText("err\\tBearer tok1\\tBearer tok2")).toBe(
       "err\\tBearer [REDACTED]\\tBearer [REDACTED]",
     );
+    for (const [tabOrCookieIn, tabOrCookieExpected] of [
+      ["Authorization: Bearer\\tmy_secret", "Authorization: [REDACTED]"],
+      ["Authorization: Bearer:\\tmy_secret", "Authorization: [REDACTED]"],
+      ["Authorization: Api-Key\\tmy_secret", "Authorization: [REDACTED]"],
+      [
+        "Authorization: Bearer\\\\\\tmy_secret",
+        "Authorization: [REDACTED]",
+      ],
+      ["Bearer\\\\\\tmy_secret", "Bearer\\\\\\t[REDACTED]"],
+      ['token=\\\\t"secret_value"', 'token=\\\\t"[REDACTED]"'],
+      ["Authorization: \\\\tBearer my_secret", "Authorization: \\\\t[REDACTED]"],
+      ["Cookie:\\t[REDACTED]", "Cookie:\\t[REDACTED]"],
+      ["Cookie:\\t\n\n  safe text", "Cookie:\\t\n\n  safe text"],
+      ["Cookie:\\t\n  sid=secret", "Cookie:\\t\n  [REDACTED]"],
+      ["msg='Cookie: sid=abc', user='bob'", "msg='Cookie: [REDACTED]', user='bob'"],
+      [
+        "msg=`Cookie: sid=abc`, user='bob'",
+        "msg=`Cookie: [REDACTED]`, user='bob'",
+      ],
+      [
+        '{"outer":"{\\"err\\":\\"line1\nCookie: sid=abc\\", \\"user\\": \\"bob\\"}"}',
+        '{"outer":"{\\"err\\":\\"line1\nCookie: [REDACTED]\\", \\"user\\": \\"bob\\"}"}',
+      ],
+      [
+        '{"error":"line1\nCookie: sid=\\"secret\\"; auth=xyz","user":"bob"}',
+        '{"error":"line1\nCookie: [REDACTED]","user":"bob"}',
+      ],
+    ] as const) {
+      const out = redactSensitiveUiText(tabOrCookieIn);
+      expect(out).toBe(tabOrCookieExpected);
+      expect(redactSensitiveUiText(out)).toBe(out);
+    }
 
     const skDotStress = `sk-${".".repeat(20_000)}`;
     const skDotStart = performance.now();

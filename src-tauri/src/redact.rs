@@ -281,8 +281,12 @@ fn even_escaped_ws_len(bytes: &[u8], i: usize, kind_bytes: &[u8]) -> Option<usiz
     }
 }
 
-fn even_escaped_tab_len(bytes: &[u8], i: usize) -> Option<usize> {
-    even_escaped_ws_len(bytes, i, b"t")
+fn any_escaped_tab_len(bytes: &[u8], i: usize) -> Option<usize> {
+    if bytes.get(i) != Some(&b'\\') {
+        return None;
+    }
+    let k = count_leading_backslashes(bytes, i);
+    (k >= 1 && bytes.get(i + k) == Some(&b't')).then_some(k + 1)
 }
 
 fn skip_horiz_ws(bytes: &[u8], mut pos: usize) -> usize {
@@ -299,7 +303,7 @@ fn skip_horiz_ws(bytes: &[u8], mut pos: usize) -> usize {
     pos
 }
 
-/// Skips horizontal ASCII whitespace plus single- and even-escaped `\t` sequences.
+/// Skips horizontal ASCII whitespace plus any escaped `\t` sequence (`\t`, `\\t`, `\\\t`, ...).
 /// Used after standalone auth scheme keywords and in `resolve_kv_value_pos` only when
 /// escaped-quote or quote/marker/scheme guards apply so Windows paths like `key=\\temp` stay intact.
 fn skip_horiz_ws_standalone(bytes: &[u8], mut pos: usize) -> usize {
@@ -307,9 +311,7 @@ fn skip_horiz_ws_standalone(bytes: &[u8], mut pos: usize) -> usize {
     while pos < len {
         if matches!(bytes[pos], b' ' | b'\t') {
             pos += 1;
-        } else if is_escaped_ws_seq_at(bytes, pos, b"t") {
-            pos += 2;
-        } else if let Some(tab_len) = even_escaped_tab_len(bytes, pos) {
+        } else if let Some(tab_len) = any_escaped_tab_len(bytes, pos) {
             pos += tab_len;
         } else {
             break;
@@ -1564,6 +1566,12 @@ fn step_unquoted_backslash(
             return split_or_consume_unquoted_quote(bytes, bs_end, k, q, enclosing);
         }
         if matches!(next_b, Some(b'n' | b'r' | b't')) {
+            if next_b == Some(b't') {
+                let candidate = input[start..end].strip_suffix(':').unwrap_or(&input[start..end]);
+                if is_auth_scheme_word(candidate, is_auth_header) {
+                    return Err(end);
+                }
+            }
             return Err(bs_end - 1);
         }
     } else if k >= 2
@@ -1571,7 +1579,11 @@ fn step_unquoted_backslash(
         && matches!(next_b, Some(b'n' | b'r' | b't'))
         && bs_end + 1 < bytes.len()
         && (starts_next_line_redaction(input, bytes, bs_end + 1)
-            || (next_b == Some(b't') && is_auth_scheme_word(&input[start..end], is_auth_header)))
+            || (next_b == Some(b't')
+                && is_auth_scheme_word(
+                    input[start..end].strip_suffix(':').unwrap_or(&input[start..end]),
+                    is_auth_header,
+                )))
     {
         return Err(end);
     }
@@ -2110,7 +2122,7 @@ fn resolve_kv_value_pos(
         return None;
     }
     let after_delim = skip_horiz_ws(bytes, pos + 1);
-    let val_pos = if even_escaped_tab_len(bytes, after_delim).is_some() {
+    let val_pos = if any_escaped_tab_len(bytes, after_delim).is_some() {
         let candidate = skip_horiz_ws_standalone(bytes, after_delim);
         let allow_quote_or_scheme_after_tab = candidate < len
             && (matches!(bytes[candidate], b'"' | b'\'' | b'`' | b'\\')
@@ -2341,17 +2353,15 @@ fn scan_multiline_container_end(
     Some(cursor)
 }
 
-#[allow(clippy::too_many_arguments)]
 fn try_redact_cookie_after_newline(
     input: &str,
-    bytes: &[u8],
     i: usize,
     val_pos: usize,
     val_enclosing: &[(u8, usize)],
     container_stack: &[(u8, usize)],
-    pop_count: usize,
     out: &mut String,
-) -> Option<(usize, usize)> {
+) -> Option<usize> {
+    let bytes = input.as_bytes();
     let any_ws_pos = skip_all_ascii_ws(bytes, val_pos);
     if any_ws_pos >= bytes.len() {
         return None;
@@ -2371,14 +2381,14 @@ fn try_redact_cookie_after_newline(
         };
         out.push_str(&input[i..any_ws_pos]);
         out.push_str(emitted);
-        return Some((next_i, pop_count));
+        return Some(next_i);
     }
     if let Some(struct_end) =
         scan_multiline_container_end(input, bytes, any_ws_pos, val_enclosing)
     {
         out.push_str(&input[i..any_ws_pos]);
         out.push_str(REDACTED_MARKER);
-        return Some((struct_end.max(line_end), pop_count));
+        return Some(struct_end.max(line_end));
     }
     if let Some((qs, qe, q_next)) =
         parse_quoted_or_escaped_outer_span(bytes, any_ws_pos, val_enclosing, container_stack)
@@ -2386,27 +2396,25 @@ fn try_redact_cookie_after_newline(
         if q_next < line_end {
             out.push_str(&input[i..any_ws_pos]);
             out.push_str(REDACTED_MARKER);
-            return Some((line_end, pop_count));
+            return Some(line_end);
         }
         out.push_str(&input[i..qs]);
         out.push_str(preserved_marker_or_redacted(&input[qs..qe]));
         out.push_str(&input[qe..q_next]);
-        return Some((q_next, pop_count));
+        return Some(q_next);
     }
     None
 }
 
-#[allow(clippy::too_many_arguments)]
 fn try_redact_cookie_header(
     input: &str,
-    bytes: &[u8],
     i: usize,
     val_pos: usize,
     val_enclosing: &[(u8, usize)],
     container_stack: &[(u8, usize)],
-    pop_count: usize,
     out: &mut String,
-) -> Option<(usize, usize)> {
+) -> Option<usize> {
+    let bytes = input.as_bytes();
     let cookie_indent = line_indent_at(bytes, i);
     let obs_val_start = if val_pos < bytes.len() && !matches!(bytes[val_pos], b'\r' | b'\n') {
         Some(val_pos)
@@ -2418,12 +2426,10 @@ fn try_redact_cookie_header(
     let Some(vs) = obs_val_start else {
         return try_redact_cookie_after_newline(
             input,
-            bytes,
             i,
             val_pos,
             val_enclosing,
             container_stack,
-            pop_count,
             out,
         );
     };
@@ -2439,7 +2445,7 @@ fn try_redact_cookie_header(
                 out.push_str(&input[i..qs]);
                 out.push_str(preserved_marker_or_redacted(&input[qs..qe]));
                 out.push_str(&input[qe..q_next]);
-                return Some((q_next, pop_count));
+                return Some(q_next);
             }
         }
     }
@@ -2447,7 +2453,7 @@ fn try_redact_cookie_header(
         .map_or(cookie_end, |s| s.max(cookie_end));
     out.push_str(&input[i..vs]);
     out.push_str(preserved_marker_or_redacted(&input[vs..final_end]));
-    Some((final_end, pop_count))
+    Some(final_end)
 }
 
 fn try_redact_key_value(
@@ -2506,16 +2512,8 @@ fn try_redact_key_value(
     let is_cookie_key =
         key_kind == SensitiveKeyKind::Secret && ends_with_ignore_ascii_case(full_key, "cookie");
     if is_cookie_key && !consumed_key_quote {
-        return try_redact_cookie_header(
-            input,
-            bytes,
-            i,
-            val_pos,
-            val_enclosing,
-            container_stack,
-            pop_count,
-            out,
-        );
+        return try_redact_cookie_header(input, i, val_pos, val_enclosing, container_stack, out)
+            .map(|end| (end, pop_count));
     }
     if is_cookie_key && consumed_key_quote {
         let container_start = skip_all_ascii_ws(bytes, val_pos);
@@ -5136,8 +5134,22 @@ mod tests {
                 "Proxy-Authorization: Basic: dXNlcjpwYXNz",
                 "Proxy-Authorization: [REDACTED]",
             ),
+            (r"Bearer\\\tmy_secret", "Bearer [REDACTED]"),
+            (r"Authorization: Bearer\\\tmy_secret", "Authorization: [REDACTED]"),
+            (r"Authorization: Bearer \\\tmy_secret", "Authorization: [REDACTED]"),
+            (r"Authorization: Bearer:\\\tmy_secret", "Authorization: [REDACTED]"),
+            (r"Authorization: Bearer:\\tmy_secret", "Authorization: [REDACTED]"),
+            (r#"token=\\\t"secret_value""#, r#"token=\\\t"[REDACTED]""#),
+            (r"Cookie:\t[REDACTED]", r"Cookie:\t[REDACTED]"),
+            ("Cookie:\\t\n\n  safe text", "Cookie:\\t\n\n  safe text"),
         ] {
-            assert_eq!(redact_sensitive_text(cookie_in), cookie_expected);
+            let out = redact_sensitive_text(cookie_in);
+            assert_eq!(out, cookie_expected, "mismatch for `{cookie_in}`");
+            assert_eq!(
+                redact_sensitive_text(&out),
+                out,
+                "not idempotent for `{cookie_in}`"
+            );
         }
 
         assert_eq!(
