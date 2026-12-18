@@ -1019,7 +1019,6 @@ function findDoubleQuotedJsonSpan(
 interface JsonSpanCandidate {
   start: number;
   cursor: number;
-  afterEnd: number;
 }
 
 function mapOuterStepsToParsedSpans(
@@ -1045,7 +1044,7 @@ function mapOuterStepsToParsedSpans(
         repl = dec;
       }
     } catch {
-      repl = REDACT_MARKER;
+      // Keep REDACT_MARKER fallback on malformed escaped slice.
     }
     outerSpans.push({ start: pStart, end: pEnd, replacement: repl });
   }
@@ -1133,7 +1132,7 @@ function tryRedactDoubleQuotedStringValue(
     if (!strictStart) {
       const encoded = redactNonStrictJsonStringValue(
         input,
-        { start: i, cursor, afterEnd },
+        { start: i, cursor },
         parsed,
         depth,
         ctx,
@@ -3869,7 +3868,7 @@ function runSecretScan(
   slice: ScanSlice,
   ctx: ScanContext,
   onStep: (i: number, nextI: number, emitted: string) => boolean,
-  onChar: (ch: string) => void,
+  onChar?: (ch: string) => void,
 ): boolean {
   let i = slice.start;
   while (i < slice.end) {
@@ -3882,7 +3881,7 @@ function runSecretScan(
       i = step.nextIndex;
       continue;
     }
-    onChar(input[i]);
+    onChar?.(input[i]);
     i = advanceScanChar(input, i, ctx);
   }
   return true;
@@ -3910,7 +3909,6 @@ function collectSecretSpans(input: string, depth: number): RedactSpan[] {
       }
       return true;
     },
-    () => {},
   );
   return spans;
 }
@@ -4096,7 +4094,6 @@ function simulateNonStrictOuterSpans(
       }
       return true;
     },
-    () => {},
   );
   if (!completed) {
     return null;

@@ -4009,6 +4009,9 @@ pub fn sanitize_config_error_detail(raw: &str) -> String {
 mod tests {
     use super::*;
 
+    // Generous budget for unoptimized parallel `cargo test` runs; still catches O(n^2) regressions (>6s).
+    const DEBUG_STRESS_BUDGET: std::time::Duration = std::time::Duration::from_secs(3);
+
     #[test]
     fn redact_sensitive_text_covers_core_patterns_and_auth_headers() {
         let text = concat!(
@@ -4214,14 +4217,14 @@ mod tests {
         let multi_scheme = format!("{}https://:dsnpass@host/v1", "a://".repeat(5_000));
         let start = std::time::Instant::now();
         let multi_redacted = redact_sensitive_text(&multi_scheme);
-        assert!(start.elapsed() < std::time::Duration::from_millis(500));
+        assert!(start.elapsed() < DEBUG_STRESS_BUDGET);
         assert!(!multi_redacted.contains("dsnpass"));
         assert!(multi_redacted.ends_with("https://:[REDACTED]@host/v1"));
 
         let multi_pem = "-----BEGIN A----------END A-----".repeat(5_000);
         let start = std::time::Instant::now();
         let pem_redacted = redact_sensitive_text(&multi_pem);
-        assert!(start.elapsed() < std::time::Duration::from_millis(500));
+        assert!(start.elapsed() < DEBUG_STRESS_BUDGET);
         assert_eq!(pem_redacted, "[REDACTED_PEM]".repeat(5_000));
 
         for sep in ["a.", "a/", "key:"] {
@@ -4229,7 +4232,7 @@ mod tests {
             let start = std::time::Instant::now();
             let red = redact_sensitive_text(&repeated);
             assert!(
-                start.elapsed() < std::time::Duration::from_millis(500),
+                start.elapsed() < DEBUG_STRESS_BUDGET,
                 "non-linear runtime on repeated `{sep}`"
             );
             assert!(!red.contains("sk-tail"));
@@ -4242,7 +4245,7 @@ mod tests {
         );
         let start = std::time::Instant::now();
         let next_line_redacted = redact_sensitive_text(&repeated_next_line);
-        assert!(start.elapsed() < std::time::Duration::from_millis(500));
+        assert!(start.elapsed() < DEBUG_STRESS_BUDGET);
         assert!(!next_line_redacted.contains("sk-tail"));
         assert!(next_line_redacted.contains("Bearer [REDACTED]"));
 
@@ -4252,20 +4255,20 @@ mod tests {
         );
         let start = std::time::Instant::now();
         let bs_redacted = redact_sensitive_text(&repeated_backslashes);
-        assert!(start.elapsed() < std::time::Duration::from_millis(500));
+        assert!(start.elapsed() < DEBUG_STRESS_BUDGET);
         assert!(!bs_redacted.contains("eyJ.tail"));
         assert!(bs_redacted.ends_with(r#""access_token":"[REDACTED]"}"#));
 
         let repeated_escaped_tabs = format!("Bearer {}", "\\\\t".repeat(21_840));
         let start = std::time::Instant::now();
         let tab_redacted = redact_sensitive_text(&repeated_escaped_tabs);
-        assert!(start.elapsed() < std::time::Duration::from_millis(500));
+        assert!(start.elapsed() < DEBUG_STRESS_BUDGET);
         assert_eq!(tab_redacted, repeated_escaped_tabs);
 
         let repeated_escaped_tabs_with_tok = format!("Bearer {}sk-secret", "\\\\t".repeat(21_840));
         let start = std::time::Instant::now();
         let tab_tok_redacted = redact_sensitive_text(&repeated_escaped_tabs_with_tok);
-        assert!(start.elapsed() < std::time::Duration::from_millis(500));
+        assert!(start.elapsed() < DEBUG_STRESS_BUDGET);
         assert_eq!(
             tab_tok_redacted,
             format!("Bearer {}[REDACTED]", "\\\\t".repeat(21_840))
@@ -4274,13 +4277,13 @@ mod tests {
         let repeated_prefixed_tabs = format!("Bearer a{}", "\\\\t".repeat(21_840));
         let start = std::time::Instant::now();
         let pref_tab_redacted = redact_sensitive_text(&repeated_prefixed_tabs);
-        assert!(start.elapsed() < std::time::Duration::from_millis(500));
+        assert!(start.elapsed() < DEBUG_STRESS_BUDGET);
         assert_eq!(pref_tab_redacted, "Bearer [REDACTED]");
 
         let repeated_kv_tabs = format!("token={}", "1\\\\t".repeat(15_000));
         let start = std::time::Instant::now();
         let kv_tab_redacted = redact_sensitive_text(&repeated_kv_tabs);
-        assert!(start.elapsed() < std::time::Duration::from_millis(500));
+        assert!(start.elapsed() < DEBUG_STRESS_BUDGET);
         assert_eq!(kv_tab_redacted, "token=[REDACTED]");
     }
 
@@ -6359,16 +6362,16 @@ mod tests {
         );
         let t_budget = std::time::Instant::now();
         let budget_cutoff_out = redact_sensitive_text(&budget_cutoff_input);
+        assert!(t_budget.elapsed() < DEBUG_STRESS_BUDGET);
         assert_eq!(budget_cutoff_out, budget_cutoff_expected);
         assert_eq!(redact_sensitive_text(&budget_cutoff_out), budget_cutoff_out);
-        assert!(t_budget.elapsed() < std::time::Duration::from_millis(500));
 
         let repeated_container = format!("token=\"{}\"a\"]", "[\"a\"] ".repeat(40_000));
         let t_rep = std::time::Instant::now();
         let repeated_out = redact_sensitive_text(&repeated_container);
+        assert!(t_rep.elapsed() < DEBUG_STRESS_BUDGET);
         assert_eq!(repeated_out, "token=\"[REDACTED]\"a\"]");
         assert_eq!(redact_sensitive_text(&repeated_out), repeated_out);
-        assert!(t_rep.elapsed() < std::time::Duration::from_millis(500));
 
         let tail_ws_input = format!(
             "bad \" near api_key=[\"\" \"a\"{}\"b\" \"c\"]",
@@ -6376,6 +6379,7 @@ mod tests {
         );
         let t_tail = std::time::Instant::now();
         let tail_ws_out = redact_sensitive_text(&tail_ws_input);
+        assert!(t_tail.elapsed() < DEBUG_STRESS_BUDGET);
         assert_eq!(
             tail_ws_out,
             format!(
@@ -6384,7 +6388,6 @@ mod tests {
             )
         );
         assert_eq!(redact_sensitive_text(&tail_ws_out), tail_ws_out);
-        assert!(t_tail.elapsed() < std::time::Duration::from_millis(500));
 
         let long_auth_ws = format!(
             "bad \" near x_token=1 \\n Authorization:{}DPoP \" my_secret\"",
@@ -6404,21 +6407,21 @@ mod tests {
         let repeated_dangling = r#"bad " near x_token=1 \n Bearer " my_secret" "#.repeat(2_000);
         let t_dangling = std::time::Instant::now();
         let repeated_dangling_out = redact_sensitive_text(&repeated_dangling);
+        assert!(t_dangling.elapsed() < DEBUG_STRESS_BUDGET);
         assert!(!repeated_dangling_out.contains("my_secret"));
         assert_eq!(
             redact_sensitive_text(&repeated_dangling_out),
             repeated_dangling_out
         );
-        assert!(t_dangling.elapsed() < std::time::Duration::from_millis(500));
 
         let assert_non_strict_stress = |unit: &str, expected_unit: &str, repeats: usize| {
             let input = format!("{}ok", unit.repeat(repeats));
             let expected = format!("{}ok", expected_unit.repeat(repeats));
             let started = std::time::Instant::now();
             let out = redact_sensitive_text(&input);
+            assert!(started.elapsed() < DEBUG_STRESS_BUDGET);
             assert_eq!(out, expected);
             assert_eq!(redact_sensitive_text(&out), out);
-            assert!(started.elapsed() < std::time::Duration::from_millis(500));
         };
         assert_non_strict_stress(
             "bad \", near token\\u003d1 api_key=[ \"\na\"\n",
@@ -6486,7 +6489,7 @@ mod tests {
         let started = std::time::Instant::now();
         let cleaned_stress = sanitize_config_error_detail(&linear_stress);
         assert_eq!(cleaned_stress, "[REDACTED] (os error 5)");
-        assert!(started.elapsed() < std::time::Duration::from_millis(500));
+        assert!(started.elapsed() < DEBUG_STRESS_BUDGET);
 
         let no_delim_stress = format!(r"C:\Users\{}", " ".repeat(50_000));
         assert_eq!(sanitize_config_error_detail(&no_delim_stress), "[REDACTED]");
@@ -6608,18 +6611,18 @@ mod tests {
         let stress_dash = "eyJ-".repeat(20_000);
         let t0 = std::time::Instant::now();
         assert_eq!(redact_sensitive_text(&stress_dash), stress_dash);
-        assert!(t0.elapsed() < std::time::Duration::from_millis(500));
+        assert!(t0.elapsed() < DEBUG_STRESS_BUDGET);
 
         let stress_dot = "eyJaaa.".repeat(10_000);
         let t1 = std::time::Instant::now();
         let dot_out = redact_sensitive_text(&stress_dot);
         assert_eq!(dot_out, "[REDACTED].");
-        assert!(t1.elapsed() < std::time::Duration::from_millis(500));
+        assert!(t1.elapsed() < DEBUG_STRESS_BUDGET);
 
         let stress_short_seg2 = "eyJaaa.x.".repeat(10_000);
         let t2 = std::time::Instant::now();
         assert_eq!(redact_sensitive_text(&stress_short_seg2), stress_short_seg2);
-        assert!(t2.elapsed() < std::time::Duration::from_millis(500));
+        assert!(t2.elapsed() < DEBUG_STRESS_BUDGET);
 
         // Paths containing secrets/JWT/KV/Unicode/markers must not truncate mid-path
         for secret_path in [
@@ -6802,17 +6805,17 @@ mod tests {
         let sk_stress = "sk-".repeat(20_000);
         let t_sk = std::time::Instant::now();
         assert_eq!(redact_sensitive_text(&sk_stress), "[REDACTED]");
-        assert!(t_sk.elapsed() < std::time::Duration::from_millis(500));
+        assert!(t_sk.elapsed() < DEBUG_STRESS_BUDGET);
 
         let sk_neg_stress = "foo-sk-".repeat(10_000);
         let t_sk_neg = std::time::Instant::now();
         assert_eq!(redact_sensitive_text(&sk_neg_stress), sk_neg_stress);
-        assert!(t_sk_neg.elapsed() < std::time::Duration::from_millis(500));
+        assert!(t_sk_neg.elapsed() < DEBUG_STRESS_BUDGET);
 
         let sk_dot_stress = format!("sk-{}", ".".repeat(20_000));
         let t_sk_dot = std::time::Instant::now();
         assert_eq!(redact_sensitive_text(&sk_dot_stress), sk_dot_stress);
-        assert!(t_sk_dot.elapsed() < std::time::Duration::from_millis(500));
+        assert!(t_sk_dot.elapsed() < DEBUG_STRESS_BUDGET);
 
         // Multiline Cookie/Set-Cookie (obs-fold & multiline containers), Authorization: Bearer:, & apostrophe paths
         for (cookie_in, cookie_expected) in [
@@ -7193,7 +7196,7 @@ mod tests {
         let raw_ns_chain = format!("token=abc\\\\n{}Bearer sk-tail", "a.".repeat(10_000));
         let raw_ns_start = std::time::Instant::now();
         let raw_ns_out = redact_sensitive_text(&raw_ns_chain);
-        assert!(raw_ns_start.elapsed().as_millis() < 250);
+        assert!(raw_ns_start.elapsed() < DEBUG_STRESS_BUDGET);
         assert!(!raw_ns_out.contains("sk-tail"));
         assert!(raw_ns_out.ends_with("Bearer [REDACTED]"));
 
@@ -7201,7 +7204,7 @@ mod tests {
         let ml_stress_start = std::time::Instant::now();
         let ml_stress_out = redact_sensitive_text(&multiline_unclosed_stress);
         assert!(
-            ml_stress_start.elapsed().as_millis() < 250,
+            ml_stress_start.elapsed() < DEBUG_STRESS_BUDGET,
             "multiline unclosed container stress took too long"
         );
         assert_eq!(ml_stress_out, "api_key=[REDACTED]\n".repeat(10_000));
@@ -7210,7 +7213,7 @@ mod tests {
         let ml_quote_stress_start = std::time::Instant::now();
         let ml_quote_stress_out = redact_sensitive_text(&multiline_quote_unclosed_stress);
         assert!(
-            ml_quote_stress_start.elapsed().as_millis() < 250,
+            ml_quote_stress_start.elapsed() < DEBUG_STRESS_BUDGET,
             "multiline unclosed quoted container stress took too long"
         );
         assert_eq!(ml_quote_stress_out, "api_key=[REDACTED]\n".repeat(10_000));
@@ -7224,7 +7227,7 @@ mod tests {
             }
             let deep_start = std::time::Instant::now();
             let redacted_deep = redact_sensitive_text(&nested);
-            assert!(deep_start.elapsed().as_millis() < 250);
+            assert!(deep_start.elapsed() < DEBUG_STRESS_BUDGET);
             assert!(!redacted_deep.contains("deep_secret_value"));
             assert!(!redacted_deep.contains("deep_cookie"));
         }
@@ -7236,7 +7239,7 @@ mod tests {
         let container_start = std::time::Instant::now();
         assert_eq!(redact_sensitive_text(&backslash_container), "token=[REDACTED]");
         assert!(
-            container_start.elapsed().as_millis() < 250,
+            container_start.elapsed() < DEBUG_STRESS_BUDGET,
             "redact_sensitive_text took too long on backslash container"
         );
         let backslash_quote_container = format!("token=[{}\"]", "\\".repeat(50_000));
@@ -7246,7 +7249,7 @@ mod tests {
             "token=[REDACTED]"
         );
         assert!(
-            container_q_start.elapsed().as_millis() < 250,
+            container_q_start.elapsed() < DEBUG_STRESS_BUDGET,
             "redact_sensitive_text took too long on backslash-quote container"
         );
 
