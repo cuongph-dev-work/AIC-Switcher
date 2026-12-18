@@ -118,7 +118,6 @@ const ASCII_ALPHA_REGEX = /^[a-zA-Z]$/;
 const AUTH_SCHEME_TCHAR_REGEX = /^[a-zA-Z0-9._+-]+$/;
 
 const MAX_CUSTOM_AUTH_SCHEME_LEN = 24;
-const MAX_URI_SCHEME_LEN = 32;
 const MAX_ESCAPED_QUOTE_BS = 7;
 const MAX_JSON_STRING_DEPTH = 12;
 const MAX_ENCLOSING_QUOTE_DEPTH = 16;
@@ -370,32 +369,7 @@ function escapedLineBreakLenAt(input: string, pos: number): number {
   return escapedWsSeqLenAt(input, pos, ESCAPED_LINE_BREAK_LETTERS);
 }
 
-function skipHorizontalWsAndTabRuns(
-  input: string,
-  pos: number,
-  allowEven: boolean,
-  maxSteps = input.length,
-): number {
-  let cursor = pos;
-  let steps = 0;
-  while (cursor < input.length && steps < maxSteps) {
-    if (HORIZONTAL_WS.has(input[cursor])) {
-      cursor += 1;
-      steps += 1;
-      continue;
-    }
-    const tabLen = escapedTabLenAt(input, cursor);
-    if (tabLen > 0 && (allowEven || (tabLen - 1) % 2 === 1)) {
-      cursor += tabLen;
-      steps += 1;
-      continue;
-    }
-    break;
-  }
-  return cursor;
-}
-
-function skipKvDelimWs(
+function skipWsAndEscapedTabs(
   input: string,
   pos: number,
   allowNewlines: boolean,
@@ -629,15 +603,21 @@ interface ContainerFrame {
   quoteDepth: number;
 }
 
-function skipJsonInlineWs(input: string, pos: number): number {
+function skipJsonWs(
+  input: string,
+  pos: number,
+  allowNewlines = true,
+  limit = input.length,
+): number {
   let cursor = pos;
-  while (cursor < input.length) {
-    if (HORIZONTAL_WS.has(input[cursor])) {
+  while (cursor < limit) {
+    const ch = input[cursor];
+    if (HORIZONTAL_WS.has(ch) || (allowNewlines && LINE_BREAK_CHARS.has(ch))) {
       cursor += 1;
       continue;
     }
     const seqLen = escapedWsSeqLenAt(input, cursor, ALL_ESCAPED_WS_LETTERS);
-    if (seqLen > 0) {
+    if (seqLen > 0 && cursor + seqLen <= limit) {
       cursor += seqLen;
       continue;
     }
@@ -646,22 +626,12 @@ function skipJsonInlineWs(input: string, pos: number): number {
   return cursor;
 }
 
-function skipJsonWs(input: string, pos: number): number {
-  let cursor = pos;
-  while (cursor < input.length) {
-    const ch = input[cursor];
-    if (HORIZONTAL_WS.has(ch) || LINE_BREAK_CHARS.has(ch)) {
-      cursor += 1;
-      continue;
-    }
-    const seqLen = escapedWsSeqLenAt(input, cursor, ALL_ESCAPED_WS_LETTERS);
-    if (seqLen > 0) {
-      cursor += seqLen;
-      continue;
-    }
-    break;
-  }
-  return cursor;
+function skipJsonInlineWs(
+  input: string,
+  pos: number,
+  limit = input.length,
+): number {
+  return skipJsonWs(input, pos, false, limit);
 }
 
 function matchStructuralQuotedStringAt(
@@ -816,7 +786,6 @@ function tryRedactStructuredValue(
   startPos: number,
   emitStart: number,
   enclosingQuotes: readonly EnclosingQuote[] = [],
-  containerStack: readonly ContainerFrame[] = [],
   allowNewlines = false,
 ): ScanStepResult | null {
   const container = scanStructuredContainerEnd(
@@ -830,7 +799,7 @@ function tryRedactStructuredValue(
   }
   let end = container.end;
   if (container.balanced && !isUnquotedTokenDelimiter(input, end)) {
-    end = scanUnquotedTokenEnd(input, end, enclosingQuotes, containerStack);
+    end = scanUnquotedTokenEnd(input, end, enclosingQuotes);
   }
   return {
     emitted: `${input.slice(emitStart, startPos)}${REDACT_MARKER}`,
@@ -1073,12 +1042,15 @@ function stepQuotedBackslash(
   return { kind: "continue", nextPos };
 }
 
-function stripOneTrailingEscapedWs(slice: string): string | null {
+function stripOneTrailingEscapedWs(
+  slice: string,
+  escapedLetters: ReadonlySet<string> = ALL_ESCAPED_WS_LETTERS,
+): string | null {
   if (slice.length < 2) {
     return null;
   }
   const last = slice[slice.length - 1];
-  if (!ALL_ESCAPED_WS_LETTERS.has(last)) {
+  if (!escapedLetters.has(last)) {
     return null;
   }
   const bs = countTrailingBackslashes(slice, slice.length - 1);
@@ -1088,6 +1060,7 @@ function stripOneTrailingEscapedWs(slice: string): string | null {
 function trimTrailingWithEscapedWs(
   s: string,
   charPred: (ch: string) => boolean,
+  escapedLetters: ReadonlySet<string> = ALL_ESCAPED_WS_LETTERS,
 ): string {
   let end = s.length;
   while (end > 0) {
@@ -1095,7 +1068,7 @@ function trimTrailingWithEscapedWs(
       end -= 1;
       continue;
     }
-    const rest = stripOneTrailingEscapedWs(s.slice(0, end));
+    const rest = stripOneTrailingEscapedWs(s.slice(0, end), escapedLetters);
     if (rest === null) {
       break;
     }
@@ -1105,23 +1078,11 @@ function trimTrailingWithEscapedWs(
 }
 
 function trimHorizBridgeWsEnd(slice: string): string {
-  let end = slice.length;
-  while (end > 0) {
-    const ch = slice[end - 1];
-    if (HORIZONTAL_WS.has(ch)) {
-      end -= 1;
-      continue;
-    }
-    if (ch === "t") {
-      const rest = stripOneTrailingEscapedWs(slice.slice(0, end));
-      if (rest !== null) {
-        end = rest.length;
-        continue;
-      }
-    }
-    break;
-  }
-  return slice.slice(0, end);
+  return trimTrailingWithEscapedWs(
+    slice,
+    (ch) => HORIZONTAL_WS.has(ch),
+    ESCAPED_TAB_LETTERS,
+  );
 }
 
 function trimAllBridgeWsEnd(slice: string): string {
@@ -1453,9 +1414,7 @@ function findJsonArrayCloseAfterComma(
     if (valEnd === null) {
       return null;
     }
-    const next = allowNewlines
-      ? skipJsonWs(input, valEnd)
-      : skipJsonInlineWs(input, valEnd);
+    const next = skipJsonWs(input, valEnd, allowNewlines, limit);
     if (next >= limit) {
       return null;
     }
@@ -1465,9 +1424,7 @@ function findJsonArrayCloseAfterComma(
     if (input[next] !== ",") {
       return null;
     }
-    p = allowNewlines
-      ? skipJsonWs(input, next + 1)
-      : skipJsonInlineWs(input, next + 1);
+    p = skipJsonWs(input, next + 1, allowNewlines, limit);
   }
   return null;
 }
@@ -1562,11 +1519,22 @@ function isClosedWsContainerPrefix(
   opener: QuoteOpener,
   inOpenArray: boolean,
 ): boolean {
+  const firstNonWsPos = skipJsonWs(before, 0);
+  const closesEnclosing =
+    firstNonWsPos < before.length &&
+    (before[firstNonWsPos] === "}" || before[firstNonWsPos] === "]");
+  const effectiveInArray = inOpenArray || closesEnclosing;
   return (
     before.length > 0 &&
     isOnlyStructuralWsOrEscapedWs(before) &&
-    (!before.includes(",") || inOpenArray) &&
-    isClosedJsonValueTail(input, containerEnd, opener.depth, opener.q, inOpenArray)
+    (!before.includes(",") || effectiveInArray) &&
+    isClosedJsonValueTail(
+      input,
+      containerEnd,
+      opener.depth,
+      opener.q,
+      effectiveInArray,
+    )
   );
 }
 
@@ -1603,7 +1571,7 @@ function startsWithSensitiveQuotedKey(
   ) {
     return false;
   }
-  const delimPos = skipKvDelimWs(
+  const delimPos = skipWsAndEscapedTabs(
     input,
     k + closeOpener.openLen,
     false,
@@ -1846,26 +1814,34 @@ function resolveSpanCloseCandidate(
     allowBridgeSplit &&
     !inOpenArray &&
     span.nextI > span.valEnd &&
-    span.valEnd > span.valStart &&
-    trimAllBridgeWsEnd(input.slice(span.valStart, span.valEnd)).endsWith(",") &&
-    !isClosedJsonValueTail(input, span.nextI, opener.depth, opener.q, false)
+    span.valEnd > span.valStart
   ) {
-    const closeBracket = findJsonArrayCloseAfterComma(
-      input,
-      span.valEnd,
-      opener.depth,
-      opener.q,
-      false,
-    );
-    if (closeBracket !== null) {
-      return {
-        kind: "accept",
-        span: {
-          valStart: span.valStart,
-          valEnd: closeBracket + 1,
-          nextI: closeBracket + 1,
-        },
-      };
+    const firstNonWsPos = skipJsonWs(input, span.valStart);
+    const closesEnclosing =
+      firstNonWsPos < input.length &&
+      (input[firstNonWsPos] === "}" || input[firstNonWsPos] === "]");
+    if (
+      !closesEnclosing &&
+      trimAllBridgeWsEnd(input.slice(span.valStart, span.valEnd)).endsWith(",") &&
+      !isClosedJsonValueTail(input, span.nextI, opener.depth, opener.q, false)
+    ) {
+      const closeBracket = findJsonArrayCloseAfterComma(
+        input,
+        span.valEnd,
+        opener.depth,
+        opener.q,
+        false,
+      );
+      if (closeBracket !== null) {
+        return {
+          kind: "accept",
+          span: {
+            valStart: span.valStart,
+            valEnd: closeBracket + 1,
+            nextI: closeBracket + 1,
+          },
+        };
+      }
     }
   }
   return { kind: "accept", span };
@@ -2010,10 +1986,14 @@ function parseEscapedThenOuterQuotedSpan(
   ) {
     return null;
   }
-  const filteredEnclosing = enclosingQuotes.filter(
-    (item) => item.depth <= outer.depth || item.q !== outer.q,
+  // Preserve quoteStack indices 1:1 so containerStack.quoteDepth checks match outer positions;
+  // mask eliminated same-type quotes instead of shifting array indices.
+  const maskedEnclosing = enclosingQuotes.map((item) =>
+    item.depth <= outer.depth || item.q !== outer.q
+      ? item
+      : { q: "", depth: -1 },
   );
-  return parseQuotedValueSpan(input, nextPos, filteredEnclosing, containerStack);
+  return parseQuotedValueSpan(input, nextPos, maskedEnclosing, containerStack);
 }
 
 function parseQuotedOrEscapedOuterSpan(
@@ -2051,100 +2031,162 @@ function isKeyNamespaceChar(ch: string | undefined): boolean {
   return !isKeyBoundaryChar(ch) || NEXT_REDACTION_NAMESPACE_SEPS.has(ch ?? "");
 }
 
-function skipBoundedWs(
-  input: string,
-  pos: number,
-  allowNewlines: boolean,
-): number {
-  let p = pos;
-  const limit = Math.min(input.length, pos + MAX_NEXT_REDACTION_WS_SKIP);
-  while (
-    p < limit &&
-    (allowNewlines ? ALL_WS_CHARS.has(input[p]) : HORIZONTAL_WS.has(input[p]))
+type NextLineBsStep =
+  | { kind: "redacted" }
+  | { kind: "stop" }
+  | { kind: "continue"; nextPos: number };
+
+function stepNextLineBackslash(input: string, p: number): NextLineBsStep {
+  const k = countLeadingBackslashes(input, p);
+  const bsEnd = p + k;
+  const nextCh = bsEnd < input.length ? input[bsEnd] : "";
+  if (
+    nextCh === "t" &&
+    bsEnd + 1 < input.length &&
+    (matchPreservedMarker(input, bsEnd + 1) !== null ||
+      startsAiswTokenOrMarker(input, bsEnd + 1) ||
+      tryRedactBareToken(input, bsEnd + 1) !== null ||
+      findStandaloneAuthTokStart(
+        input,
+        bsEnd + 1,
+        MAX_NEXT_REDACTION_WS_SKIP,
+      ) >= 0)
   ) {
-    p += 1;
+    return { kind: "redacted" };
   }
-  return p;
+  if (
+    (k % 2 === 1 && ESCAPABLE_QUOTE_CHARS.has(nextCh)) ||
+    ALL_ESCAPED_WS_LETTERS.has(nextCh)
+  ) {
+    return { kind: "stop" };
+  }
+  return { kind: "continue", nextPos: bsEnd };
 }
 
-function hasSensitiveKvPrefixAt(input: string, start: number): boolean {
-  const quoteOpener = detectQuoteOpenerAt(input, start);
-  const opener: QuoteState | null = quoteOpener
+function hasNextLineRedactionBodyAt(input: string, start: number): boolean {
+  const quoteOpener = start < input.length ? detectQuoteOpenerAt(input, start) : null;
+  let opener: QuoteState | null = quoteOpener
     ? {
         q: quoteOpener.q,
         escapeLen: quoteOpener.openLen - 1,
         stackDepth: null,
       }
     : null;
-  const afterPos = quoteOpener ? start + quoteOpener.openLen : start;
-  const limit = Math.min(input.length, afterPos + MAX_NEXT_REDACTION_KEY_LEN);
-  let p = afterPos;
-  while (p < limit) {
-    if (isKeyBoundaryChar(input[p])) {
-      if (!NEXT_REDACTION_NAMESPACE_SEPS.has(input[p])) {
-        break;
-      }
-      p += 1;
-      continue;
-    }
-    const segStart = p;
-    while (p < limit && !isKeyBoundaryChar(input[p])) {
-      p += 1;
-    }
-    if (classifySensitiveKey(input.slice(segStart, p)) === "none") {
-      continue;
-    }
-    const afterQuote = consumeOptionalClosingKeyQuote(input, p, opener);
-    const sepPos = skipKvDelimWs(
-      input,
-      afterQuote,
-      afterQuote > p,
-      true,
-      MAX_NEXT_REDACTION_WS_SKIP,
-    );
-    if (sepPos < input.length && KEY_VALUE_SEPARATORS.has(input[sepPos])) {
+  let p = quoteOpener ? start + quoteOpener.openLen : start;
+  while (p < input.length) {
+    if (
+      matchPreservedMarker(input, p) !== null ||
+      startsAiswTokenOrMarker(input, p) ||
+      tryRedactBareToken(input, p) !== null ||
+      findStandaloneAuthTokStart(input, p, MAX_NEXT_REDACTION_WS_SKIP) >= 0
+    ) {
       return true;
     }
+    if (isUnquotedTokenDelimiter(input, p)) {
+      break;
+    }
+    if (input[p] === BACKSLASH_CHAR) {
+      opener = null;
+      const step = stepNextLineBackslash(input, p);
+      if (step.kind === "redacted") {
+        return true;
+      }
+      if (step.kind === "stop") {
+        break;
+      }
+      p = step.nextPos;
+      continue;
+    }
+    if (!isKeyBoundaryChar(input[p])) {
+      const segStart = p;
+      while (p < input.length && !isKeyBoundaryChar(input[p])) {
+        p += 1;
+      }
+      if (classifySensitiveKey(input.slice(segStart, p)) !== "none") {
+        const afterKeyQuote = consumeOptionalClosingKeyQuote(input, p, opener);
+        let keyQuoteEnd = afterKeyQuote;
+        if (afterKeyQuote === p && opener !== null) {
+          const internalColonEnd = trySkipQuotedKeyInternalColon(input, p, opener);
+          if (internalColonEnd !== null) {
+            keyQuoteEnd = internalColonEnd;
+          }
+        }
+        const openDepth = opener
+          ? quoteDepthFromBackslashes(opener.q, opener.escapeLen)
+          : null;
+        const allowEvenTab = keyQuoteEnd > p && openDepth !== null && openDepth > 0;
+        const sepPos = skipWsAndEscapedTabs(
+          input,
+          keyQuoteEnd,
+          keyQuoteEnd > p,
+          allowEvenTab,
+          MAX_NEXT_REDACTION_WS_SKIP,
+        );
+        if (sepPos < input.length && KEY_VALUE_SEPARATORS.has(input[sepPos])) {
+          return true;
+        }
+      }
+      continue;
+    }
+    if (!isKeyNamespaceChar(input[p])) {
+      opener = null;
+    }
+    p += 1;
   }
   return false;
 }
 
+function startsAiswTokenOrMarker(input: string, pos: number): boolean {
+  if (!input.startsWith(PROXY_KEY_PREFIX, pos)) {
+    return false;
+  }
+  const bodyPos = pos + PROXY_KEY_PREFIX.length;
+  return (
+    bodyPos < input.length &&
+    (input.startsWith(REDACT_MARKER, bodyPos) ||
+      !isKeyBoundaryChar(input[bodyPos]))
+  );
+}
+
 function startsNextRedactionAt(input: string, pos: number): boolean {
-  let p = skipBoundedWs(input, pos, false);
+  let p = skipWsAndEscapedTabs(
+    input,
+    pos,
+    false,
+    true,
+    MAX_NEXT_REDACTION_WS_SKIP,
+  );
   let wrappers = 0;
   while (
     p < input.length &&
     wrappers < MAX_NEXT_REDACTION_WRAPPER_SKIP &&
+    matchPreservedMarker(input, p) === null &&
     (input[p] === "{" || input[p] === "[" || input[p] === "(")
   ) {
     wrappers += 1;
-    p = skipBoundedWs(input, p + 1, false);
+    p = skipWsAndEscapedTabs(
+      input,
+      p + 1,
+      false,
+      true,
+      MAX_NEXT_REDACTION_WS_SKIP,
+    );
   }
   if (p < input.length && input[p] === BACKSLASH_CHAR) {
     const k = countLeadingBackslashes(input, p);
     const afterBs = p + k;
     const nextCh = afterBs < input.length ? input[afterBs] : "";
-    if (
-      afterBs >= input.length ||
-      ALL_ESCAPED_WS_LETTERS.has(nextCh) ||
-      (k % 2 === 1 && ESCAPABLE_QUOTE_CHARS.has(nextCh))
-    ) {
+    if (afterBs >= input.length || nextCh === "n" || nextCh === "r") {
       return false;
     }
-    p = afterBs;
+    if (!(k % 2 === 1 && ESCAPABLE_QUOTE_CHARS.has(nextCh))) {
+      p = afterBs;
+    }
   }
   if (p >= input.length) {
     return false;
   }
-  if (
-    input.startsWith(PROXY_KEY_PREFIX, p) ||
-    matchPreservedMarker(input, p) !== null ||
-    tryRedactBareToken(input, p) !== null ||
-    findStandaloneAuthTokStart(input, p, MAX_NEXT_REDACTION_WS_SKIP) >= 0
-  ) {
-    return true;
-  }
-  return hasSensitiveKvPrefixAt(input, p);
+  return hasNextLineRedactionBodyAt(input, p);
 }
 
 function isUnquotedTokenDelimiter(input: string, idx: number): boolean {
@@ -2207,7 +2249,6 @@ function scanUnquotedTokenEnd(
   input: string,
   start: number,
   enclosingQuotes: readonly EnclosingQuote[] = [],
-  containerStack: readonly ContainerFrame[] = [],
   isAuthHeader = false,
 ): number {
   let end = start;
@@ -2245,7 +2286,6 @@ function scanUnquotedTokenEnd(
     }
     end += 1;
   }
-  void containerStack;
   return end;
 }
 
@@ -2330,51 +2370,40 @@ function isUriSchemeChar(ch: string | undefined): boolean {
   return isAsciiAlnumChar(ch) || ch === "+" || ch === "-" || ch === ".";
 }
 
-function redactUriCredentials(input: string): string {
-  let cursor = 0;
-  let out = "";
-  while (cursor < input.length) {
-    const sepIdx = input.indexOf("://", cursor);
-    if (sepIdx < 0) {
-      out += input.slice(cursor);
-      break;
-    }
-    let schemeStart = sepIdx;
-    while (schemeStart > cursor && isUriSchemeChar(input[schemeStart - 1])) {
-      schemeStart -= 1;
-    }
-    const schemeValid =
-      schemeStart < sepIdx &&
-      sepIdx - schemeStart <= MAX_URI_SCHEME_LEN &&
-      ASCII_ALPHA_REGEX.test(input[schemeStart]);
-    if (!schemeValid) {
-      out += input.slice(cursor, sepIdx + 3);
-      cursor = sepIdx + 3;
-      continue;
-    }
-    const authStart = sepIdx + 3;
-    let authEnd = authStart;
-    while (
-      authEnd < input.length &&
-      !URI_AUTH_STOP_CHARS.has(input[authEnd]) &&
-      !input.startsWith("://", authEnd)
-    ) {
-      authEnd += 1;
-    }
-    const userinfoEnd = input.slice(authStart, authEnd).lastIndexOf("@");
-    if (userinfoEnd <= 0) {
-      out += input.slice(cursor, authEnd);
-      cursor = authEnd;
-      continue;
-    }
-    const userinfo = input.slice(authStart, authStart + userinfoEnd);
-    const colonIdx = userinfo.indexOf(":");
-    const userPrefix = colonIdx >= 0 ? userinfo.slice(0, colonIdx + 1) : "";
-    out += input.slice(cursor, authStart);
-    out += `${userPrefix}${REDACT_MARKER}@`;
-    cursor = authStart + userinfoEnd + 1;
+function tryRedactUriCredentials(
+  input: string,
+  i: number,
+): ScanStepResult | null {
+  if (!input.startsWith("://", i)) {
+    return null;
   }
-  return out;
+  let schemeStart = i;
+  while (schemeStart > 0 && isUriSchemeChar(input[schemeStart - 1])) {
+    schemeStart -= 1;
+  }
+  if (schemeStart >= i || !ASCII_ALPHA_REGEX.test(input[schemeStart])) {
+    return null;
+  }
+  const authStart = i + 3;
+  let authEnd = authStart;
+  while (
+    authEnd < input.length &&
+    !URI_AUTH_STOP_CHARS.has(input[authEnd]) &&
+    !input.startsWith("://", authEnd)
+  ) {
+    authEnd += 1;
+  }
+  const userinfoEnd = input.slice(authStart, authEnd).lastIndexOf("@");
+  if (userinfoEnd <= 0) {
+    return null;
+  }
+  const userinfo = input.slice(authStart, authStart + userinfoEnd);
+  const colonIdx = userinfo.indexOf(":");
+  const userPrefix = colonIdx >= 0 ? userinfo.slice(0, colonIdx + 1) : "";
+  return {
+    emitted: `://${userPrefix}${REDACT_MARKER}@`,
+    nextIndex: authStart + userinfoEnd + 1,
+  };
 }
 
 function tryRedactProxyKey(input: string, i: number): ScanStepResult | null {
@@ -2541,9 +2570,10 @@ function findStandaloneAuthTokStart(
       continue;
     }
     const wsStart = input[after] === ":" ? after + 1 : after;
-    const tokStart = skipHorizontalWsAndTabRuns(
+    const tokStart = skipWsAndEscapedTabs(
       input,
       wsStart,
+      false,
       true,
       maxWsSkip,
     );
@@ -2580,12 +2610,12 @@ function tryRedactStandaloneAuth(
 
   const quotedStep =
     tryRedactQuotedValue(input, tokStart, i, quoteStack, containerStack) ??
-    tryRedactStructuredValue(input, tokStart, i, quoteStack, containerStack);
+    tryRedactStructuredValue(input, tokStart, i, quoteStack);
   if (quotedStep) {
     return quotedStep;
   }
 
-  const tokEnd = scanUnquotedTokenEnd(input, tokStart, quoteStack, containerStack);
+  const tokEnd = scanUnquotedTokenEnd(input, tokStart, quoteStack);
   if (tokEnd <= tokStart) {
     return null;
   }
@@ -2614,10 +2644,10 @@ function trySkipQuotedKeyInternalColon(
     return null;
   }
   const openDepth = quoteDepthFromBackslashes(openQuote.q, openQuote.escapeLen);
-  const delimPos = skipKvDelimWs(
+  const delimPos = skipWsAndEscapedTabs(
     input,
     closePos,
-    false,
+    true,
     openDepth !== null && openDepth > 0,
   );
   return delimPos < input.length && KEY_VALUE_SEPARATORS.has(input[delimPos])
@@ -2652,7 +2682,7 @@ function extendAuthSchemeValueEnd(
   enclosingQuotes: readonly EnclosingQuote[],
   containerStack: readonly ContainerFrame[],
 ): number {
-  const ws = skipHorizontalWsAndTabRuns(input, valEnd, true);
+  const ws = skipWsAndEscapedTabs(input, valEnd, false, true);
   if (ws <= valEnd || ws >= input.length) {
     return valEnd;
   }
@@ -2671,13 +2701,12 @@ function extendAuthSchemeValueEnd(
     ws,
     ws,
     enclosingQuotes,
-    containerStack,
   );
   if (tok2Structured) {
     return tok2Structured.nextIndex;
   }
 
-  const tok2End = scanUnquotedTokenEnd(input, ws, enclosingQuotes, containerStack);
+  const tok2End = scanUnquotedTokenEnd(input, ws, enclosingQuotes);
   return tok2End > ws ? tok2End : valEnd;
 }
 
@@ -2702,7 +2731,7 @@ function startsAuthSchemeWithArg(
   if (!isAuthSchemeWord(candidate, isAuthHeader)) {
     return false;
   }
-  const ws = skipHorizontalWsAndTabRuns(input, tokEnd, true);
+  const ws = skipWsAndEscapedTabs(input, tokEnd, false, true);
   return ws > tokEnd && ws < input.length;
 }
 
@@ -2711,11 +2740,11 @@ function resolveKvInlineValuePos(
   afterSepPos: number,
   isAuthHeader: boolean,
 ): number {
-  const oddTabPos = skipHorizontalWsAndTabRuns(input, afterSepPos, false);
+  const oddTabPos = skipWsAndEscapedTabs(input, afterSepPos, false, false);
   if (escapedTabLenAt(input, oddTabPos) <= 0) {
     return oddTabPos;
   }
-  const candidate = skipHorizontalWsAndTabRuns(input, oddTabPos, true);
+  const candidate = skipWsAndEscapedTabs(input, oddTabPos, false, true);
   const allowEvenTab =
     candidate < input.length &&
     (PLAIN_QUOTE_CHARS.has(input[candidate]) ||
@@ -2753,7 +2782,6 @@ function tryRedactCookieAfterNewline(
     anyWsPos,
     i,
     enclosingQuotes,
-    containerStack,
     true,
   );
   if (structuredStep && structuredStep.nextIndex >= lineEnd) {
@@ -2821,7 +2849,6 @@ function tryRedactCookieHeader(
     valStart,
     i,
     enclosingQuotes,
-    containerStack,
     true,
   );
   const finalEnd = structuredStep
@@ -2894,7 +2921,7 @@ function tryRedactKeyValue(
   const allowEvenTab =
     quoteStack.some((item) => item.depth > 0) ||
     (keyWasQuoted && openDepth !== null && openDepth > 0);
-  const pos = skipKvDelimWs(input, keyQuoteEnd, keyWasQuoted, allowEvenTab);
+  const pos = skipWsAndEscapedTabs(input, keyQuoteEnd, keyWasQuoted, allowEvenTab);
   if (pos >= input.length || !KEY_VALUE_SEPARATORS.has(input[pos])) {
     return null;
   }
@@ -2961,7 +2988,6 @@ function tryRedactKeyValueBody(
       anyWsPos,
       i,
       enclosingQuotes,
-      containerStack,
       true,
     );
     if (cookieContainer) {
@@ -2982,7 +3008,6 @@ function tryRedactKeyValueBody(
       anyWsPos,
       i,
       enclosingQuotes,
-      containerStack,
     );
     if (structuredStep) {
       return structuredStep;
@@ -3008,7 +3033,6 @@ function tryRedactKeyValueBody(
     input,
     inlineWsPos,
     enclosingQuotes,
-    containerStack,
     !isCookieKey && isAuthHeader,
   );
   if (valEnd <= inlineWsPos) {
@@ -3152,6 +3176,7 @@ function scanAndRedactSecrets(input: string, depth = 0): string {
     const step =
       tryRedactProxyKey(input, i) ??
       tryRedactStandaloneAuth(input, i, quoteStack, containerStack) ??
+      tryRedactUriCredentials(input, i) ??
       tryRedactKeyValue(input, i, openQuote, quoteStack, containerStack) ??
       tryRedactBareToken(input, i) ??
       tryRedactDoubleQuotedStringValue(
@@ -3294,6 +3319,10 @@ function findWindowsUserPathEnd(
   bodyStart: number,
   openedBySingleQuote: boolean,
 ): number {
+  const doubledBs =
+    bodyStart >= 2 &&
+    input[bodyStart - 1] === BACKSLASH_CHAR &&
+    input[bodyStart - 2] === BACKSLASH_CHAR;
   let j = bodyStart;
   let segmentHasDot = false;
   let parenDepth = 0;
@@ -3355,10 +3384,34 @@ function findWindowsUserPathEnd(
     ) {
       break;
     }
-    if (ch === BACKSLASH_CHAR || ch === "/") {
+    if (ch === "/") {
       pendingSpaceBreak = -1;
       segmentHasDot = false;
       j += 1;
+      continue;
+    }
+    if (ch === BACKSLASH_CHAR) {
+      const k = countLeadingBackslashes(input, j);
+      const nextCh = j + k < input.length ? input[j + k] : "";
+      if (k % 2 === 1 && nextCh === '"') {
+        j += k - 1;
+        break;
+      }
+      const nextSegmentCh = j + 2 < input.length ? input[j + 2] : "";
+      const stopsOnEscapedWs =
+        ALL_ESCAPED_WS_LETTERS.has(nextCh) &&
+        ((doubledBs && k % 2 === 1) ||
+          (!doubledBs &&
+            k === 1 &&
+            segmentHasDot &&
+            !/^[a-z0-9_.-]$/.test(nextSegmentCh)));
+      if (stopsOnEscapedWs) {
+        j += k - 1;
+        break;
+      }
+      pendingSpaceBreak = -1;
+      segmentHasDot = false;
+      j += k;
       continue;
     }
     if (ch === ".") {
@@ -3412,8 +3465,7 @@ function redactWindowsUserPaths(input: string): string {
 function redactAtDepth(text: string, depth: number): string {
   if (!text) return text;
   const pemCleaned = redactPemBlocks(text);
-  const dsnCleaned = redactUriCredentials(pemCleaned);
-  const pathCleaned = redactWindowsUserPaths(dsnCleaned);
+  const pathCleaned = redactWindowsUserPaths(pemCleaned);
   return scanAndRedactSecrets(pathCleaned, depth);
 }
 

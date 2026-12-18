@@ -5,6 +5,13 @@ const MAX_CONTAINER_STACK_DEPTH: usize = 16;
 const MAX_ESCAPED_QUOTE_BS: usize = 7;
 const MAX_KEY_NAMESPACE_SCAN_LEN: usize = 64;
 const MAX_EMBEDDED_JSON_CONTAINER_BYTES: usize = 512;
+const MAX_JSON_ARRAY_TAIL_BYTES: usize = 512;
+const MAX_JSON_ARRAY_TAIL_ELEMS: usize = 32;
+const MAX_JSON_TAIL_STEPS: usize = 16;
+const MAX_JSON_KEY_SCAN_LEN: usize = 128;
+const MAX_JSON_NUMBER_LEN: usize = 32;
+const MAX_NEXT_REDACTION_WRAPPER_SKIP: usize = 8;
+const MAX_NEXT_REDACTION_WS_SKIP: usize = 8;
 const AISW_PREFIX: &str = "aisw_";
 const REDACTED_MARKER: &str = "[REDACTED]";
 const REDACTED_PEM_MARKER: &str = "[REDACTED_PEM]";
@@ -258,80 +265,77 @@ fn count_leading_backslashes(bytes: &[u8], start: usize) -> usize {
     bs
 }
 
-fn is_escaped_ws_seq_at(bytes: &[u8], i: usize, kind_bytes: &[u8]) -> bool {
-    i + 1 < bytes.len()
-        && bytes[i] == b'\\'
-        && kind_bytes.contains(&bytes[i + 1])
-        && count_trailing_backslashes(bytes, i).is_multiple_of(2)
-}
-
-fn even_escaped_ws_len(bytes: &[u8], i: usize, kind_bytes: &[u8]) -> Option<usize> {
+fn escaped_ws_letter_len_at(bytes: &[u8], i: usize, letters: &[u8]) -> Option<usize> {
     if bytes.get(i) != Some(&b'\\') {
         return None;
     }
     let k = count_leading_backslashes(bytes, i);
-    if k >= 2
-        && k.is_multiple_of(2)
-        && bytes.get(i + k).is_some_and(|b| kind_bytes.contains(b))
-        && count_trailing_backslashes(bytes, i).is_multiple_of(2)
-    {
-        Some(k + 1)
-    } else {
-        None
-    }
+    (k >= 1 && bytes.get(i + k).is_some_and(|b| letters.contains(b))).then_some(k + 1)
+}
+
+fn escaped_ws_seq_len_at(bytes: &[u8], pos: usize) -> Option<usize> {
+    escaped_ws_letter_len_at(bytes, pos, b"nrt")
 }
 
 fn any_escaped_tab_len(bytes: &[u8], i: usize) -> Option<usize> {
-    if bytes.get(i) != Some(&b'\\') {
-        return None;
-    }
-    let k = count_leading_backslashes(bytes, i);
-    (k >= 1 && bytes.get(i + k) == Some(&b't')).then_some(k + 1)
+    escaped_ws_letter_len_at(bytes, i, b"t")
 }
 
-fn odd_escaped_tab_len(bytes: &[u8], i: usize) -> Option<usize> {
-    let tab_len = any_escaped_tab_len(bytes, i)?;
-    ((tab_len - 1) % 2 == 1).then_some(tab_len)
-}
-
-fn skip_horiz_ws(bytes: &[u8], mut pos: usize) -> usize {
+fn skip_kv_delim_ws_bounded(
+    bytes: &[u8],
+    mut pos: usize,
+    allow_newlines: bool,
+    allow_even_tab: bool,
+    max_steps: usize,
+) -> usize {
     let len = bytes.len();
-    while pos < len {
-        if matches!(bytes[pos], b' ' | b'\t') {
+    let mut steps = 0usize;
+    while pos < len && steps < max_steps {
+        let is_ws = if allow_newlines {
+            bytes[pos].is_ascii_whitespace()
+        } else {
+            matches!(bytes[pos], b' ' | b'\t')
+        };
+        if is_ws {
             pos += 1;
-        } else if let Some(tab_len) = odd_escaped_tab_len(bytes, pos) {
+            steps += 1;
+        } else if let Some(tab_len) = any_escaped_tab_len(bytes, pos)
+            .filter(|&tab_len| allow_even_tab || (tab_len - 1) % 2 == 1)
+        {
             pos += tab_len;
+            steps += 1;
         } else {
             break;
         }
     }
     pos
+}
+
+fn skip_kv_delim_ws(
+    bytes: &[u8],
+    pos: usize,
+    allow_newlines: bool,
+    allow_even_tab: bool,
+) -> usize {
+    skip_kv_delim_ws_bounded(bytes, pos, allow_newlines, allow_even_tab, bytes.len())
+}
+
+fn skip_horiz_ws(bytes: &[u8], pos: usize) -> usize {
+    skip_kv_delim_ws_bounded(bytes, pos, false, false, bytes.len())
 }
 
 /// Skips horizontal ASCII whitespace plus any escaped `\t` sequence (`\t`, `\\t`, `\\\t`, ...).
 /// Used after standalone auth scheme keywords and in `resolve_kv_value_pos` only when
 /// escaped-quote or quote/marker/scheme guards apply so Windows paths like `key=\\temp` stay intact.
-fn skip_horiz_ws_standalone(bytes: &[u8], mut pos: usize) -> usize {
-    let len = bytes.len();
-    while pos < len {
-        if matches!(bytes[pos], b' ' | b'\t') {
-            pos += 1;
-        } else if let Some(tab_len) = any_escaped_tab_len(bytes, pos) {
-            pos += tab_len;
-        } else {
-            break;
-        }
-    }
-    pos
+fn skip_horiz_ws_standalone(bytes: &[u8], pos: usize) -> usize {
+    skip_kv_delim_ws_bounded(bytes, pos, false, true, bytes.len())
 }
 
 fn skip_json_inline_ws(bytes: &[u8], mut pos: usize) -> usize {
     while pos < bytes.len() {
         if matches!(bytes[pos], b' ' | b'\t') {
             pos += 1;
-        } else if is_escaped_ws_seq_at(bytes, pos, b"nrt") {
-            pos += 2;
-        } else if let Some(ws_len) = even_escaped_ws_len(bytes, pos, b"nrt") {
+        } else if let Some(ws_len) = escaped_ws_seq_len_at(bytes, pos) {
             pos += ws_len;
         } else {
             break;
@@ -663,7 +667,6 @@ fn skip_json_string_at(
 }
 
 fn starts_same_depth_json_key_at(bytes: &[u8], pos: usize, bs_depth: usize, q: u8) -> bool {
-    const MAX_JSON_KEY_SCAN_LEN: usize = 128;
     let Some((_, _, olen)) =
         detect_quote_opener_at(bytes, pos).filter(|&(od, oq, _)| od == bs_depth && oq == q)
     else {
@@ -679,7 +682,6 @@ fn starts_same_depth_json_key_at(bytes: &[u8], pos: usize, bs_depth: usize, q: u
 }
 
 fn scan_json_number_end(bytes: &[u8], pos: usize) -> Option<usize> {
-    const MAX_JSON_NUMBER_LEN: usize = 32;
     let limit = bytes.len().min(pos.saturating_add(MAX_JSON_NUMBER_LEN));
     let mut p = pos;
     if p < limit && bytes[p] == b'-' {
@@ -799,8 +801,6 @@ fn find_json_array_close_after_comma(
     q: u8,
     allow_newlines: bool,
 ) -> Option<usize> {
-    const MAX_JSON_ARRAY_TAIL_BYTES: usize = 512;
-    const MAX_JSON_ARRAY_TAIL_ELEMS: usize = 32;
     let limit = bytes.len().min(pos.saturating_add(MAX_JSON_ARRAY_TAIL_BYTES));
     let bounded = &bytes[..limit];
     let skip_ws: fn(&[u8], usize) -> usize = if allow_newlines {
@@ -828,7 +828,6 @@ fn is_closed_json_value_tail(
     q: u8,
     allow_direct_array_comma: bool,
 ) -> bool {
-    const MAX_JSON_TAIL_STEPS: usize = 16;
     let mut depth = bs_depth;
     let mut cur_q = q;
     let mut allow_array_comma = allow_direct_array_comma;
@@ -939,15 +938,17 @@ fn is_closed_ws_container_prefix(
     opener: QuoteOpener,
     in_open_array: bool,
 ) -> bool {
+    let closes_enclosing = matches!(before.get(skip_json_ws(before, 0)), Some(b'}' | b']'));
+    let effective_in_array = in_open_array || closes_enclosing;
     !before.is_empty()
         && is_only_ws_or_escaped_ws(before)
-        && (!before.contains(&b',') || in_open_array)
+        && (!before.contains(&b',') || effective_in_array)
         && is_closed_json_value_tail(
             bytes,
             container_end,
             opener.depth,
             opener.quote,
-            in_open_array,
+            effective_in_array,
         )
 }
 
@@ -974,6 +975,9 @@ fn try_extend_array_comma_quoted_span(
 ) -> Option<usize> {
     let QuotedSpan { start, end, next_i } = span;
     if !allow_bridge_split || in_open_array || next_i <= end || end <= start {
+        return None;
+    }
+    if matches!(bytes.get(skip_json_ws(bytes, start)), Some(b'}' | b']')) {
         return None;
     }
     if !trim_all_bridge_ws_end(&bytes[start..end]).ends_with(b",") {
@@ -1394,41 +1398,32 @@ fn is_aisw_boundary_at(bytes: &[u8], i: usize) -> bool {
     i == 0 || !is_ident_byte(bytes[i - 1]) || has_any_escaped_ws_before(bytes, i)
 }
 
-fn match_standalone_auth_scheme(bytes: &[u8], pos: usize) -> Option<(&'static str, usize)> {
+fn match_standalone_auth_scheme(bytes: &[u8], pos: usize) -> Option<usize> {
     let len = bytes.len();
-    let (ws_prefix, colon_ws_prefix, colon_prefix, scheme_len) =
-        if pos + 6 < len && bytes[pos..pos + 6].eq_ignore_ascii_case(b"bearer") {
-            ("Bearer ", "Bearer: ", "Bearer:", 6usize)
-        } else if pos + 5 < len && bytes[pos..pos + 5].eq_ignore_ascii_case(b"basic") {
-            ("Basic ", "Basic: ", "Basic:", 5usize)
-        } else {
-            return None;
-        };
+    let scheme_len = if pos + 6 < len && bytes[pos..pos + 6].eq_ignore_ascii_case(b"bearer") {
+        6usize
+    } else if pos + 5 < len && bytes[pos..pos + 5].eq_ignore_ascii_case(b"basic") {
+        5usize
+    } else {
+        return None;
+    };
     let after_kw = pos + scheme_len;
-    if bytes[after_kw] == b':' {
-        if after_kw + 1 >= len || matches!(bytes[after_kw + 1], b'\n' | b'\r') {
+    let tok_start = if bytes[after_kw] == b':' {
+        skip_horiz_ws_standalone(bytes, after_kw + 1)
+    } else {
+        let skipped = skip_horiz_ws_standalone(bytes, after_kw);
+        if skipped == after_kw {
             return None;
         }
-        let tok_start = skip_horiz_ws_standalone(bytes, after_kw + 1);
-        if tok_start >= len
-            || (tok_start == after_kw + 1
-                && (is_escaped_ws_seq_at(bytes, tok_start, b"nr")
-                    || even_escaped_ws_len(bytes, tok_start, b"nr").is_some()))
-        {
-            return None;
-        }
-        let prefix = if tok_start > after_kw + 1 {
-            colon_ws_prefix
-        } else {
-            colon_prefix
-        };
-        return Some((prefix, tok_start));
-    }
-    let tok_start = skip_horiz_ws_standalone(bytes, after_kw);
-    if tok_start == after_kw || tok_start >= len {
+        skipped
+    };
+    if tok_start >= len
+        || matches!(bytes[tok_start], b'\r' | b'\n')
+        || escaped_ws_letter_len_at(bytes, tok_start, b"nr").is_some()
+    {
         return None;
     }
-    Some((ws_prefix, tok_start))
+    Some(tok_start)
 }
 
 fn starts_scheme_auth_ci(bytes: &[u8], pos: usize) -> bool {
@@ -1463,7 +1458,9 @@ fn step_next_line_backslash(bytes: &[u8], p: usize) -> NextLineBsStep {
     let next_b = bytes.get(bs_end).copied();
     if next_b == Some(b't')
         && bs_end + 1 < bytes.len()
-        && (starts_aisw_token_or_marker(bytes, bs_end + 1)
+        && (preserved_marker_len_at(bytes, bs_end + 1).is_some()
+            || starts_aisw_token_or_marker(bytes, bs_end + 1)
+            || bare_token_end_at(bytes, bs_end + 1).is_some()
             || starts_scheme_auth_ci(bytes, bs_end + 1))
     {
         return NextLineBsStep::Redacted;
@@ -1478,16 +1475,40 @@ fn step_next_line_backslash(bytes: &[u8], p: usize) -> NextLineBsStep {
 
 fn starts_next_line_redaction(input: &str, bytes: &[u8], pos: usize) -> bool {
     let len = bytes.len();
-    let mut p = skip_horiz_ws(bytes, pos);
-    while p < len && matches!(bytes[p], b'{' | b'[' | b'(') {
-        p = skip_horiz_ws(bytes, p + 1);
+    let mut p = skip_kv_delim_ws_bounded(bytes, pos, false, true, MAX_NEXT_REDACTION_WS_SKIP);
+    let mut wrappers = 0usize;
+    while p < len
+        && wrappers < MAX_NEXT_REDACTION_WRAPPER_SKIP
+        && preserved_marker_len_at(bytes, p).is_none()
+        && matches!(bytes[p], b'{' | b'[' | b'(')
+    {
+        wrappers += 1;
+        p = skip_kv_delim_ws_bounded(bytes, p + 1, false, true, MAX_NEXT_REDACTION_WS_SKIP);
     }
-    let mut key_quote = detect_quote_opener_at(bytes, p).map(|(depth, q, qlen)| {
-        p += qlen;
-        (q, depth)
-    });
+    if p < len && bytes[p] == b'\\' {
+        let k = count_leading_backslashes(bytes, p);
+        let after_bs = p + k;
+        let next_b = bytes.get(after_bs).copied();
+        if after_bs >= len || matches!(next_b, Some(b'n' | b'r')) {
+            return false;
+        }
+        if !(k % 2 == 1 && matches!(next_b, Some(b'"' | b'\''))) {
+            p = after_bs;
+        }
+    }
+    let mut key_quote = (p < len)
+        .then(|| detect_quote_opener_at(bytes, p))
+        .flatten()
+        .map(|(depth, q, qlen)| {
+            p += qlen;
+            (q, depth)
+        });
     while p < len {
-        if starts_aisw_token_or_marker(bytes, p) || starts_scheme_auth_ci(bytes, p) {
+        if preserved_marker_len_at(bytes, p).is_some()
+            || starts_aisw_token_or_marker(bytes, p)
+            || bare_token_end_at(bytes, p).is_some()
+            || starts_scheme_auth_ci(bytes, p)
+        {
             return true;
         }
         if is_unquoted_delimiter(bytes[p]) {
@@ -1687,14 +1708,6 @@ fn scan_unquoted_token_end(
     end
 }
 
-fn escaped_ws_seq_len_at(bytes: &[u8], pos: usize) -> Option<usize> {
-    if bytes.get(pos) != Some(&b'\\') {
-        return None;
-    }
-    let k = count_leading_backslashes(bytes, pos);
-    (k >= 1 && matches!(bytes.get(pos + k), Some(b'n' | b'r' | b't'))).then_some(k + 1)
-}
-
 fn match_structural_quoted_string_at(
     bytes: &[u8],
     p: usize,
@@ -1740,16 +1753,21 @@ fn match_structural_quoted_string_at(
     has_valid_delim.then_some(after)
 }
 
+enum ContainerStep {
+    Next(usize),
+    Cut(usize),
+}
+
 fn step_container_quote_or_bs(
     bytes: &[u8],
     pos: usize,
     enclosing: &[(u8, usize)],
-) -> Option<Result<usize, usize>> {
+) -> Option<ContainerStep> {
     if let Some((bs_depth, q, qlen)) = detect_quote_opener_at(bytes, pos) {
         if let Some((_, _, next_i)) =
             parse_quoted_value_span_inner(bytes, pos, enclosing, &[], false)
         {
-            return Some(Ok(next_i.max(pos + 1)));
+            return Some(ContainerStep::Next(next_i.max(pos + 1)));
         }
         let same_in_enclosing = enclosing.contains(&(q, bs_depth));
         if let Some(after_empty) = match_structural_quoted_string_at(
@@ -1762,14 +1780,37 @@ fn step_container_quote_or_bs(
             qlen,
             same_in_enclosing,
         ) {
-            return Some(Ok(after_empty));
+            return Some(ContainerStep::Next(after_empty));
         }
         if same_in_enclosing {
-            return Some(Err(pos + (qlen - 1).saturating_sub(bs_depth)));
+            return Some(ContainerStep::Cut(pos + (qlen - 1).saturating_sub(bs_depth)));
         }
-        return Some(Ok(pos + qlen));
+        return Some(ContainerStep::Next(pos + qlen));
     }
-    (bytes[pos] == b'\\').then(|| Ok(pos + count_leading_backslashes(bytes, pos)))
+    (bytes[pos] == b'\\').then(|| ContainerStep::Next(pos + count_leading_backslashes(bytes, pos)))
+}
+
+fn close_container_bracket(
+    stack: &mut [u8; MAX_CONTAINER_STACK_DEPTH],
+    top: &mut usize,
+    overflow_depth: &mut usize,
+    closing: u8,
+) -> Option<bool> {
+    if *overflow_depth > 0 {
+        *overflow_depth -= 1;
+        return None;
+    }
+    if *top == 0 {
+        return Some(false);
+    }
+    let expected = if closing == b']' { b'[' } else { b'{' };
+    if stack[*top - 1] == expected {
+        *top -= 1;
+        if *top == 0 {
+            return Some(true);
+        }
+    }
+    None
 }
 
 fn scan_container_end(
@@ -1787,38 +1828,26 @@ fn scan_container_end(
     while p < len && (allow_newlines || !matches!(bytes[p], b'\r' | b'\n')) {
         if let Some(step) = step_container_quote_or_bs(bytes, p, enclosing) {
             match step {
-                Ok(next) => {
+                ContainerStep::Next(next) => {
                     p = next;
                     continue;
                 }
-                Err(cut) => return (cut, false),
+                ContainerStep::Cut(cut) => return (cut, false),
             }
         }
-        match bytes[p] {
-            b'{' | b'[' => {
-                if top < MAX_CONTAINER_STACK_DEPTH {
-                    stack[top] = bytes[p];
-                    top += 1;
-                } else {
-                    overflow_depth += 1;
-                }
+        if matches!(bytes[p], b'{' | b'[') {
+            if top < MAX_CONTAINER_STACK_DEPTH {
+                stack[top] = bytes[p];
+                top += 1;
+            } else {
+                overflow_depth += 1;
             }
-            b'}' | b']' => {
-                if overflow_depth > 0 {
-                    overflow_depth -= 1;
-                } else if top == 0 {
-                    return (p, false);
-                } else {
-                    let expected = if bytes[p] == b']' { b'[' } else { b'{' };
-                    if stack[top - 1] == expected {
-                        top -= 1;
-                        if top == 0 {
-                            return (p + 1, true);
-                        }
-                    }
-                }
+        } else if matches!(bytes[p], b'}' | b']') {
+            if let Some(balanced) =
+                close_container_bracket(&mut stack, &mut top, &mut overflow_depth, bytes[p])
+            {
+                return (if balanced { p + 1 } else { p }, balanced);
             }
-            _ => {}
         }
         p += 1;
     }
@@ -1949,7 +1978,7 @@ fn scan_jwe_dir_tail(bytes: &[u8], second_dot: usize) -> Option<usize> {
     (seg5_end - seg5_start >= 3).then_some(seg5_end)
 }
 
-fn try_redact_jwt(bytes: &[u8], i: usize, out: &mut String) -> Option<usize> {
+fn jwt_end_at(bytes: &[u8], i: usize) -> Option<usize> {
     if !bytes[i..].starts_with(b"eyJ") {
         return None;
     }
@@ -1959,9 +1988,7 @@ fn try_redact_jwt(bytes: &[u8], i: usize, out: &mut String) -> Option<usize> {
     }
     let (seg2_start, seg2_end) = scan_dot_base64url_segment(bytes, seg1_end)?;
     if seg2_end == seg2_start {
-        let jwe_dir_end = scan_jwe_dir_tail(bytes, seg2_end)?;
-        out.push_str(REDACTED_MARKER);
-        return Some(jwe_dir_end);
+        return scan_jwe_dir_tail(bytes, seg2_end);
     }
     if seg2_end - seg2_start < 6 {
         return None;
@@ -1969,14 +1996,9 @@ fn try_redact_jwt(bytes: &[u8], i: usize, out: &mut String) -> Option<usize> {
     let seg3 = scan_dot_base64url_segment(bytes, seg2_end)
         .filter(|(seg3_start, seg3_end)| seg3_end - seg3_start >= 4);
     if let Some((_, seg3_end)) = seg3 {
-        out.push_str(REDACTED_MARKER);
         return Some(scan_trailing_base64url_segments(bytes, seg3_end));
     }
-    if bytes[seg2_start..].starts_with(b"eyJ") {
-        out.push_str(REDACTED_MARKER);
-        return Some(seg2_end);
-    }
-    None
+    bytes[seg2_start..].starts_with(b"eyJ").then_some(seg2_end)
 }
 
 const BARE_TOKEN_PREFIX_MIN_SUFFIX: &[(&[u8], usize, bool)] = &[
@@ -1989,13 +2011,12 @@ const BARE_TOKEN_PREFIX_MIN_SUFFIX: &[(&[u8], usize, bool)] = &[
     (b"ya29.", 8, true),
 ];
 
-/// Scans and redacts bare `eyJ...` JWT/JWE tokens and known provider token prefixes (`sk-`, `ya29.`, `gh*`).
-fn try_redact_bare_token(bytes: &[u8], i: usize, out: &mut String) -> Option<usize> {
+fn bare_token_end_at(bytes: &[u8], i: usize) -> Option<usize> {
     if !matches!(bytes[i], b'e' | b'g' | b's' | b'y') || !is_bare_token_start_boundary(bytes, i) {
         return None;
     }
     if bytes[i] == b'e' {
-        return try_redact_jwt(bytes, i, out);
+        return jwt_end_at(bytes, i);
     }
     for &(prefix, min_suffix, allow_dot_or_dash) in BARE_TOKEN_PREFIX_MIN_SUFFIX {
         if !bytes[i..].starts_with(prefix) {
@@ -2013,11 +2034,17 @@ fn try_redact_bare_token(bytes: &[u8], i: usize, out: &mut String) -> Option<usi
             end -= 1;
         }
         if end - body_start >= min_suffix {
-            out.push_str(REDACTED_MARKER);
             return Some(end);
         }
     }
     None
+}
+
+/// Scans and redacts bare `eyJ...` JWT/JWE tokens and known provider token prefixes (`sk-`, `ya29.`, `gh*`).
+fn try_redact_bare_token(bytes: &[u8], i: usize, out: &mut String) -> Option<usize> {
+    let end = bare_token_end_at(bytes, i)?;
+    out.push_str(REDACTED_MARKER);
+    Some(end)
 }
 
 fn try_redact_aisw_token(input: &str, bytes: &[u8], i: usize, out: &mut String) -> Option<usize> {
@@ -2058,29 +2085,30 @@ fn try_redact_standalone_auth(
     if i > 0 && !is_key_boundary(bytes[i - 1]) && !has_any_escaped_ws_before(bytes, i) {
         return None;
     }
-    let (scheme_prefix, tok_start) = match_standalone_auth_scheme(bytes, i)?;
+    let tok_start = match_standalone_auth_scheme(bytes, i)?;
 
     if let Some((val_start, val_end, next_i)) =
         parse_quoted_or_escaped_outer_span(bytes, tok_start, enclosing, container_stack)
     {
-        out.push_str(scheme_prefix);
-        out.push_str(&input[tok_start..val_start]);
+        out.push_str(&input[i..val_start]);
         out.push_str(preserved_marker_or_redacted(&input[val_start..val_end]));
         out.push_str(&input[val_end..next_i]);
         return Some(next_i);
+    }
+    if let Some(struct_end) =
+        scan_structured_container_end(input, bytes, tok_start, enclosing, false)
+    {
+        out.push_str(&input[i..tok_start]);
+        out.push_str(REDACTED_MARKER);
+        return Some(struct_end);
     }
 
     let tok_end = scan_unquoted_token_end(input, bytes, tok_start, enclosing, false);
     if tok_end == tok_start {
         return None;
     }
-    let marker = if &input[tok_start..tok_end] == REDACTED_KEY_MARKER {
-        REDACTED_KEY_MARKER
-    } else {
-        REDACTED_MARKER
-    };
-    out.push_str(scheme_prefix);
-    out.push_str(marker);
+    out.push_str(&input[i..tok_start]);
+    out.push_str(preserved_marker_or_redacted(&input[tok_start..tok_end]));
     Some(tok_end)
 }
 
@@ -2130,13 +2158,12 @@ fn try_skip_quoted_key_internal_colon(
     pos: usize,
     key_quote: (u8, usize),
 ) -> Option<usize> {
-    const MAX_QUOTED_KEY_SUFFIX_LEN: usize = 64;
     if bytes.get(pos) != Some(&b':') {
         return None;
     }
     let (kq, kd) = key_quote;
     let mut k = pos + 1;
-    let limit = bytes.len().min(k.saturating_add(MAX_QUOTED_KEY_SUFFIX_LEN));
+    let limit = bytes.len().min(k.saturating_add(MAX_KEY_NAMESPACE_SCAN_LEN));
     while k < limit && is_key_namespace_byte(bytes[k]) {
         k += 1;
     }
@@ -2144,7 +2171,7 @@ fn try_skip_quoted_key_internal_colon(
     if cd != kd || cq != kq {
         return None;
     }
-    let delim_pos = skip_horiz_ws(bytes, k + cqlen);
+    let delim_pos = skip_kv_delim_ws(bytes, k + cqlen, true, kd > 0);
     matches!(bytes.get(delim_pos), Some(b':' | b'=')).then_some(k + cqlen)
 }
 
@@ -2199,11 +2226,7 @@ fn resolve_kv_value_pos(
     }
     let allow_double_tab =
         allow_double_tab || (consumed_quote && key_quote.is_some_and(|(_, d)| d > 0));
-    pos = if allow_double_tab {
-        skip_horiz_ws_standalone(bytes, pos)
-    } else {
-        skip_horiz_ws(bytes, pos)
-    };
+    pos = skip_kv_delim_ws(bytes, pos, consumed_quote, allow_double_tab);
     if pos >= len || !matches!(bytes[pos], b'=' | b':') {
         return None;
     }
@@ -2400,22 +2423,23 @@ fn scan_cookie_header_end(
     end
 }
 
-/// Scans balanced JSON array/object cookie values across line breaks (`[\n...\n]` / `{\n...\n}`).
-fn scan_multiline_container_end(
+/// Scans balanced JSON array/object values, optionally across line breaks (`allow_newlines`).
+fn scan_structured_container_end(
     input: &str,
     bytes: &[u8],
     start: usize,
     enclosing: &[(u8, usize)],
+    allow_newlines: bool,
 ) -> Option<usize> {
     let first = *bytes.get(start)?;
     if !matches!(first, b'[' | b'{') || preserved_marker_len_at(bytes, start).is_some() {
         return None;
     }
-    let (mut cursor, balanced) = scan_container_end(bytes, start, enclosing, true);
+    let (mut cursor, balanced) = scan_container_end(bytes, start, enclosing, allow_newlines);
     if balanced && cursor < bytes.len() && !is_unquoted_delimiter(bytes[cursor]) {
         cursor = scan_unquoted_token_end(input, bytes, cursor, enclosing, false);
     }
-    Some(cursor)
+    (cursor > start).then_some(cursor)
 }
 
 fn try_redact_cookie_after_newline(
@@ -2449,7 +2473,7 @@ fn try_redact_cookie_after_newline(
         return Some(next_i);
     }
     if let Some(struct_end) =
-        scan_multiline_container_end(input, bytes, any_ws_pos, val_enclosing)
+        scan_structured_container_end(input, bytes, any_ws_pos, val_enclosing, true)
     {
         out.push_str(&input[i..any_ws_pos]);
         out.push_str(REDACTED_MARKER);
@@ -2514,7 +2538,7 @@ fn try_redact_cookie_header(
             }
         }
     }
-    let final_end = scan_multiline_container_end(input, bytes, vs, val_enclosing)
+    let final_end = scan_structured_container_end(input, bytes, vs, val_enclosing, true)
         .map_or(cookie_end, |s| s.max(cookie_end));
     out.push_str(&input[i..vs]);
     out.push_str(preserved_marker_or_redacted(&input[vs..final_end]));
@@ -2574,6 +2598,13 @@ fn try_redact_key_value(
         quote_stack
     };
 
+    let any_ws_pos = skip_all_ascii_ws(bytes, val_pos);
+    let has_newline_ws = bytes[val_pos..any_ws_pos]
+        .iter()
+        .any(|&b| matches!(b, b'\r' | b'\n'));
+    let val_enclosing_any: &[(u8, usize)] = if has_newline_ws { &[] } else { val_enclosing };
+    let container_any: &[(u8, usize)] = if has_newline_ws { &[] } else { container_stack };
+
     let is_cookie_key =
         key_kind == SensitiveKeyKind::Secret && ends_with_ignore_ascii_case(full_key, "cookie");
     if is_cookie_key && !consumed_key_quote {
@@ -2581,25 +2612,42 @@ fn try_redact_key_value(
             .map(|end| (end, pop_count));
     }
     if is_cookie_key && consumed_key_quote {
-        let container_start = skip_all_ascii_ws(bytes, val_pos);
         if let Some(struct_end) =
-            scan_multiline_container_end(input, bytes, container_start, val_enclosing)
+            scan_structured_container_end(input, bytes, any_ws_pos, val_enclosing_any, true)
         {
-            out.push_str(&input[i..container_start]);
+            out.push_str(&input[i..any_ws_pos]);
+            out.push_str(REDACTED_MARKER);
+            return Some((struct_end, pop_count));
+        }
+    }
+
+    if key_kind == SensitiveKeyKind::Secret {
+        if let Some(m_len) = preserved_marker_len_at(bytes, any_ws_pos) {
+            let marker_end = any_ws_pos + m_len;
+            if marker_end >= bytes.len() || is_unquoted_delimiter(bytes[marker_end]) {
+                out.push_str(&input[i..any_ws_pos]);
+                out.push_str(&input[any_ws_pos..marker_end]);
+                return Some((marker_end, pop_count));
+            }
+        }
+        if let Some(struct_end) =
+            scan_structured_container_end(input, bytes, any_ws_pos, val_enclosing_any, false)
+        {
+            out.push_str(&input[i..any_ws_pos]);
             out.push_str(REDACTED_MARKER);
             return Some((struct_end, pop_count));
         }
     }
 
     if let Some((val_start, val_end, next_i)) =
-        parse_quoted_or_escaped_outer_span(bytes, val_pos, val_enclosing, container_stack)
+        parse_quoted_or_escaped_outer_span(bytes, any_ws_pos, val_enclosing_any, container_any)
     {
         out.push_str(&input[i..val_start]);
         out.push_str(preserved_marker_or_redacted(&input[val_start..val_end]));
         out.push_str(&input[val_end..next_i]);
         return Some((next_i, pop_count));
     }
-    if key_kind != SensitiveKeyKind::Secret || val_pos >= bytes.len() {
+    if key_kind != SensitiveKeyKind::Secret || val_pos >= bytes.len() || any_ws_pos != val_pos {
         return None;
     }
     let raw_end = scan_unquoted_token_end(input, bytes, val_pos, val_enclosing, is_auth_header);
@@ -2866,6 +2914,9 @@ fn find_windows_path_end(
     body_start: usize,
     opened_by_single_quote: bool,
 ) -> usize {
+    let doubled_bs = body_start >= 1
+        && bytes[body_start - 1] == b'\\'
+        && bytes.get(body_start) == Some(&b'\\');
     let mut j = body_start;
     let mut segment_has_dot = false;
     let mut paren_depth = 0usize;
@@ -2934,10 +2985,36 @@ fn find_windows_path_end(
         {
             break;
         }
-        if b == b'\\' || b == b'/' {
+        if b == b'/' {
             pending_space_break = None;
             segment_has_dot = false;
             j += 1;
+            continue;
+        }
+        if b == b'\\' {
+            let k = count_leading_backslashes(bytes, j);
+            let next_b = bytes.get(j + k).copied();
+            if k % 2 == 1 && next_b == Some(b'"') {
+                j += k - 1;
+                break;
+            }
+            let stops_on_escaped_ws = matches!(next_b, Some(b'n' | b'r' | b't'))
+                && ((doubled_bs && k % 2 == 1)
+                    || (!doubled_bs
+                        && k == 1
+                        && segment_has_dot
+                        && !bytes.get(j + 2).is_some_and(|&c| {
+                            c.is_ascii_lowercase()
+                                || c.is_ascii_digit()
+                                || matches!(c, b'_' | b'-' | b'.')
+                        })));
+            if stops_on_escaped_ws {
+                j += k - 1;
+                break;
+            }
+            pending_space_break = None;
+            segment_has_dot = false;
+            j += k;
             continue;
         }
         if b == b'.' {
@@ -3093,7 +3170,7 @@ mod tests {
             assert!(!redacted.contains(leaked), "leaked `{leaked}` in `{redacted}`");
         }
         assert!(redacted.contains("aisw_[REDACTED]"));
-        assert!(redacted.contains("Bearer [REDACTED]"));
+        assert!(redacted.contains("bearer [REDACTED]"));
         assert!(redacted.contains("key=\"[REDACTED]\""));
         assert!(redacted.contains("key='[REDACTED]'"));
         assert!(redacted.contains("https://:[REDACTED]@proxy.local:8080/v1"));
@@ -3224,7 +3301,7 @@ mod tests {
             ("Bearer 'eyJ.single.tok'", "Bearer '[REDACTED]'", &["eyJ.single.tok"][..]),
             ("Bearer `eyJ.bt.tok`", "Bearer `[REDACTED]`", &["eyJ.bt.tok"][..]),
             (r#"\"Bearer \"eyJ.esc.tok\"\""#, r#"\"Bearer \"[REDACTED]\"\""#, &["eyJ.esc.tok"][..]),
-            ("Bearer -----BEGIN PRIVATE KEY-----\nMIIEsecret\n-----END PRIVATE KEY-----", "Bearer [REDACTED]", &["MIIEsecret"][..]),
+            ("Bearer -----BEGIN PRIVATE KEY-----\nMIIEsecret\n-----END PRIVATE KEY-----", "Bearer [REDACTED_PEM]", &["MIIEsecret"][..]),
             ("-----BEGIN X-----body-----END -----BEGIN PRIVATE KEY-----\nMIIEsecret\n-----END PRIVATE KEY-----", "[REDACTED_PEM][REDACTED_PEM]", &["MIIEsecret"][..]),
             ("-----BEGIN X-----body-----END X-----BEGIN PRIVATE KEY-----\nMIIEsecret\n-----END PRIVATE KEY-----", "[REDACTED_PEM][REDACTED_PEM]", &["MIIEsecret"][..]),
             ("-----BEGIN X-----body-----END X------BEGIN PRIVATE KEY-----\nMIIEsecret\n-----END PRIVATE KEY-----", "[REDACTED_PEM][REDACTED_PEM]", &["MIIEsecret"][..]),
@@ -3322,7 +3399,10 @@ mod tests {
         let start = std::time::Instant::now();
         let tab_tok_redacted = redact_sensitive_text(&repeated_escaped_tabs_with_tok);
         assert!(start.elapsed() < std::time::Duration::from_millis(500));
-        assert_eq!(tab_tok_redacted, "Bearer [REDACTED]");
+        assert_eq!(
+            tab_tok_redacted,
+            format!("Bearer {}[REDACTED]", "\\\\t".repeat(21_840))
+        );
 
         let repeated_prefixed_tabs = format!("Bearer a{}", "\\\\t".repeat(21_840));
         let start = std::time::Instant::now();
@@ -3353,7 +3433,7 @@ mod tests {
                 &["tok-8", "Custom"][..],
             ),
             ("Basic dXNlcjpwYXNz", "Basic [REDACTED]", &["dXNlcjpwYXNz"][..]),
-            (r#"basic "dXNlcjpwYXNz""#, r#"Basic "[REDACTED]""#, &["dXNlcjpwYXNz"][..]),
+            (r#"basic "dXNlcjpwYXNz""#, r#"basic "[REDACTED]""#, &["dXNlcjpwYXNz"][..]),
             ("Basic 'c2VjcmV0'", "Basic '[REDACTED]'", &["c2VjcmV0"][..]),
             (
                 "-----begin private key-----\nMIIEsecret\n-----end private key-----",
@@ -3412,7 +3492,7 @@ mod tests {
             ),
             (
                 r#"{"error":"Bearer\tsk-secret-123"}"#,
-                r#"{"error":"Bearer [REDACTED]"}"#,
+                r#"{"error":"Bearer\t[REDACTED]"}"#,
                 &["sk-secret-123"][..],
             ),
             (
@@ -3552,7 +3632,7 @@ mod tests {
             // 2-level nested JSON escaped newlines and standalone tabs
             (
                 r#"{"error":"{\"msg\":\"line1\\napi_key=sk-secret\\ntoken=sk-2\\naisw_secret123\\nBearer\\tsk-3\\nBasic\\tdXNlcjpwYXNz\"}"}"#,
-                r#"{"error":"{\"msg\":\"line1\\napi_key=[REDACTED]\\ntoken=[REDACTED]\\naisw_[REDACTED]\\nBearer [REDACTED]\\nBasic [REDACTED]\"}"}"#,
+                r#"{"error":"{\"msg\":\"line1\\napi_key=[REDACTED]\\ntoken=[REDACTED]\\naisw_[REDACTED]\\nBearer\\t[REDACTED]\\nBasic\\t[REDACTED]\"}"}"#,
                 &["sk-secret", "sk-2", "aisw_secret123", "sk-3", "dXNlcjpwYXNz"][..],
             ),
             (
@@ -3988,7 +4068,7 @@ mod tests {
             ),
             (
                 r#"{"error":"{\"msg\":\"{\\\"err\\\":\\\"Bearer\\\\tsk-real-secret\\\"}\"}"}"#,
-                r#"{"error":"{\"msg\":\"{\\\"err\\\":\\\"Bearer [REDACTED]\\\"}\"}"}"#,
+                r#"{"error":"{\"msg\":\"{\\\"err\\\":\\\"Bearer\\\\t[REDACTED]\\\"}\"}"}"#,
                 &["sk-real-secret"][..],
             ),
             (
@@ -4200,7 +4280,7 @@ mod tests {
             ),
             (
                 r#"{"error": "missing token=\" Bearer\t\"eyJ.secret\""}"#,
-                r#"{"error": "missing token=\" Bearer \"[REDACTED]\""}"#,
+                r#"{"error": "missing token=\" Bearer\t\"[REDACTED]\""}"#,
                 &["eyJ.secret"][..],
             ),
             (
@@ -5199,7 +5279,7 @@ mod tests {
                 "Proxy-Authorization: Basic: dXNlcjpwYXNz",
                 "Proxy-Authorization: [REDACTED]",
             ),
-            (r"Bearer\\\tmy_secret", "Bearer [REDACTED]"),
+            (r"Bearer\\\tmy_secret", r"Bearer\\\t[REDACTED]"),
             (r"Authorization: Bearer\\\tmy_secret", "Authorization: [REDACTED]"),
             (r"Authorization: Bearer \\\tmy_secret", "Authorization: [REDACTED]"),
             (r"Authorization: Bearer:\\\tmy_secret", "Authorization: [REDACTED]"),
@@ -5312,6 +5392,91 @@ mod tests {
                 r#"{"err":"\"token\"\t: \"secret\""#,
                 r#"{"err":"\"token\"\t: \"[REDACTED]\""#,
             ),
+            (
+                "https://http://user:pass@host",
+                "https://http://user:[REDACTED]@host",
+            ),
+            ("http://a://:secret@host", "http://a://:[REDACTED]@host"),
+            (
+                "a.upstream.service.connector.https://:my_secret@host/v1",
+                "a.upstream.service.connector.https://:[REDACTED]@host/v1",
+            ),
+            (
+                "https://token:my_secret@proxy.local/v1",
+                "https://token:[REDACTED]@proxy.local/v1",
+            ),
+            (
+                "https://api_key:my_secret@proxy.local/v1",
+                "https://api_key:[REDACTED]@proxy.local/v1",
+            ),
+            (
+                r#"\" [ 'missing api_key=\'', 'hello' ] \""#,
+                r#"\" [ 'missing api_key=\'', 'hello' ] \""#,
+            ),
+            (
+                r#"{"arr": [{"msg": "missing api_key="}, "hello"]}"#,
+                r#"{"arr": [{"msg": "missing api_key="}, "hello"]}"#,
+            ),
+            (
+                r#"{"arr": [["missing api_key="], "hello"]}"#,
+                r#"{"arr": [["missing api_key="], "hello"]}"#,
+            ),
+            (
+                r#"{"arr": [{"msg": "missing api_key="}, {"k": "v"}]}"#,
+                r#"{"arr": [{"msg": "missing api_key="}, {"k": "v"}]}"#,
+            ),
+            (
+                r#"{"arr": [{"msg": "missing api_key="}, {"k": "v"}, "hello"]}"#,
+                r#"{"arr": [{"msg": "missing api_key="}, {"k": "v"}, "hello"]}"#,
+            ),
+            (
+                r"token=abc\\nsk-proj-1234567890abcdef",
+                r"token=[REDACTED]\\n[REDACTED]",
+            ),
+            (
+                r"token=abc\\n\\tBearer my_secret",
+                r"token=[REDACTED]\\n\\tBearer [REDACTED]",
+            ),
+            (
+                r#"token=abc\\n\"token\":\"secret\""#,
+                r#"token=[REDACTED]\\n\"token\":\"[REDACTED]\""#,
+            ),
+            (
+                "{\n  \"access_token\":\n  \"ya29.super-secret-value\",\n  \"user\":\"ok\"\n}",
+                "{\n  \"access_token\":\n  \"[REDACTED]\",\n  \"user\":\"ok\"\n}",
+            ),
+            (
+                "{\n  \"access_token\"\n  :\n  \"sec-val\"\n}",
+                "{\n  \"access_token\"\n  :\n  \"[REDACTED]\"\n}",
+            ),
+            (
+                "{\n  \"access_token\":\n  {\"value\": \"raw-secret [keep-depth]\"}\n}",
+                "{\n  \"access_token\":\n  [REDACTED]\n}",
+            ),
+            (
+                r#"{"error": "bad \" near api_key=[\"\"\\\t, \"sk-secret\"]"}"#,
+                r#"{"error": "bad \" near api_key=[REDACTED]"}"#,
+            ),
+            (
+                "Bearer -----BEGIN PRIVATE KEY-----\nMIIEsecret\n-----END PRIVATE KEY-----",
+                "Bearer [REDACTED_PEM]",
+            ),
+            (
+                r#"token=[\""\t, sk-live-secret123456]"#,
+                r#"token=[REDACTED]"#,
+            ),
+            (
+                r#"token=[""\t, sk-live-secret123456]"#,
+                "token=[REDACTED]",
+            ),
+            (
+                r#"token=[\"\"\t, sk-live-secret123456]"#,
+                "token=[REDACTED]",
+            ),
+            (
+                r#"token=[\\\"\\\"\\\t, sk-live-secret123456]"#,
+                "token=[REDACTED]",
+            ),
         ] {
             let out = redact_sensitive_text(cookie_in);
             assert_eq!(out, cookie_expected, "mismatch for `{cookie_in}`");
@@ -5355,5 +5520,31 @@ mod tests {
             sanitize_config_error_detail(r"C:\Users\James'\state.json"),
             "[REDACTED]"
         );
+        for (path_in, path_expected) in [
+            (
+                r#"{"err": "Failed \"C:\Users\Alice\state.json\"", "token": "sk-secret"}"#,
+                r#"{"err": "Failed \"[REDACTED]\"", "token": "[REDACTED]"}"#,
+            ),
+            (
+                r#"{"err": "C:\\Users\\Alice\\file.json\nPermission denied"}"#,
+                r#"{"err": "[REDACTED]\nPermission denied"}"#,
+            ),
+            (
+                r#"{"err": "C:\\Users\\Alice\\file.json\npermission denied"}"#,
+                r#"{"err": "[REDACTED]\npermission denied"}"#,
+            ),
+            (
+                r"C:\Users\Alice\file.json\nPermission denied",
+                r"[REDACTED]\nPermission denied",
+            ),
+            (
+                r"C:\\Users\\Alice\\new_folder\\state.json",
+                "[REDACTED]",
+            ),
+        ] {
+            let path_out = sanitize_config_error_detail(path_in);
+            assert_eq!(path_out, path_expected, "mismatch for `{path_in}`");
+            assert_eq!(sanitize_config_error_detail(&path_out), path_out);
+        }
     }
 }
