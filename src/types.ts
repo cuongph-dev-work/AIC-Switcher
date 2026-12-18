@@ -137,7 +137,7 @@ export interface ProxyApiKeyMeta {
 }
 
 export interface ProxyConfig {
-  bindHost: string;
+  bindHost: "127.0.0.1" | "0.0.0.0";
   allowLan: boolean;
   port: number;
   maxBodyBytes: number;

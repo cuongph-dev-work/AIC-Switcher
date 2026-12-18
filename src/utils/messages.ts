@@ -460,11 +460,11 @@ export function filterVisibleWarnings(
 }
 
 export function reconcileDismissedWarnings(
-  prevDismissed: ReadonlySet<string>,
+  prevDismissed: Set<string>,
   nextWarnings: readonly string[],
 ): Set<string> {
   if (prevDismissed.size === 0) {
-    return prevDismissed as Set<string>;
+    return prevDismissed;
   }
   const activeSet = new Set(nextWarnings.map((w) => redactSensitiveUiText(w)));
   let changed = false;
@@ -476,7 +476,7 @@ export function reconcileDismissedWarnings(
       changed = true;
     }
   }
-  return changed ? next : (prevDismissed as Set<string>);
+  return changed ? next : prevDismissed;
 }
 
 export function collectDismissedOnAlertClose(

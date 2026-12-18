@@ -1066,7 +1066,8 @@ where
                     double_fault: false,
                 });
             }
-            if parsed.secrets.remove(key_id).is_some() {
+            if let Some(mut removed_secret) = parsed.secrets.remove(key_id) {
+                zeroize_string(&mut removed_secret);
                 let new_cipher = encrypt_extra_keys_store(&parsed).map_err(|err| VaultTxFailure {
                     error: err,
                     double_fault: false,

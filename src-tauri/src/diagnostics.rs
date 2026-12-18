@@ -199,7 +199,7 @@ impl DiagnosticBackend for RealDiagnosticBackend {
                 result=probe_loopback(&probe)=>result,
             };
             if probe.models && result.code == Some(DiagnosticCode::Unauthorized) {
-                let latest = runtime.read_primary_secret_for_diagnostics();
+                let mut latest = runtime.read_primary_secret_for_diagnostics();
                 if !latest.is_empty() && latest != probe.secret {
                     crate::win_vault::zeroize_string(&mut probe.secret);
                     probe.secret = latest;
@@ -209,6 +209,7 @@ impl DiagnosticBackend for RealDiagnosticBackend {
                         retry=probe_loopback(&probe)=>retry,
                     };
                 }
+                crate::win_vault::zeroize_string(&mut latest);
             }
             result
         })
@@ -855,13 +856,11 @@ mod tests {
         ));
         runtime.set_lan_state_force(false, port, Vec::new(), None);
         runtime.set_status(crate::models::ProxyServerState::Running, None);
+        let temp_dir = std::env::temp_dir().join(format!("aisw-diag-retry-{}", uuid::Uuid::new_v4()));
         let handle = crate::proxy::ProxyServerHandle::spawn_with_listener(
             listener,
             crate::proxy::ProxyRouterState::new(
-                crate::store::Store::for_test(
-                    std::env::temp_dir().join(format!("aisw-diag-retry-{}", uuid::Uuid::new_v4())),
-                )
-                .unwrap(),
+                crate::store::Store::for_test(temp_dir.clone()).unwrap(),
                 Arc::clone(&runtime),
                 Arc::new(crate::runtime::AppLocks::default()),
                 Arc::new(crate::models::NoopEventSink),
@@ -884,5 +883,6 @@ mod tests {
         if let Some(mut h) = stopped {
             h.stop().await;
         }
+        let _ = std::fs::remove_dir_all(&temp_dir);
     }
 }

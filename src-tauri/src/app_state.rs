@@ -42,12 +42,10 @@ use crate::win_junction::{
 use crate::win_registry;
 use crate::win_vault::{
     create_extra_key_tx, delete_extra_key_tx, load_agy_cred_dpapi, load_extra_key_hash_locked,
-    load_keys_for_start_locked, load_or_init_proxy_key, read_proxy_key,
-    recompute_extra_key_warning_locked, restore_proxy_key_bytes, reveal_extra_key_locked,
-    rotate_primary_key_tx, rotate_proxy_key, save_agy_cred_dpapi, sha256_secret,
+    load_keys_for_start_locked, read_proxy_key, recompute_extra_key_warning_locked,
+    reveal_extra_key_locked, rotate_primary_key_tx, save_agy_cred_dpapi,
     sync_boot_state_and_keys_tx, BootKeysSyncOutcome, CreateExtraKeyTxOutcome,
-    DeleteExtraKeyTxOutcome, ProxyKeyLoaded, RotatePrimaryKeyTxOutcome, RotatedProxyKey,
-    StartProxyKeysOutcome, VaultTxFailure,
+    DeleteExtraKeyTxOutcome, RotatePrimaryKeyTxOutcome, StartProxyKeysOutcome, VaultTxFailure,
 };
 use chrono::Utc;
 use std::collections::HashSet;
@@ -168,10 +166,7 @@ impl StartupRegistryBackend for RealStartupRegistryBackend {
 }
 
 pub trait ProxyKeyVaultBackend: Send + Sync {
-    fn load_or_init(&self, store: &Store) -> Result<ProxyKeyLoaded, ErrorPayload>;
     fn read(&self, store: &Store) -> Result<String, ErrorPayload>;
-    fn rotate(&self, store: &Store) -> Result<RotatedProxyKey, ErrorPayload>;
-    fn restore(&self, store: &Store, prev: Option<&[u8]>) -> Result<(), ErrorPayload>;
 
     fn sync_boot_state_and_keys(
         &self,
@@ -184,23 +179,10 @@ pub trait ProxyKeyVaultBackend: Send + Sync {
     fn load_keys_for_start(
         &self,
         store: &Store,
-        _allow_init_primary: bool,
+        allow_init_primary: bool,
         extra_keys: &[ProxyApiKeyMeta],
     ) -> Result<StartProxyKeysOutcome, ErrorPayload> {
-        let loaded = self.load_or_init(store)?;
-        let primary_key_prefix = loaded.key_prefix.clone();
-        let primary_key_last4 = loaded.key_last4.clone();
-        let primary_secret = loaded.into_secret();
-        let primary_hash = sha256_secret(&primary_secret);
-        let extra_key_warning = recompute_extra_key_warning_locked(store, extra_keys);
-        Ok(StartProxyKeysOutcome {
-            primary_secret,
-            primary_hash,
-            primary_key_prefix,
-            primary_key_last4,
-            extra_hashes: Vec::new(),
-            extra_key_warning,
-        })
+        load_keys_for_start_locked(store, allow_init_primary, extra_keys)
     }
 
     fn rotate_primary_tx(&self, store: &Store) -> Result<RotatePrimaryKeyTxOutcome, VaultTxFailure> {
@@ -236,17 +218,8 @@ pub trait ProxyKeyVaultBackend: Send + Sync {
 pub struct RealProxyKeyVaultBackend;
 
 impl ProxyKeyVaultBackend for RealProxyKeyVaultBackend {
-    fn load_or_init(&self, store: &Store) -> Result<ProxyKeyLoaded, ErrorPayload> {
-        load_or_init_proxy_key(store)
-    }
     fn read(&self, store: &Store) -> Result<String, ErrorPayload> {
         read_proxy_key(store)
-    }
-    fn rotate(&self, store: &Store) -> Result<RotatedProxyKey, ErrorPayload> {
-        rotate_proxy_key(store)
-    }
-    fn restore(&self, store: &Store, prev: Option<&[u8]>) -> Result<(), ErrorPayload> {
-        restore_proxy_key_bytes(store, prev)
     }
     fn load_keys_for_start(
         &self,
@@ -1511,7 +1484,7 @@ impl AppController {
         .await
         .map_err(|e| ErrorPayload::new(ErrorCode::ErrCredentialStore, e.to_string()))?;
 
-        let keys = match keys_res {
+        let mut keys = match keys_res {
             Ok(loaded) => {
                 self.runtime.set_warning_flags(|w| {
                     w.proxy_key_warning = false;
@@ -1592,9 +1565,9 @@ impl AppController {
         };
 
         self.runtime.set_running_keys(
-            keys.primary_secret.clone(),
+            std::mem::take(&mut keys.primary_secret),
             keys.primary_hash,
-            keys.extra_hashes.clone(),
+            std::mem::take(&mut keys.extra_hashes),
         );
         self.runtime.set_status(ProxyServerState::Running, None);
         let eligible = crate::runtime::eligible_codex_accounts(
@@ -2418,69 +2391,41 @@ impl AppController {
             None
         };
 
-        let initial_state = self
-            .load_state_async()
-            .await
-            .map_err(|e| ErrorPayload::new(ErrorCode::ErrUpstream, format_msg40(&e.message)))?;
+        enum ResolvedCliPatch {
+            Auto(CliSetupInfo),
+            Manual {
+                tool_id: ToolId,
+                binary_path: String,
+                version: String,
+            },
+        }
+
         let codex_patch = req.codex_binary_patch.clone();
         let agy_patch = req.agy_binary_patch.clone();
-        let current_setups = initial_state.tool_setups.clone();
 
-        let (next_codex_setup, next_agy_setup) = tokio::task::spawn_blocking(move || {
+        let (codex_resolved, agy_resolved) = tokio::task::spawn_blocking(move || {
             let resolve_patch = |tool_id: ToolId,
-                                 existing: &CliSetupInfo,
                                  patch: Option<BinaryPathPatch>|
-             -> Result<CliSetupInfo, ErrorPayload> {
+             -> Result<Option<ResolvedCliPatch>, ErrorPayload> {
                 match patch {
-                    None | Some(BinaryPathPatch::Keep) => Ok(existing.clone()),
-                    Some(BinaryPathPatch::Auto) => {
-                        let mut setup = win_cli::detect_single_tool_auto(tool_id);
-                        if tool_id == ToolId::Codex && setup.detected {
-                            setup.latest_version = existing.latest_version.clone();
-                            setup.version_checked_at = existing.version_checked_at.clone();
-                            setup.update_available = is_version_outdated(
-                                setup.version.as_deref(),
-                                setup.latest_version.as_deref(),
-                            );
-                        }
-                        Ok(setup)
-                    }
+                    None | Some(BinaryPathPatch::Keep) => Ok(None),
+                    Some(BinaryPathPatch::Auto) => Ok(Some(ResolvedCliPatch::Auto(
+                        win_cli::detect_single_tool_auto(tool_id),
+                    ))),
                     Some(BinaryPathPatch::Manual { path }) => {
                         let validated = win_cli::validate_manual_cli_path(&path)?;
                         let version = win_cli::probe_cli_version(tool_id, &validated)?;
-                        let (latest_version, version_checked_at) = if tool_id == ToolId::Codex {
-                            (
-                                existing.latest_version.clone(),
-                                existing.version_checked_at.clone(),
-                            )
-                        } else {
-                            (None, None)
-                        };
-                        let update_available =
-                            is_version_outdated(Some(&version), latest_version.as_deref());
-                        Ok(CliSetupInfo {
+                        Ok(Some(ResolvedCliPatch::Manual {
                             tool_id,
-                            binary_path: Some(validated.to_string_lossy().to_string()),
-                            default_config_dir: existing.default_config_dir.clone().or_else(|| {
-                                if tool_id == ToolId::Codex {
-                                    win_cli::default_codex_config_dir()
-                                } else {
-                                    None
-                                }
-                            }),
-                            detected: true,
-                            version: Some(version),
-                            source: CliSetupSource::Manual,
-                            latest_version,
-                            update_available,
-                            version_checked_at,
-                        })
+                            binary_path: validated.to_string_lossy().to_string(),
+                            version,
+                        }))
                     }
                 }
             };
-            let c = resolve_patch(ToolId::Codex, &current_setups.codex, codex_patch)?;
-            let a = resolve_patch(ToolId::Antigravity, &current_setups.antigravity, agy_patch)?;
-            Ok::<(CliSetupInfo, CliSetupInfo), ErrorPayload>((c, a))
+            let c = resolve_patch(ToolId::Codex, codex_patch)?;
+            let a = resolve_patch(ToolId::Antigravity, agy_patch)?;
+            Ok::<(Option<ResolvedCliPatch>, Option<ResolvedCliPatch>), ErrorPayload>((c, a))
         })
         .await
         .map_err(|e| ErrorPayload::new(ErrorCode::ErrUpstream, format_msg40(&e.to_string())))??;
@@ -2498,7 +2443,7 @@ impl AppController {
         }
 
         // Hold proxy_control_lock continuously across Steps 2-5.
-        let mut _control = self.proxy_control_lock.lock().await;
+        let control = self.proxy_control_lock.lock().await;
         let current_state = self
             .load_state_async()
             .await
@@ -2562,7 +2507,7 @@ impl AppController {
                     let restored = self
                         .restore_listener_or_mark_errored(old_port, old_allow_lan, &msg07)
                         .await;
-                    drop(_control);
+                    drop(control);
                     if !restored {
                         emit_snapshot_and_tray(&current_state, &self.runtime, self.sink.as_ref());
                     }
@@ -2611,7 +2556,7 @@ impl AppController {
                             .await;
                     }
                 }
-                drop(_control);
+                drop(control);
                 if !sock_rollback_ok {
                     emit_snapshot_and_tray(&current_state, &self.runtime, self.sink.as_ref());
                     return Err(ErrorPayload::new(
@@ -2626,13 +2571,66 @@ impl AppController {
             }
         }
 
-        // 4. Atomically write state.json; on failure rollback new listener and HKCU Run cleanly
+        // 4. Atomically write state.json (Merge-Under-Lock); on failure rollback listener & HKCU Run
         let store_save = self.store.clone();
         let save_res = tokio::task::spawn_blocking(move || {
+            let apply_cli_patch =
+                |existing: &mut CliSetupInfo, patch: Option<ResolvedCliPatch>| {
+                    match patch {
+                        None => {}
+                        Some(ResolvedCliPatch::Auto(mut setup)) => {
+                            if setup.tool_id == ToolId::Codex && setup.detected {
+                                setup.latest_version = existing.latest_version.clone();
+                                setup.version_checked_at = existing.version_checked_at.clone();
+                                setup.update_available = is_version_outdated(
+                                    setup.version.as_deref(),
+                                    setup.latest_version.as_deref(),
+                                );
+                            }
+                            *existing = setup;
+                        }
+                        Some(ResolvedCliPatch::Manual {
+                            tool_id,
+                            binary_path,
+                            version,
+                        }) => {
+                            let (latest_version, version_checked_at) = if tool_id == ToolId::Codex
+                            {
+                                (
+                                    existing.latest_version.clone(),
+                                    existing.version_checked_at.clone(),
+                                )
+                            } else {
+                                (None, None)
+                            };
+                            let update_available =
+                                is_version_outdated(Some(&version), latest_version.as_deref());
+                            let default_config_dir =
+                                existing.default_config_dir.clone().or_else(|| {
+                                    if tool_id == ToolId::Codex {
+                                        win_cli::default_codex_config_dir()
+                                    } else {
+                                        None
+                                    }
+                                });
+                            *existing = CliSetupInfo {
+                                tool_id,
+                                binary_path: Some(binary_path),
+                                default_config_dir,
+                                detected: true,
+                                version: Some(version),
+                                source: CliSetupSource::Manual,
+                                latest_version,
+                                update_available,
+                                version_checked_at,
+                            };
+                        }
+                    }
+                };
             store_save
                 .update_state(|st| {
-                    st.tool_setups.codex = next_codex_setup;
-                    st.tool_setups.antigravity = next_agy_setup;
+                    apply_cli_patch(&mut st.tool_setups.codex, codex_resolved);
+                    apply_cli_patch(&mut st.tool_setups.antigravity, agy_resolved);
                     st.proxy_config.allow_lan = target_allow_lan;
                     st.proxy_config.bind_host = if target_allow_lan {
                         LAN_PROXY_BIND_HOST.to_string()
@@ -2696,7 +2694,7 @@ impl AppController {
                     }
                 }
 
-                drop(_control);
+                drop(control);
                 if !sock_rollback_ok {
                     emit_snapshot_and_tray(&current_state, &self.runtime, self.sink.as_ref());
                 }
@@ -2790,7 +2788,7 @@ impl AppController {
         }
 
         // 5d. Release proxy_control_lock before building/emitting snapshot
-        drop(_control);
+        drop(control);
 
         let snap = build_app_snapshot(&updated_state, &self.runtime, Vec::new());
         emit_snapshot_and_tray(&updated_state, &self.runtime, self.sink.as_ref());
@@ -3239,7 +3237,7 @@ impl AppController {
 mod tests {
     use super::*;
     use crate::models::{AntigravityAccount, CliSetupInfo, ToolSetupsSnapshot, MSG22_CORRUPT_STATE};
-    use crate::win_vault::{dpapi_encrypt, WinCredentialRecord};
+    use crate::win_vault::{dpapi_encrypt, load_or_init_proxy_key, WinCredentialRecord};
     use std::path::Path;
     use std::ptr;
     use std::sync::Mutex as StdMutex;
@@ -4850,6 +4848,104 @@ mod tests {
             sink.tray_rebuilds.load(Ordering::Acquire) >= 1,
             "recover_proxy_listener must rebuild tray when listener recovers"
         );
+
+        ctrl.shutdown_gracefully().await;
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn cmd23_preserves_concurrent_tool_setup_updates_when_binary_patches_omitted_or_keep() {
+        struct ConcurrentSetupStartupMock {
+            store: Store,
+            latest_version: String,
+        }
+        impl StartupRegistryBackend for ConcurrentSetupStartupMock {
+            fn set_launch_on_startup(&self, _enabled: bool) -> Result<(), ErrorPayload> {
+                self.store
+                    .update_state(|st| {
+                        st.tool_setups.codex.latest_version = Some(self.latest_version.clone());
+                        st.tool_setups.codex.update_available = true;
+                        st.tool_setups.codex.version_checked_at =
+                            Some("2026-12-18T01:02:03Z".into());
+                        Ok(())
+                    })
+                    .unwrap();
+                Ok(())
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!("aisw-cmd23-merge-{}", Uuid::new_v4()));
+        let store = Store::for_test(dir.clone()).unwrap();
+        let mut st = StoredState::default();
+        st.tool_setups.codex = CliSetupInfo {
+            tool_id: ToolId::Codex,
+            binary_path: Some("C:\\tools\\codex.exe".into()),
+            default_config_dir: None,
+            detected: true,
+            version: Some("0.178.0".into()),
+            source: CliSetupSource::Path,
+            latest_version: Some("0.178.0".into()),
+            update_available: false,
+            version_checked_at: Some("2026-12-18T00:00:00Z".into()),
+        };
+        store.save_state(&st).unwrap();
+
+        let mut ctrl = AppController::new(store.clone(), Arc::new(TestSink::default()));
+        ctrl.startup_backend = Arc::new(ConcurrentSetupStartupMock {
+            store: store.clone(),
+            latest_version: "0.179.0".into(),
+        });
+
+        let snap1 = ctrl
+            .update_app_settings(UpdateSettingsRequest {
+                codex_binary_patch: None,
+                agy_binary_patch: None,
+                allow_lan: Some(true),
+                proxy_port: None,
+                proxy_max_body_mb: None,
+                auto_start_proxy: None,
+                auto_refresh_codex_oauth: None,
+                launch_on_startup: Some(true),
+                minimize_to_tray_on_close: None,
+            })
+            .await
+            .unwrap();
+        assert!(snap1.proxy_config.allow_lan);
+        assert_eq!(
+            snap1.tool_setups.codex.latest_version.as_deref(),
+            Some("0.179.0")
+        );
+        assert!(snap1.tool_setups.codex.update_available);
+        assert_eq!(
+            snap1.tool_setups.codex.version_checked_at.as_deref(),
+            Some("2026-12-18T01:02:03Z")
+        );
+
+        // Repeat with explicit Keep and another concurrent metadata bump -> still merged cleanly.
+        ctrl.startup_backend = Arc::new(ConcurrentSetupStartupMock {
+            store: store.clone(),
+            latest_version: "0.180.0".into(),
+        });
+        let snap2 = ctrl
+            .update_app_settings(UpdateSettingsRequest {
+                codex_binary_patch: Some(BinaryPathPatch::Keep),
+                agy_binary_patch: Some(BinaryPathPatch::Keep),
+                allow_lan: Some(false),
+                proxy_port: None,
+                proxy_max_body_mb: None,
+                auto_start_proxy: None,
+                auto_refresh_codex_oauth: None,
+                launch_on_startup: Some(false),
+                minimize_to_tray_on_close: None,
+            })
+            .await
+            .unwrap();
+        assert!(!snap2.proxy_config.allow_lan);
+        assert_eq!(
+            snap2.tool_setups.codex.latest_version.as_deref(),
+            Some("0.180.0")
+        );
+        assert!(snap2.tool_setups.codex.update_available);
 
         ctrl.shutdown_gracefully().await;
         let _ = fs::remove_dir_all(&dir);

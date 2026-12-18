@@ -48,10 +48,6 @@ pub const MSG34_MAX_PROXY_EXTRA_KEYS: &str =
     "Đã đạt giới hạn tối đa 20 API key phụ. Hãy xóa bớt key cũ trước khi tạo thêm.";
 pub const MSG35_EXTRA_KEY_STORE: &str =
     "Không thể đọc kho khóa phụ (proxy-keys.dpapi). Key chính vẫn hoạt động; hãy kiểm tra quyền phiên Windows, xóa mục key thiếu trong hộp thoại Keys nếu có, hoặc sao lưu/xóa tệp kho phụ rồi khởi động lại ứng dụng.";
-pub const MSG36_PROXY_KEY_CREATED_TEMPLATE: &str = "Đã tạo API key mới ({keyName}).";
-pub const MSG37_PROXY_KEY_RENAMED_TEMPLATE: &str = "Đã đổi tên API key thành {keyName}.";
-pub const MSG38_PROXY_KEY_DELETED_TEMPLATE: &str = "Đã xóa API key ({keyName}).";
-pub const MSG39_LAN_ENDPOINT_COPIED: &str = "Đã sao chép LAN Endpoint vào clipboard.";
 
 pub fn format_msg40(raw_detail: &str) -> String {
     let detail = crate::redact::sanitize_config_error_detail(raw_detail);

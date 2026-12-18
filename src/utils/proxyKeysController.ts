@@ -123,6 +123,27 @@ export function decideCreateProxyKeySubmit(params: {
   return { action: "submit", trimmedName: check.value };
 }
 
+export function shouldHandleCreateInputEnter(params: {
+  key: string;
+  isComposing?: boolean;
+  createDisabled: boolean;
+}): boolean {
+  return params.key === "Enter" && !params.isComposing && params.createDisabled;
+}
+
+export function resolveCreateButtonLabel(params: {
+  isAtLimit: boolean;
+  creating: boolean;
+}): string {
+  if (params.isAtLimit) {
+    return "Limit 20/20 reached";
+  }
+  if (params.creating) {
+    return "Creating...";
+  }
+  return "Create";
+}
+
 export type ProxyKeysEscapeDecision =
   | { action: "ignore" }
   | { action: "cancel_inline"; returnFocusSelector: string }

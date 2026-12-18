@@ -332,11 +332,10 @@ async fn validate_lan_host_with_throttled_scan(
                     scanned_ips,
                     scan_started_at,
                 );
-                state
-                    .runtime
-                    .lan_snapshot()
-                    .allowed_lan_ips
-                    .contains(&host_ip)
+                let post_scan = state.runtime.lan_snapshot();
+                post_scan.allow_lan
+                    && post_scan.port == expected_port
+                    && post_scan.allowed_lan_ips.contains(&host_ip)
             }
         }
     };

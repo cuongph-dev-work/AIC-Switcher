@@ -37,6 +37,11 @@ fn main() {
             "clear_telemetry",
             "export_usage",
             "retry_wakeup",
+            "create_proxy_api_key",
+            "reveal_proxy_extra_key",
+            "set_proxy_extra_key_enabled",
+            "rename_proxy_extra_key",
+            "delete_proxy_extra_key",
         ]),
     ))
     .expect("Failed to build application permissions");

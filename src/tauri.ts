@@ -397,6 +397,24 @@ function createBrowserDevMock(): { api: ApiClient; listenEvent: ListenEventFn } 
     ).length;
   }
 
+  const MOCK_PROXY_KEY_ID_RE = /^pkey_[0-9a-f]{8}$/;
+  const MOCK_SECRET_ALNUM =
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+
+  function assertMockProxyKeyId(keyId: string): void {
+    if (!MOCK_PROXY_KEY_ID_RE.test(keyId)) {
+      throwMockErr("ERR_VALIDATION", MESSAGES.MSG20);
+    }
+  }
+
+  function generateMockProxySecret(): string {
+    let body = "";
+    for (let idx = 0; idx < 32; idx += 1) {
+      body += MOCK_SECRET_ALNUM[Math.floor(Math.random() * MOCK_SECRET_ALNUM.length)];
+    }
+    return `aisw_${body}`;
+  }
+
   let mockProxySecret = "aisw_demo0000000000000000000000007f3a";
   const mockExtraKeySecrets = new Map<string, string>();
   let mockOrphans: OrphanAccountDir[] = [
@@ -1310,8 +1328,8 @@ function createBrowserDevMock(): { api: ApiClient; listenEvent: ListenEventFn } 
     },
 
     async rotateProxyApiKey(): Promise<RotateProxyKeyResponse> {
-      const suffix = Math.random().toString(36).slice(2, 6);
-      mockProxySecret = `aisw_rotated00000000000000000000${suffix}`;
+      mockProxySecret = generateMockProxySecret();
+      const suffix = mockProxySecret.slice(-4);
       const snap = commitMock({
         ...mockState,
         proxyConfig: { ...mockState.proxyConfig, keyLast4: suffix },
@@ -1455,18 +1473,28 @@ function createBrowserDevMock(): { api: ApiClient; listenEvent: ListenEventFn } 
           detected: true,
         };
       }
+      const nextPort = req.proxyPort ?? mockState.proxyConfig.port;
+      const nextAllowLan = req.allowLan ?? mockState.proxyConfig.allowLan;
+      const portOrModeChanged =
+        nextPort !== mockState.proxyConfig.port ||
+        nextAllowLan !== mockState.proxyConfig.allowLan;
+      const nextProxyStatus =
+        mockState.proxyStatus.state === "errored" && portOrModeChanged
+          ? { ...mockState.proxyStatus, state: "stopped" as const, error: null }
+          : mockState.proxyStatus;
       return commitMock({
         ...mockState,
         toolSetups: nextToolSetups,
         proxyConfig: {
           ...mockState.proxyConfig,
-          allowLan: req.allowLan ?? mockState.proxyConfig.allowLan,
-          port: req.proxyPort ?? mockState.proxyConfig.port,
+          allowLan: nextAllowLan,
+          port: nextPort,
           maxBodyBytes:
             req.proxyMaxBodyMb !== undefined
               ? req.proxyMaxBodyMb * 1_048_576
               : mockState.proxyConfig.maxBodyBytes,
         },
+        proxyStatus: nextProxyStatus,
         settings: {
           autoStartProxy: req.autoStartProxy ?? mockState.settings.autoStartProxy,
           autoRefreshCodexOauth:
@@ -1870,12 +1898,7 @@ function createBrowserDevMock(): { api: ApiClient; listenEvent: ListenEventFn } 
         .toString(16)
         .padStart(8, "0");
       const id = `pkey_${hex}`;
-      const alnum = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
-      let body = "";
-      for (let idx = 0; idx < 32; idx += 1) {
-        body += alnum[Math.floor(Math.random() * alnum.length)];
-      }
-      const secret = `aisw_${body}`;
+      const secret = generateMockProxySecret();
       const key: ProxyApiKeyMeta = {
         id,
         name: nameChk.value,
@@ -1897,6 +1920,7 @@ function createBrowserDevMock(): { api: ApiClient; listenEvent: ListenEventFn } 
     },
 
     async revealProxyExtraKey(req: ProxyKeyIdRequest): Promise<RevealProxyKeyResponse> {
+      assertMockProxyKeyId(req.keyId);
       const meta = mockState.proxyConfig.extraKeys.find((k) => k.id === req.keyId);
       const secret = mockExtraKeySecrets.get(req.keyId);
       if (!meta || !secret) {
@@ -1906,7 +1930,11 @@ function createBrowserDevMock(): { api: ApiClient; listenEvent: ListenEventFn } 
     },
 
     async setProxyKeyEnabled(req: SetProxyKeyEnabledRequest): Promise<AppSnapshot> {
+      assertMockProxyKeyId(req.keyId);
       if (!mockState.proxyConfig.extraKeys.some((k) => k.id === req.keyId)) {
+        throwMockErr("ERR_NOT_FOUND", MESSAGES.MSG20);
+      }
+      if (req.enabled && !mockExtraKeySecrets.has(req.keyId)) {
         throwMockErr("ERR_NOT_FOUND", MESSAGES.MSG20);
       }
       return commitMock({
@@ -1921,6 +1949,7 @@ function createBrowserDevMock(): { api: ApiClient; listenEvent: ListenEventFn } 
     },
 
     async renameProxyExtraKey(req: RenameProxyKeyRequest): Promise<AppSnapshot> {
+      assertMockProxyKeyId(req.keyId);
       const nameChk = validateProxyKeyName(req.name);
       if (!nameChk.ok) {
         throwMockErr("ERR_VALIDATION", nameChk.message);
@@ -1940,6 +1969,7 @@ function createBrowserDevMock(): { api: ApiClient; listenEvent: ListenEventFn } 
     },
 
     async deleteProxyExtraKey(req: ProxyKeyIdRequest): Promise<AppSnapshot> {
+      assertMockProxyKeyId(req.keyId);
       if (!mockState.proxyConfig.extraKeys.some((k) => k.id === req.keyId)) {
         throwMockErr("ERR_NOT_FOUND", MESSAGES.MSG20);
       }
@@ -1981,7 +2011,7 @@ function getClient(): ApiClient {
 }
 
 // ---------------------------------------------------------------------------
-// Unified IPC API (36 Commands + 8 Event Channels)
+// Unified IPC API (41 Commands + 8 Event Channels)
 // ---------------------------------------------------------------------------
 
 export const api: ApiClient = {

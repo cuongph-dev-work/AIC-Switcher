@@ -116,21 +116,23 @@ async fn foreign_port_is_terminal_and_never_receives_a_key() {
 
 struct FakeVault;
 impl crate::app_state::ProxyKeyVaultBackend for FakeVault {
-    fn load_or_init(&self, _: &Store) -> Result<crate::win_vault::ProxyKeyLoaded, ErrorPayload> {
-        Ok(crate::win_vault::ProxyKeyLoaded {
-            secret: "synthetic-key".into(),
-            key_prefix: "synthetic".into(),
-            key_last4: "-key".into(),
-        })
-    }
     fn read(&self, _: &Store) -> Result<String, ErrorPayload> {
         Ok("synthetic-key".into())
     }
-    fn rotate(&self, _: &Store) -> Result<crate::win_vault::RotatedProxyKey, ErrorPayload> {
-        unreachable!()
-    }
-    fn restore(&self, _: &Store, _: Option<&[u8]>) -> Result<(), ErrorPayload> {
-        unreachable!()
+    fn load_keys_for_start(
+        &self,
+        _: &Store,
+        _: bool,
+        _: &[crate::models::ProxyApiKeyMeta],
+    ) -> Result<crate::win_vault::StartProxyKeysOutcome, ErrorPayload> {
+        Ok(crate::win_vault::StartProxyKeysOutcome {
+            primary_secret: "synthetic-key".into(),
+            primary_hash: crate::win_vault::sha256_secret("synthetic-key"),
+            primary_key_prefix: "synthetic".into(),
+            primary_key_last4: "-key".into(),
+            extra_hashes: Vec::new(),
+            extra_key_warning: false,
+        })
     }
 }
 
@@ -336,26 +338,22 @@ async fn latest_stop_wins_while_recovery_is_waiting_for_the_vault() {
         release: Arc<(Mutex<bool>, std::sync::Condvar)>,
     }
     impl crate::app_state::ProxyKeyVaultBackend for GateVault {
-        fn load_or_init(
+        fn read(&self, store: &Store) -> Result<String, ErrorPayload> {
+            FakeVault.read(store)
+        }
+        fn load_keys_for_start(
             &self,
             store: &Store,
-        ) -> Result<crate::win_vault::ProxyKeyLoaded, ErrorPayload> {
+            allow_init_primary: bool,
+            extra_keys: &[crate::models::ProxyApiKeyMeta],
+        ) -> Result<crate::win_vault::StartProxyKeysOutcome, ErrorPayload> {
             self.entered.notify_one();
             let (lock, wake) = &*self.release;
             let guard = lock.lock().unwrap();
             let _guard = wake
                 .wait_timeout_while(guard, Duration::from_secs(5), |released| !*released)
                 .unwrap();
-            FakeVault.load_or_init(store)
-        }
-        fn read(&self, store: &Store) -> Result<String, ErrorPayload> {
-            FakeVault.read(store)
-        }
-        fn rotate(&self, store: &Store) -> Result<crate::win_vault::RotatedProxyKey, ErrorPayload> {
-            FakeVault.rotate(store)
-        }
-        fn restore(&self, store: &Store, bytes: Option<&[u8]>) -> Result<(), ErrorPayload> {
-            FakeVault.restore(store, bytes)
+            FakeVault.load_keys_for_start(store, allow_init_primary, extra_keys)
         }
     }
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

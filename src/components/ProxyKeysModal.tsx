@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
+import { useCallback, useEffect, useRef, useState, type KeyboardEvent } from "react";
 import { AlertCircle, Check, Copy, KeyRound, Pencil, Plus, RotateCw, Trash2, X } from "lucide-react";
 import { api, extractErrorPayload } from "../tauri";
 import type { AppSnapshot, ProxyApiKeyMeta, ProxyConfig } from "../types";
@@ -12,15 +12,84 @@ import {
   decideProxyKeysEscape,
   decideRenameErrorOutcome,
   executeSessionGuardedReveal,
+  resolveCreateButtonLabel,
   resolveCreatedBannerDisplay,
+  shouldHandleCreateInputEnter,
   type CreatedProxyKeyBanner,
   type ProxyKeysInlineMode,
   type ProxyKeysInlinePending,
+  type ProxyKeysModalFlags,
 } from "../utils/proxyKeysController";
 import { formatRelativeTime } from "../utils/quota";
 import { validateProxyKeyName } from "../utils/validation";
 import type { AlertBannerKind } from "./AppShell";
 import { Modal } from "./Modal";
+
+export interface ProxyKeyCreateFormProps {
+  createName: string;
+  creating: boolean;
+  modalFlags: Pick<ProxyKeysModalFlags, "isAtLimit" | "createDisabled">;
+  onChangeName: (value: string) => void;
+  onSubmitCreate: () => void;
+}
+
+export function ProxyKeyCreateForm({
+  createName,
+  creating,
+  modalFlags,
+  onChangeName,
+  onSubmitCreate,
+}: ProxyKeyCreateFormProps) {
+  const createButtonLabel = resolveCreateButtonLabel({
+    isAtLimit: modalFlags.isAtLimit,
+    creating,
+  });
+
+  const handleInputKeyDown = (e: KeyboardEvent<HTMLInputElement>) => {
+    if (
+      shouldHandleCreateInputEnter({
+        key: e.key,
+        isComposing: e.nativeEvent?.isComposing,
+        createDisabled: modalFlags.createDisabled,
+      })
+    ) {
+      e.preventDefault();
+      onSubmitCreate();
+    }
+  };
+
+  return (
+    <form
+      id="proxy-key-create-form"
+      className="proxy-key-create-form"
+      noValidate
+      onSubmit={(e) => {
+        e.preventDefault();
+        onSubmitCreate();
+      }}
+    >
+      <input
+        type="text"
+        className="text-input proxy-key-name-input"
+        data-testid="proxy-key-name-input"
+        aria-label="New API key name"
+        placeholder="Device / client name (e.g. MacBook LAN)"
+        value={createName}
+        onChange={(e) => onChangeName(e.target.value)}
+        onKeyDown={handleInputKeyDown}
+      />
+      <button
+        type="submit"
+        className="btn btn--primary"
+        data-testid="proxy-key-create-btn"
+        disabled={modalFlags.createDisabled}
+      >
+        {modalFlags.isAtLimit ? null : <Plus size={13} />}
+        <span>{createButtonLabel}</span>
+      </button>
+    </form>
+  );
+}
 
 interface ProxyKeysModalProps {
   proxyConfig: ProxyConfig;
@@ -58,10 +127,13 @@ export function ProxyKeysModal({
   const copyingKeyIdsRef = useRef(new Set<string>());
   const togglingKeyIdsRef = useRef(new Set<string>());
   const inlinePendingRef = useRef<ProxyKeysInlinePending>(null);
-  inlinePendingRef.current = inlinePending;
-  const hasPendingWriteRef = useRef(false);
+  const focusRafRef = useRef<number | null>(null);
+  const modalStackRef = useRef<HTMLDivElement | null>(null);
   const extraKeysRef = useRef<readonly ProxyApiKeyMeta[]>(proxyConfig.extraKeys);
-  extraKeysRef.current = proxyConfig.extraKeys;
+
+  useEffect(() => {
+    extraKeysRef.current = proxyConfig.extraKeys;
+  }, [proxyConfig.extraKeys]);
 
   const modalFlags = computeProxyKeysModalFlags({
     creating,
@@ -69,7 +141,14 @@ export function ProxyKeysModal({
     inlinePending,
     extraKeyCount: proxyConfig.extraKeys.length,
   });
-  hasPendingWriteRef.current = modalFlags.hasPendingWrite;
+
+  const isWritePendingNow = useCallback(
+    () =>
+      creatingRef.current ||
+      togglingKeyIdsRef.current.size > 0 ||
+      inlinePendingRef.current !== null,
+    [],
+  );
 
   useEffect(() => {
     mountedRef.current = true;
@@ -77,22 +156,39 @@ export function ProxyKeysModal({
     return () => {
       mountedRef.current = false;
       sessionIdRef.current += 1;
+      if (
+        focusRafRef.current !== null &&
+        typeof window !== "undefined" &&
+        typeof window.cancelAnimationFrame === "function"
+      ) {
+        window.cancelAnimationFrame(focusRafRef.current);
+      }
+      focusRafRef.current = null;
     };
   }, []);
 
   const focusWithinModal = useCallback((selector: string) => {
+    if (
+      focusRafRef.current !== null &&
+      typeof window !== "undefined" &&
+      typeof window.cancelAnimationFrame === "function"
+    ) {
+      window.cancelAnimationFrame(focusRafRef.current);
+      focusRafRef.current = null;
+    }
     const runFocus = () => {
+      focusRafRef.current = null;
       if (!mountedRef.current) return;
-      const modal = document.querySelector<HTMLElement>(
-        '[data-testid="codex-proxy-keys-modal"]',
-      );
+      const modal =
+        modalStackRef.current ??
+        document.querySelector<HTMLElement>('[data-testid="codex-proxy-keys-modal"]');
       const target = modal?.querySelector<HTMLElement>(selector);
       if (target && !("disabled" in target && (target as HTMLButtonElement).disabled)) {
         target.focus();
       }
     };
     if (typeof window !== "undefined" && typeof window.requestAnimationFrame === "function") {
-      window.requestAnimationFrame(runFocus);
+      focusRafRef.current = window.requestAnimationFrame(runFocus);
     } else {
       runFocus();
     }
@@ -113,6 +209,9 @@ export function ProxyKeysModal({
       !proxyConfig.extraKeys.some((item) => item.id === inlineMode.keyId)
     ) {
       const removedId = inlineMode.keyId;
+      if (inlinePendingRef.current?.keyId === removedId) {
+        inlinePendingRef.current = null;
+      }
       setInlineMode(null);
       setInlinePending((prev) => (prev?.keyId === removedId ? null : prev));
       focusWithinModal('[data-testid="proxy-key-name-input"]');
@@ -123,7 +222,7 @@ export function ProxyKeysModal({
     const decision = decideProxyKeysEscape({
       inlineMode,
       inlinePending: inlinePendingRef.current,
-      hasPendingWrite: hasPendingWriteRef.current,
+      hasPendingWrite: isWritePendingNow(),
     });
     if (decision.action === "ignore") {
       return;
@@ -134,7 +233,7 @@ export function ProxyKeysModal({
       return;
     }
     onClose();
-  }, [inlineMode, focusWithinModal, onClose]);
+  }, [inlineMode, focusWithinModal, isWritePendingNow, onClose]);
 
   const handleCopyPrimary = async () => {
     if (copyingPrimaryRef.current) return;
@@ -165,8 +264,7 @@ export function ProxyKeysModal({
     }
   };
 
-  const handleCreateSubmit = async (e: FormEvent) => {
-    e.preventDefault();
+  const submitCreateKey = async () => {
     const decision = decideCreateProxyKeySubmit({
       creating: creatingRef.current,
       extraKeyCount: extraKeysRef.current.length,
@@ -454,47 +552,22 @@ export function ProxyKeysModal({
       returnFocusElement={returnFocusElement}
       onEscape={handleEscapeKey}
       onClose={() => {
-        if (!hasPendingWriteRef.current) {
+        if (!isWritePendingNow()) {
           onClose();
         }
       }}
     >
-      <div className="proxy-keys-stack">
-        {/* Create Secondary Key Form */}
-        <form
-          id="proxy-key-create-form"
-          className="proxy-key-create-form"
-          noValidate
-          onSubmit={(e) => void handleCreateSubmit(e)}
-        >
-          <input
-            type="text"
-            className="text-input proxy-key-name-input"
-            data-testid="proxy-key-name-input"
-            aria-label="New API key name"
-            placeholder="Device / client name (e.g. MacBook LAN)"
-            value={createName}
-            onChange={(e) => {
-              setCreateName(e.target.value);
-              if (alertError) setAlertError(null);
-            }}
-          />
-          <button
-            type="submit"
-            className="btn btn--primary"
-            data-testid="proxy-key-create-btn"
-            disabled={modalFlags.createDisabled}
-          >
-            {modalFlags.isAtLimit ? null : <Plus size={13} />}
-            <span>
-              {modalFlags.isAtLimit
-                ? "Limit 20/20 reached"
-                : creating
-                  ? "Creating..."
-                  : "Create"}
-            </span>
-          </button>
-        </form>
+      <div className="proxy-keys-stack" ref={modalStackRef}>
+        <ProxyKeyCreateForm
+          createName={createName}
+          creating={creating}
+          modalFlags={modalFlags}
+          onChangeName={(value) => {
+            setCreateName(value);
+            if (alertError) setAlertError(null);
+          }}
+          onSubmitCreate={() => void submitCreateKey()}
+        />
 
         {modalFlags.isAtLimit ? (
           <div className="proxy-key-limit-hint" data-testid="proxy-key-limit-hint">

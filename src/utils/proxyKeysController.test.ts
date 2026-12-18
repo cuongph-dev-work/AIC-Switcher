@@ -10,7 +10,9 @@ import {
   decideProxyKeysEscape,
   decideRenameErrorOutcome,
   executeSessionGuardedReveal,
+  resolveCreateButtonLabel,
   resolveCreatedBannerDisplay,
+  shouldHandleCreateInputEnter,
 } from "./proxyKeysController";
 
 function makeExtraKey(id: string, name = "Device"): ProxyApiKeyMeta {
@@ -274,5 +276,45 @@ describe("proxyKeysController", () => {
       alertMessage: MESSAGES.MSG20,
       focusSelector: '[data-testid="proxy-key-delete-pkey_1-btn"]',
     });
+  });
+
+  it("handles Enter key fallback only when create button is disabled and not composing IME, and resolves button labels", () => {
+    expect(
+      shouldHandleCreateInputEnter({
+        key: "Enter",
+        isComposing: false,
+        createDisabled: true,
+      }),
+    ).toBe(true);
+    expect(
+      shouldHandleCreateInputEnter({
+        key: "Enter",
+        isComposing: true,
+        createDisabled: true,
+      }),
+    ).toBe(false);
+    expect(
+      shouldHandleCreateInputEnter({
+        key: "Escape",
+        isComposing: false,
+        createDisabled: true,
+      }),
+    ).toBe(false);
+    expect(
+      shouldHandleCreateInputEnter({
+        key: "Enter",
+        isComposing: false,
+        createDisabled: false,
+      }),
+    ).toBe(false);
+
+    expect(resolveCreateButtonLabel({ isAtLimit: true, creating: false })).toBe(
+      "Limit 20/20 reached",
+    );
+    expect(resolveCreateButtonLabel({ isAtLimit: true, creating: true })).toBe(
+      "Limit 20/20 reached",
+    );
+    expect(resolveCreateButtonLabel({ isAtLimit: false, creating: true })).toBe("Creating...");
+    expect(resolveCreateButtonLabel({ isAtLimit: false, creating: false })).toBe("Create");
   });
 });

@@ -1,11 +1,13 @@
+import { Children, isValidElement, type ReactElement, type ReactNode } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { TrayPopover } from "../screens/TrayPopover";
 import type { ProxyApiKeyMeta, ProxyConfig, ProxyStatus } from "../types";
 import { MESSAGES } from "../utils/messages";
+import { decideCreateProxyKeySubmit } from "../utils/proxyKeysController";
 import { RotateKeyModal } from "./CodexModals";
 import { ProxyControlDeck } from "./ProxyControlDeck";
-import { ProxyKeysModal } from "./ProxyKeysModal";
+import { ProxyKeyCreateForm, ProxyKeysModal } from "./ProxyKeysModal";
 
 function makeExtraKeys(count: number): ProxyApiKeyMeta[] {
   return Array.from({ length: count }, (_, idx) => ({
@@ -187,5 +189,83 @@ describe("ProxyControlDeck, ProxyKeysModal, RotateKeyModal & TrayPopover", () =>
     expect(trayHtml).not.toContain('data-testid="settings-allow-lan-toggle"');
     expect(trayHtml).not.toContain('data-testid="codex-manage-keys-btn"');
     expect(trayHtml).not.toContain('data-testid="settings-lan-urls"');
+  });
+
+  it("triggers Enter key submission in ProxyKeyCreateForm at 20/20 cap so MSG34 shows even when submit button is disabled", () => {
+    function findByTestId(node: ReactNode, testId: string): ReactElement<Record<string, unknown>> | null {
+      if (!isValidElement(node)) return null;
+      const props = node.props as Record<string, unknown>;
+      if (props["data-testid"] === testId) {
+        return node as ReactElement<Record<string, unknown>>;
+      }
+      for (const child of Children.toArray(props.children as ReactNode)) {
+        const hit = findByTestId(child, testId);
+        if (hit) return hit;
+      }
+      return null;
+    }
+
+    const onSubmitAtCap = vi.fn();
+    const cappedTree = ProxyKeyCreateForm({
+      createName: "New Device",
+      creating: false,
+      modalFlags: { isAtLimit: true, createDisabled: true },
+      onChangeName: noop,
+      onSubmitCreate: onSubmitAtCap,
+    });
+    const inputAtCap = findByTestId(cappedTree, "proxy-key-name-input");
+    expect(inputAtCap).not.toBeNull();
+    const onKeyDownAtCap = inputAtCap?.props.onKeyDown as (evt: {
+      key: string;
+      nativeEvent: { isComposing: boolean };
+      preventDefault: () => void;
+    }) => void;
+
+    // Non-composing Enter at 20/20 cap prevents native blocked submission and invokes submit handler -> MSG34
+    const preventCap = vi.fn();
+    onKeyDownAtCap({
+      key: "Enter",
+      nativeEvent: { isComposing: false },
+      preventDefault: preventCap,
+    });
+    expect(preventCap).toHaveBeenCalledTimes(1);
+    expect(onSubmitAtCap).toHaveBeenCalledTimes(1);
+    expect(
+      decideCreateProxyKeySubmit({ creating: false, extraKeyCount: 20, rawName: "New Device" }),
+    ).toEqual({ action: "error", message: MESSAGES.MSG34 });
+
+    // IME composing Enter does not fire submit prematurely
+    const preventIme = vi.fn();
+    onKeyDownAtCap({
+      key: "Enter",
+      nativeEvent: { isComposing: true },
+      preventDefault: preventIme,
+    });
+    expect(preventIme).not.toHaveBeenCalled();
+    expect(onSubmitAtCap).toHaveBeenCalledTimes(1);
+
+    // Enabled state (< 20 keys, not creating) leaves Enter to native <form onSubmit> (no double submit)
+    const onSubmitNormal = vi.fn();
+    const normalTree = ProxyKeyCreateForm({
+      createName: "Laptop",
+      creating: false,
+      modalFlags: { isAtLimit: false, createDisabled: false },
+      onChangeName: noop,
+      onSubmitCreate: onSubmitNormal,
+    });
+    const inputNormal = findByTestId(normalTree, "proxy-key-name-input");
+    const onKeyDownNormal = inputNormal?.props.onKeyDown as (evt: {
+      key: string;
+      nativeEvent: { isComposing: boolean };
+      preventDefault: () => void;
+    }) => void;
+    const preventNormal = vi.fn();
+    onKeyDownNormal({
+      key: "Enter",
+      nativeEvent: { isComposing: false },
+      preventDefault: preventNormal,
+    });
+    expect(preventNormal).not.toHaveBeenCalled();
+    expect(onSubmitNormal).not.toHaveBeenCalled();
   });
 });
