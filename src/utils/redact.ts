@@ -626,7 +626,7 @@ function scanCookieHeaderSpanEnd(
     end = scanCookieSingleLineEnd(
       input,
       skipHorizontalWs(input, nextLine),
-      enclosingQuotes,
+      [],
     );
   }
   while (end > start && HORIZONTAL_WS.has(input[end - 1])) {
@@ -4416,8 +4416,8 @@ function tryRedactKeyValueBody(
       i,
       inlineWsPos,
       anyWsPos,
-      enclosingQuotes,
-      containerStack,
+      enclosingForAny,
+      containerForAny,
     );
   }
 
@@ -4757,7 +4757,14 @@ function runSecretScan(
         return false;
       }
       if (!step.preserveCtx) {
-        applyRedactionStep(input, step.nextIndex, step.popKeyQuote, ctx);
+        syncCtxAfterRange(
+          input,
+          i,
+          step.nextIndex,
+          null,
+          Boolean(step.popKeyQuote),
+          ctx,
+        );
       }
       i = step.nextIndex;
       continue;

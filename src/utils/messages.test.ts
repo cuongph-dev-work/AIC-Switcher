@@ -1053,7 +1053,11 @@ describe("message catalog, error mapping, and edge helpers", () => {
       ],
       [
         'msg="Cookie:\n  [sid=secret\\\\"foo "safe":"ok"',
-        'msg="Cookie:\n  [REDACTED]"foo "safe":"ok"',
+        'msg="Cookie:\n  [REDACTED]',
+      ],
+      [
+        'msg="Cookie: [sid=secret\\\\"foo "safe":"ok"',
+        'msg="Cookie: [REDACTED]"foo "safe":"ok"',
       ],
       [
         'msg="api_key=[a\\\\"foo "safe":"ok"',
@@ -2616,6 +2620,46 @@ describe("message catalog, error mapping, and edge helpers", () => {
       ["foo':token'=secret", "foo':token'=secret", []],
       ['\\"foo\\":token\\"=secret', '\\"foo\\":token\\"=secret', []],
       ['"a"token"=secret', '"a"token"=[REDACTED]', ["secret"]],
+      [
+        'prefix " cookie:\n  "my_secret"',
+        'prefix " cookie:\n  "[REDACTED]"',
+        ["my_secret"],
+      ],
+      [
+        'prefix " cookie:\n  sid="my_secret"',
+        'prefix " cookie:\n  [REDACTED]',
+        ["my_secret"],
+      ],
+      [
+        'prefix " cookie: sid=abc\n  "my_secret"',
+        'prefix " cookie: [REDACTED]',
+        ["sid=abc", "my_secret"],
+      ],
+      [
+        'prefix " cookie:\n\n"my_secret"',
+        'prefix " cookie:\n\n"[REDACTED]"',
+        ["my_secret"],
+      ],
+      [
+        'prefix " set-cookie:\n  "my_secret"\n  "extra_secret"',
+        'prefix " set-cookie:\n  [REDACTED]',
+        ["my_secret", "extra_secret"],
+      ],
+      [
+        'prefix " cookie: sid=abc\n  session=def\n  "my_secret"',
+        'prefix " cookie: [REDACTED]',
+        ["sid=abc", "session=def", "my_secret"],
+      ],
+      [
+        'prefix " token:\n  "secret1" cookie: "secret2"',
+        'prefix " token:\n  "[REDACTED]" cookie: [REDACTED]',
+        ["secret1", "secret2"],
+      ],
+      [
+        '{"err":"Cookie:\n  "my_secret", "safe":"ok"',
+        '{"err":"Cookie:\n  [REDACTED]',
+        ["my_secret"],
+      ],
     ];
     for (const [input, expected, forbidden] of decodedRegressionCases) {
       const out = redactSensitiveUiText(input);

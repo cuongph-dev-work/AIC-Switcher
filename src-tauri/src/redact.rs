@@ -2711,7 +2711,7 @@ fn scan_cookie_header_end(
             break;
         }
         let line_val_start = skip_raw_horiz_ws(bytes, next_line);
-        end = scan_cookie_single_line_end(bytes, line_val_start, enclosing);
+        end = scan_cookie_single_line_end(bytes, line_val_start, &[]);
     }
     while end > start && matches!(bytes[end - 1], b' ' | b'\t') {
         end -= 1;
@@ -2899,8 +2899,8 @@ fn try_redact_key_value_body(
             input,
             i,
             val_pos,
-            val_enclosing,
-            &ctx.container_stack,
+            val_enclosing_any,
+            container_any,
             out,
         )
         .map(|end| (end, pop_count));
@@ -3266,7 +3266,7 @@ where
                 return false;
             }
             if !step.preserve_ctx {
-                apply_redaction_step(bytes, step.next_idx, step.pop_count, ctx);
+                sync_ctx_after_range(bytes, i, step.next_idx, None, step.pop_count, ctx);
             }
             i = step.next_idx;
             continue;
@@ -7910,6 +7910,46 @@ mod tests {
                 r#""a"token"=[REDACTED]"#,
                 &["secret"][..],
             ),
+            (
+                "prefix \" cookie:\n  \"my_secret\"",
+                "prefix \" cookie:\n  \"[REDACTED]\"",
+                &["my_secret"][..],
+            ),
+            (
+                "prefix \" cookie:\n  sid=\"my_secret\"",
+                "prefix \" cookie:\n  [REDACTED]",
+                &["my_secret"][..],
+            ),
+            (
+                "prefix \" cookie: sid=abc\n  \"my_secret\"",
+                "prefix \" cookie: [REDACTED]",
+                &["sid=abc", "my_secret"][..],
+            ),
+            (
+                "prefix \" cookie:\n\n\"my_secret\"",
+                "prefix \" cookie:\n\n\"[REDACTED]\"",
+                &["my_secret"][..],
+            ),
+            (
+                "prefix \" set-cookie:\n  \"my_secret\"\n  \"extra_secret\"",
+                "prefix \" set-cookie:\n  [REDACTED]",
+                &["my_secret", "extra_secret"][..],
+            ),
+            (
+                "prefix \" cookie: sid=abc\n  session=def\n  \"my_secret\"",
+                "prefix \" cookie: [REDACTED]",
+                &["sid=abc", "session=def", "my_secret"][..],
+            ),
+            (
+                "prefix \" token:\n  \"secret1\" cookie: \"secret2\"",
+                "prefix \" token:\n  \"[REDACTED]\" cookie: [REDACTED]",
+                &["secret1", "secret2"][..],
+            ),
+            (
+                "{\"err\":\"Cookie:\n  \"my_secret\", \"safe\":\"ok\"",
+                "{\"err\":\"Cookie:\n  [REDACTED]",
+                &["my_secret"][..],
+            ),
         ];
         for (input, expected, forbidden) in secret_cases {
             let out = redact_sensitive_text(input);
@@ -8692,7 +8732,11 @@ mod tests {
             ),
             (
                 "msg=\"Cookie:\n  [sid=secret\\\\\"foo \"safe\":\"ok\"",
-                "msg=\"Cookie:\n  [REDACTED]\"foo \"safe\":\"ok\"",
+                "msg=\"Cookie:\n  [REDACTED]",
+            ),
+            (
+                r#"msg="Cookie: [sid=secret\\"foo "safe":"ok""#,
+                r#"msg="Cookie: [REDACTED]"foo "safe":"ok""#,
             ),
             (
                 r#"{"outer":"{\"err\":\"api_key=[a\\\\\"","safe":"ok"}"#,
