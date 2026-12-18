@@ -1058,6 +1058,15 @@ interface JsonSpanCandidate {
   cursor: number;
 }
 
+function parseJsonString(rawSlice: string): string | null {
+  try {
+    const parsed: unknown = JSON.parse(rawSlice);
+    return typeof parsed === "string" ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
 function mapOuterStepsToParsedSpans(
   rawInner: string,
   parsedLen: number,
@@ -1074,15 +1083,7 @@ function mapOuterStepsToParsedSpans(
     if (pStart >= pEnd) {
       continue;
     }
-    let repl = REDACT_MARKER;
-    try {
-      const dec: unknown = JSON.parse(`"${rs.replacement}"`);
-      if (typeof dec === "string") {
-        repl = dec;
-      }
-    } catch {
-      // Keep REDACT_MARKER fallback on malformed escaped slice.
-    }
+    const repl = parseJsonString(`"${rs.replacement}"`) ?? REDACT_MARKER;
     outerSpans.push({ start: pStart, end: pEnd, replacement: repl });
   }
   return outerSpans;
@@ -1097,41 +1098,104 @@ function copyScanContext(dst: ScanContext, src: ScanContext): void {
   dst.multilineFailBudget.remaining = src.multilineFailBudget.remaining;
 }
 
+function hasLineBreakInRange(input: string, from: number, to: number): boolean {
+  for (let idx = from; idx < to; idx += 1) {
+    if (LINE_BREAK_CHARS.has(input[idx])) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function outerEnclosingLenForDanglingDoubleQuote(
+  quoteStack: readonly EnclosingQuote[],
+): number {
+  for (let idx = quoteStack.length - 1; idx >= 0; idx -= 1) {
+    if (quoteStack[idx].q === '"' && quoteStack[idx].depth === 0) {
+      return idx;
+    }
+  }
+  return quoteStack.length;
+}
+
+function syncCtxAfterDanglingSpan(
+  input: string,
+  spanFrom: number,
+  nextIndex: number,
+  enclosingLen: number,
+  ctx: ScanContext,
+): void {
+  if (hasLineBreakInRange(input, spanFrom, nextIndex)) {
+    ctx.quoteStack.length = 0;
+    ctx.containerStack.length = 0;
+  } else {
+    ctx.quoteStack.length = enclosingLen;
+  }
+  applyRedactionStep(input, nextIndex, false, ctx);
+}
+
 function continueDecodedContainerTail(
   input: string,
   span: JsonSpanCandidate,
   parsed: string,
-  lastSpan: RedactSpan,
+  jsonSpans: readonly RedactSpan[],
   ctx: ScanContext,
-): number | null {
-  if (
-    lastSpan.end !== parsed.length ||
-    (parsed[lastSpan.start] !== "[" && parsed[lastSpan.start] !== "{")
-  ) {
-    return null;
+): { containerStart: number; tailEnd: number; enclosingLen: number } | null {
+  let checkedUntil = 0;
+  let containerStart = -1;
+  let state: ContainerScanState | null = null;
+  for (const s of jsonSpans) {
+    if (
+      s.start < checkedUntil ||
+      (parsed[s.start] !== "[" && parsed[s.start] !== "{") ||
+      (s.end !== parsed.length && !LINE_BREAK_CHARS.has(parsed[s.end]))
+    ) {
+      continue;
+    }
+    const candidateState: ContainerScanState = { stack: [], overflowDepth: 0 };
+    const initial = continueContainerScan(
+      parsed,
+      s.start,
+      [],
+      true,
+      parsed.length,
+      candidateState,
+    );
+    checkedUntil = Math.max(checkedUntil, initial.end);
+    if (initial.end === parsed.length && !initial.balanced) {
+      containerStart = s.start;
+      state = candidateState;
+      break;
+    }
   }
-  const state: ContainerScanState = { stack: [], overflowDepth: 0 };
-  const initial = continueContainerScan(
-    parsed,
-    lastSpan.start,
-    [],
-    true,
-    parsed.length,
-    state,
-  );
-  if (initial.balanced) {
+  if (containerStart < 0 || !state) {
     return null;
   }
   const afterEnd = span.cursor + 1;
+  const enclosingLen = outerEnclosingLenForDanglingDoubleQuote(ctx.quoteStack);
+  const enclosingQuotes = ctx.quoteStack.slice(0, enclosingLen);
   if (ctx.multilineFailBudget.remaining > 0) {
     const mlState: ContainerScanState = {
       stack: [...state.stack],
       overflowDepth: state.overflowDepth,
     };
     const limit = afterEnd + ctx.multilineFailBudget.remaining;
-    const ml = continueContainerScan(input, afterEnd, [], true, limit, mlState);
+    const ml = continueContainerScan(
+      input,
+      afterEnd,
+      enclosingQuotes,
+      true,
+      limit,
+      mlState,
+    );
     if (ml.balanced) {
-      return ml.end > afterEnd ? ml.end : null;
+      let mlEnd = ml.end;
+      if (mlEnd < input.length && !isUnquotedTokenDelimiter(input, mlEnd)) {
+        mlEnd = scanUnquotedTokenEnd(input, mlEnd, enclosingQuotes);
+      }
+      return mlEnd > afterEnd
+        ? { containerStart, tailEnd: mlEnd, enclosingLen }
+        : null;
     }
     ctx.multilineFailBudget.remaining = Math.max(
       0,
@@ -1145,29 +1209,42 @@ function continueDecodedContainerTail(
   const singleLine = continueContainerScan(
     input,
     afterEnd,
-    [],
+    enclosingQuotes,
     false,
     input.length,
     state,
   );
-  return singleLine.end > afterEnd ? singleLine.end : null;
+  let tailEnd = singleLine.end;
+  if (
+    singleLine.balanced &&
+    tailEnd < input.length &&
+    !isUnquotedTokenDelimiter(input, tailEnd)
+  ) {
+    tailEnd = scanUnquotedTokenEnd(input, tailEnd, enclosingQuotes);
+  }
+  return tailEnd > afterEnd ? { containerStart, tailEnd, enclosingLen } : null;
 }
 
 function buildDecodedDanglingBridgeTail(
   input: string,
   span: JsonSpanCandidate,
   parsed: string,
-  depth: number,
   ctx: ScanContext,
+  buildRedacted: () => string,
 ): ScanStepResult | null {
   if (danglingSecretBridgeStart(parsed) === null) {
     return null;
   }
+  const enclosingLen = outerEnclosingLenForDanglingDoubleQuote(ctx.quoteStack);
+  const enclosingQuotes = ctx.quoteStack.slice(0, enclosingLen);
+  const containerEnclosing = ctx.containerStack.filter(
+    (frame) => frame.quoteDepth <= enclosingLen,
+  );
   const quoted = parseQuotedOrEscapedOuterSpan(
     input,
     span.cursor,
-    [],
-    ctx.containerStack,
+    enclosingQuotes,
+    containerEnclosing,
   );
   if (!quoted) {
     return null;
@@ -1176,12 +1253,19 @@ function buildDecodedDanglingBridgeTail(
   if (isOnlyStructuralWsOrEscapedWs(slice)) {
     return null;
   }
-  const redactedParsed = redactAtDepth(parsed, depth + 1);
+  const redactedParsed = buildRedacted();
   const encoded = JSON.stringify(redactedParsed);
   if (!encoded.endsWith('"')) {
     return null;
   }
   const prefix = encoded.slice(0, -1);
+  syncCtxAfterDanglingSpan(
+    input,
+    span.cursor,
+    quoted.nextI,
+    enclosingLen,
+    ctx,
+  );
   return {
     emitted:
       prefix +
@@ -1189,7 +1273,7 @@ function buildDecodedDanglingBridgeTail(
       replacementForText(slice) +
       input.slice(quoted.valEnd, quoted.nextI),
     nextIndex: quoted.nextI,
-    preserveCtx: false,
+    preserveCtx: true,
   };
 }
 
@@ -1202,7 +1286,13 @@ function redactNonStrictJsonStringValue(
 ): ScanStepResult | null {
   const jsonSpans = collectRedactAtDepthSpans(parsed, depth + 1);
   if (jsonSpans.length === 0) {
-    return buildDecodedDanglingBridgeTail(input, span, parsed, depth, ctx);
+    return buildDecodedDanglingBridgeTail(
+      input,
+      span,
+      parsed,
+      ctx,
+      () => parsed,
+    );
   }
   const sim = simulateNonStrictOuterSpans(input, span.start, span.cursor, ctx);
   // Always preserve consumed lookahead budget across retries so unclosed containers stay O(n).
@@ -1218,28 +1308,42 @@ function redactNonStrictJsonStringValue(
   const afterEnd = span.cursor + 1;
   const cr = sim.crossing;
   if (!cr) {
-    const lastSpan = jsonSpans[jsonSpans.length - 1];
-    const tailEnd = continueDecodedContainerTail(
+    const tail = continueDecodedContainerTail(
       input,
       span,
       parsed,
-      lastSpan,
+      jsonSpans,
       ctx,
     );
-    if (tailEnd !== null) {
-      const redacted = mergeAndApplySpans(parsed, jsonSpans, outerSpans);
+    if (tail) {
+      const expandedJsonSpans: RedactSpan[] = [
+        ...jsonSpans,
+        {
+          start: tail.containerStart,
+          end: parsed.length,
+          replacement: REDACT_MARKER,
+        },
+      ];
+      const redacted = mergeAndApplySpans(parsed, expandedJsonSpans, outerSpans);
+      syncCtxAfterDanglingSpan(
+        input,
+        afterEnd,
+        tail.tailEnd,
+        tail.enclosingLen,
+        ctx,
+      );
       return {
         emitted: JSON.stringify(redacted) + REDACT_MARKER,
-        nextIndex: tailEnd,
-        preserveCtx: false,
+        nextIndex: tail.tailEnd,
+        preserveCtx: true,
       };
     }
     const bridgeRes = buildDecodedDanglingBridgeTail(
       input,
       span,
       parsed,
-      depth,
       ctx,
+      () => mergeAndApplySpans(parsed, jsonSpans, outerSpans),
     );
     if (bridgeRes) {
       return bridgeRes;
@@ -1336,10 +1440,18 @@ function redactNonStrictJsonStringValue(
   } else {
     emitted += input.slice(afterEnd, cr.end);
   }
+  copyScanContext(ctx, sim.simCtx);
+  if (hasLineBreakInRange(input, cr.start, cr.end)) {
+    ctx.quoteStack.length = 0;
+    ctx.containerStack.length = 0;
+    applyRedactionStep(input, cr.end, false, ctx);
+  } else {
+    applyRedactionStep(input, cr.end, cr.popKeyQuote, ctx);
+  }
   return {
     emitted,
     nextIndex: cr.end,
-    preserveCtx: false,
+    preserveCtx: true,
   };
 }
 
@@ -1414,14 +1526,8 @@ function tryRedactEscapedJsonKeyBeforeColon(
   ctx: ScanContext,
 ): ScanStepResult | null {
   const afterEnd = span.cursor + 1;
-  const rawSlice = input.slice(span.start, afterEnd);
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(rawSlice);
-  } catch {
-    return null;
-  }
-  if (typeof parsed !== "string") {
+  const parsed = parseJsonString(input.slice(span.start, afterEnd));
+  if (parsed === null) {
     return null;
   }
   const matched = matchDecodedJsonSensitiveKey(parsed);
@@ -1474,7 +1580,8 @@ function tryRedactDoubleQuotedStringValue(
   const { cursor, needsJsonIsolation } = span;
   const afterEnd = cursor + 1;
   const spanCandidate: JsonSpanCandidate = { start: i, cursor };
-  const afterWs = skipWsAndEscapedTabs(input, afterEnd, true, false);
+  const allowDoubleTab = ctx.quoteStack.some((item) => item.depth > 0);
+  const afterWs = skipWsAndEscapedTabs(input, afterEnd, true, allowDoubleTab);
   if (afterWs < input.length && input[afterWs] === ":") {
     if (!needsJsonIsolation) {
       return null;
@@ -1492,21 +1599,16 @@ function tryRedactDoubleQuotedStringValue(
     if (!needsJsonIsolation) {
       return null;
     }
-    let parsed: unknown;
-    try {
-      parsed = JSON.parse(rawSlice);
-    } catch {
-      return null;
-    }
-    if (typeof parsed !== "string") {
+    const parsed = parseJsonString(rawSlice);
+    if (parsed === null) {
       return null;
     }
     return buildDecodedDanglingBridgeTail(
       input,
       spanCandidate,
       parsed,
-      depth,
       ctx,
+      () => redactAtDepth(parsed, depth + 1),
     );
   }
 
@@ -1517,11 +1619,8 @@ function tryRedactDoubleQuotedStringValue(
     return null;
   }
 
-  try {
-    const parsed: unknown = JSON.parse(rawSlice);
-    if (typeof parsed !== "string") {
-      return null;
-    }
+  const parsed = parseJsonString(rawSlice);
+  if (parsed !== null) {
     return redactParsedJsonStringStep(
       input,
       spanCandidate,
@@ -1530,21 +1629,20 @@ function tryRedactDoubleQuotedStringValue(
       true,
       ctx,
     );
-  } catch {
-    if (
-      hasEnclosingQuote(ctx.quoteStack, '"', 0) ||
-      !isStrictJsonStringStart(input, i)
-    ) {
-      return null;
-    }
-    // Malformed literal (e.g. unescaped newline/control char): isolate inner scan at depth + 1.
-    const rawInner = input.slice(i + 1, cursor);
-    const innerRedacted = redactAtDepth(rawInner, depth + 1);
-    return {
-      emitted: innerRedacted === rawInner ? rawSlice : `"${innerRedacted}"`,
-      nextIndex: afterEnd,
-    };
   }
+  if (
+    hasEnclosingQuote(ctx.quoteStack, '"', 0) ||
+    !isStrictJsonStringStart(input, i)
+  ) {
+    return null;
+  }
+  // Malformed literal (e.g. unescaped newline/control char): isolate inner scan at depth + 1.
+  const rawInner = input.slice(i + 1, cursor);
+  const innerRedacted = redactAtDepth(rawInner, depth + 1);
+  return {
+    emitted: innerRedacted === rawInner ? rawSlice : `"${innerRedacted}"`,
+    nextIndex: afterEnd,
+  };
 }
 
 function isCamelSensitiveKey(fullKey: string): boolean {
@@ -4265,14 +4363,19 @@ function runSecretScan(
   input: string,
   slice: ScanSlice,
   ctx: ScanContext,
-  onStep: (i: number, nextI: number, emitted: string) => boolean,
+  onStep: (
+    i: number,
+    nextI: number,
+    emitted: string,
+    popKeyQuote?: boolean,
+  ) => boolean,
   onChar?: (ch: string) => void,
 ): boolean {
   let i = slice.start;
   while (i < slice.end) {
     const step = stepRedactionAt(input, i, slice.depth, ctx);
     if (step) {
-      if (!onStep(i, step.nextIndex, step.emitted)) {
+      if (!onStep(i, step.nextIndex, step.emitted, step.popKeyQuote)) {
         return false;
       }
       if (!step.preserveCtx) {
@@ -4468,6 +4571,7 @@ interface CrossingStep {
   trimStart: number;
   trimEnd: number;
   replacement: string;
+  popKeyQuote: boolean;
 }
 
 interface NonStrictOuterSpans {
@@ -4497,7 +4601,7 @@ function simulateNonStrictOuterSpans(
     input,
     { start: simStart, end: cursor, depth: MAX_JSON_STRING_DEPTH },
     simCtx,
-    (stepI, nextI, emitted) => {
+    (stepI, nextI, emitted, popKeyQuote) => {
       const orig = input.slice(stepI, nextI);
       if (nextI > cursor) {
         const trimmed = trimStepSpan(orig, emitted, stepI);
@@ -4507,6 +4611,7 @@ function simulateNonStrictOuterSpans(
           trimStart: trimmed.start,
           trimEnd: trimmed.end,
           replacement: trimmed.replacement,
+          popKeyQuote: Boolean(popKeyQuote),
         };
         return false;
       }

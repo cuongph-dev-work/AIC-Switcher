@@ -715,7 +715,7 @@ describe("message catalog, error mapping, and edge helpers", () => {
     expect(redactSensitiveUiText(longBackslashes)).toBe("Bearer [REDACTED]");
     expect(performance.now() - bsStressStart).toBeLessThan(STRESS_BUDGET_MS);
 
-    // R6: O(n) backslash stress inside structured values (< 250ms instead of O(n^2))
+    // R6: O(n) backslash stress inside structured values (linear O(n) within STRESS_BUDGET_MS)
     const structBsStart = performance.now();
     expect(redactSensitiveUiText(`access_token: [${"\\".repeat(50_000)}]`)).toBe(
       "access_token: [REDACTED]",
@@ -2292,6 +2292,112 @@ describe("message catalog, error mapping, and edge helpers", () => {
       "bad \", near token=1\\u0020api_key=[ \"\na\"\n",
       "bad \", near token=[REDACTED]\"\na\"\n",
       2_000,
+    );
+
+    const decodedRegressionCases: ReadonlyArray<
+      readonly [input: string, expected: string, forbidden: readonly string[]]
+    > = [
+      [
+        'bad " near "x\\u002dapi\\u002dkey="my_secret_value" api_key=[1", "LIVE_SECRET"]',
+        'bad " near "x-api-key="[REDACTED]" api_key=[REDACTED]',
+        ["my_secret_value", "LIVE_SECRET"],
+      ],
+      [
+        'bad " near "x\\u002dapi\\u002dkey=" my_secret" api_key=[1", "LIVE_SECRET"]',
+        'bad " near "x-api-key="[REDACTED]" api_key=[REDACTED]',
+        ["my_secret", "LIVE_SECRET"],
+      ],
+      [
+        'bad " near "token\\u003dSECRET_api_key=[1".", "2"] api_key=[1", "LIVE_SECRET"]',
+        'bad " near "token=[REDACTED]"[REDACTED] api_key=[REDACTED]',
+        ["SECRET", "LIVE_SECRET"],
+      ],
+      [
+        'bad " near "x\\u002dapi\\u002dkey=[1", "2"] api_key=[1", "LIVE_SECRET"]',
+        'bad " near "x-api-key=[REDACTED]"[REDACTED] api_key=[REDACTED]',
+        ["LIVE_SECRET"],
+      ],
+      [
+        'bad " near "x\\u002dapi\\u002dkey=[1",\n"2"] api_key=[1", "LIVE_SECRET"]',
+        'bad " near "x-api-key=[REDACTED]"[REDACTED] api_key=[REDACTED]',
+        ["LIVE_SECRET"],
+      ],
+      [
+        'bad " near "x\\u002dapi\\u002dkey=[\\n  live_secret_val\\n  ", "other_secret"]',
+        'bad " near "x-api-key=[REDACTED]"[REDACTED]',
+        ["live_secret_val", "other_secret"],
+      ],
+      [
+        'bad " near "x\\u002dapi\\u002dkey=[\\n  token=INNER_SECRET\\n  live_secret_val\\n  ", "other_secret"]',
+        'bad " near "x-api-key=[REDACTED]"[REDACTED]',
+        ["INNER_SECRET", "live_secret_val", "other_secret"],
+      ],
+      [
+        'bad " near "x\\u002dapi\\u002dkey=[\\n} safe=1"',
+        'bad " near "x-api-key=[REDACTED]\\n} safe=1"',
+        [],
+      ],
+      [
+        'bad \\" near "x\\u002dapi\\u002dkey"\\\\t: "SECRET"',
+        'bad \\" near "x\\u002dapi\\u002dkey"\\\\t: "[REDACTED]"',
+        ["SECRET"],
+      ],
+      [
+        'bad " near "x\\u002dapi\\u002dkey=[1", "2"]secret_tail',
+        'bad " near "x-api-key=[REDACTED]"[REDACTED]',
+        ["secret_tail"],
+      ],
+      [
+        'bad " near "x\\u002dapi\\u002dkey=[1", "2"]["sk-secret"]',
+        'bad " near "x-api-key=[REDACTED]"[REDACTED]',
+        ["sk-secret"],
+      ],
+      [
+        'msg=\'bad " near "x\\u002dapi\\u002dkey="my_secret\', safe=\'ok\'',
+        'msg=\'bad " near "x-api-key="[REDACTED]\', safe=\'ok\'',
+        ["my_secret"],
+      ],
+      [
+        'msg=\'bad " near "x\\u002dapi\\u002dkey=[1", "my_secret\', safe=\'ok\'',
+        'msg=\'bad " near "x-api-key=[REDACTED]"[REDACTED]\', safe=\'ok\'',
+        ["my_secret"],
+      ],
+      [
+        'bad " near "token\\u003d"\\n" safe=1',
+        'bad " near "token\\u003d"\\n" safe=1',
+        [],
+      ],
+      [
+        'token=abc\\\\n\\"\n\\"next=1',
+        'token=[REDACTED]\\"\n\\"next=1',
+        ["abc"],
+      ],
+      [
+        'token=abc\\\\n\\"\\n\\"next=1',
+        'token=[REDACTED]\\"\\n\\"next=1',
+        ["abc"],
+      ],
+    ];
+    for (const [input, expected, forbidden] of decodedRegressionCases) {
+      const out = redactSensitiveUiText(input);
+      expect(out).toBe(expected);
+      expect(redactSensitiveUiText(out)).toBe(out);
+      for (const secret of forbidden) {
+        expect(out).not.toContain(secret);
+      }
+    }
+
+    const decodedMismatchStart = performance.now();
+    const repeatedMismatchedDecoded = `bad " near "${"tok\\u0065n=[\\n}".repeat(5_000)}"`;
+    const decodedMismatchOut = redactSensitiveUiText(repeatedMismatchedDecoded);
+    expect(decodedMismatchOut).toBe(
+      `bad " near "${"token=[REDACTED]\\n}".repeat(5_000)}"`,
+    );
+    expect(redactSensitiveUiText(decodedMismatchOut)).toBe(
+      decodedMismatchOut,
+    );
+    expect(performance.now() - decodedMismatchStart).toBeLessThan(
+      STRESS_BUDGET_MS,
     );
 
     expect(
