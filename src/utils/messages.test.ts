@@ -893,6 +893,51 @@ describe("message catalog, error mapping, and edge helpers", () => {
     expect(
       redactSensitiveUiText("open 'C:\\Users\\O'Connor\\state.json': denied"),
     ).toBe("open '[REDACTED]': denied");
+    expect(
+      redactSensitiveUiText("'C:\\Users\\Alice'\\nPermission denied"),
+    ).toBe("'[REDACTED]'\\nPermission denied");
+    expect(
+      redactSensitiveUiText("'C:\\Users\\Alice'\\nD:\\Users\\Bob\\state.json"),
+    ).toBe("'[REDACTED]'\\n[REDACTED]");
+    expect(redactSensitiveUiText("C:\\Users\\James'\\state.json")).toBe(
+      "[REDACTED]",
+    );
+
+    // Escaped-tab auth/KV, bare-token trailing dots, and truncated JSON escaped cookie stops
+    expect(redactSensitiveUiText("Bearer:\\tmy_opaque_secret")).toBe(
+      "Bearer:\\t[REDACTED]",
+    );
+    expect(redactSensitiveUiText("Bearer: \\tmy_opaque_secret")).toBe(
+      "Bearer: \\t[REDACTED]",
+    );
+    expect(redactSensitiveUiText("Bearer\\tmy_opaque_secret")).toBe(
+      "Bearer\\t[REDACTED]",
+    );
+    expect(redactSensitiveUiText('token=\\t"secret_value"')).toBe(
+      'token=\\t"[REDACTED]"',
+    );
+    expect(
+      redactSensitiveUiText('{"error":"line1\ntoken=\\\\tsecret_value"}'),
+    ).not.toContain("secret_value");
+    expect(redactSensitiveUiText("err\\tBearer tok1\\tBearer tok2")).toBe(
+      "err\\tBearer [REDACTED]\\tBearer [REDACTED]",
+    );
+
+    const skDotStress = `sk-${".".repeat(20_000)}`;
+    const skDotStart = performance.now();
+    expect(redactSensitiveUiText(skDotStress)).toBe(skDotStress);
+    expect(performance.now() - skDotStart).toBeLessThan(250);
+    expect(redactSensitiveUiText("sk-12345678901.")).toBe("sk-12345678901.");
+    expect(redactSensitiveUiText("ya29.1234567.")).toBe("ya29.1234567.");
+    expect(redactSensitiveUiText("sk-proj-1234567890ab.")).toBe(
+      "[REDACTED].",
+    );
+    expect(redactSensitiveUiText("sk-1234567890_token=secret")).toBe(
+      "sk-1234567890_token=[REDACTED]",
+    );
+    expect(
+      redactSensitiveUiText('{"error":"line1\\nCookie: sid=abc\\nSafe info'),
+    ).toBe('{"error":"line1\\nCookie: [REDACTED]\\nSafe info');
 
     const pathStressStart = performance.now();
     const spaceyUserPath = `C:\\Users\\John${" ".repeat(20_000)}\\file.json (os error 5)`;

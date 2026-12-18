@@ -200,6 +200,74 @@ function skipHorizontalWs(input: string, pos: number): number {
   return cursor;
 }
 
+const ESCAPED_TAB_LETTERS: ReadonlySet<string> = new Set(["t"]);
+const ESCAPED_LINE_BREAK_LETTERS: ReadonlySet<string> = new Set(["n", "r"]);
+
+function countLeadingBackslashes(input: string, pos: number): number {
+  let runEnd = pos;
+  while (runEnd < input.length && input[runEnd] === BACKSLASH_CHAR) {
+    runEnd += 1;
+  }
+  return runEnd - pos;
+}
+
+function escapedWsSeqLenAt(
+  input: string,
+  pos: number,
+  letters: ReadonlySet<string>,
+): number {
+  if (pos >= input.length || input[pos] !== BACKSLASH_CHAR) {
+    return 0;
+  }
+  const k = countLeadingBackslashes(input, pos);
+  if (pos + k >= input.length || !letters.has(input[pos + k])) {
+    return 0;
+  }
+  return k + 1;
+}
+
+function escapedTabLenAt(input: string, pos: number): number {
+  return escapedWsSeqLenAt(input, pos, ESCAPED_TAB_LETTERS);
+}
+
+function escapedLineBreakLenAt(input: string, pos: number): number {
+  return escapedWsSeqLenAt(input, pos, ESCAPED_LINE_BREAK_LETTERS);
+}
+
+function skipHorizontalWsOrEscapedTab(input: string, pos: number): number {
+  let cursor = pos;
+  while (cursor < input.length) {
+    if (HORIZONTAL_WS.has(input[cursor])) {
+      cursor += 1;
+      continue;
+    }
+    const tabLen = escapedTabLenAt(input, cursor);
+    if (tabLen > 0) {
+      cursor += tabLen;
+      continue;
+    }
+    break;
+  }
+  return cursor;
+}
+
+function skipHorizontalWsOrOddEscapedTab(input: string, pos: number): number {
+  let cursor = pos;
+  while (cursor < input.length) {
+    if (HORIZONTAL_WS.has(input[cursor])) {
+      cursor += 1;
+      continue;
+    }
+    const tabLen = escapedTabLenAt(input, cursor);
+    if (tabLen > 0 && (tabLen - 1) % 2 === 1) {
+      cursor += tabLen;
+      continue;
+    }
+    break;
+  }
+  return cursor;
+}
+
 function skipAllWs(input: string, pos: number): number {
   let cursor = pos;
   while (cursor < input.length && ALL_WS_CHARS.has(input[cursor])) {
@@ -325,24 +393,43 @@ function findCookieValueStart(
   return -1;
 }
 
+function scanCookieSingleLineEnd(input: string, start: number): number {
+  let end = start;
+  while (end < input.length && !LINE_BREAK_CHARS.has(input[end])) {
+    if (input[end] !== BACKSLASH_CHAR) {
+      end += 1;
+      continue;
+    }
+    const k = countLeadingBackslashes(input, end);
+    const afterBs = end + k;
+    if (afterBs >= input.length) {
+      return afterBs;
+    }
+    const nextCh = input[afterBs];
+    if (nextCh === "n" || nextCh === "r") {
+      return end;
+    }
+    if (k % 2 === 1 && ESCAPABLE_QUOTE_CHARS.has(nextCh)) {
+      end = afterBs + 1;
+      continue;
+    }
+    end = afterBs;
+  }
+  return end;
+}
+
 function scanCookieHeaderSpanEnd(
   input: string,
   start: number,
   cookieLineIndent: number,
 ): number {
-  let end = start;
-  while (end < input.length && !LINE_BREAK_CHARS.has(input[end])) {
-    end += 1;
-  }
+  let end = scanCookieSingleLineEnd(input, start);
   while (end < input.length && LINE_BREAK_CHARS.has(input[end])) {
     const nextLine = advanceSingleLineBreak(input, end);
     if (!isCookieContinuationLine(input, nextLine, cookieLineIndent)) {
       break;
     }
-    end = skipHorizontalWs(input, nextLine);
-    while (end < input.length && !LINE_BREAK_CHARS.has(input[end])) {
-      end += 1;
-    }
+    end = scanCookieSingleLineEnd(input, skipHorizontalWs(input, nextLine));
   }
   while (end > start && HORIZONTAL_WS.has(input[end - 1])) {
     end -= 1;
@@ -674,7 +761,15 @@ function scanUnquotedTokenEnd(input: string, start: number): number {
       }
       if (
         runEnd < input.length &&
-        (input[runEnd] === "n" || input[runEnd] === "r" || input[runEnd] === "t")
+        (input[runEnd] === "n" || input[runEnd] === "r")
+      ) {
+        break;
+      }
+      if (
+        end > start &&
+        (runEnd - end) % 2 === 1 &&
+        runEnd < input.length &&
+        input[runEnd] === "t"
       ) {
         break;
       }
@@ -802,7 +897,8 @@ function tryRedactBareToken(input: string, i: number): ScanStepResult | null {
     if (!input.startsWith(prefix, i)) {
       continue;
     }
-    let end = i + prefix.length;
+    const bodyStart = i + prefix.length;
+    let end = bodyStart;
     while (end < input.length) {
       const ch = input[end];
       if (isIdentChar(ch) || (allowDotOrDash && (ch === "-" || ch === "."))) {
@@ -811,10 +907,10 @@ function tryRedactBareToken(input: string, i: number): ScanStepResult | null {
         break;
       }
     }
-    if (end - (i + prefix.length) >= minSuffix) {
-      while (end > i + prefix.length + minSuffix && input[end - 1] === ".") {
-        end -= 1;
-      }
+    while (end > bodyStart && input[end - 1] === ".") {
+      end -= 1;
+    }
+    if (end - bodyStart >= minSuffix) {
       return { emitted: REDACT_MARKER, nextIndex: end };
     }
   }
@@ -905,15 +1001,22 @@ function findStandaloneAuthTokStart(input: string, i: number): number {
       after < input.length &&
       input.slice(i, after).toLowerCase() === scheme
     ) {
-      if (HORIZONTAL_WS.has(input[after])) {
-        return skipHorizontalWs(input, after);
+      if (HORIZONTAL_WS.has(input[after]) || escapedTabLenAt(input, after) > 0) {
+        return skipHorizontalWsOrEscapedTab(input, after);
       }
       if (
         input[after] === ":" &&
         after + 1 < input.length &&
         !LINE_BREAK_CHARS.has(input[after + 1])
       ) {
-        return skipHorizontalWs(input, after + 1);
+        const tokStart = skipHorizontalWsOrEscapedTab(input, after + 1);
+        if (
+          tokStart >= input.length ||
+          (tokStart === after + 1 && escapedLineBreakLenAt(input, tokStart) > 0)
+        ) {
+          return -1;
+        }
+        return tokStart;
       }
     }
   }
@@ -1045,14 +1148,11 @@ function tryRedactKeyValue(
     return null;
   }
 
-  const inlineWsPos = skipHorizontalWs(input, pos + 1);
-  const anyWsPos = skipAllWs(input, pos + 1);
+  const inlineWsPos = skipHorizontalWsOrOddEscapedTab(input, pos + 1);
+  const anyWsPos = skipAllWs(input, inlineWsPos);
 
   const lowerCompact = fullKey.toLowerCase().replace(/[-_]/g, "");
-  const isCookieKey =
-    lowerCompact === "cookie" ||
-    lowerCompact === "setcookie" ||
-    lowerCompact.endsWith("cookie");
+  const isCookieKey = lowerCompact.endsWith("cookie");
 
   // Branch A: unquoted Cookie / Set-Cookie header line, HTTP obs-fold continuations, or structured arrays/objects
   if (isCookieKey && !keyWasQuoted) {
@@ -1189,9 +1289,9 @@ function scanAndRedactSecrets(input: string, depth = 0): string {
     const isEscapedOpen = trailingBackslashes % 2 === 1;
     const step =
       tryRedactProxyKey(input, i) ??
-      tryRedactBareToken(input, i) ??
       tryRedactStandaloneAuth(input, i) ??
       tryRedactKeyValue(input, i, openQuote) ??
+      tryRedactBareToken(input, i) ??
       tryRedactDoubleQuotedStringValue(input, i, depth, isEscapedOpen, noUnescapedQuoteState);
 
     if (step) {
@@ -1285,21 +1385,34 @@ function isInternalPathApostrophe(
   input: string,
   j: number,
   bodyStart: number,
+  openedBySingleQuote: boolean,
 ): boolean {
   if (j <= bodyStart || isAsciiWhitespace(input[j - 1]) || j + 1 >= input.length) {
     return false;
   }
   const next = input[j + 1];
-  return (
-    isAsciiAlnumChar(next) ||
-    next.charCodeAt(0) >= 0x80 ||
-    next === BACKSLASH_CHAR ||
-    next === "/"
-  );
+  if (isAsciiAlnumChar(next) || next.charCodeAt(0) >= 0x80) {
+    return true;
+  }
+  if (openedBySingleQuote) {
+    return false;
+  }
+  if (next === "/") {
+    return true;
+  }
+  if (next === BACKSLASH_CHAR) {
+    const afterNext = j + 2 < input.length ? input[j + 2] : "";
+    return afterNext !== "n" && afterNext !== "r" && afterNext !== "t";
+  }
+  return false;
 }
 
 // Single-pass O(n) boundary scanner for Windows user profile paths (supports spaces in usernames).
-function findWindowsUserPathEnd(input: string, bodyStart: number): number {
+function findWindowsUserPathEnd(
+  input: string,
+  bodyStart: number,
+  openedBySingleQuote: boolean,
+): number {
   let j = bodyStart;
   let segmentHasDot = false;
   let parenDepth = 0;
@@ -1312,21 +1425,24 @@ function findWindowsUserPathEnd(input: string, bodyStart: number): number {
       continue;
     }
     if (j > bodyStart && startsAdjacentWindowsPath(input, j)) {
+      if (pendingSpaceBreak !== -1) {
+        return pendingSpaceBreak;
+      }
       const escStart = escapedWsPrefixStart(input, j);
-      const stop =
-        escStart < j && escStart >= bodyStart
-          ? escStart
-          : input[j - 1] === " "
-            ? j - 1
-            : j;
-      return pendingSpaceBreak !== -1 ? pendingSpaceBreak : stop;
+      if (escStart < j && escStart >= bodyStart) {
+        return escStart;
+      }
+      if (input[j - 1] === " ") {
+        return j - 1;
+      }
+      return j;
     }
     const ch = input[j];
     if (isAsciiControlChar(ch) || WINDOWS_PATH_HARD_STOP_CHARS.has(ch)) {
       break;
     }
     if (ch === "'") {
-      if (isInternalPathApostrophe(input, j, bodyStart)) {
+      if (isInternalPathApostrophe(input, j, bodyStart, openedBySingleQuote)) {
         j += 1;
         continue;
       }
@@ -1401,7 +1517,8 @@ function redactWindowsUserPaths(input: string): string {
       !isAsciiAlnumChar(input[start - 1]) ||
       hasAnyEscapedWsBefore(input, start);
     if (start >= cursor && validBoundary) {
-      const end = findWindowsUserPathEnd(input, bodyStart);
+      const openedBySingleQuote = start > 0 && input[start - 1] === "'";
+      const end = findWindowsUserPathEnd(input, bodyStart, openedBySingleQuote);
       out += input.slice(cursor, start);
       out += REDACT_MARKER;
       cursor = end;
