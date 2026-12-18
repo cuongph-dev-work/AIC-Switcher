@@ -3627,9 +3627,13 @@ fn redact_non_strict_json_string_value(
         .min(raw_inner.len());
     let p_trim = maps.start_map[trim_rel];
 
-    let mut must_merge_crossing = json_spans
-        .iter()
-        .any(|s| s.start <= p_start && s.end > p_start);
+    let cr_splits_escape = cr_rel > 0
+        && cr_rel < raw_inner.len()
+        && maps.start_map[cr_rel] == maps.start_map[cr_rel - 1];
+    let mut must_merge_crossing = cr_splits_escape
+        || json_spans
+            .iter()
+            .any(|s| s.start <= p_start && s.end > p_start);
     if !must_merge_crossing
         && json_spans
             .iter()
@@ -3709,6 +3713,141 @@ fn redact_non_strict_json_string_value(
     })
 }
 
+#[derive(Clone, Copy)]
+struct JsonStringStepOpts {
+    depth: usize,
+    strip_paths: bool,
+    emit_unchanged_strict: bool,
+}
+
+fn match_decoded_json_sensitive_key(parsed: &str) -> Option<(&str, SensitiveKeyKind)> {
+    let bytes = parsed.as_bytes();
+    if bytes.is_empty()
+        || !parsed.is_ascii()
+        || bytes.iter().any(|&b| !is_key_namespace_byte(b))
+    {
+        return None;
+    }
+    let mut pos = 0usize;
+    while pos < bytes.len() {
+        while pos < bytes.len() && is_key_boundary(bytes[pos]) {
+            pos += 1;
+        }
+        if pos >= bytes.len() {
+            break;
+        }
+        let seg_start = pos;
+        while pos < bytes.len() && !is_key_boundary(bytes[pos]) {
+            pos += 1;
+        }
+        let seg_end = pos;
+        let is_final_or_colon_ns = seg_end == bytes.len()
+            || (bytes[seg_end] == b':'
+                && bytes.len() - (seg_end + 1) <= MAX_KEY_NAMESPACE_SCAN_LEN);
+        if !is_final_or_colon_ns {
+            continue;
+        }
+        let seg = &parsed[seg_start..seg_end];
+        let kind = classify_sensitive_key(seg);
+        if kind != SensitiveKeyKind::None {
+            return Some((seg, kind));
+        }
+    }
+    None
+}
+
+fn redact_parsed_json_string_step(
+    input: &str,
+    span: JsonSpanCandidate,
+    parsed: &str,
+    opts: JsonStringStepOpts,
+    ctx: &mut ScanContext,
+    out: &mut String,
+) -> Option<RedactionStep> {
+    let bytes = input.as_bytes();
+    let strict_start =
+        !ctx.quote_stack.contains(&(b'"', 0)) && is_strict_json_string_start(bytes, span.start);
+    if !strict_start {
+        let res = redact_non_strict_json_string_value(
+            input,
+            span,
+            parsed,
+            opts.depth,
+            opts.strip_paths,
+            ctx,
+        )?;
+        out.push_str(&res.emitted);
+        return Some(RedactionStep {
+            next_idx: res.next_idx,
+            pop_count: 0,
+            preserve_ctx: res.preserve_ctx,
+        });
+    }
+    let redacted = redact_at_depth(parsed, opts.depth + 1, opts.strip_paths);
+    if redacted == parsed {
+        if !opts.emit_unchanged_strict {
+            return None;
+        }
+        out.push_str(&input[span.start..span.after_end]);
+    } else {
+        let encoded = serde_json::to_string(&redacted).ok()?;
+        out.push_str(&encoded);
+    }
+    Some(RedactionStep {
+        next_idx: span.after_end,
+        pop_count: 0,
+        preserve_ctx: false,
+    })
+}
+
+fn try_redact_escaped_json_key_before_colon(
+    input: &str,
+    span: JsonSpanCandidate,
+    after_ws: usize,
+    opts: JsonStringStepOpts,
+    ctx: &mut ScanContext,
+    out: &mut String,
+) -> Option<RedactionStep> {
+    let raw_slice = &input[span.start..span.after_end];
+    let parsed = serde_json::from_str::<String>(raw_slice).ok()?;
+    if let Some((seg, key_kind)) = match_decoded_json_sensitive_key(&parsed) {
+        let bytes = input.as_bytes();
+        let is_auth_header = ends_with_ignore_ascii_case(seg, AUTHORIZATION_KEY_SUFFIX);
+        let val_pos = resolve_val_pos_after_delim(input, bytes, after_ws, false, is_auth_header);
+        if let Some((next_idx, pop_count)) = try_redact_key_value_body(
+            input,
+            bytes,
+            KvBodyMeta {
+                emit_start: span.start,
+                val_pos,
+                full_key: seg,
+                key_kind,
+                key_was_quoted: true,
+                pop_count: 0,
+            },
+            ctx,
+            out,
+        ) {
+            return Some(RedactionStep {
+                next_idx,
+                pop_count,
+                preserve_ctx: false,
+            });
+        }
+    }
+    redact_parsed_json_string_step(
+        input,
+        span,
+        &parsed,
+        JsonStringStepOpts {
+            emit_unchanged_strict: false,
+            ..opts
+        },
+        ctx,
+        out,
+    )
+}
+
 fn try_redact_double_quoted_json_string(
     input: &str,
     bytes: &[u8],
@@ -3731,79 +3870,33 @@ fn try_redact_double_quoted_json_string(
         return None;
     };
     let after_end = cursor + 1;
-    let after_ws = skip_all_ascii_ws(bytes, after_end);
-    let raw_slice = &input[i..after_end];
+    let span = JsonSpanCandidate {
+        start: i,
+        cursor,
+        after_end,
+    };
+    let after_ws = skip_kv_delim_ws(bytes, after_end, true, false);
     if bytes.get(after_ws) == Some(&b':') {
-        if !needs_json_isolation || raw_slice == "\"\"" {
+        if !needs_json_isolation {
             return None;
         }
-        let parsed = serde_json::from_str::<String>(raw_slice).ok()?;
-        if !parsed.is_empty() && parsed.is_ascii() && !parsed.bytes().any(is_key_boundary) {
-            let key_kind = classify_sensitive_key(&parsed);
-            if key_kind != SensitiveKeyKind::None {
-                let is_auth_header =
-                    ends_with_ignore_ascii_case(&parsed, AUTHORIZATION_KEY_SUFFIX);
-                let val_pos =
-                    resolve_val_pos_after_delim(input, bytes, after_ws, false, is_auth_header);
-                if let Some((next_idx, pop_count)) = try_redact_key_value_body(
-                    input,
-                    bytes,
-                    KvBodyMeta {
-                        emit_start: i,
-                        val_pos,
-                        full_key: &parsed,
-                        key_kind,
-                        key_was_quoted: true,
-                        pop_count: 0,
-                    },
-                    ctx,
-                    out,
-                ) {
-                    return Some(RedactionStep {
-                        next_idx,
-                        pop_count,
-                        preserve_ctx: false,
-                    });
-                }
-            }
-        }
-        let strict_start =
-            !ctx.quote_stack.contains(&(b'"', 0)) && is_strict_json_string_start(bytes, i);
-        if !strict_start {
-            let res = redact_non_strict_json_string_value(
-                input,
-                JsonSpanCandidate {
-                    start: i,
-                    cursor,
-                    after_end,
-                },
-                &parsed,
+        return try_redact_escaped_json_key_before_colon(
+            input,
+            span,
+            after_ws,
+            JsonStringStepOpts {
                 depth,
                 strip_paths,
-                ctx,
-            )?;
-            out.push_str(&res.emitted);
-            return Some(RedactionStep {
-                next_idx: res.next_idx,
-                pop_count: 0,
-                preserve_ctx: res.preserve_ctx,
-            });
-        }
-        let redacted = redact_at_depth(&parsed, depth + 1, strip_paths);
-        if redacted == parsed {
-            return None;
-        }
-        let encoded = serde_json::to_string(&redacted).ok()?;
-        out.push_str(&encoded);
-        return Some(RedactionStep {
-            next_idx: after_end,
-            pop_count: 0,
-            preserve_ctx: false,
-        });
+                emit_unchanged_strict: false,
+            },
+            ctx,
+            out,
+        );
     }
     if !is_closing_double_quote_boundary(bytes, after_end) {
         return None;
     }
+    let raw_slice = &input[i..after_end];
     if raw_slice == "\"\"" {
         out.push_str(raw_slice);
         return Some(RedactionStep {
@@ -3815,42 +3908,15 @@ fn try_redact_double_quoted_json_string(
     if !needs_json_isolation {
         return None;
     }
-    let strict_start = !ctx.quote_stack.contains(&(b'"', 0)) && is_strict_json_string_start(bytes, i);
+    let opts = JsonStringStepOpts {
+        depth,
+        strip_paths,
+        emit_unchanged_strict: true,
+    };
     if let Ok(parsed) = serde_json::from_str::<String>(raw_slice) {
-        if !strict_start {
-            let res = redact_non_strict_json_string_value(
-                input,
-                JsonSpanCandidate {
-                    start: i,
-                    cursor,
-                    after_end,
-                },
-                &parsed,
-                depth,
-                strip_paths,
-                ctx,
-            )?;
-            out.push_str(&res.emitted);
-            return Some(RedactionStep {
-                next_idx: res.next_idx,
-                pop_count: 0,
-                preserve_ctx: res.preserve_ctx,
-            });
-        }
-        let redacted = redact_at_depth(&parsed, depth + 1, strip_paths);
-        if redacted == parsed {
-            out.push_str(raw_slice);
-        } else {
-            let encoded = serde_json::to_string(&redacted).unwrap_or_else(|_| raw_slice.to_string());
-            out.push_str(&encoded);
-        }
-        return Some(RedactionStep {
-            next_idx: after_end,
-            pop_count: 0,
-            preserve_ctx: false,
-        });
+        return redact_parsed_json_string_step(input, span, &parsed, opts, ctx, out);
     }
-    if !strict_start {
+    if ctx.quote_stack.contains(&(b'"', 0)) || !is_strict_json_string_start(bytes, i) {
         return None;
     }
     let raw_inner = &input[i + 1..cursor];
@@ -6711,6 +6777,51 @@ mod tests {
                 r#"{"\"foo": "api_key=[REDACTED]"}"#,
                 &["SECRET"][..],
             ),
+            (
+                r#"{"headers.x\u002dapi\u002dkey": "SECRET"}"#,
+                r#"{"headers.x\u002dapi\u002dkey": "[REDACTED]"}"#,
+                &["SECRET"][..],
+            ),
+            (
+                r#"{"oauth.access\u005ftoken": "SECRET"}"#,
+                r#"{"oauth.access\u005ftoken": "[REDACTED]"}"#,
+                &["SECRET"][..],
+            ),
+            (
+                r#"{"headers\u002fauthorization": "CustomScheme SECRET"}"#,
+                r#"{"headers\u002fauthorization": "[REDACTED]"}"#,
+                &["SECRET"][..],
+            ),
+            (
+                r#"{"token\u003av1": "SECRET"}"#,
+                r#"{"token\u003av1": "[REDACTED]"}"#,
+                &["SECRET"][..],
+            ),
+            (
+                r#"{"auth.token\u003av1": "SECRET"}"#,
+                r#"{"auth.token\u003av1": "[REDACTED]"}"#,
+                &["SECRET"][..],
+            ),
+            (
+                r#"{"err":"x\u002dapi\u002dkey"\t: "secret""#,
+                r#"{"err":"x\u002dapi\u002dkey"\t: "[REDACTED]""#,
+                &["secret"][..],
+            ),
+            (
+                r#"bad " near "token\u003dSECRET\token=[1".", "2"]"#,
+                r#"bad " near "token=[REDACTED]\token=[REDACTED]"[REDACTED]"#,
+                &["SECRET"][..],
+            ),
+            (
+                r#"bad " near "token\u003dSECRET\refresh_token=[1".", "2"]"#,
+                r#"bad " near "token=[REDACTED]\refresh_token=[REDACTED]"[REDACTED]"#,
+                &["SECRET"][..],
+            ),
+            (
+                r#"bad " near "token\u003dSECRET_1 \u0041_api_key=[1".", "2"]"#,
+                r#"bad " near "token=[REDACTED] A_api_key=[REDACTED]"[REDACTED]"#,
+                &["SECRET_1"][..],
+            ),
         ];
         for (input, expected, forbidden) in secret_cases {
             let out = redact_sensitive_text(input);
@@ -7819,6 +7930,10 @@ mod tests {
             ),
             (
                 r#"{"\u0043:/Temp/secret_dir/file.txt": "ok"}"#,
+                r#"{"[REDACTED]": "ok"}"#,
+            ),
+            (
+                r#"{"C:\/Users\/token\/state.json": "ok"}"#,
                 r#"{"[REDACTED]": "ok"}"#,
             ),
         ] {

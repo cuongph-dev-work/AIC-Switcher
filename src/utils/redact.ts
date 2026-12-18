@@ -1105,28 +1105,29 @@ function redactNonStrictJsonStringValue(
   );
   const pTrim = maps.startMap[trimRel];
 
-  let mustMergeCrossing = jsonSpans.some(
-    (s) => s.start <= pStart && s.end > pStart,
-  );
-  let resolvedMustMergeCrossing =
-    mustMergeCrossing ||
-    (jsonSpans.some((s) => s.start > pStart && s.start < pTrim) &&
-      (() => {
-        const tailSpans = collectRedactAtDepthSpans(
-          parsed.slice(pStart),
-          depth + 1,
-        );
-        return jsonSpans.some(
-          (s) =>
-            s.start > pStart &&
-            s.start < pTrim &&
-            !tailSpans.some(
-              (ts) => pStart + ts.start === s.start && pStart + ts.end === s.end,
-            ),
-        );
-      })());
+  const crSplitsEscape =
+    crRel > 0 &&
+    crRel < rawInner.length &&
+    maps.startMap[crRel] === maps.startMap[crRel - 1];
+  let mustMergeCrossing =
+    crSplitsEscape ||
+    jsonSpans.some((s) => s.start <= pStart && s.end > pStart);
+  if (
+    !mustMergeCrossing &&
+    jsonSpans.some((s) => s.start > pStart && s.start < pTrim)
+  ) {
+    const tailSpans = collectRedactAtDepthSpans(parsed.slice(pStart), depth + 1);
+    mustMergeCrossing = jsonSpans.some(
+      (s) =>
+        s.start > pStart &&
+        s.start < pTrim &&
+        !tailSpans.some(
+          (ts) => pStart + ts.start === s.start && pStart + ts.end === s.end,
+        ),
+    );
+  }
 
-  if (!resolvedMustMergeCrossing) {
+  if (!mustMergeCrossing) {
     const prefixSpans = jsonSpans.filter((s) => s.end <= pStart);
     const prefixOuterSpans = outerSpans.filter((s) => s.end <= pStart);
     if (allSpansCoveredBy(prefixSpans, prefixOuterSpans)) {
@@ -1184,6 +1185,112 @@ function redactNonStrictJsonStringValue(
   };
 }
 
+const DECODED_JSON_KEY_NAMESPACE_REGEX = /^[A-Za-z0-9_./:-]+$/;
+
+function matchDecodedJsonSensitiveKey(
+  parsed: string,
+): { key: string; kind: SensitiveKeyKind } | null {
+  if (parsed.length === 0 || !DECODED_JSON_KEY_NAMESPACE_REGEX.test(parsed)) {
+    return null;
+  }
+  let pos = 0;
+  while (pos < parsed.length) {
+    while (pos < parsed.length && isKeyBoundaryChar(parsed[pos])) {
+      pos += 1;
+    }
+    if (pos >= parsed.length) {
+      break;
+    }
+    const segStart = pos;
+    while (pos < parsed.length && !isKeyBoundaryChar(parsed[pos])) {
+      pos += 1;
+    }
+    const segEnd = pos;
+    const isFinalOrColonNs =
+      segEnd === parsed.length ||
+      (parsed[segEnd] === ":" &&
+        parsed.length - (segEnd + 1) <= MAX_KEY_NAMESPACE_SCAN_LEN);
+    if (!isFinalOrColonNs) {
+      continue;
+    }
+    const seg = parsed.slice(segStart, segEnd);
+    const kind = classifySensitiveKey(seg);
+    if (kind !== "none") {
+      return { key: seg, kind };
+    }
+  }
+  return null;
+}
+
+function redactParsedJsonStringStep(
+  input: string,
+  span: JsonSpanCandidate,
+  parsed: string,
+  depth: number,
+  emitUnchangedStrict: boolean,
+  ctx: ScanContext,
+): ScanStepResult | null {
+  const afterEnd = span.cursor + 1;
+  const strictStart =
+    !hasEnclosingQuote(ctx.quoteStack, '"', 0) &&
+    isStrictJsonStringStart(input, span.start);
+  if (!strictStart) {
+    return redactNonStrictJsonStringValue(input, span, parsed, depth, ctx);
+  }
+  const redacted = redactAtDepth(parsed, depth + 1);
+  if (redacted === parsed) {
+    if (!emitUnchangedStrict) {
+      return null;
+    }
+    return { emitted: input.slice(span.start, afterEnd), nextIndex: afterEnd };
+  }
+  return {
+    emitted: JSON.stringify(redacted),
+    nextIndex: afterEnd,
+  };
+}
+
+function tryRedactEscapedJsonKeyBeforeColon(
+  input: string,
+  span: JsonSpanCandidate,
+  afterWs: number,
+  depth: number,
+  ctx: ScanContext,
+): ScanStepResult | null {
+  const afterEnd = span.cursor + 1;
+  const rawSlice = input.slice(span.start, afterEnd);
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(rawSlice);
+  } catch {
+    return null;
+  }
+  if (typeof parsed !== "string") {
+    return null;
+  }
+  const matched = matchDecodedJsonSensitiveKey(parsed);
+  if (matched) {
+    const kvStep = tryRedactKeyValueBody(
+      input,
+      span.start,
+      {
+        pos: afterWs,
+        fullKey: matched.key,
+        keyKind: matched.kind,
+        keyWasQuoted: true,
+        allowDoubleTab: false,
+      },
+      ctx.quoteStack,
+      ctx.containerStack,
+      ctx.multilineFailBudget,
+    );
+    if (kvStep) {
+      return kvStep;
+    }
+  }
+  return redactParsedJsonStringStep(input, span, parsed, depth, false, ctx);
+}
+
 function tryRedactDoubleQuotedStringValue(
   input: string,
   i: number,
@@ -1209,68 +1316,25 @@ function tryRedactDoubleQuotedStringValue(
 
   const { cursor, needsJsonIsolation } = span;
   const afterEnd = cursor + 1;
-  const afterWs = skipAllWs(input, afterEnd);
-  const rawSlice = input.slice(i, afterEnd);
+  const spanCandidate: JsonSpanCandidate = { start: i, cursor };
+  const afterWs = skipWsAndEscapedTabs(input, afterEnd, true, false);
   if (afterWs < input.length && input[afterWs] === ":") {
-    if (!needsJsonIsolation || rawSlice === '""') {
+    if (!needsJsonIsolation) {
       return null;
     }
-    let parsed: unknown;
-    try {
-      parsed = JSON.parse(rawSlice);
-    } catch {
-      return null;
-    }
-    if (typeof parsed !== "string") {
-      return null;
-    }
-    if (parsed.length > 0 && /^[A-Za-z0-9_-]+$/.test(parsed)) {
-      const keyKind = classifySensitiveKey(parsed);
-      if (keyKind !== "none") {
-        const kvStep = tryRedactKeyValueBody(
-          input,
-          i,
-          {
-            pos: afterWs,
-            fullKey: parsed,
-            keyKind,
-            keyWasQuoted: true,
-            allowDoubleTab: false,
-          },
-          ctx.quoteStack,
-          ctx.containerStack,
-          ctx.multilineFailBudget,
-        );
-        if (kvStep) {
-          return kvStep;
-        }
-      }
-    }
-    const strictStart =
-      !hasEnclosingQuote(ctx.quoteStack, '"', 0) &&
-      isStrictJsonStringStart(input, i);
-    if (!strictStart) {
-      return redactNonStrictJsonStringValue(
-        input,
-        { start: i, cursor },
-        parsed,
-        depth,
-        ctx,
-      );
-    }
-    const redacted = redactAtDepth(parsed, depth + 1);
-    if (redacted === parsed) {
-      return null;
-    }
-    return {
-      emitted: JSON.stringify(redacted),
-      nextIndex: afterEnd,
-    };
+    return tryRedactEscapedJsonKeyBeforeColon(
+      input,
+      spanCandidate,
+      afterWs,
+      depth,
+      ctx,
+    );
   }
   if (!isClosingDoubleQuoteBoundary(input, afterEnd)) {
     return null;
   }
 
+  const rawSlice = input.slice(i, afterEnd);
   if (rawSlice === '""') {
     return { emitted: rawSlice, nextIndex: afterEnd };
   }
@@ -1278,33 +1342,24 @@ function tryRedactDoubleQuotedStringValue(
     return null;
   }
 
-  const strictStart =
-    !hasEnclosingQuote(ctx.quoteStack, '"', 0) &&
-    isStrictJsonStringStart(input, i);
   try {
     const parsed: unknown = JSON.parse(rawSlice);
     if (typeof parsed !== "string") {
       return null;
     }
-    if (!strictStart) {
-      return redactNonStrictJsonStringValue(
-        input,
-        { start: i, cursor },
-        parsed,
-        depth,
-        ctx,
-      );
-    }
-    const redacted = redactAtDepth(parsed, depth + 1);
-    if (redacted === parsed) {
-      return { emitted: rawSlice, nextIndex: afterEnd };
-    }
-    return {
-      emitted: JSON.stringify(redacted),
-      nextIndex: afterEnd,
-    };
+    return redactParsedJsonStringStep(
+      input,
+      spanCandidate,
+      parsed,
+      depth,
+      true,
+      ctx,
+    );
   } catch {
-    if (!strictStart) {
+    if (
+      hasEnclosingQuote(ctx.quoteStack, '"', 0) ||
+      !isStrictJsonStringStart(input, i)
+    ) {
       return null;
     }
     // Malformed literal (e.g. unescaped newline/control char): isolate inner scan at depth + 1.
@@ -3238,6 +3293,16 @@ function tryRedactBareToken(input: string, i: number): ScanStepResult | null {
   return end === null ? null : { emitted: REDACT_MARKER, nextIndex: end };
 }
 
+const ASCII_UPPER_A = "A".charCodeAt(0);
+const ASCII_UPPER_Z = "Z".charCodeAt(0);
+const ASCII_CASE_OFFSET = "a".charCodeAt(0) - ASCII_UPPER_A;
+const STANDALONE_AUTH_FIRST_CHARS = new Set(
+  STANDALONE_AUTH_SCHEMES.flatMap((scheme) => [
+    scheme[0],
+    scheme[0].toUpperCase(),
+  ]),
+);
+
 function startsWithAsciiIgnoreCase(
   input: string,
   start: number,
@@ -3248,7 +3313,8 @@ function startsWithAsciiIgnoreCase(
   }
   for (let k = 0; k < lowerNeedle.length; k += 1) {
     const ch = input.charCodeAt(start + k);
-    const lower = ch >= 65 && ch <= 90 ? ch + 32 : ch;
+    const lower =
+      ch >= ASCII_UPPER_A && ch <= ASCII_UPPER_Z ? ch + ASCII_CASE_OFFSET : ch;
     if (lower !== lowerNeedle.charCodeAt(k)) {
       return false;
     }
@@ -3257,8 +3323,7 @@ function startsWithAsciiIgnoreCase(
 }
 
 function findStandaloneAuthTokStart(input: string, i: number): number {
-  const first = input.charCodeAt(i);
-  if (first !== 66 && first !== 98) {
+  if (!STANDALONE_AUTH_FIRST_CHARS.has(input[i])) {
     return -1;
   }
   for (const scheme of STANDALONE_AUTH_SCHEMES) {

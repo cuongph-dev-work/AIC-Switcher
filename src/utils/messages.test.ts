@@ -2057,6 +2057,46 @@ describe("message catalog, error mapping, and edge helpers", () => {
         '{"C:\\/Users\\/Alice\\/state.json": "ok"}',
         '{"[REDACTED]": "ok"}',
       ],
+      [
+        '{"C:\\/Users\\/token\\/state.json": "ok"}',
+        '{"[REDACTED]": "ok"}',
+      ],
+      [
+        '{"headers.x\\u002dapi\\u002dkey": "SECRET"}',
+        '{"headers.x\\u002dapi\\u002dkey": "[REDACTED]"}',
+      ],
+      [
+        '{"oauth.access\\u005ftoken": "SECRET"}',
+        '{"oauth.access\\u005ftoken": "[REDACTED]"}',
+      ],
+      [
+        '{"headers\\u002fauthorization": "CustomScheme SECRET"}',
+        '{"headers\\u002fauthorization": "[REDACTED]"}',
+      ],
+      [
+        '{"token\\u003av1": "SECRET"}',
+        '{"token\\u003av1": "[REDACTED]"}',
+      ],
+      [
+        '{"auth.token\\u003av1": "SECRET"}',
+        '{"auth.token\\u003av1": "[REDACTED]"}',
+      ],
+      [
+        '{"err":"x\\u002dapi\\u002dkey"\\t: "secret"',
+        '{"err":"x\\u002dapi\\u002dkey"\\t: "[REDACTED]"',
+      ],
+      [
+        'bad " near "token\\u003dSECRET\\token=[1".", "2"]',
+        'bad " near "token=[REDACTED]\\token=[REDACTED]"[REDACTED]',
+      ],
+      [
+        'bad " near "token\\u003dSECRET\\refresh_token=[1".", "2"]',
+        'bad " near "token=[REDACTED]\\refresh_token=[REDACTED]"[REDACTED]',
+      ],
+      [
+        'bad " near "token\\u003dSECRET_1 \\u0041_api_key=[1".", "2"]',
+        'bad " near "token=[REDACTED] A_api_key=[REDACTED]"[REDACTED]',
+      ],
     ] as const;
 
     for (const [input, expected] of [
