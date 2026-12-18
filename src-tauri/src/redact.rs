@@ -3188,7 +3188,6 @@ fn try_redact_key_value(
     )
 }
 
-const LINE_PARITY_SLOT_COUNT: usize = 9;
 const SLOT_DQ_D0: usize = 0;
 const SLOT_SQ_D0: usize = 1;
 const SLOT_BT_D0: usize = 2;
@@ -3198,6 +3197,8 @@ const SLOT_DQ_D3: usize = 5;
 const SLOT_SQ_D3: usize = 6;
 const SLOT_DQ_D7: usize = 7;
 const SLOT_SQ_D7: usize = 8;
+const LINE_PARITY_SLOT_COUNT: usize = SLOT_SQ_D7 + 1;
+const _: () = assert!(LINE_PARITY_SLOT_COUNT <= u16::BITS as usize);
 
 fn quote_parity_slot(q: u8, depth: usize) -> Option<usize> {
     match (q, depth) {
@@ -3230,14 +3231,14 @@ fn is_stray_closing_quote_at(
     valid_prev && is_closing_quote_after_ws(bytes, quote_end)
 }
 
-fn scan_quote_parity_in_range(
+fn for_each_quote_on_line(
     bytes: &[u8],
     start: usize,
     end: usize,
     q: u8,
     depth: usize,
-) -> (bool, usize) {
-    let mut odd = false;
+    mut on_quote: impl FnMut(usize, usize),
+) -> usize {
     let mut bs = 0usize;
     let mut p = start;
     while p < end {
@@ -3253,11 +3254,25 @@ fn scan_quote_parity_in_range(
         let cur_bs = bs;
         bs = 0;
         if b == q && quote_depth_from_backslashes(b, cur_bs) == Some(depth) {
-            odd = !odd;
+            on_quote(p, cur_bs);
         }
         p += 1;
     }
-    (odd, p)
+    p
+}
+
+fn scan_quote_parity_in_range(
+    bytes: &[u8],
+    start: usize,
+    end: usize,
+    q: u8,
+    depth: usize,
+) -> (bool, usize) {
+    let mut odd = false;
+    let end_pos = for_each_quote_on_line(bytes, start, end, q, depth, |_, _| {
+        odd = !odd;
+    });
+    (odd, end_pos)
 }
 
 fn should_suppress_stray_single_quote(bytes: &[u8], i: usize, ctx: &mut ScanContext) -> bool {
@@ -3268,36 +3283,30 @@ fn should_suppress_stray_single_quote(bytes: &[u8], i: usize, ctx: &mut ScanCont
             }
         }
     }
-    let mut quotes = vec![(i, false)];
-    let mut bs = 0usize;
-    let mut p = i + 1;
-    while p < bytes.len() {
-        let b = bytes[p];
-        if matches!(b, b'\r' | b'\n') {
-            break;
+    let mut quotes = vec![(i, false, false)];
+    let line_end = for_each_quote_on_line(bytes, i + 1, bytes.len(), b'\'', 0, |p, cur_bs| {
+        let alnum_prev = cur_bs == 0 && p > 0 && bytes[p - 1].is_ascii_alphanumeric();
+        if alnum_prev && bytes.get(p + 1).is_some_and(u8::is_ascii_alphanumeric) {
+            return;
         }
-        if b == b'\\' {
-            bs += 1;
-            p += 1;
-            continue;
-        }
-        let cur_bs = bs;
-        bs = 0;
-        if b == b'\'' && quote_depth_from_backslashes(b'\'', cur_bs) == Some(0) {
-            let alnum_prev = cur_bs == 0 && p > 0 && bytes[p - 1].is_ascii_alphanumeric();
-            quotes.push((p, alnum_prev));
-        }
-        p += 1;
-    }
-    let line_end = p;
+        let bad_close = p + 1 < bytes.len()
+            && !is_closing_quote_after_ws(bytes, p + 1)
+            && !(bytes[p + 1] == b':' && p > 0 && !is_ascii_ws_byte(bytes[p - 1]));
+        quotes.push((p, alnum_prev, bad_close));
+    });
+    // Minimize (bad_closes, end_open, skipped_alnum_count) lexicographically across the line.
     let mut decisions = vec![(0usize, false); quotes.len()];
-    let mut false_score = (false, 0usize);
-    let mut true_score = (true, 0usize);
-    for (k, &(pos, alnum_prev)) in quotes.iter().enumerate().rev() {
+    let mut false_score = (0usize, false, 0usize);
+    let mut true_score = (0usize, true, 0usize);
+    for (k, &(pos, alnum_prev, bad_close)) in quotes.iter().enumerate().rev() {
         decisions[k] = (pos, false_score < true_score);
-        let next_true = false_score;
+        let next_true = (
+            false_score.0 + usize::from(bad_close),
+            false_score.1,
+            false_score.2,
+        );
         let next_false = if alnum_prev {
-            (false_score.0, false_score.1 + 1)
+            (false_score.0, false_score.1, false_score.2 + 1)
         } else {
             true_score
         };
@@ -3313,15 +3322,17 @@ fn should_suppress_stray_single_quote(bytes: &[u8], i: usize, ctx: &mut ScanCont
     suppress
 }
 
-/// Cached parity entry for `[pos, line_end)` (inclusive of the quote at `pos`).
+// Returns whether `[i, line_end)` contains an odd number of matching `(q, depth)` quotes, reusing and updating the per-slot cache.
 fn has_odd_remaining_quotes_on_line(
     bytes: &[u8],
     i: usize,
     q: u8,
     depth: usize,
-    slot_idx: usize,
     ctx: &mut ScanContext,
 ) -> bool {
+    let Some(slot_idx) = quote_parity_slot(q, depth) else {
+        return false;
+    };
     if let Some(cached) = ctx.line_quote_parity[slot_idx] {
         if cached.pos == i {
             return cached.odd;
@@ -3381,7 +3392,7 @@ fn consume_stray_closing_quote(
     let should_suppress = if slot_idx == SLOT_SQ_D0 {
         should_suppress_stray_single_quote(bytes, i, ctx)
     } else {
-        has_odd_remaining_quotes_on_line(bytes, i, q, depth, slot_idx, ctx)
+        has_odd_remaining_quotes_on_line(bytes, i, q, depth, ctx)
     };
     if should_suppress {
         ctx.unclosed_before_nl_mask &= !mask_bit;
@@ -3461,6 +3472,7 @@ struct SqLineParityCache {
 #[derive(Clone)]
 struct ScanContext {
     open_quote: Option<(u8, usize)>,
+    // SLOT_SQ_D0 is routed to `sq_line_parity` while sharing its index in `unclosed_before_nl_mask`.
     line_quote_parity: [Option<LineQuoteParity>; LINE_PARITY_SLOT_COUNT],
     sq_line_parity: Option<std::rc::Rc<SqLineParityCache>>,
     unclosed_before_nl_mask: u16,
@@ -3555,6 +3567,14 @@ fn apply_redaction_step(
     ctx.trailing_backslashes = 0;
 }
 
+fn mark_unclosed_quote_slots(quotes: &[(u8, usize)], mask: &mut u16) {
+    for &(q, depth) in quotes {
+        if let Some(slot) = quote_parity_slot(q, depth) {
+            *mask |= 1u16 << slot;
+        }
+    }
+}
+
 fn advance_scan_char(
     input: &str,
     bytes: &[u8],
@@ -3563,11 +3583,7 @@ fn advance_scan_char(
 ) -> Option<(char, usize)> {
     let ch = input[i..].chars().next()?;
     if ch == '\r' || ch == '\n' {
-        for &(q, depth) in &ctx.quote_stack {
-            if let Some(slot) = quote_parity_slot(q, depth) {
-                ctx.unclosed_before_nl_mask |= 1u16 << slot;
-            }
-        }
+        mark_unclosed_quote_slots(&ctx.quote_stack, &mut ctx.unclosed_before_nl_mask);
         ctx.quote_stack.clear();
         ctx.container_stack.clear();
         clear_quote_close_cache_from(&mut ctx.multiline_quote_close_pos, 0);
@@ -4297,9 +4313,19 @@ fn sync_ctx_after_range(
             .map_or(ctx.quote_stack.len(), |n| n.min(ctx.quote_stack.len()))
             .saturating_sub(pop_count);
         if let Some(len) = find_multiline_closing_quote_len(bytes, next_idx, base_len, ctx) {
+            if len < base_len {
+                mark_unclosed_quote_slots(
+                    &ctx.quote_stack[len..base_len],
+                    &mut ctx.unclosed_before_nl_mask,
+                );
+            }
             ctx.quote_stack.truncate(len);
             prune_container_stack(&mut ctx.container_stack, len);
         } else {
+            mark_unclosed_quote_slots(
+                &ctx.quote_stack[..base_len],
+                &mut ctx.unclosed_before_nl_mask,
+            );
             ctx.quote_stack.clear();
             ctx.container_stack.clear();
         }
@@ -9472,6 +9498,76 @@ mod tests {
                 "x;\"{}' foo' token=[REDACTED]\"; cookie: [REDACTED]",
                 &["s1", "s2", "s3"][..],
             ),
+            (
+                "a='api_key=[\n  1\n]\n' cookie: 's1' s2",
+                "a='api_key=[REDACTED]\n' cookie: [REDACTED]",
+                &["s1", "s2"][..],
+            ),
+            (
+                "x;\"api_key=[\n  1\n]\n\" cookie: \"s1\" s2",
+                "x;\"api_key=[REDACTED]\n\" cookie: [REDACTED]",
+                &["s1", "s2"][..],
+            ),
+            (
+                "a='cookie: s1\n s2\n' cookie: 's3' s4",
+                "a='cookie: [REDACTED]\n' cookie: [REDACTED]",
+                &["s1", "s2", "s3", "s4"][..],
+            ),
+            (
+                "a='line1\n{}' cookie: 'tok=' s2 don't",
+                "a='line1\n{}' cookie: [REDACTED]",
+                &["tok=", "s2"][..],
+            ),
+            (
+                "a='line1\n{}' cookie: 'tok=' s2 users'",
+                "a='line1\n{}' cookie: [REDACTED]",
+                &["tok=", "s2"][..],
+            ),
+            (
+                "{\"k\": \"v\"}' safe text ' cookie: 'tok=' s2 users'",
+                "{\"k\": \"v\"}' safe text ' cookie: [REDACTED]",
+                &["tok=", "s2"][..],
+            ),
+            (
+                "a='line1\n{}' cookie: '=tok=' s2 users'",
+                "a='line1\n{}' cookie: [REDACTED]",
+                &["=tok=", "s2"][..],
+            ),
+            (
+                "a='line1\n{}' cookie: ':tok:' s2 users'",
+                "a='line1\n{}' cookie: [REDACTED]",
+                &[":tok:", "s2"][..],
+            ),
+            (
+                "a='line1\n{}' cookie: ' s1 ' s2 don't",
+                "a='line1\n{}' cookie: [REDACTED]",
+                &["s1", "s2"][..],
+            ),
+            (
+                "a=\\\"line1\n\\\" cookie: \\\"s1\\\" s2",
+                "a=\\\"line1\n\\\" cookie: [REDACTED]",
+                &["s1", "s2"][..],
+            ),
+            (
+                "a=\\\"line1\n\" cookie: \"s1\" safe=ok",
+                "a=\\\"line1\n\" cookie: \"[REDACTED]\" safe=ok",
+                &["s1"][..],
+            ),
+            (
+                "a='line1\n\" cookie: \"s1\" safe=ok",
+                "a='line1\n\" cookie: \"[REDACTED]\" safe=ok",
+                &["s1"][..],
+            ),
+            (
+                "a=\\\\\\\"line1\n\\\\\\\" cookie: \\\\\\\"s1\\\\\\\" s2",
+                "a=\\\\\\\"line1\n\\\\\\\" cookie: [REDACTED]",
+                &["s1", "s2"][..],
+            ),
+            (
+                "a=\\\\\\\\\\\\\\\"line1\n\\\\\\\\\\\\\\\" cookie: \\\\\\\\\\\\\\\"s1\\\\\\\\\\\\\\\" s2",
+                "a=\\\\\\\\\\\\\\\"line1\n\\\\\\\\\\\\\\\" cookie: [REDACTED]",
+                &["s1", "s2"][..],
+            ),
         ];
         for (input, expected, forbidden) in secret_cases {
             let out = redact_sensitive_text(input);
@@ -9518,22 +9614,22 @@ mod tests {
             format!("{cross_line_d1_prefix}\na=\\\"line1\nbar\\\" cookie: \\\"s1\\\" s2");
         let expected_cross_line_d1 =
             format!("{cross_line_d1_prefix}\na=\\\"line1\nbar\\\" cookie: [REDACTED]");
-        let nonstrict_tail = "a".repeat(10_000);
+        let nonstrict_tail = "a".repeat(35_000);
         let nonstrict_d0_sq = format!(
             "{}{nonstrict_tail}",
-            "x;\"{}' \\u0074oken=s1\";".repeat(200)
+            "x;\"{}' \\u0074oken=s1\";".repeat(500)
         );
         let expected_nonstrict_d0_sq = format!(
             "{}{nonstrict_tail}",
-            "x;\"{}' token=[REDACTED]\";".repeat(200)
+            "x;\"{}' token=[REDACTED]\";".repeat(500)
         );
         let nonstrict_d3_dq = format!(
             "{}{nonstrict_tail}",
-            "x;\"a\\\\\\\" \\u0074oken=s1\";".repeat(200)
+            "x;\"a\\\\\\\" \\u0074oken=s1\";".repeat(500)
         );
         let expected_nonstrict_d3_dq = format!(
             "{}{nonstrict_tail}",
-            "x;\"a\\\\\\\" token=[REDACTED]\";".repeat(200)
+            "x;\"a\\\\\\\" token=[REDACTED]\";".repeat(500)
         );
         for (input, expected, forbidden) in [
             (
@@ -9572,7 +9668,13 @@ mod tests {
                 &["s1"][..],
             ),
         ] {
+            let started = std::time::Instant::now();
             let out = redact_sensitive_text(input);
+            assert!(
+                started.elapsed() < DEBUG_STRESS_BUDGET,
+                "stress redaction exceeded budget: {:?}",
+                started.elapsed()
+            );
             assert_eq!(out, expected, "mismatch for stress input");
             assert_eq!(
                 redact_sensitive_text(&out),
@@ -9595,6 +9697,77 @@ mod tests {
             None
         );
         assert_eq!(eof_ctx.multiline_quote_scan_budget, budget_before);
+        let parity_input = b"a\" b\" c\"\nd\" e\"";
+        let mut p_ctx = ScanContext::new(parity_input.len());
+        assert!(!has_odd_remaining_quotes_on_line(parity_input, 4, b'"', 0, &mut p_ctx));
+        assert_eq!(
+            p_ctx.line_quote_parity[SLOT_DQ_D0].map(|e| (e.pos, e.line_end, e.odd)),
+            Some((4, 8, false))
+        );
+        assert!(!has_odd_remaining_quotes_on_line(parity_input, 4, b'"', 0, &mut p_ctx));
+        let cloned_p_ctx = p_ctx.clone();
+        assert_eq!(
+            cloned_p_ctx.line_quote_parity[SLOT_DQ_D0].map(|e| (e.pos, e.line_end, e.odd)),
+            Some((4, 8, false))
+        );
+        assert!(has_odd_remaining_quotes_on_line(parity_input, 7, b'"', 0, &mut p_ctx));
+        assert_eq!(
+            p_ctx.line_quote_parity[SLOT_DQ_D0].map(|e| (e.pos, e.line_end, e.odd)),
+            Some((7, 8, true))
+        );
+        assert!(has_odd_remaining_quotes_on_line(parity_input, 1, b'"', 0, &mut p_ctx));
+        assert_eq!(
+            p_ctx.line_quote_parity[SLOT_DQ_D0].map(|e| (e.pos, e.line_end, e.odd)),
+            Some((1, 8, true))
+        );
+        assert!(has_odd_remaining_quotes_on_line(parity_input, 13, b'"', 0, &mut p_ctx));
+        assert_eq!(
+            p_ctx.line_quote_parity[SLOT_DQ_D0].map(|e| (e.pos, e.line_end, e.odd)),
+            Some((13, 14, true))
+        );
+        assert!(!has_odd_remaining_quotes_on_line(parity_input, 4, b'"', 0, &mut p_ctx));
+        assert_eq!(
+            p_ctx.line_quote_parity[SLOT_DQ_D0].map(|e| (e.pos, e.line_end, e.odd)),
+            Some((4, 8, false))
+        );
+        let mut dst_ctx = ScanContext::new(16);
+        let mut sim_ctx = ScanContext::new(16);
+        let dq_d3_entry = LineQuoteParity {
+            pos: 2,
+            line_end: 10,
+            odd: true,
+        };
+        let sq_cache = std::rc::Rc::new(SqLineParityCache {
+            start: 1,
+            line_end: 9,
+            decisions: vec![(1, true)],
+        });
+        sim_ctx.line_quote_parity[SLOT_DQ_D3] = Some(dq_d3_entry);
+        sim_ctx.sq_line_parity = Some(std::rc::Rc::clone(&sq_cache));
+        sim_ctx.unclosed_before_nl_mask = (1u16 << SLOT_DQ_D3) | (1u16 << SLOT_SQ_D0);
+        dst_ctx.absorb_lookahead_state(&sim_ctx);
+        assert_eq!(
+            dst_ctx.line_quote_parity[SLOT_DQ_D3].map(|e| (e.pos, e.line_end, e.odd)),
+            Some((2, 10, true))
+        );
+        assert!(std::rc::Rc::ptr_eq(
+            dst_ctx.sq_line_parity.as_ref().expect("sq cache copied"),
+            &sq_cache
+        ));
+        assert_eq!(dst_ctx.unclosed_before_nl_mask, 0);
+        let mut sync_clear_ctx = ScanContext::new(8);
+        sync_clear_ctx.quote_stack = vec![(b'\'', 0), (b'"', 0), (b'`', 0)];
+        sync_ctx_after_range(b"x\n", 0, 2, None, 1, &mut sync_clear_ctx);
+        assert_eq!(
+            sync_clear_ctx.unclosed_before_nl_mask,
+            (1u16 << SLOT_SQ_D0) | (1u16 << SLOT_DQ_D0)
+        );
+        assert!(sync_clear_ctx.quote_stack.is_empty());
+        let mut sync_trunc_ctx = ScanContext::new(8);
+        sync_trunc_ctx.quote_stack = vec![(b'\'', 0), (b'"', 0)];
+        sync_ctx_after_range(b"x\n'", 0, 2, None, 0, &mut sync_trunc_ctx);
+        assert_eq!(sync_trunc_ctx.unclosed_before_nl_mask, 1u16 << SLOT_DQ_D0);
+        assert_eq!(sync_trunc_ctx.quote_stack, vec![(b'\'', 0)]);
         let exhausted_prefix = format!("{}{}", "api_key=[\n".repeat(3), "pad ".repeat(200));
         for (tail, exp_tail, forbidden) in [
             (

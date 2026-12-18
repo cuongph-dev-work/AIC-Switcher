@@ -3615,6 +3615,76 @@ describe("message catalog, error mapping, and edge helpers", () => {
         'x;"{}\' foo\' token=[REDACTED]"; cookie: [REDACTED]',
         ["s1", "s2", "s3"],
       ],
+      [
+        "a='api_key=[\n  1\n]\n' cookie: 's1' s2",
+        "a='api_key=[REDACTED]\n' cookie: [REDACTED]",
+        ["s1", "s2"],
+      ],
+      [
+        'x;"api_key=[\n  1\n]\n" cookie: "s1" s2',
+        'x;"api_key=[REDACTED]\n" cookie: [REDACTED]',
+        ["s1", "s2"],
+      ],
+      [
+        "a='cookie: s1\n s2\n' cookie: 's3' s4",
+        "a='cookie: [REDACTED]\n' cookie: [REDACTED]",
+        ["s1", "s2", "s3", "s4"],
+      ],
+      [
+        "a='line1\n{}' cookie: 'tok=' s2 don't",
+        "a='line1\n{}' cookie: [REDACTED]",
+        ["tok=", "s2"],
+      ],
+      [
+        "a='line1\n{}' cookie: 'tok=' s2 users'",
+        "a='line1\n{}' cookie: [REDACTED]",
+        ["tok=", "s2"],
+      ],
+      [
+        '{"k": "v"}\' safe text \' cookie: \'tok=\' s2 users\'',
+        '{"k": "v"}\' safe text \' cookie: [REDACTED]',
+        ["tok=", "s2"],
+      ],
+      [
+        "a='line1\n{}' cookie: '=tok=' s2 users'",
+        "a='line1\n{}' cookie: [REDACTED]",
+        ["=tok=", "s2"],
+      ],
+      [
+        "a='line1\n{}' cookie: ':tok:' s2 users'",
+        "a='line1\n{}' cookie: [REDACTED]",
+        [":tok:", "s2"],
+      ],
+      [
+        "a='line1\n{}' cookie: ' s1 ' s2 don't",
+        "a='line1\n{}' cookie: [REDACTED]",
+        ["s1", "s2"],
+      ],
+      [
+        'a=\\"line1\n\\" cookie: \\"s1\\" s2',
+        'a=\\"line1\n\\" cookie: [REDACTED]',
+        ["s1", "s2"],
+      ],
+      [
+        'a=\\"line1\n" cookie: "s1" safe=ok',
+        'a=\\"line1\n" cookie: "[REDACTED]" safe=ok',
+        ["s1"],
+      ],
+      [
+        'a=\'line1\n" cookie: "s1" safe=ok',
+        'a=\'line1\n" cookie: "[REDACTED]" safe=ok',
+        ["s1"],
+      ],
+      [
+        'a=\\\\\\"line1\n\\\\\\" cookie: \\\\\\"s1\\\\\\" s2',
+        'a=\\\\\\"line1\n\\\\\\" cookie: [REDACTED]',
+        ["s1", "s2"],
+      ],
+      [
+        'a=\\\\\\\\\\\\\\"line1\n\\\\\\\\\\\\\\" cookie: \\\\\\\\\\\\\\"s1\\\\\\\\\\\\\\" s2',
+        'a=\\\\\\\\\\\\\\"line1\n\\\\\\\\\\\\\\" cookie: [REDACTED]',
+        ["s1", "s2"],
+      ],
     ];
     for (const [input, expected, forbidden] of decodedRegressionCases) {
       const out = redactSensitiveUiText(input);
@@ -3639,11 +3709,11 @@ describe("message catalog, error mapping, and edge helpers", () => {
     const crossLineD1Prefix = `${'a\\" '.repeat(6)}${"p".repeat(400)}`;
     const crossLineD1 = `${crossLineD1Prefix}\na=\\"line1\nbar\\" cookie: \\"s1\\" s2`;
     const expectedCrossLineD1 = `${crossLineD1Prefix}\na=\\"line1\nbar\\" cookie: [REDACTED]`;
-    const nonStrictTail = "a".repeat(10_000);
-    const nonStrictD0Sq = `${'x;"{}\' \\u0074oken=s1";'.repeat(200)}${nonStrictTail}`;
-    const expectedNonStrictD0Sq = `${'x;"{}\' token=[REDACTED]";'.repeat(200)}${nonStrictTail}`;
-    const nonStrictD3Dq = `${'x;"a\\\\\\" \\u0074oken=s1";'.repeat(200)}${nonStrictTail}`;
-    const expectedNonStrictD3Dq = `${'x;"a\\\\\\" token=[REDACTED]";'.repeat(200)}${nonStrictTail}`;
+    const nonStrictTail = "a".repeat(35_000);
+    const nonStrictD0Sq = `${'x;"{}\' \\u0074oken=s1";'.repeat(500)}${nonStrictTail}`;
+    const expectedNonStrictD0Sq = `${'x;"{}\' token=[REDACTED]";'.repeat(500)}${nonStrictTail}`;
+    const nonStrictD3Dq = `${'x;"a\\\\\\" \\u0074oken=s1";'.repeat(500)}${nonStrictTail}`;
+    const expectedNonStrictD3Dq = `${'x;"a\\\\\\" token=[REDACTED]";'.repeat(500)}${nonStrictTail}`;
     for (const [input, expected, forbidden] of [
       [starve3, expectedStarve3, ["s0", "s1", "s2", "SECRET_TAIL"]],
       [
@@ -3661,7 +3731,9 @@ describe("message catalog, error mapping, and edge helpers", () => {
       [nonStrictD0Sq, expectedNonStrictD0Sq, ["s1"]],
       [nonStrictD3Dq, expectedNonStrictD3Dq, ["s1"]],
     ] as const) {
+      const started = performance.now();
       const out = redactSensitiveUiText(input);
+      expect(performance.now() - started).toBeLessThan(STRESS_BUDGET_MS);
       expect(out).toBe(expected);
       expect(redactSensitiveUiText(out)).toBe(out);
       for (const secret of forbidden) {
