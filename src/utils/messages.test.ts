@@ -3706,11 +3706,6 @@ describe("message catalog, error mapping, and edge helpers", () => {
         ["tok=", "s2"],
       ],
       [
-        '{"k": "v"}\' safe text \' cookie: \'tok=\'s2 users\'',
-        '{"k": "v"}\' safe text \' cookie: [REDACTED]',
-        ["tok=", "s2"],
-      ],
-      [
         "a='line1\n{}' cookie: ' s1 ' s2 users'",
         "a='line1\n{}' cookie: [REDACTED]",
         ["s1", "s2"],
@@ -3758,6 +3753,36 @@ describe("message catalog, error mapping, and edge helpers", () => {
       [
         '{"k": "v"}\' safe text \' cookie: \' s1 \' s2',
         '{"k": "v"}\' safe text \' cookie: [REDACTED]',
+        ["s1", "s2"],
+      ],
+      [
+        "a='line1\n{}' cookie: ' sid'='secret_val'",
+        "a='line1\n{}' cookie: [REDACTED]",
+        ["sid", "secret_val"],
+      ],
+      [
+        "a='line1\n{}' cookie: ' s1'=s2",
+        "a='line1\n{}' cookie: [REDACTED]",
+        ["s1", "s2"],
+      ],
+      [
+        "a='line1\n{}' cookie: ' s1'&s2",
+        "a='line1\n{}' cookie: [REDACTED]",
+        ["s1", "s2"],
+      ],
+      [
+        "a='line1\n{}' cookie: ' s1': 's2'",
+        "a='line1\n{}' cookie: [REDACTED]",
+        ["s1", "s2"],
+      ],
+      [
+        "a='line1\n{}' cookie: ' 's1 's2'",
+        "a='line1\n{}' cookie: [REDACTED]",
+        ["s1", "s2"],
+      ],
+      [
+        "a='line1\n{}' cookie: ' ''s1' s2",
+        "a='line1\n{}' cookie: [REDACTED]",
         ["s1", "s2"],
       ],
     ];

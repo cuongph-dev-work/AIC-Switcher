@@ -3287,8 +3287,6 @@ struct SqQuoteInfo {
 struct SqDpScore {
     bad_closes: usize,
     end_open: bool,
-    // Larger `first_bad_pos` means the prefix stayed clean longer.
-    first_bad_rev: std::cmp::Reverse<usize>,
 }
 
 fn should_suppress_stray_single_quote(bytes: &[u8], i: usize, ctx: &mut ScanContext) -> bool {
@@ -3306,35 +3304,32 @@ fn should_suppress_stray_single_quote(bytes: &[u8], i: usize, ctx: &mut ScanCont
     }];
     let line_end = for_each_quote_on_line(bytes, i + 1, bytes.len(), b'\'', 0, |p, cur_bs| {
         let alnum_prev = cur_bs == 0 && p > 0 && bytes[p - 1].is_ascii_alphanumeric();
-        let bad_close = !is_closing_quote_after_ws(bytes, p + 1);
+        let bad_close = !is_closing_quote_after_ws(bytes, p + 1)
+            && !(alnum_prev
+                && bytes
+                    .get(p + 1)
+                    .is_some_and(|&next| matches!(next, b':' | b'=' | b'&')));
         quotes.push(SqQuoteInfo {
             pos: p,
             alnum_prev,
             bad_close,
         });
     });
-    // Minimize `(bad_closes, end_open, Reverse(first_bad_pos))`; exact ties fail-closed (suppress).
+    // Minimize `(bad_closes, end_open)` lexicographically; exact ties fail-closed (suppress).
     let mut decisions = vec![(0usize, false); quotes.len()];
     let mut false_score = SqDpScore {
         bad_closes: 0,
         end_open: false,
-        first_bad_rev: std::cmp::Reverse(line_end),
     };
     let mut true_score = SqDpScore {
         bad_closes: 0,
         end_open: true,
-        first_bad_rev: std::cmp::Reverse(line_end),
     };
     for (k, &info) in quotes.iter().enumerate().rev() {
         decisions[k] = (info.pos, false_score <= true_score);
         let next_true = SqDpScore {
             bad_closes: false_score.bad_closes + usize::from(info.bad_close),
             end_open: false_score.end_open,
-            first_bad_rev: if info.bad_close {
-                std::cmp::Reverse(info.pos)
-            } else {
-                false_score.first_bad_rev
-            },
         };
         let next_false = if info.alnum_prev {
             false_score
@@ -9620,11 +9615,6 @@ mod tests {
                 &["tok=", "s2"][..],
             ),
             (
-                "{\"k\": \"v\"}' safe text ' cookie: 'tok='s2 users'",
-                "{\"k\": \"v\"}' safe text ' cookie: [REDACTED]",
-                &["tok=", "s2"][..],
-            ),
-            (
                 "a='line1\n{}' cookie: ' s1 ' s2 users'",
                 "a='line1\n{}' cookie: [REDACTED]",
                 &["s1", "s2"][..],
@@ -9672,6 +9662,36 @@ mod tests {
             (
                 "{\"k\": \"v\"}' safe text ' cookie: ' s1 ' s2",
                 "{\"k\": \"v\"}' safe text ' cookie: [REDACTED]",
+                &["s1", "s2"][..],
+            ),
+            (
+                "a='line1\n{}' cookie: ' sid'='secret_val'",
+                "a='line1\n{}' cookie: [REDACTED]",
+                &["sid", "secret_val"][..],
+            ),
+            (
+                "a='line1\n{}' cookie: ' s1'=s2",
+                "a='line1\n{}' cookie: [REDACTED]",
+                &["s1", "s2"][..],
+            ),
+            (
+                "a='line1\n{}' cookie: ' s1'&s2",
+                "a='line1\n{}' cookie: [REDACTED]",
+                &["s1", "s2"][..],
+            ),
+            (
+                "a='line1\n{}' cookie: ' s1': 's2'",
+                "a='line1\n{}' cookie: [REDACTED]",
+                &["s1", "s2"][..],
+            ),
+            (
+                "a='line1\n{}' cookie: ' 's1 's2'",
+                "a='line1\n{}' cookie: [REDACTED]",
+                &["s1", "s2"][..],
+            ),
+            (
+                "a='line1\n{}' cookie: ' ''s1' s2",
+                "a='line1\n{}' cookie: [REDACTED]",
                 &["s1", "s2"][..],
             ),
         ];

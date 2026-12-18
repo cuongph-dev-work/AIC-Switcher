@@ -5237,18 +5237,14 @@ interface SqQuoteInfo {
 interface SqDpScore {
   readonly badCloses: number;
   readonly endOpen: boolean;
-  readonly firstBadPos: number;
 }
 
-// Minimize `(badCloses asc, endOpen asc, firstBadPos desc)`; exact ties return true (fail-closed).
+// Minimize `(badCloses asc, endOpen asc)`; exact ties return true (fail-closed).
 function isSqScoreLe(a: SqDpScore, b: SqDpScore): boolean {
   if (a.badCloses !== b.badCloses) {
     return a.badCloses < b.badCloses;
   }
-  if (a.endOpen !== b.endOpen) {
-    return !a.endOpen;
-  }
-  return a.firstBadPos >= b.firstBadPos;
+  return !a.endOpen || b.endOpen;
 }
 
 function shouldSuppressStraySingleQuote(
@@ -5275,7 +5271,10 @@ function shouldSuppressStraySingleQuote(
     (p, curBs) => {
       const alnumPrev =
         curBs === 0 && p > 0 && isAsciiAlnumChar(input[p - 1]);
-      const badClose = !isClosingQuoteAfterWs(input, p + 1);
+      const next = p + 1 < input.length ? input[p + 1] : "";
+      const badClose =
+        !isClosingQuoteAfterWs(input, p + 1) &&
+        !(alnumPrev && (next === ":" || next === "=" || next === "&"));
       quotes.push({ pos: p, alnumPrev, badClose });
     },
   );
@@ -5283,12 +5282,10 @@ function shouldSuppressStraySingleQuote(
   let falseScore: SqDpScore = {
     badCloses: 0,
     endOpen: false,
-    firstBadPos: lineEnd,
   };
   let trueScore: SqDpScore = {
     badCloses: 0,
     endOpen: true,
-    firstBadPos: lineEnd,
   };
   for (let k = quotes.length - 1; k >= 0; k -= 1) {
     const info = quotes[k];
@@ -5299,7 +5296,6 @@ function shouldSuppressStraySingleQuote(
     const nextTrue: SqDpScore = {
       badCloses: falseScore.badCloses + (info.badClose ? 1 : 0),
       endOpen: falseScore.endOpen,
-      firstBadPos: info.badClose ? info.pos : falseScore.firstBadPos,
     };
     const nextFalse: SqDpScore = info.alnumPrev ? falseScore : trueScore;
     falseScore = nextFalse;
