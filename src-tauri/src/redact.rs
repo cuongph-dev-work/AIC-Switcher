@@ -1274,7 +1274,7 @@ fn parse_quoted_value_span(
     enclosing: &[(u8, usize)],
     container_stack: &[(u8, usize)],
 ) -> Option<(usize, usize, usize)> {
-    parse_quoted_value_span_inner(bytes, pos, enclosing, container_stack, true)
+    parse_quoted_value_span_inner(bytes, pos, enclosing, container_stack, true, false)
 }
 
 fn scan_raw_quoted_span(
@@ -1283,12 +1283,13 @@ fn scan_raw_quoted_span(
     scan_from: usize,
     opener: QuoteOpener,
     enclosing: &[(u8, usize)],
+    allow_newlines: bool,
 ) -> Option<QuotedSpan> {
     let len = bytes.len();
     let mut val_end = scan_from;
     let mut fallback_non_dq_enclosing: Option<usize> = None;
 
-    while val_end < len && !matches!(bytes[val_end], b'\r' | b'\n') {
+    while val_end < len && (allow_newlines || !matches!(bytes[val_end], b'\r' | b'\n')) {
         if bytes[val_end] == b'\\' {
             match step_escaped_quote_in_span(
                 bytes,
@@ -1351,6 +1352,7 @@ fn parse_quoted_value_span_inner(
     enclosing: &[(u8, usize)],
     container_stack: &[(u8, usize)],
     allow_bridge_split: bool,
+    allow_newlines: bool,
 ) -> Option<(usize, usize, usize)> {
     let (bs_depth, q, open_len) = detect_quote_opener_at(bytes, pos)?;
     let val_start = pos + open_len;
@@ -1363,7 +1365,14 @@ fn parse_quoted_value_span_inner(
     let mut scan_from = val_start;
 
     while scan_from <= bytes.len() {
-        let span = scan_raw_quoted_span(bytes, val_start, scan_from, opener, enclosing)?;
+        let span = scan_raw_quoted_span(
+            bytes,
+            val_start,
+            scan_from,
+            opener,
+            enclosing,
+            allow_newlines,
+        )?;
         match resolve_span_close_candidate(
             bytes,
             span,
@@ -1456,7 +1465,7 @@ fn starts_scheme_auth_ci(bytes: &[u8], pos: usize) -> bool {
 }
 
 fn is_unquoted_delimiter(b: u8) -> bool {
-    b.is_ascii_whitespace()
+    is_ascii_ws_byte(b)
         || matches!(
             b,
             b'&' | b',' | b';' | b'"' | b'\'' | b'`' | b')' | b'}' | b']'
@@ -1670,34 +1679,6 @@ fn is_sensitive_kv_at(
         .is_some()
 }
 
-fn starts_kv_or_scheme_at(input: &str, bytes: &[u8], pos: usize) -> bool {
-    if pos >= bytes.len() {
-        return false;
-    }
-    if starts_aisw_token_or_marker(bytes, pos) || starts_scheme_auth_ci(bytes, pos) {
-        return true;
-    }
-    if is_key_boundary(bytes[pos]) {
-        return false;
-    }
-    let limit = bytes.len().min(pos.saturating_add(MAX_KEY_NAMESPACE_SCAN_LEN));
-    let mut p = pos;
-    while p < limit && is_key_namespace_byte(bytes[p]) {
-        if is_key_boundary(bytes[p]) {
-            p += 1;
-            continue;
-        }
-        let seg_start = p;
-        while p < limit && !is_key_boundary(bytes[p]) {
-            p += 1;
-        }
-        if is_sensitive_kv_at(input, bytes, seg_start, p, None) {
-            return true;
-        }
-    }
-    false
-}
-
 fn scan_unquoted_token_end(
     input: &str,
     bytes: &[u8],
@@ -1710,7 +1691,7 @@ fn scan_unquoted_token_end(
     while end < len {
         if let Some(m_len) = preserved_marker_len_at(bytes, end) {
             end += m_len;
-            if end > start && starts_kv_or_scheme_at(input, bytes, end) {
+            if end > start && starts_next_line_redaction(input, bytes, end) {
                 break;
             }
             continue;
@@ -1802,7 +1783,7 @@ fn step_container_quote_or_bs(
 ) -> Option<ContainerStep> {
     if let Some((bs_depth, q, qlen)) = detect_quote_opener_at(bytes, pos) {
         if let Some((_, _, next_i)) =
-            parse_quoted_value_span_inner(bytes, pos, enclosing, &[], false)
+            parse_quoted_value_span_inner(bytes, pos, enclosing, &[], false, allow_newlines)
         {
             return Some(ContainerStep::Next(next_i.max(pos + 1)));
         }
@@ -1859,13 +1840,14 @@ fn scan_container_end(
     limit: usize,
 ) -> (usize, bool) {
     let end_limit = bytes.len().min(limit);
+    let bounded = &bytes[..end_limit];
     let mut stack = [0u8; MAX_CONTAINER_STACK_DEPTH];
     let mut top = 0usize;
     let mut overflow_depth = 0usize;
     let mut p = start;
 
-    while p < end_limit && (allow_newlines || !matches!(bytes[p], b'\r' | b'\n')) {
-        if let Some(step) = step_container_quote_or_bs(bytes, p, enclosing, allow_newlines) {
+    while p < end_limit && (allow_newlines || !matches!(bounded[p], b'\r' | b'\n')) {
+        if let Some(step) = step_container_quote_or_bs(bounded, p, enclosing, allow_newlines) {
             match step {
                 ContainerStep::Next(next) => {
                     p = next;
@@ -1874,16 +1856,16 @@ fn scan_container_end(
                 ContainerStep::Cut(cut) => return (cut, false),
             }
         }
-        if matches!(bytes[p], b'{' | b'[') {
+        if matches!(bounded[p], b'{' | b'[') {
             if top < MAX_CONTAINER_STACK_DEPTH {
-                stack[top] = bytes[p];
+                stack[top] = bounded[p];
                 top += 1;
             } else {
                 overflow_depth += 1;
             }
-        } else if matches!(bytes[p], b'}' | b']') {
+        } else if matches!(bounded[p], b'}' | b']') {
             if let Some(balanced) =
-                close_container_bracket(&mut stack, &mut top, &mut overflow_depth, bytes[p])
+                close_container_bracket(&mut stack, &mut top, &mut overflow_depth, bounded[p])
             {
                 return (if balanced { p + 1 } else { p }, balanced);
             }
@@ -1920,7 +1902,7 @@ fn find_pem_footer_end(bytes: &[u8], start: usize) -> usize {
         {
             return k - PEM_DASHES.len();
         }
-        return q + PEM_DASHES.len();
+        return k;
     }
     len
 }
@@ -2095,7 +2077,7 @@ fn try_redact_aisw_token(input: &str, bytes: &[u8], i: usize, out: &mut String) 
     while end < bytes.len() {
         if let Some(m_len) = preserved_marker_len_at(bytes, end) {
             end += m_len;
-            if starts_kv_or_scheme_at(input, bytes, end) {
+            if starts_next_line_redaction(input, bytes, end) {
                 break;
             }
             continue;
@@ -2644,6 +2626,13 @@ fn try_redact_key_value(
         }
     }
     let full_key = &input[i..key_end];
+    if i > 0
+        && bytes[i - 1] == b'\\'
+        && matches!(bytes[i], b'n' | b'r' | b't')
+        && is_non_secret_key(&full_key[1..])
+    {
+        return None;
+    }
     let key_kind = classify_sensitive_key(full_key);
     if key_kind == SensitiveKeyKind::None {
         return None;
@@ -2969,21 +2958,6 @@ fn scan_and_redact_with_depth(input: &str, depth: usize) -> String {
     let mut ctx = ScanContext::new(len);
 
     while i < len {
-        // Consume JSON-escaped \n / \r / \t as a single delimiter unit while preserving
-        // enclosing quote_stack depth for nested JSON strings.
-        if bytes[i] == b'\\'
-            && ctx.trailing_backslashes.is_multiple_of(2)
-            && i + 1 < len
-            && matches!(bytes[i + 1], b'n' | b'r' | b't')
-        {
-            out.push_str(&input[i..i + 2]);
-            ctx.open_quote = None;
-            ctx.trailing_backslashes = 0;
-            ctx.last_non_ws = Some(bytes[i + 1]);
-            i += 2;
-            continue;
-        }
-
         if let Some((next_i, pop_count)) = step_redaction_at(input, bytes, i, depth, &mut ctx, &mut out)
         {
             for _ in 0..pop_count {
@@ -5833,6 +5807,34 @@ mod tests {
                 "x \"token=\n  \"sk-secret\"\"",
                 "x \"token=\n  \"[REDACTED]\"\"",
             ),
+            (
+                r"err\token=my_secret",
+                r"err\token=[REDACTED]",
+            ),
+            (
+                r"D:\app\token=my_secret",
+                r"D:\app\token=[REDACTED]",
+            ),
+            (
+                r"err\\\token=my_secret",
+                r"err\\\token=[REDACTED]",
+            ),
+            (
+                r#"{"error": "api_key=[\"a\nb\", \"my_secret_value\"]"}"#,
+                r#"{"error": "api_key=[REDACTED]"}"#,
+            ),
+            (
+                r#"{"error": "bad \" near api_key=[\"a\nb\", \"my_secret_value\"]"}"#,
+                r#"{"error": "bad \" near api_key=[REDACTED]"}"#,
+            ),
+            (
+                r"api_key=[REDACTED]sk-1234567890abcdef",
+                r"api_key=[REDACTED][REDACTED]",
+            ),
+            (
+                r#"api_key=[REDACTED]{token="sk-1"}"#,
+                r#"api_key=[REDACTED]{token="[REDACTED]"}"#,
+            ),
         ] {
             let out = redact_sensitive_text(cookie_in);
             assert_eq!(out, cookie_expected, "mismatch for `{cookie_in}`");
@@ -5857,7 +5859,16 @@ mod tests {
             ml_stress_start.elapsed().as_millis() < 250,
             "multiline unclosed container stress took too long"
         );
-        assert!(ml_stress_out.starts_with("api_key=[REDACTED]\n"));
+        assert_eq!(ml_stress_out, "api_key=[REDACTED]\n".repeat(10_000));
+
+        let multiline_quote_unclosed_stress = "api_key=[\"a\n".repeat(10_000);
+        let ml_quote_stress_start = std::time::Instant::now();
+        let ml_quote_stress_out = redact_sensitive_text(&multiline_quote_unclosed_stress);
+        assert!(
+            ml_quote_stress_start.elapsed().as_millis() < 250,
+            "multiline unclosed quoted container stress took too long"
+        );
+        assert_eq!(ml_quote_stress_out, "api_key=[REDACTED]\n".repeat(10_000));
 
         for depth_count in [6usize, 10] {
             let mut nested =

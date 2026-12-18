@@ -1132,6 +1132,10 @@ describe("message catalog, error mapping, and edge helpers", () => {
         'maxToken=100 nonSecret=false publicKey="pk" promptCacheKey="k"',
       ],
       [
+        '{"ok":"line1\\nmaxToken=100\\rnonSecret=false\\tsecretType=opaque"}',
+        '{"ok":"line1\\nmaxToken=100\\rnonSecret=false\\tsecretType=opaque"}',
+      ],
+      [
         'token=abc\\\\t\\\\\\\\\\\\\\\\"api_key\\\\\\\\\\\\\\\\": \\\\\\\\\\\\\\\\"secret\\\\\\\\\\\\\\\\"',
         'token=[REDACTED]\\\\t\\\\\\\\\\\\\\\\"api_key\\\\\\\\\\\\\\\\": \\\\\\\\\\\\\\\\"[REDACTED]"',
       ],
@@ -1358,6 +1362,14 @@ describe("message catalog, error mapping, and edge helpers", () => {
         '{"error": "api_key=\\" {\\n\\"k\\": \\"sk-secret\\"}"}',
         '{"error": "api_key=\\"[REDACTED]"}',
       ],
+      [
+        '{"error": "api_key=[\\"a\\nb\\", \\"my_secret_value\\"]"}',
+        '{"error": "api_key=[REDACTED]"}',
+      ],
+      [
+        '{"error": "bad \\" near api_key=[\\"a\\nb\\", \\"my_secret_value\\"]"}',
+        '{"error": "bad \\" near api_key=[REDACTED]"}',
+      ],
     ] as const;
 
     const jsonIsolationAndPathCases = [
@@ -1472,6 +1484,24 @@ describe("message catalog, error mapping, and edge helpers", () => {
         'api_key=foo\\\\\\\\\\"bar!token=\\"sk-2\\"',
         'api_key=[REDACTED]token=\\"[REDACTED]\\"',
       ],
+      ["err\\token=my_secret", "err\\token=[REDACTED]"],
+      ["D:\\app\\token=my_secret", "D:\\app\\token=[REDACTED]"],
+      ["err\\\\\\token=my_secret", "err\\\\\\token=[REDACTED]"],
+      ["aisw_[REDACTED]", "aisw_[REDACTED]"],
+      ["aisw_[REDACTED]secret", "aisw_[REDACTED]"],
+      ['aisw_[REDACTED]token="sk-2"', 'aisw_[REDACTED]token="[REDACTED]"'],
+      [
+        'aisw_[REDACTED]headers.x-api-key="sk-2"',
+        'aisw_[REDACTED]headers.x-api-key="[REDACTED]"',
+      ],
+      [
+        "api_key=[REDACTED]sk-1234567890abcdef",
+        "api_key=[REDACTED][REDACTED]",
+      ],
+      [
+        'api_key=[REDACTED]{token="sk-1"}',
+        'api_key=[REDACTED]{token="[REDACTED]"}',
+      ],
     ] as const;
 
     for (const [input, expected] of [
@@ -1487,10 +1517,17 @@ describe("message catalog, error mapping, and edge helpers", () => {
 
     const multilineUnclosedStart = performance.now();
     const multilineUnclosedStress = "api_key=[\n".repeat(10_000);
-    expect(redactSensitiveUiText(multilineUnclosedStress)).toMatch(
-      /^api_key=\[REDACTED\]\n/,
+    expect(redactSensitiveUiText(multilineUnclosedStress)).toBe(
+      "api_key=[REDACTED]\n".repeat(10_000),
     );
     expect(performance.now() - multilineUnclosedStart).toBeLessThan(250);
+
+    const multilineQuoteStart = performance.now();
+    const multilineQuoteStress = 'api_key=["a\n'.repeat(10_000);
+    expect(redactSensitiveUiText(multilineQuoteStress)).toBe(
+      "api_key=[REDACTED]\n".repeat(10_000),
+    );
+    expect(performance.now() - multilineQuoteStart).toBeLessThan(250);
 
     const nsChainStart = performance.now();
     const nsChain = `{"error":"{\\"msg\\":\\"token=abc\\\\n${"a.".repeat(10_000)}Bearer sk-tail\\"}"}`;
