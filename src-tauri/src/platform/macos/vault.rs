@@ -159,10 +159,13 @@ pub fn read_proxy_key(store: &Store) -> Result<String, ErrorPayload> {
 
 pub fn rotate_proxy_key(store: &Store) -> Result<RotatedProxyKey, ErrorPayload> {
     let _guard = PROXY_KEY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let previous_cipher_bytes = keychain_get(store)?;
+    let mut previous_cipher_bytes = keychain_get(store)?;
     let mut secret = generate_proxy_secret();
     if let Err(err) = keychain_set(store, secret.as_bytes()) {
         zeroize_string(&mut secret);
+        if let Some(ref mut prev) = previous_cipher_bytes {
+            zeroize_vec(prev);
+        }
         return Err(err);
     }
     Ok(RotatedProxyKey {

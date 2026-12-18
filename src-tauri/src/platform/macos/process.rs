@@ -7,27 +7,24 @@ use std::time::{Duration, Instant};
 
 #[derive(Clone, Debug)]
 pub struct ProcessHandle {
-    pub pgid: libc::pid_t,
+    pgid: libc::pid_t,
 }
 
 impl ProcessHandle {
     pub fn attach(child: &Child) -> Option<Self> {
-        let pid = i32::try_from(child.id()).ok()?;
+        let pid = i32::try_from(child.id()).ok().filter(|&p| p > 1)?;
         let pgid = unsafe { libc::getpgid(pid) };
         let own_pgid = unsafe { libc::getpgrp() };
-        let effective = if pgid > 0 && pgid != own_pgid {
-            pgid
-        } else if pid > 0 && pid != own_pgid {
-            pid
+        if pgid > 1 && pgid == pid && pgid != own_pgid {
+            Some(Self { pgid })
         } else {
-            return None;
-        };
-        Some(Self { pgid: effective })
+            None
+        }
     }
 
     pub fn terminate_gracefully(&self) {
         let own_pgid = unsafe { libc::getpgrp() };
-        if self.pgid > 0 && self.pgid != own_pgid {
+        if self.pgid > 1 && self.pgid != own_pgid {
             unsafe {
                 libc::kill(-self.pgid, libc::SIGTERM);
             }
@@ -36,7 +33,7 @@ impl ProcessHandle {
 
     pub fn force_kill(&self) {
         let own_pgid = unsafe { libc::getpgrp() };
-        if self.pgid > 0 && self.pgid != own_pgid {
+        if self.pgid > 1 && self.pgid != own_pgid {
             unsafe {
                 libc::kill(-self.pgid, libc::SIGKILL);
             }
@@ -91,56 +88,77 @@ impl ManagedProcess {
     }
 }
 
-fn wait_child_briefly(child: &mut Child, max_wait: Duration) -> bool {
+fn process_group_alive(pgid: libc::pid_t) -> bool {
+    let own_pgid = unsafe { libc::getpgrp() };
+    if pgid <= 1 || pgid == own_pgid {
+        return false;
+    }
+    let rc = unsafe { libc::kill(-pgid, 0) };
+    rc == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+}
+
+fn wait_child_and_group_briefly(
+    child: &mut Child,
+    max_wait: Duration,
+    pgid: Option<libc::pid_t>,
+) -> bool {
     let deadline = Instant::now() + max_wait;
+    let mut child_reaped = false;
     loop {
-        match child.try_wait() {
-            Ok(Some(_)) | Err(_) => return true,
-            Ok(None) => {
-                if Instant::now() >= deadline {
-                    return false;
-                }
-                std::thread::sleep(Duration::from_millis(20));
-            }
+        if !child_reaped && matches!(child.try_wait(), Ok(Some(_)) | Err(_)) {
+            child_reaped = true;
         }
+        let group_alive = pgid.is_some_and(process_group_alive);
+        if child_reaped && !group_alive {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(20));
     }
 }
 
 pub fn kill_process_tree(child: &mut Child, handle: Option<&ProcessHandle>) {
-    if matches!(child.try_wait(), Ok(Some(_))) {
-        return;
-    }
-
     let own_pgid = unsafe { libc::getpgrp() };
-    let pid = i32::try_from(child.id()).ok().filter(|&p| p > 0);
+    let pid = i32::try_from(child.id()).ok().filter(|&p| p > 1);
     let pgid = handle
         .map(|h| h.pgid)
-        .filter(|&p| p > 0 && p != own_pgid)
+        .filter(|&p| p > 1 && p != own_pgid)
         .or_else(|| {
             pid.and_then(|p| {
                 let g = unsafe { libc::getpgid(p) };
-                (g > 0 && g == p && g != own_pgid).then_some(g)
+                (g > 1 && g == p && g != own_pgid).then_some(g)
             })
         });
+
+    let child_done = matches!(child.try_wait(), Ok(Some(_)));
+    if child_done && !pgid.is_some_and(process_group_alive) {
+        return;
+    }
 
     let handle_opt = pgid.map(|pgid| ProcessHandle { pgid });
     if let Some(ref handle) = handle_opt {
         handle.terminate_gracefully();
-    } else if let Some(p) = pid {
-        unsafe {
-            libc::kill(p, libc::SIGTERM);
+    } else if !child_done {
+        if let Some(p) = pid {
+            unsafe {
+                libc::kill(p, libc::SIGTERM);
+            }
         }
     }
 
-    if wait_child_briefly(child, Duration::from_secs(3)) {
+    if wait_child_and_group_briefly(child, Duration::from_secs(3), pgid) {
         return;
     }
 
     if let Some(ref handle) = handle_opt {
         handle.force_kill();
     }
-    let _ = child.kill();
-    let _ = wait_child_briefly(child, Duration::from_millis(500));
+    if !matches!(child.try_wait(), Ok(Some(_))) {
+        let _ = child.kill();
+    }
+    let _ = wait_child_and_group_briefly(child, Duration::from_millis(500), pgid);
 }
 
 pub fn run_command_with_timeout(mut cmd: Command, timeout: Duration) -> Result<Output, ErrorPayload> {
@@ -202,6 +220,9 @@ pub fn run_command_with_timeout(mut cmd: Command, timeout: Duration) -> Result<O
         }
     };
 
+    if handle.as_ref().is_some_and(|h| process_group_alive(h.pgid)) {
+        kill_process_tree(&mut child, handle.as_ref());
+    }
     handle.take();
     let stdout = stdout_rx
         .recv_timeout(Duration::from_millis(500))
@@ -251,6 +272,50 @@ mod tests {
         let elapsed = started.elapsed();
         assert!(elapsed >= Duration::from_secs(2) && elapsed < Duration::from_secs(6));
         assert!(matches!(child.try_wait(), Ok(Some(_))));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn process_group_kills_escaping_grandchild_even_when_direct_child_exits_early() {
+        let dir = std::env::temp_dir().join(format!("aisw-mac-grandchild-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let pid_file = dir.join("grandchild.pid");
+        let script = dir.join("spawn_and_exit.sh");
+        fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\nsh -c 'trap \"\" TERM; exec sleep 30' &\necho $! > \"{}\"\nexit 0\n",
+                pid_file.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut cmd = Command::new(&script);
+        cmd.process_group(0)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let mut child = cmd.spawn().unwrap();
+        let handle = ProcessHandle::attach(&child);
+        assert!(handle.is_some());
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !pid_file.exists() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let grandchild_pid: libc::pid_t = fs::read_to_string(&pid_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let _ = child.wait();
+        assert_eq!(unsafe { libc::kill(grandchild_pid, 0) }, 0);
+
+        kill_process_tree(&mut child, handle.as_ref());
+        assert!(!process_group_alive(handle.as_ref().unwrap().pgid));
+        assert_ne!(unsafe { libc::kill(grandchild_pid, 0) }, 0);
 
         let _ = fs::remove_dir_all(&dir);
     }

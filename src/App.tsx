@@ -175,6 +175,31 @@ export function App() {
   const agyPendingIdRef = useRef<string | null>(null);
   agyPendingIdRef.current = agyLoginWatch?.pendingId ?? null;
 
+  const updateAgyLoginWatch = useCallback(
+    (
+      updater:
+        | AgyLoginWatchState
+        | null
+        | ((prev: AgyLoginWatchState | null) => AgyLoginWatchState | null),
+    ) => {
+      if (typeof updater === "function") {
+        setAgyLoginWatch((prev) => {
+          const next = updater(prev);
+          agyPendingIdRef.current = next?.pendingId ?? null;
+          return next;
+        });
+      } else {
+        agyPendingIdRef.current = updater?.pendingId ?? null;
+        setAgyLoginWatch(updater);
+      }
+    },
+    [],
+  );
+
+  const consumeAgyManualRefresh = useCallback(() => {
+    setAgyManualRefreshSeq(0);
+  }, []);
+
   const clearAlertTimer = useCallback(() => {
     if (alertTimerRef.current !== null) {
       window.clearTimeout(alertTimerRef.current);
@@ -341,6 +366,7 @@ export function App() {
               return prev;
             }
             if (event.status === "success" || event.status === "cancelled") {
+              agyPendingIdRef.current = null;
               return null;
             }
             return {
@@ -643,8 +669,9 @@ export function App() {
           focusedAccountId={focusedAgyAccountId}
           onClearFocusAccount={handleClearFocusAccount}
           loginWatch={agyLoginWatch}
-          setLoginWatch={setAgyLoginWatch}
+          setLoginWatch={updateAgyLoginWatch}
           manualStatusRefreshSeq={agyManualRefreshSeq}
+          onConsumeManualStatusRefresh={consumeAgyManualRefresh}
           opsUnauthorized={opsUnauthorized}
           onOpsUnauthorized={handleOpsUnauthorized}
           onCommitSnapshot={commitSnapshot}

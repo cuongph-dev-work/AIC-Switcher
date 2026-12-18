@@ -2033,7 +2033,7 @@ mod tests {
                 if n == 0 {
                     return Ok(None);
                 }
-                self.poll_entered.notify_waiters();
+                self.poll_entered.notify_one();
                 std::thread::sleep(Duration::from_secs(3));
                 Ok(None)
             }

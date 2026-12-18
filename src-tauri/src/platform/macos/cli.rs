@@ -1,4 +1,4 @@
-use super::filesystem::{atomic_write_bytes, ensure_private_dir};
+use super::filesystem::{atomic_write_bytes, ensure_private_dir, read_file_bytes_bounded};
 use super::process::{run_command_with_timeout, ManagedProcess, ProcessHandle};
 use crate::models::{
     is_version_outdated, CliSetupInfo, CliSetupSource, ErrorCode, ErrorPayload, ToolId,
@@ -40,6 +40,10 @@ fn is_safe_unix_abs_path(path: &str) -> bool {
     !trimmed.is_empty() && trimmed.starts_with('/') && !trimmed.starts_with("//")
 }
 
+fn is_world_writable(meta: &fs::Metadata) -> bool {
+    (meta.permissions().mode() & 0o002) != 0
+}
+
 pub fn validate_manual_cli_path(path: &str) -> Result<PathBuf, ErrorPayload> {
     if !is_safe_unix_abs_path(path) {
         return Err(ErrorPayload::new(
@@ -60,6 +64,12 @@ pub fn validate_manual_cli_path(path: &str) -> Result<PathBuf, ErrorPayload> {
             MSG15_INVALID_CLI_PATH,
         ));
     }
+    if is_world_writable(&meta) {
+        return Err(ErrorPayload::new(
+            ErrorCode::ErrValidation,
+            MSG15_INVALID_CLI_PATH,
+        ));
+    }
     Ok(candidate)
 }
 
@@ -67,7 +77,10 @@ fn build_enriched_child_path(binary_path: &Path) -> std::ffi::OsString {
     let mut dirs: Vec<PathBuf> = Vec::new();
     let mut seen: HashSet<PathBuf> = HashSet::new();
     let mut push_dir = |p: PathBuf| {
-        if p.is_dir() && seen.insert(p.clone()) {
+        if fs::metadata(&p)
+            .is_ok_and(|meta| meta.is_dir() && !is_world_writable(&meta))
+            && seen.insert(p.clone())
+        {
             dirs.push(p);
         }
     };
@@ -140,7 +153,7 @@ pub fn run_agy_action(
     run_command_with_timeout(cmd, timeout)
 }
 
-fn supports_app_server_listen_stdio(binary_path: &Path) -> bool {
+fn supports_app_server_listen_stdio(binary_path: &Path, codex_home: Option<&Path>) -> bool {
     let cache_key = fs::canonicalize(binary_path).unwrap_or_else(|_| binary_path.to_path_buf());
     if let Some(&cached) = app_server_listen_cache()
         .lock()
@@ -150,7 +163,7 @@ fn supports_app_server_listen_stdio(binary_path: &Path) -> bool {
         return cached;
     }
 
-    let supports = build_cli_command(binary_path, &["app-server", "--help"], None)
+    let supports = build_cli_command(binary_path, &["app-server", "--help"], codex_home)
         .and_then(|cmd| run_command_with_timeout(cmd, CLI_FAST_TIMEOUT))
         .map(|out| {
             let stdout = String::from_utf8_lossy(&out.stdout);
@@ -170,7 +183,7 @@ pub fn spawn_codex_app_server(
     binary_path: &Path,
     codex_home: Option<&Path>,
 ) -> Result<Child, ErrorPayload> {
-    let args: &[&str] = if supports_app_server_listen_stdio(binary_path) {
+    let args: &[&str] = if supports_app_server_listen_stdio(binary_path, codex_home) {
         &["app-server", "--listen", "stdio://"]
     } else {
         &["app-server", "--stdio"]
@@ -411,12 +424,8 @@ pub fn prepare_isolated_codex_config(
     ensure_private_dir(prep_dir)?;
     let existing = default_dir
         .map(|def| def.join("config.toml"))
-        .filter(|p| {
-            fs::symlink_metadata(p)
-                .map(|m| !m.file_type().is_symlink() && m.is_file())
-                .unwrap_or(false)
-        })
-        .and_then(|p| fs::read_to_string(p).ok())
+        .and_then(|p| read_file_bytes_bounded(&p, 1024 * 1024).ok().flatten())
+        .and_then(|bytes| String::from_utf8(bytes).ok())
         .unwrap_or_default();
 
     let updated = ensure_codex_file_credentials_store(&existing);
@@ -634,6 +643,31 @@ mod tests {
             );
         }
 
+        let world_writable_exec = root.join("codex-ww");
+        fs::write(&world_writable_exec, "#!/bin/sh\necho ok\n").unwrap();
+        fs::set_permissions(&world_writable_exec, fs::Permissions::from_mode(0o777)).unwrap();
+        assert_eq!(
+            validate_manual_cli_path(world_writable_exec.to_str().unwrap())
+                .unwrap_err()
+                .code,
+            ErrorCode::ErrValidation
+        );
+
+        let enriched = build_enriched_child_path(&exec);
+        let enriched_entries: Vec<PathBuf> = env::split_paths(&enriched).collect();
+        assert!(enriched_entries.contains(&spaced_dir));
+
+        let world_writable_dir = root.join("ww-dir");
+        fs::create_dir_all(&world_writable_dir).unwrap();
+        fs::set_permissions(&world_writable_dir, fs::Permissions::from_mode(0o777)).unwrap();
+        let ww_inside_bin = world_writable_dir.join("codex");
+        fs::write(&ww_inside_bin, "#!/bin/sh\necho ok\n").unwrap();
+        fs::set_permissions(&ww_inside_bin, fs::Permissions::from_mode(0o755)).unwrap();
+        let ww_enriched: Vec<PathBuf> =
+            env::split_paths(&build_enriched_child_path(&ww_inside_bin)).collect();
+        assert!(!ww_enriched.contains(&world_writable_dir));
+        assert!(!ww_enriched.contains(&PathBuf::from("/tmp")));
+
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -713,12 +747,14 @@ mod tests {
     fn app_server_capability_detection_supports_listen_and_legacy_stdio() {
         let root = temp_dir("app-server-cap");
         let log = root.join("args.log");
+        let help_home_log = root.join("help_home.log");
 
         let modern = root.join("codex-modern");
         fs::write(
             &modern,
             format!(
-                "#!/bin/sh\nif [ \"$1\" = \"app-server\" ] && [ \"$2\" = \"--help\" ]; then\n  echo \"--listen <URL>\"\n  exit 0\nfi\necho \"$@\" > \"{}\"\n",
+                "#!/bin/sh\nif [ \"$1\" = \"app-server\" ] && [ \"$2\" = \"--help\" ]; then\n  echo \"$CODEX_HOME\" > \"{}\"\n  echo \"--listen <URL>\"\n  exit 0\nfi\necho \"$@\" > \"{}\"\n",
+                help_home_log.display(),
                 log.display()
             ),
         )
@@ -728,6 +764,7 @@ mod tests {
         let mut c1 = spawn_codex_app_server(&modern, Some(&root)).unwrap();
         let _ = c1.wait();
         assert_eq!(fs::read_to_string(&log).unwrap().trim(), "app-server --listen stdio://");
+        assert_eq!(fs::read_to_string(&help_home_log).unwrap().trim(), root.to_str().unwrap());
 
         let legacy = root.join("codex-legacy");
         fs::write(

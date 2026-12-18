@@ -2,7 +2,7 @@ pub use crate::platform::types::format_size_label;
 use crate::platform::types::{AuthFileLockError, DirScanStats, ORPHAN_IN_USE_WINDOW};
 use anyhow::{Context, Result};
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, ErrorKind, Write};
+use std::io::{self, ErrorKind, Read, Write};
 use std::mem::size_of;
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::fs::OpenOptionsExt;
@@ -48,6 +48,43 @@ pub fn read_file_bytes_retry(path: &Path) -> Result<Option<Vec<u8>>> {
     for attempt in 0..=3 {
         match fs::read(path) {
             Ok(bytes) => return Ok(Some(bytes)),
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(e) if e.raw_os_error() == Some(ERROR_SHARING_VIOLATION as i32) && attempt < 3 => {
+                std::thread::sleep(Duration::from_millis(25));
+                continue;
+            }
+            Err(e) => {
+                return Err(e).with_context(|| format!("Failed to read '{}'", path.display()));
+            }
+        }
+    }
+    unreachable!()
+}
+
+pub fn read_file_bytes_bounded(path: &Path, max_bytes: usize) -> Result<Option<Vec<u8>>> {
+    for attempt in 0..=3 {
+        match OpenOptions::new().read(true).open(path) {
+            Ok(file) => {
+                let meta = file
+                    .metadata()
+                    .with_context(|| format!("Failed to stat '{}'", path.display()))?;
+                if !meta.is_file() {
+                    return Err(io::Error::new(
+                        ErrorKind::PermissionDenied,
+                        format!("Path '{}' is not a regular file", path.display()),
+                    ))
+                    .with_context(|| format!("Failed to read '{}'", path.display()));
+                }
+                let limit = (max_bytes as u64).saturating_add(1);
+                let mut buf = Vec::with_capacity(meta.len().min(max_bytes as u64) as usize);
+                file.take(limit)
+                    .read_to_end(&mut buf)
+                    .with_context(|| format!("Failed to read '{}'", path.display()))?;
+                if buf.len() > max_bytes {
+                    anyhow::bail!("File '{}' exceeds {} byte limit", path.display(), max_bytes);
+                }
+                return Ok(Some(buf));
+            }
             Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
             Err(e) if e.raw_os_error() == Some(ERROR_SHARING_VIOLATION as i32) && attempt < 3 => {
                 std::thread::sleep(Duration::from_millis(25));

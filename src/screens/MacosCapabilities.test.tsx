@@ -337,6 +337,8 @@ describe("macOS platform capabilities UI & IPC contract", () => {
     expect(shouldTriggerManualStatusRefresh(false, 0, false)).toBe(false);
     expect(shouldTriggerManualStatusRefresh(false, 1, true)).toBe(false);
     expect(shouldTriggerManualStatusRefresh(false, 1, false)).toBe(true);
+    // After consuming seq back to 0 on trigger, remount must not re-fire status check.
+    expect(shouldTriggerManualStatusRefresh(false, 0, false)).toBe(false);
 
     // Unauthorized main-window state disables manual refresh button in AntigravityScreen.
     const lockedAgyHtml = renderToStaticMarkup(

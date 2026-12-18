@@ -89,7 +89,7 @@ pub fn manual_update_hint(tool_id: ToolId, source: CodexInstallSource) -> Option
     }
 }
 
-#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[derive(Clone, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct AntigravityManualStatus {
     pub installed: bool,
@@ -97,6 +97,18 @@ pub struct AntigravityManualStatus {
     pub logged_in: bool,
     pub email: Option<String>,
     pub message: Option<String>,
+}
+
+impl fmt::Debug for AntigravityManualStatus {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AntigravityManualStatus")
+            .field("installed", &self.installed)
+            .field("version", &self.version)
+            .field("logged_in", &self.logged_in)
+            .field("email", &self.email.as_ref().map(|_| "[REDACTED]"))
+            .field("message", &self.message)
+            .finish()
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -407,4 +419,23 @@ pub fn is_valid_proxy_secret(secret: &str) -> bool {
         && !secret
             .chars()
             .any(|c| c.is_whitespace() || c.is_control())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::AntigravityManualStatus;
+
+    #[test]
+    fn antigravity_manual_status_debug_redacts_email() {
+        let status = AntigravityManualStatus {
+            installed: true,
+            version: Some("1.5.30".to_string()),
+            logged_in: true,
+            email: Some("sensitive.user@example.com".to_string()),
+            message: None,
+        };
+        let debug_text = format!("{status:?}");
+        assert!(debug_text.contains("[REDACTED]"));
+        assert!(!debug_text.contains("sensitive.user@example.com"));
+    }
 }

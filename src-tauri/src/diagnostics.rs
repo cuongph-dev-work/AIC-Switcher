@@ -134,12 +134,14 @@ impl DiagnosticBackend for RealDiagnosticBackend {
                     return ProbeResult::fail(DiagnosticCode::Missing);
                 };
                 let auth_path = path.join("auth.json");
-                let bytes = match platform::filesystem::read_file_bytes_retry(&auth_path) {
-                    Ok(Some(bytes)) if bytes.len() <= 1024 * 1024 => bytes,
-                    Ok(None) => return ProbeResult::fail(DiagnosticCode::Missing),
-                    Ok(Some(_)) | Err(_) => return ProbeResult::fail(DiagnosticCode::Invalid),
-                };
+                let mut bytes =
+                    match platform::filesystem::read_file_bytes_bounded(&auth_path, 1024 * 1024) {
+                        Ok(Some(bytes)) => bytes,
+                        Ok(None) => return ProbeResult::fail(DiagnosticCode::Missing),
+                        Err(_) => return ProbeResult::fail(DiagnosticCode::Invalid),
+                    };
                 let parsed: Result<serde_json::Value, _> = serde_json::from_slice(&bytes);
+                platform::vault::zeroize_vec(&mut bytes);
                 let valid = parsed
                     .ok()
                     .and_then(|value| {
@@ -525,12 +527,15 @@ impl AppController {
         drop(handle);
         #[cfg(target_os = "macos")]
         let keychain_unauthorized = if !owned {
+            let _rotate_guard = self.rotate_key_lock.lock().await;
             let store = self.store.clone();
             let vault_backend = Arc::clone(&self.vault_backend);
-            tokio::task::spawn_blocking(move || {
-                vault_backend
-                    .read(&store)
-                    .is_err_and(|e| e.code == ErrorCode::ErrCredentialStore)
+            tokio::task::spawn_blocking(move || match vault_backend.read(&store) {
+                Ok(mut secret) => {
+                    platform::vault::zeroize_string(&mut secret);
+                    false
+                }
+                Err(e) => e.code == ErrorCode::ErrCredentialStore,
             })
             .await
             .unwrap_or(false)

@@ -5,11 +5,11 @@ use crate::platform::types::{
 use anyhow::{Context, Result};
 use std::ffi::CStr;
 use std::ffi::CString;
-use std::fs::{self, File, OpenOptions, Permissions, TryLockError};
+use std::fs::{self, DirBuilder, File, OpenOptions, TryLockError};
 use std::io::{self, ErrorKind, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 use uuid::Uuid;
@@ -60,29 +60,22 @@ pub fn ensure_private_dir(path: &Path) -> io::Result<()> {
 
     for dir in missing.into_iter().rev() {
         if !dir.as_os_str().is_empty() {
-            match fs::create_dir(&dir) {
+            match DirBuilder::new().mode(0o700).create(&dir) {
                 Ok(()) => {}
                 Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
                 Err(e) => return Err(e),
             }
-            fs::set_permissions(&dir, Permissions::from_mode(0o700))?;
+            let fd = open_dir_no_follow(&dir)?;
+            if unsafe { libc::fchmod(fd.as_raw_fd(), 0o700) } != 0 {
+                return Err(io::Error::last_os_error());
+            }
         }
     }
 
-    let meta = fs::symlink_metadata(path)?;
-    if meta.file_type().is_symlink() {
-        return Err(io::Error::new(
-            ErrorKind::PermissionDenied,
-            "Refusing symlink as private directory",
-        ));
+    let fd = open_dir_no_follow(path)?;
+    if unsafe { libc::fchmod(fd.as_raw_fd(), 0o700) } != 0 {
+        return Err(io::Error::last_os_error());
     }
-    if !meta.is_dir() {
-        return Err(io::Error::new(
-            ErrorKind::AlreadyExists,
-            "Expected directory",
-        ));
-    }
-    fs::set_permissions(path, Permissions::from_mode(0o700))?;
     Ok(())
 }
 
@@ -175,6 +168,40 @@ pub fn read_file_bytes_retry(path: &Path) -> Result<Option<Vec<u8>>> {
     let mut buf = Vec::with_capacity(meta.len().min(4 * 1024 * 1024) as usize);
     file.read_to_end(&mut buf)
         .with_context(|| format!("Failed to read '{}'", path.display()))?;
+    Ok(Some(buf))
+}
+
+pub fn read_file_bytes_bounded(path: &Path, max_bytes: usize) -> Result<Option<Vec<u8>>> {
+    let file = match OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(path)
+    {
+        Ok(f) => f,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(e) => {
+            return Err(map_symlink_io_error(e))
+                .with_context(|| format!("Failed to read '{}'", path.display()));
+        }
+    };
+    let meta = file
+        .metadata()
+        .with_context(|| format!("Failed to stat '{}'", path.display()))?;
+    if !meta.is_file() {
+        return Err(io::Error::new(
+            ErrorKind::PermissionDenied,
+            format!("Path '{}' is not a regular file", path.display()),
+        ))
+        .with_context(|| format!("Failed to read '{}'", path.display()));
+    }
+    let limit = (max_bytes as u64).saturating_add(1);
+    let mut buf = Vec::with_capacity(meta.len().min(max_bytes as u64) as usize);
+    file.take(limit)
+        .read_to_end(&mut buf)
+        .with_context(|| format!("Failed to read '{}'", path.display()))?;
+    if buf.len() > max_bytes {
+        anyhow::bail!("File '{}' exceeds {} byte limit", path.display(), max_bytes);
+    }
     Ok(Some(buf))
 }
 
@@ -678,7 +705,7 @@ pub fn scan_dir_stats_no_follow(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::fs::{symlink, MetadataExt};
+    use std::os::unix::fs::{symlink, MetadataExt, PermissionsExt};
     use uuid::Uuid;
 
     fn temp_dir(tag: &str) -> PathBuf {
@@ -811,6 +838,15 @@ mod tests {
             .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::PermissionDenied);
         assert_eq!(fs::read(&sentinel).unwrap(), b"do-not-touch");
+
+        // Bounded read rejects symlinks and oversized files before buffering into memory.
+        let oversize = root.join("oversize.bin");
+        fs::write(&oversize, vec![b'a'; 128]).unwrap();
+        assert!(read_file_bytes_bounded(&oversize, 64).is_err());
+        assert_eq!(read_file_bytes_bounded(&oversize, 128).unwrap().unwrap().len(), 128);
+        let sym = root.join("sym.bin");
+        symlink(&oversize, &sym).unwrap();
+        assert!(read_file_bytes_bounded(&sym, 1024).is_err());
 
         let _ = fs::remove_dir_all(&root);
     }

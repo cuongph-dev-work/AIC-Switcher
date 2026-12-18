@@ -571,7 +571,7 @@ struct EphemeralCodexHomeGuard(PathBuf);
 
 impl Drop for EphemeralCodexHomeGuard {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
+        let _ = crate::platform::filesystem::safe_remove_dir_tree(&self.0);
     }
 }
 

@@ -51,6 +51,7 @@ interface AntigravityScreenProps {
   loginWatch: AgyLoginWatchState | null;
   setLoginWatch: Dispatch<SetStateAction<AgyLoginWatchState | null>>;
   manualStatusRefreshSeq?: number;
+  onConsumeManualStatusRefresh?: () => void;
   opsUnauthorized?: boolean;
   onOpsUnauthorized?: () => void;
   onCommitSnapshot: (snapshot: AppSnapshot) => void;
@@ -150,6 +151,7 @@ export function AntigravityScreen({
   loginWatch,
   setLoginWatch,
   manualStatusRefreshSeq = 0,
+  onConsumeManualStatusRefresh,
   opsUnauthorized = false,
   onOpsUnauthorized,
   onCommitSnapshot,
@@ -261,11 +263,13 @@ export function AntigravityScreen({
         opsUnauthorized,
       )
     ) {
+      onConsumeManualStatusRefresh?.();
       void handleRefreshManualStatus();
     }
   }, [
     supportsAgySwitch,
     manualStatusRefreshSeq,
+    onConsumeManualStatusRefresh,
     opsUnauthorized,
     handleRefreshManualStatus,
   ]);
