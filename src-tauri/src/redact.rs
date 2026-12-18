@@ -1018,26 +1018,26 @@ fn resolve_container_span_bridge(
     let at_container_delim = bytes
         .get(after_ws)
         .is_none_or(|&b| matches!(b, b',' | b']' | b'}' | b':' | b';' | b'\r' | b'\n'));
-    if at_container_delim {
+    if at_container_delim || next_i <= end || next_i >= bytes.len() {
         return Some((start, end, next_i));
     }
-    if next_i > end && next_i < bytes.len() {
-        let next_is_same_quote = detect_quote_opener_at(bytes, after_ws)
-            .is_some_and(|(nd, nq, _)| nd == opener.depth && nq == opener.quote);
-        let is_outer_dangling_bridge = dangling_secret_bridge_start(slice).is_some_and(|rel| {
-            let bp = &slice[..rel];
-            is_only_ws_or_escaped_ws(bp)
-                && (bp.iter().any(|&b| matches!(b, b'}' | b']' | b',' | b';'))
-                    || (opener.depth == 0 && !next_is_same_quote))
-        });
-        if is_outer_dangling_bridge {
-            return None;
-        }
-        if ends_with_bridge_delim(bytes, start, end)
-            && starts_with_sensitive_quoted_key(bytes, next_i, opener.depth, opener.quote)
-        {
-            return None;
-        }
+    let next_is_same_quote = detect_quote_opener_at(bytes, after_ws)
+        .is_some_and(|(nd, nq, _)| nd == opener.depth && nq == opener.quote);
+    if !next_is_same_quote {
+        return None;
+    }
+    let is_outer_dangling_bridge = dangling_secret_bridge_start(slice).is_some_and(|rel| {
+        let bp = &slice[..rel];
+        is_only_ws_or_escaped_ws(bp)
+            && (bp.iter().any(|&b| matches!(b, b'}' | b']' | b',' | b';')) || opener.depth == 0)
+    });
+    if is_outer_dangling_bridge {
+        return None;
+    }
+    if ends_with_bridge_delim(bytes, start, end)
+        && starts_with_sensitive_quoted_key(bytes, next_i, opener.depth, opener.quote)
+    {
+        return None;
     }
     Some((start, end, next_i))
 }
@@ -1736,7 +1736,7 @@ fn scan_json_container_end(bytes: &[u8], start: usize, enclosing: &[(u8, usize)]
                 continue;
             }
             if enclosing.contains(&(q, bs_depth)) {
-                return p;
+                return p + (qlen - 1).saturating_sub(bs_depth);
             }
             p += qlen;
             continue;
@@ -2348,15 +2348,23 @@ fn scan_multiline_container_end(
     let mut stack = vec![first];
     let mut cursor = start + 1;
     while cursor < bytes.len() && !stack.is_empty() {
-        if detect_quote_opener_at(bytes, cursor)
-            .is_some_and(|(d, q, _)| enclosing.contains(&(q, d)))
-        {
-            break;
-        }
-        if let Some((_, _, next_i)) =
-            parse_quoted_value_span_inner(bytes, cursor, enclosing, &[], false)
-        {
-            cursor = next_i.max(cursor + 1);
+        if let Some((bs_depth, q, qlen)) = detect_quote_opener_at(bytes, cursor) {
+            if let Some((_, _, next_i)) =
+                parse_quoted_value_span_inner(bytes, cursor, enclosing, &[], false)
+            {
+                cursor = next_i.max(cursor + 1);
+                continue;
+            }
+            if let Some(after_empty) =
+                match_structural_quoted_string_at(bytes, cursor, bs_depth, q, qlen)
+            {
+                cursor = after_empty;
+                continue;
+            }
+            if enclosing.contains(&(q, bs_depth)) {
+                return Some(cursor + (qlen - 1).saturating_sub(bs_depth));
+            }
+            cursor += qlen;
             continue;
         }
         let b = bytes[cursor];
@@ -5209,6 +5217,22 @@ mod tests {
             (
                 concat!("\"'`", r#"\"\\\"Cookie: sid=secret\\\", safe=ok"#),
                 concat!("\"'`", r#"\"\\\"Cookie: [REDACTED]\\\", safe=ok"#),
+            ),
+            (
+                r#"msg="api_key: [" + "user=bob""#,
+                r#"msg="api_key: [REDACTED]" + "user=bob""#,
+            ),
+            (
+                "msg=\"Cookie:\n  [sid=secret\\\\\"foo \"safe\":\"ok\"",
+                "msg=\"Cookie:\n  [REDACTED]\"foo \"safe\":\"ok\"",
+            ),
+            (
+                r#"{"outer":"{\"err\":\"api_key=[a\\\\\"","safe":"ok"}"#,
+                r#"{"outer":"{\"err\":\"api_key=[REDACTED]\"","safe":"ok"}"#,
+            ),
+            (
+                r#"{"outer":"{\"err\":\"Cookie: [a\\\\\"","safe":"ok"}"#,
+                r#"{"outer":"{\"err\":\"Cookie: [REDACTED]\"","safe":"ok"}"#,
             ),
         ] {
             let out = redact_sensitive_text(cookie_in);

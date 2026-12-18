@@ -1040,6 +1040,101 @@ describe("message catalog, error mapping, and edge helpers", () => {
         `${"\"".repeat(17)}'api_key':"secret", 'safe':'ok'`,
         `${"\"".repeat(17)}'api_key':"[REDACTED]", 'safe':'ok'`,
       ],
+      [
+        'SyntaxError: unexpected \\" near api_key="\\"secret\\""',
+        'SyntaxError: unexpected \\" near api_key="[REDACTED]"',
+      ],
+      [
+        'Unexpected \\" near api_key="my\\"secret", safe=ok',
+        'Unexpected \\" near api_key="[REDACTED]", safe=ok',
+      ],
+      [
+        'msg="Cookie:\n  [sid=secret\\\\"foo "safe":"ok"',
+        'msg="Cookie:\n  [REDACTED]"foo "safe":"ok"',
+      ],
+      [
+        'msg="api_key=[a\\\\"foo "safe":"ok"',
+        'msg="api_key=[REDACTED]"foo "safe":"ok"',
+      ],
+      [
+        '{"error": "bad \\" near api_key=[\\", live_secret_val\\", \\"other_secret\\"]"}',
+        '{"error": "bad \\" near api_key=[REDACTED]"}',
+      ],
+      [
+        '{"error": "bad \\" near api_key=[\\" \\", \\"sk-live-secret\\"]"}',
+        '{"error": "bad \\" near api_key=[REDACTED]"}',
+      ],
+      [
+        '{"error": "bad \\" near api_key=[\\"token=\\" \\"sk-secret\\"]"}',
+        '{"error": "bad \\" near api_key=[REDACTED]"}',
+      ],
+      [
+        '{"error": "bad \\" near api_key=[\\"sk-1"}',
+        '{"error": "bad \\" near api_key=[REDACTED]"}',
+      ],
+      [
+        'msg="bad \\" near api_key=[\\"sk-1"',
+        'msg="bad \\" near api_key=[REDACTED]"',
+      ],
+      [
+        '{"error": "bad \\" near line1\\n api_key=[\\", live_secret_val\\", \\"other_secret\\"]"}',
+        '{"error": "bad \\" near line1\\n api_key=[REDACTED]"}',
+      ],
+      [
+        '{"error": "bad \\" near api_key=\\", sk-live-secret\\""}',
+        '{"error": "bad \\" near api_key=\\"[REDACTED]\\""}',
+      ],
+      [
+        'msg="api_key: [" + "user=bob"',
+        'msg="api_key: [REDACTED]" + "user=bob"',
+      ],
+      [
+        '{"outer":"{\\"err\\":\\"api_key=[a\\\\\\\\\\"","safe":"ok"}',
+        '{"outer":"{\\"err\\":\\"api_key=[REDACTED]\\"","safe":"ok"}',
+      ],
+      ["token=\\\\new_secret", "token=[REDACTED]"],
+      ["token=\\\\root_secret", "token=[REDACTED]"],
+      ['msg="token=abc\\\\ndef"', 'msg="token=[REDACTED]"'],
+      ['{"error":"token=abc\\\\ndef"}', '{"error":"token=[REDACTED]"}'],
+      [
+        '{"error":"{\\"msg\\":\\"token=abc\\\\\\\\ndef\\"}"}',
+        '{"error":"{\\"msg\\":\\"token=[REDACTED]\\"}"}',
+      ],
+      [
+        '{"error":"token=abc\\\\nBearer sk-secret"}',
+        '{"error":"token=[REDACTED]\\\\nBearer [REDACTED]"}',
+      ],
+      [
+        'api_key=[REDACTED]token="my_secret"',
+        'api_key=[REDACTED]token="[REDACTED]"',
+      ],
+      [
+        "api_key=[REDACTED]Bearer my_secret",
+        "api_key=[REDACTED]Bearer [REDACTED]",
+      ],
+      ['api_key=foo["my_secret"]', "api_key=[REDACTED]"],
+      ['api_key=[REDACTED]["sk-1"]secret_tail', "api_key=[REDACTED]"],
+      [
+        '{"headers.x-api-key": "my_secret", "oauth.access_token": "tok-dot"}',
+        '{"headers.x-api-key": "[REDACTED]", "oauth.access_token": "[REDACTED]"}',
+      ],
+      [
+        '{\\"auth.refresh_token\\":\\"rt-dot\\"}',
+        '{\\"auth.refresh_token\\":\\"[REDACTED]\\"}',
+      ],
+      ['{"token:v1": "my_secret"}', '{"token:v1": "[REDACTED]"}'],
+      [
+        "access_key=ak-1 accessKey=ak-3 secretAccessKey=sk-5 customAPIKey=sk-1 my_SecretKey=sk-3 apisecret=sec-4 myTOKEN=t1 mySECRET=s1",
+        "access_key=[REDACTED] accessKey=[REDACTED] secretAccessKey=[REDACTED] customAPIKey=[REDACTED] my_SecretKey=[REDACTED] apisecret=[REDACTED] myTOKEN=[REDACTED] mySECRET=[REDACTED]",
+      ],
+      [
+        'maxToken=100 nonSecret=false publicKey="pk" promptCacheKey="k"',
+        'maxToken=100 nonSecret=false publicKey="pk" promptCacheKey="k"',
+      ],
+      [
+        'token=abc\\\\t\\\\\\\\\\\\\\\\"api_key\\\\\\\\\\\\\\\\": \\\\\\\\\\\\\\\\"secret\\\\\\\\\\\\\\\\"',
+        'token=[REDACTED]\\\\t\\\\\\\\\\\\\\\\"api_key\\\\\\\\\\\\\\\\": \\\\\\\\\\\\\\\\"[REDACTED]"',
+      ],
     ] as const) {
       const out = redactSensitiveUiText(tabOrCookieIn);
       expect(out).toBe(tabOrCookieExpected);
@@ -1071,6 +1166,15 @@ describe("message catalog, error mapping, and edge helpers", () => {
       redactSensitiveUiText('{"error":"line1\\nCookie: sid=abc\\nSafe info'),
     ).toBe('{"error":"line1\\nCookie: [REDACTED]\\nSafe info');
 
+    const containerStress = `token=[${"\\".repeat(50_000)}]`;
+    const containerStressStart = performance.now();
+    expect(redactSensitiveUiText(containerStress)).toBe("token=[REDACTED]");
+    expect(performance.now() - containerStressStart).toBeLessThan(250);
+    const containerQuoteStress = `token=[${"\\".repeat(50_000)}"]`;
+    const containerQuoteStart = performance.now();
+    expect(redactSensitiveUiText(containerQuoteStress)).toBe("token=[REDACTED]");
+    expect(performance.now() - containerQuoteStart).toBeLessThan(250);
+
     const pathStressStart = performance.now();
     const spaceyUserPath = `C:\\Users\\John${" ".repeat(20_000)}\\file.json (os error 5)`;
     expect(redactSensitiveUiText(spaceyUserPath)).toBe("[REDACTED] (os error 5)");
@@ -1078,7 +1182,7 @@ describe("message catalog, error mapping, and edge helpers", () => {
     const noDotSpacesPath = `C:\\Users\\${" ".repeat(50_000)}tail`;
     expect(redactSensitiveUiText(noDotSpacesPath)).toBe("[REDACTED]");
     expect(performance.now() - pathStressStart).toBeLessThan(250);
-    expect(performance.now() - linearNoSepStart).toBeLessThan(150);
+    expect(performance.now() - linearNoSepStart).toBeLessThan(250);
 
     expect(
       mapErrorToMessage("proxy_key_create", { code: "ERR_CONFLICT", message: "cap" }),
