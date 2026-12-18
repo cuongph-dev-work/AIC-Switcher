@@ -118,7 +118,6 @@ const OPENING_DOUBLE_QUOTE_DELIMS = new Set([
   ")",
 ]);
 const STRICT_JSON_STRING_START_DELIMS = new Set([":", ",", "[", "=", "("]);
-const DANGLING_OPENER_DELIMS = new Set(["=", ":", "[", "{", ",", "(", ";", "\\"]);
 
 const IDENT_CHAR_REGEX = /^[a-zA-Z0-9_]$/;
 const ASCII_ALPHA_REGEX = /^[a-zA-Z]$/;
@@ -138,7 +137,6 @@ const MAX_JSON_NUMBER_LEN = 32;
 const MAX_NEXT_REDACTION_WRAPPER_SKIP = 8;
 const MAX_KEY_NAMESPACE_SCAN_LEN = 64;
 const MAX_NEXT_REDACTION_WS_SKIP = 8;
-const DANGLING_PROBE_QUOTED = '"__aisw_probe__"';
 const BARE_TOKEN_PREFIX_MIN_SUFFIX: ReadonlyArray<readonly [string, number, boolean]> = [
   ["github_pat_", 12, false],
   ["ghp_", 12, false],
@@ -293,6 +291,15 @@ interface ScanStepResult {
   emitted: string;
   nextIndex: number;
   popKeyQuote?: boolean;
+}
+
+interface ScanContext {
+  openQuote: QuoteState | null;
+  quoteStack: EnclosingQuote[];
+  containerStack: ContainerFrame[];
+  trailingBackslashes: number;
+  noUnescapedQuoteState: { start: number };
+  multilineFailBudget: { remaining: number };
 }
 
 function isIdentChar(ch: string | undefined): boolean {
@@ -968,104 +975,6 @@ function isStrictJsonStringStart(input: string, i: number): boolean {
   return STRICT_JSON_STRING_START_DELIMS.has(prev) || LINE_BREAK_CHARS.has(prev);
 }
 
-function endsWithOpenerBeforeQuote(input: string): boolean {
-  if (input.length === 0) {
-    return false;
-  }
-  const last = input[input.length - 1];
-  return (
-    ALL_WS_CHARS.has(last) ||
-    DANGLING_OPENER_DELIMS.has(last) ||
-    hasAnyEscapedWsBefore(input, input.length)
-  );
-}
-
-function closersFromStack(stack: readonly string[]): string {
-  const takeLen = Math.min(stack.length, MAX_CONTAINER_STACK_DEPTH);
-  let out = "";
-  for (let idx = stack.length - 1; idx >= stack.length - takeLen; idx -= 1) {
-    out += stack[idx];
-  }
-  return out;
-}
-
-function collectUnclosedContainerClosers(text: string): {
-  qaClosers: string;
-  rawClosers: string;
-} {
-  const rawStack: string[] = [];
-  const qaStack: string[] = [];
-  let inDouble = false;
-  let escaped = false;
-  for (let idx = 0; idx < text.length; idx += 1) {
-    const ch = text[idx];
-    if (ch === "[") {
-      rawStack.push("]");
-    } else if (ch === "{") {
-      rawStack.push("}");
-    } else if (
-      (ch === "]" || ch === "}") &&
-      rawStack.length > 0 &&
-      rawStack[rawStack.length - 1] === ch
-    ) {
-      rawStack.pop();
-    }
-    if (inDouble) {
-      if (escaped) {
-        escaped = false;
-      } else if (ch === BACKSLASH_CHAR) {
-        escaped = true;
-      } else if (ch === '"') {
-        inDouble = false;
-      }
-    } else if (ch === '"') {
-      inDouble = true;
-      escaped = false;
-    } else if (ch === "[") {
-      qaStack.push("]");
-    } else if (ch === "{") {
-      qaStack.push("}");
-    } else if (
-      (ch === "]" || ch === "}") &&
-      qaStack.length > 0 &&
-      qaStack[qaStack.length - 1] === ch
-    ) {
-      qaStack.pop();
-    }
-  }
-  return {
-    qaClosers: closersFromStack(qaStack),
-    rawClosers: closersFromStack(rawStack),
-  };
-}
-
-function probeDanglingWithClosers(
-  parsed: string,
-  padEvenBs: boolean,
-  closers: string,
-): boolean {
-  const suffix = `${DANGLING_PROBE_QUOTED}${closers}`;
-  const probe = `${parsed}${padEvenBs ? BACKSLASH_CHAR : ""}${suffix}`;
-  const probed = scanAndRedactSecrets(probe, MAX_JSON_STRING_DEPTH);
-  return !probed.endsWith(suffix);
-}
-
-function hasDanglingSecretOpenerAtEnd(parsed: string): boolean {
-  if (!endsWithOpenerBeforeQuote(parsed)) {
-    return false;
-  }
-  const trailingBs = countTrailingBackslashes(parsed, parsed.length);
-  const padEvenBs = trailingBs % 2 === 1;
-  const { qaClosers, rawClosers } = collectUnclosedContainerClosers(parsed);
-  if (probeDanglingWithClosers(parsed, padEvenBs, qaClosers)) {
-    return true;
-  }
-  return (
-    rawClosers !== qaClosers &&
-    probeDanglingWithClosers(parsed, padEvenBs, rawClosers)
-  );
-}
-
 function findDoubleQuotedJsonSpan(
   input: string,
   i: number,
@@ -1103,24 +1012,23 @@ function tryRedactDoubleQuotedStringValue(
   input: string,
   i: number,
   depth: number,
-  isEscapedOpen: boolean,
-  quoteStack: readonly EnclosingQuote[],
-  noUnescapedQuoteState: { start: number },
+  ctx: ScanContext,
 ): ScanStepResult | null {
   if (
     input[i] !== '"' ||
     depth >= MAX_JSON_STRING_DEPTH ||
-    isEscapedOpen ||
-    hasEnclosingQuote(quoteStack, '"', 0) ||
+    ctx.trailingBackslashes % 2 === 1 ||
+    hasEnclosingQuote(ctx.quoteStack, '"', 0) ||
     !isOpeningDoubleQuoteAt(input, i) ||
-    (noUnescapedQuoteState.start !== -1 && i >= noUnescapedQuoteState.start)
+    (ctx.noUnescapedQuoteState.start !== -1 &&
+      i >= ctx.noUnescapedQuoteState.start)
   ) {
     return null;
   }
 
   const span = findDoubleQuotedJsonSpan(input, i);
   if (!span) {
-    noUnescapedQuoteState.start = i;
+    ctx.noUnescapedQuoteState.start = i;
     return null;
   }
 
@@ -1159,7 +1067,7 @@ function tryRedactDoubleQuotedStringValue(
     if (
       !strictStart &&
       afterEnd < input.length &&
-      hasDanglingSecretOpenerAtEnd(parsed)
+      outerRedactionCrossesCursor(input, i, cursor, ctx)
     ) {
       return null;
     }
@@ -1712,7 +1620,7 @@ function skipJsonContainerAt(
   const stack: string[] = [];
   let k = pos;
   while (k < limit) {
-    const opener = detectQuoteOpenerAt(input, k);
+    const opener = detectQuoteOpenerAt(input, k, limit);
     if (opener) {
       if (opener.depth === depth && opener.q === q) {
         const strEnd = skipJsonStringAt(input, k, depth, q, limit);
@@ -1728,7 +1636,7 @@ function skipJsonContainerAt(
     }
     const ch = input[k];
     if (ch === BACKSLASH_CHAR) {
-      k += countLeadingBackslashes(input, k);
+      k += countLeadingBackslashes(input, k, limit);
       continue;
     }
     if (ch === "{" || ch === "[") {
@@ -1757,7 +1665,7 @@ function skipJsonValueAt(
   if (input[pos] === "{" || input[pos] === "[") {
     return skipJsonContainerAt(input, pos, depth, q, limit);
   }
-  const opener = detectQuoteOpenerAt(input, pos);
+  const opener = detectQuoteOpenerAt(input, pos, limit);
   if (opener && opener.depth === depth && opener.q === q) {
     return skipJsonStringAt(input, pos, depth, q, limit);
   }
@@ -3719,90 +3627,143 @@ function updateEnclosingQuoteStack(
   return true;
 }
 
+function stepRedactionAt(
+  input: string,
+  i: number,
+  depth: number,
+  ctx: ScanContext,
+): ScanStepResult | null {
+  return (
+    tryRedactProxyKey(input, i) ??
+    tryRedactStandaloneAuth(
+      input,
+      i,
+      ctx.quoteStack,
+      ctx.containerStack,
+      ctx.multilineFailBudget,
+    ) ??
+    tryRedactUriCredentials(input, i) ??
+    tryRedactKeyValue(
+      input,
+      i,
+      ctx.openQuote,
+      ctx.quoteStack,
+      ctx.containerStack,
+      ctx.multilineFailBudget,
+    ) ??
+    tryRedactBareToken(input, i) ??
+    tryRedactDoubleQuotedStringValue(input, i, depth, ctx)
+  );
+}
+
+function applyRedactionStep(
+  input: string,
+  nextIndex: number,
+  popKeyQuote: boolean | undefined,
+  ctx: ScanContext,
+): void {
+  if (popKeyQuote && ctx.quoteStack.length > 0) {
+    ctx.quoteStack.pop();
+  }
+  pruneContainerStack(ctx.containerStack, ctx.quoteStack.length);
+  ctx.openQuote =
+    nextIndex > 0 &&
+    nextIndex < input.length &&
+    !isKeyBoundaryChar(input[nextIndex])
+      ? classifyQuoteEndingAt(input, nextIndex - 1)
+      : null;
+  ctx.trailingBackslashes = 0;
+}
+
+function advanceScanChar(input: string, i: number, ctx: ScanContext): number {
+  const ch = input[i];
+  if (LINE_BREAK_CHARS.has(ch)) {
+    ctx.quoteStack.length = 0;
+    ctx.containerStack.length = 0;
+    ctx.openQuote = null;
+    ctx.trailingBackslashes = 0;
+  } else if (ch === BACKSLASH_CHAR) {
+    ctx.trailingBackslashes += 1;
+    ctx.openQuote = null;
+  } else if (PLAIN_QUOTE_CHARS.has(ch)) {
+    const bs = ctx.trailingBackslashes;
+    const escapeLen = ESCAPABLE_QUOTE_CHARS.has(ch) ? bs : 0;
+    const qDepth = quoteDepthFromBackslashes(ch, bs);
+    ctx.trailingBackslashes = 0;
+    const pushed =
+      qDepth !== null &&
+      updateEnclosingQuoteStack(input, i, ch, qDepth, ctx.quoteStack);
+    pruneContainerStack(ctx.containerStack, ctx.quoteStack.length);
+    ctx.openQuote = { q: ch, escapeLen, stackDepth: pushed ? qDepth : null };
+  } else {
+    ctx.trailingBackslashes = 0;
+    updateContainerStack(ch, ctx.quoteStack.length, ctx.containerStack);
+    if (!isKeyNamespaceChar(ch)) {
+      ctx.openQuote = null;
+    }
+  }
+  return i + 1;
+}
+
+function outerRedactionCrossesCursor(
+  input: string,
+  i: number,
+  cursor: number,
+  ctx: ScanContext,
+): boolean {
+  const simCtx: ScanContext = {
+    openQuote: ctx.openQuote,
+    quoteStack: [...ctx.quoteStack],
+    containerStack: [...ctx.containerStack],
+    trailingBackslashes: ctx.trailingBackslashes,
+    noUnescapedQuoteState: { start: ctx.noUnescapedQuoteState.start },
+    multilineFailBudget: { remaining: ctx.multilineFailBudget.remaining },
+  };
+  let simI = advanceScanChar(input, i, simCtx);
+  let crossed = false;
+  while (simI < cursor) {
+    const step = stepRedactionAt(input, simI, MAX_JSON_STRING_DEPTH, simCtx);
+    if (step) {
+      if (step.nextIndex > cursor) {
+        crossed = true;
+        break;
+      }
+      applyRedactionStep(input, step.nextIndex, step.popKeyQuote, simCtx);
+      simI = step.nextIndex;
+      continue;
+    }
+    simI = advanceScanChar(input, simI, simCtx);
+  }
+  if (!crossed) {
+    ctx.multilineFailBudget.remaining = simCtx.multilineFailBudget.remaining;
+  }
+  return crossed;
+}
+
 function scanAndRedactSecrets(input: string, depth = 0): string {
   const len = input.length;
   let out = "";
   let i = 0;
-  let openQuote: QuoteState | null = null;
-  const quoteStack: EnclosingQuote[] = [];
-  const containerStack: ContainerFrame[] = [];
-  let trailingBackslashes = 0;
-  const noUnescapedQuoteState = { start: -1 };
-  const multilineFailBudget = { remaining: len * 2 };
+  const ctx: ScanContext = {
+    openQuote: null,
+    quoteStack: [],
+    containerStack: [],
+    trailingBackslashes: 0,
+    noUnescapedQuoteState: { start: -1 },
+    multilineFailBudget: { remaining: len * 2 },
+  };
 
   while (i < len) {
-    const isEscapedOpen = trailingBackslashes % 2 === 1;
-    const step =
-      tryRedactProxyKey(input, i) ??
-      tryRedactStandaloneAuth(
-        input,
-        i,
-        quoteStack,
-        containerStack,
-        multilineFailBudget,
-      ) ??
-      tryRedactUriCredentials(input, i) ??
-      tryRedactKeyValue(
-        input,
-        i,
-        openQuote,
-        quoteStack,
-        containerStack,
-        multilineFailBudget,
-      ) ??
-      tryRedactBareToken(input, i) ??
-      tryRedactDoubleQuotedStringValue(
-        input,
-        i,
-        depth,
-        isEscapedOpen,
-        quoteStack,
-        noUnescapedQuoteState,
-      );
-
+    const step = stepRedactionAt(input, i, depth, ctx);
     if (step) {
-      if (step.popKeyQuote && quoteStack.length > 0) {
-        quoteStack.pop();
-      }
-      pruneContainerStack(containerStack, quoteStack.length);
+      applyRedactionStep(input, step.nextIndex, step.popKeyQuote, ctx);
       out += step.emitted;
       i = step.nextIndex;
-      openQuote =
-        i > 0 && i < len && !isKeyBoundaryChar(input[i])
-          ? classifyQuoteEndingAt(input, i - 1)
-          : null;
-      trailingBackslashes = 0;
       continue;
     }
 
-    const ch = input[i];
-    if (LINE_BREAK_CHARS.has(ch)) {
-      quoteStack.length = 0;
-      containerStack.length = 0;
-      openQuote = null;
-      trailingBackslashes = 0;
-    } else if (ch === BACKSLASH_CHAR) {
-      trailingBackslashes += 1;
-      openQuote = null;
-    } else if (PLAIN_QUOTE_CHARS.has(ch)) {
-      const bs = trailingBackslashes;
-      const escapeLen = ESCAPABLE_QUOTE_CHARS.has(ch) ? bs : 0;
-      const qDepth = quoteDepthFromBackslashes(ch, bs);
-      trailingBackslashes = 0;
-      const pushed =
-        qDepth !== null &&
-        updateEnclosingQuoteStack(input, i, ch, qDepth, quoteStack);
-      pruneContainerStack(containerStack, quoteStack.length);
-      openQuote = { q: ch, escapeLen, stackDepth: pushed ? qDepth : null };
-    } else {
-      trailingBackslashes = 0;
-      updateContainerStack(ch, quoteStack.length, containerStack);
-      if (!isKeyNamespaceChar(ch)) {
-        openQuote = null;
-      }
-    }
-    out += ch;
-    i += 1;
+    out += input[i];
+    i = advanceScanChar(input, i, ctx);
   }
 
   return out;

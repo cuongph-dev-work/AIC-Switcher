@@ -13,7 +13,6 @@ const MAX_JSON_KEY_SCAN_LEN: usize = 128;
 const MAX_JSON_NUMBER_LEN: usize = 32;
 const MAX_NEXT_REDACTION_WRAPPER_SKIP: usize = 8;
 const MAX_NEXT_REDACTION_WS_SKIP: usize = 8;
-const DANGLING_PROBE_QUOTED: &str = "\"__aisw_probe__\"";
 const AISW_PREFIX: &str = "aisw_";
 const REDACTED_MARKER: &str = "[REDACTED]";
 const REDACTED_PEM_MARKER: &str = "[REDACTED_PEM]";
@@ -694,6 +693,8 @@ fn skip_json_string_at(
     q: u8,
     limit: usize,
 ) -> Option<usize> {
+    let limit = bytes.len().min(limit);
+    let bytes = &bytes[..limit];
     let (od, oq, olen) = detect_quote_opener_at(bytes, pos)?;
     if od != depth || oq != q {
         return None;
@@ -784,6 +785,8 @@ fn skip_json_container_at(
     q: u8,
     limit: usize,
 ) -> Option<usize> {
+    let limit = bytes.len().min(limit);
+    let bytes = &bytes[..limit];
     let mut stack = [0u8; MAX_CONTAINER_STACK_DEPTH];
     let mut top = 0usize;
     let mut k = pos;
@@ -834,6 +837,8 @@ fn skip_json_value_at(
     q: u8,
     limit: usize,
 ) -> Option<usize> {
+    let limit = bytes.len().min(limit);
+    let bytes = &bytes[..limit];
     if pos >= limit {
         return None;
     }
@@ -867,7 +872,7 @@ fn find_json_array_close_after_comma(
     };
     let mut p = pos;
     for _ in 0..MAX_JSON_ARRAY_TAIL_ELEMS {
-        let val_end = skip_json_value_at(bytes, p, depth, q, limit)?;
+        let val_end = skip_json_value_at(bounded, p, depth, q, limit)?;
         let next = skip_ws(bounded, val_end);
         match bounded.get(next) {
             Some(&b']') => return Some(next),
@@ -2951,94 +2956,115 @@ fn is_strict_json_string_start(bytes: &[u8], i: usize) -> bool {
     )
 }
 
-fn ends_with_opener_before_quote(bytes: &[u8]) -> bool {
-    bytes.last().is_some_and(|&b| {
-        is_ascii_ws_byte(b)
-            || matches!(b, b'=' | b':' | b'[' | b'{' | b',' | b'(' | b';' | b'\\')
-    }) || has_any_escaped_ws_before(bytes, bytes.len())
-}
-
-fn closers_from_stack(stack: &[u8]) -> String {
-    let take_len = stack.len().min(MAX_CONTAINER_STACK_DEPTH);
-    let mut out = String::with_capacity(take_len);
-    for &b in stack[stack.len() - take_len..].iter().rev() {
-        out.push(b as char);
+fn apply_redaction_step(
+    bytes: &[u8],
+    next_i: usize,
+    pop_count: usize,
+    ctx: &mut ScanContext,
+) {
+    for _ in 0..pop_count {
+        ctx.quote_stack.pop();
     }
-    out
+    prune_container_stack(&mut ctx.container_stack, ctx.quote_stack.len());
+    ctx.open_quote = if bytes.get(next_i).is_some_and(|&b| !is_key_boundary(b)) {
+        next_i
+            .checked_sub(1)
+            .and_then(|qp| classify_quote_ending_at(bytes, qp))
+    } else {
+        None
+    };
+    ctx.trailing_backslashes = 0;
 }
 
-fn collect_unclosed_container_closers(text: &str) -> (String, String) {
-    let mut raw_stack: Vec<u8> = Vec::new();
-    let mut qa_stack: Vec<u8> = Vec::new();
-    let mut in_double = false;
-    let mut escaped = false;
-    for &b in text.as_bytes() {
-        match b {
-            b'[' => raw_stack.push(b']'),
-            b'{' => raw_stack.push(b'}'),
-            b']' | b'}' if raw_stack.last() == Some(&b) => {
-                raw_stack.pop();
-            }
-            _ => {}
-        }
-        if in_double {
-            if escaped {
-                escaped = false;
-            } else if b == b'\\' {
-                escaped = true;
-            } else if b == b'"' {
-                in_double = false;
-            }
+fn advance_scan_char(
+    input: &str,
+    bytes: &[u8],
+    i: usize,
+    ctx: &mut ScanContext,
+) -> Option<(char, usize)> {
+    let ch = input[i..].chars().next()?;
+    if ch == '\r' || ch == '\n' {
+        ctx.quote_stack.clear();
+        ctx.container_stack.clear();
+        ctx.open_quote = None;
+        ctx.trailing_backslashes = 0;
+    } else if ch == '\\' {
+        ctx.trailing_backslashes += 1;
+        ctx.open_quote = None;
+    } else if matches!(ch, '"' | '\'' | '`') {
+        let bs = ctx.trailing_backslashes;
+        ctx.trailing_backslashes = 0;
+        if let Some(q_depth) = quote_depth_from_backslashes(ch as u8, bs) {
+            update_quote_stack(
+                bytes,
+                i,
+                ch as u8,
+                q_depth,
+                &mut ctx.quote_stack,
+                &mut ctx.open_quote,
+            );
+            prune_container_stack(&mut ctx.container_stack, ctx.quote_stack.len());
         } else {
-            match b {
-                b'"' => {
-                    in_double = true;
-                    escaped = false;
-                }
-                b'[' => qa_stack.push(b']'),
-                b'{' => qa_stack.push(b'}'),
-                b']' | b'}' if qa_stack.last() == Some(&b) => {
-                    qa_stack.pop();
-                }
-                _ => {}
-            }
+            ctx.open_quote = None;
+        }
+    } else {
+        ctx.trailing_backslashes = 0;
+        update_container_stack(ch, ctx.quote_stack.len(), &mut ctx.container_stack);
+        if !(ch.is_ascii() && is_key_namespace_byte(ch as u8)) {
+            ctx.open_quote = None;
         }
     }
-    (closers_from_stack(&qa_stack), closers_from_stack(&raw_stack))
+    Some((ch, i + ch.len_utf8()))
 }
 
-fn probe_dangling_with_closers(parsed: &str, pad_even_bs: bool, closers: &str) -> bool {
-    let mut suffix = String::with_capacity(DANGLING_PROBE_QUOTED.len() + closers.len());
-    suffix.push_str(DANGLING_PROBE_QUOTED);
-    suffix.push_str(closers);
-
-    let mut probe =
-        String::with_capacity(parsed.len() + usize::from(pad_even_bs) + suffix.len());
-    probe.push_str(parsed);
-    if pad_even_bs {
-        probe.push('\\');
-    }
-    probe.push_str(&suffix);
-
-    let probed = scan_and_redact_with_depth(&probe, MAX_JSON_STRING_DEPTH, false);
-    !probed.ends_with(&suffix)
-}
-
-fn has_dangling_secret_opener_at_end(parsed: &str) -> bool {
-    let bytes = parsed.as_bytes();
-    if !ends_with_opener_before_quote(bytes) {
+fn outer_redaction_crosses_cursor(
+    input: &str,
+    bytes: &[u8],
+    i: usize,
+    cursor: usize,
+    ctx: &mut ScanContext,
+) -> bool {
+    let mut sim_ctx = ScanContext {
+        open_quote: ctx.open_quote,
+        quote_stack: ctx.quote_stack.clone(),
+        container_stack: ctx.container_stack.clone(),
+        trailing_backslashes: ctx.trailing_backslashes,
+        no_unescaped_quote_start: ctx.no_unescaped_quote_start,
+        multiline_fail_budget: ctx.multiline_fail_budget,
+    };
+    let Some((_, mut sim_i)) = advance_scan_char(input, bytes, i, &mut sim_ctx) else {
         return false;
+    };
+    let mut scratch_out = String::new();
+    let mut crossed = false;
+    while sim_i < cursor {
+        scratch_out.clear();
+        if let Some((next_i, pop_count)) = step_redaction_at(
+            input,
+            bytes,
+            sim_i,
+            MAX_JSON_STRING_DEPTH,
+            false,
+            &mut sim_ctx,
+            &mut scratch_out,
+        ) {
+            if next_i > cursor {
+                crossed = true;
+                break;
+            }
+            apply_redaction_step(bytes, next_i, pop_count, &mut sim_ctx);
+            sim_i = next_i;
+            continue;
+        }
+        let Some((_, next_i)) = advance_scan_char(input, bytes, sim_i, &mut sim_ctx) else {
+            break;
+        };
+        sim_i = next_i;
     }
-    // `find_double_quoted_json_span` stopped at an unescaped `"`, so raw input had an even
-    // backslash run (`2m`) that decoded to `m` trailing backslashes in `parsed`. Pad one `\`
-    // when `m` is odd so `detect_quote_opener_at` sees the same depth-0 `\\"` opener as raw input.
-    let trailing_bs = count_trailing_backslashes(bytes, bytes.len());
-    let pad_even_bs = trailing_bs % 2 == 1;
-    let (qa_closers, raw_closers) = collect_unclosed_container_closers(parsed);
-    if probe_dangling_with_closers(parsed, pad_even_bs, &qa_closers) {
-        return true;
+    if !crossed {
+        ctx.multiline_fail_budget = sim_ctx.multiline_fail_budget;
     }
-    raw_closers != qa_closers && probe_dangling_with_closers(parsed, pad_even_bs, &raw_closers)
+    crossed
 }
 
 fn is_closing_double_quote_boundary(bytes: &[u8], index: usize) -> bool {
@@ -3141,7 +3167,7 @@ fn try_redact_double_quoted_json_string(
         } else {
             if !strict_start
                 && after_end < bytes.len()
-                && has_dangling_secret_opener_at_end(&parsed)
+                && outer_redaction_crosses_cursor(input, bytes, i, cursor, ctx)
             {
                 return None;
             }
@@ -3204,57 +3230,16 @@ fn scan_and_redact_with_depth(input: &str, depth: usize, strip_paths: bool) -> S
         if let Some((next_i, pop_count)) =
             step_redaction_at(input, bytes, i, depth, strip_paths, &mut ctx, &mut out)
         {
-            for _ in 0..pop_count {
-                ctx.quote_stack.pop();
-            }
-            prune_container_stack(&mut ctx.container_stack, ctx.quote_stack.len());
+            apply_redaction_step(bytes, next_i, pop_count, &mut ctx);
             i = next_i;
-            ctx.open_quote = if bytes.get(i).is_some_and(|&b| !is_key_boundary(b)) {
-                i.checked_sub(1)
-                    .and_then(|qp| classify_quote_ending_at(bytes, qp))
-            } else {
-                None
-            };
-            ctx.trailing_backslashes = 0;
             continue;
         }
 
-        let Some(ch) = input[i..].chars().next() else {
+        let Some((ch, next_i)) = advance_scan_char(input, bytes, i, &mut ctx) else {
             break;
         };
-        if ch == '\r' || ch == '\n' {
-            ctx.quote_stack.clear();
-            ctx.container_stack.clear();
-            ctx.open_quote = None;
-            ctx.trailing_backslashes = 0;
-        } else if ch == '\\' {
-            ctx.trailing_backslashes += 1;
-            ctx.open_quote = None;
-        } else if matches!(ch, '"' | '\'' | '`') {
-            let bs = ctx.trailing_backslashes;
-            ctx.trailing_backslashes = 0;
-            if let Some(q_depth) = quote_depth_from_backslashes(ch as u8, bs) {
-                update_quote_stack(
-                    bytes,
-                    i,
-                    ch as u8,
-                    q_depth,
-                    &mut ctx.quote_stack,
-                    &mut ctx.open_quote,
-                );
-                prune_container_stack(&mut ctx.container_stack, ctx.quote_stack.len());
-            } else {
-                ctx.open_quote = None;
-            }
-        } else {
-            ctx.trailing_backslashes = 0;
-            update_container_stack(ch, ctx.quote_stack.len(), &mut ctx.container_stack);
-            if !(ch.is_ascii() && is_key_namespace_byte(ch as u8)) {
-                ctx.open_quote = None;
-            }
-        }
         out.push(ch);
-        i += ch.len_utf8();
+        i = next_i;
     }
 
     out
@@ -5688,6 +5673,56 @@ mod tests {
                 r#"bad " near x_token=[REDACTED] \n api_key=[REDACTED]"#,
                 &["live_secret_val"][..],
             ),
+            (
+                r#"bad " near x_token=1 \n api_key=[\n  \"hello\n  ", live_secret_val"\n]"#,
+                r#"bad " near x_token=[REDACTED] \n api_key=[REDACTED]"#,
+                &["live_secret_val"][..],
+            ),
+            (
+                r#"bad " near x_token=1 \n api_key=[\n  "hello\n  ", "live_secret_val"\n]"#,
+                r#"bad " near x_token=[REDACTED] \n api_key=[REDACTED]"#,
+                &["live_secret_val"][..],
+            ),
+            (
+                r#"{"error": "bad \" near x_token=1 \n a\\\"b \n api_key=[\n  \\\"a]b\\\"\n  \", live_secret_val\"\n]"}"#,
+                r#"{"error": "bad \" near x_token=[REDACTED] \n a\\\"b \n api_key=[REDACTED]"}"#,
+                &["live_secret_val"][..],
+            ),
+            (
+                r#"bad " near x_token=1 \n "hello \n api_key=[\n  \"hello\n  ", live_secret_val"\n]"#,
+                r#"bad " near x_token=[REDACTED] \n "hello \n api_key=[REDACTED]"#,
+                &["live_secret_val"][..],
+            ),
+            (
+                r#"bad " near x_token=1 \n api_key=['a]b'\n  ", live_secret_val"\n]"#,
+                r#"bad " near x_token=[REDACTED] \n api_key=[REDACTED]"#,
+                &["live_secret_val"][..],
+            ),
+            (
+                r#"bad " near x_token=1 \n foo=\"a\" api_key=[\"b]c\"\n  ", live_secret_val"\n]"#,
+                r#"bad " near x_token=[REDACTED] \n foo=\"a\" api_key=[REDACTED]"#,
+                &["live_secret_val"][..],
+            ),
+            (
+                r#"bad " near x_token=1 \n Bearer\\\t" my_secret""#,
+                r#"bad " near x_token=[REDACTED] \n Bearer\\\t"[REDACTED]""#,
+                &["my_secret"][..],
+            ),
+            (
+                r#"bad " near x_token=1 \n token=\\\t" my_secret""#,
+                r#"bad " near x_token=[REDACTED] \n token=\\\t"[REDACTED]""#,
+                &["my_secret"][..],
+            ),
+            (
+                r#"bad " near x_token=1 \n Authorization: Bearer\\\t" my_secret""#,
+                r#"bad " near x_token=[REDACTED] \n Authorization: [REDACTED]"#,
+                &["my_secret"][..],
+            ),
+            (
+                r#"Upstream error "Set-Cookie:\r\n  session=super_secret; HttpOnly " ok"#,
+                r#"Upstream error "Set-Cookie:\r\n  [REDACTED] " ok"#,
+                &["super_secret"][..],
+            ),
         ];
         for (input, expected, forbidden) in secret_cases {
             let out = redact_sensitive_text(input);
@@ -5813,6 +5848,18 @@ mod tests {
             repeated_dangling_out
         );
         assert!(t_dangling.elapsed() < std::time::Duration::from_millis(500));
+
+        let repeated_non_strict_ml = format!(
+            "{}ok",
+            r#"bad " near x_token=1 \n api_key=[\n "a" "#.repeat(1_000)
+        );
+        let t_ns_ml = std::time::Instant::now();
+        let repeated_non_strict_ml_out = redact_sensitive_text(&repeated_non_strict_ml);
+        assert_eq!(
+            redact_sensitive_text(&repeated_non_strict_ml_out),
+            repeated_non_strict_ml_out
+        );
+        assert!(t_ns_ml.elapsed() < std::time::Duration::from_millis(500));
 
         assert_eq!(
             redact_and_truncate("token=sk-secret ok", 20),

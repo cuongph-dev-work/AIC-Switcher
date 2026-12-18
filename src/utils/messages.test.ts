@@ -1722,6 +1722,46 @@ describe("message catalog, error mapping, and edge helpers", () => {
         'bad " near x_token=1 \\n api_key=[\\"a]b\\"\\n  ", live_secret_val"\\n]',
         'bad " near x_token=[REDACTED] \\n api_key=[REDACTED]',
       ],
+      [
+        'bad " near x_token=1 \\n api_key=[\\n  \\"hello\\n  ", live_secret_val"\\n]',
+        'bad " near x_token=[REDACTED] \\n api_key=[REDACTED]',
+      ],
+      [
+        'bad " near x_token=1 \\n api_key=[\\n  "hello\\n  ", "live_secret_val"\\n]',
+        'bad " near x_token=[REDACTED] \\n api_key=[REDACTED]',
+      ],
+      [
+        '{"error": "bad \\" near x_token=1 \\n a\\\\\\"b \\n api_key=[\\n  \\\\\\"a]b\\\\\\"\\n  \\", live_secret_val\\"\\n]"}',
+        '{"error": "bad \\" near x_token=[REDACTED] \\n a\\\\\\"b \\n api_key=[REDACTED]"}',
+      ],
+      [
+        'bad " near x_token=1 \\n "hello \\n api_key=[\\n  \\"hello\\n  ", live_secret_val"\\n]',
+        'bad " near x_token=[REDACTED] \\n "hello \\n api_key=[REDACTED]',
+      ],
+      [
+        "bad \" near x_token=1 \\n api_key=['a]b'\\n  \", live_secret_val\"\\n]",
+        'bad " near x_token=[REDACTED] \\n api_key=[REDACTED]',
+      ],
+      [
+        'bad " near x_token=1 \\n foo=\\"a\\" api_key=[\\"b]c\\"\\n  ", live_secret_val"\\n]',
+        'bad " near x_token=[REDACTED] \\n foo=\\"a\\" api_key=[REDACTED]',
+      ],
+      [
+        'bad " near x_token=1 \\n Bearer\\\\\\t" my_secret"',
+        'bad " near x_token=[REDACTED] \\n Bearer\\\\\\t"[REDACTED]"',
+      ],
+      [
+        'bad " near x_token=1 \\n token=\\\\\\t" my_secret"',
+        'bad " near x_token=[REDACTED] \\n token=\\\\\\t"[REDACTED]"',
+      ],
+      [
+        'bad " near x_token=1 \\n Authorization: Bearer\\\\\\t" my_secret"',
+        'bad " near x_token=[REDACTED] \\n Authorization: [REDACTED]',
+      ],
+      [
+        'Upstream error "Set-Cookie:\\r\\n  session=super_secret; HttpOnly " ok',
+        'Upstream error "Set-Cookie:\\r\\n  [REDACTED] " ok',
+      ],
     ] as const;
 
     for (const [input, expected] of [
@@ -1834,6 +1874,14 @@ describe("message catalog, error mapping, and edge helpers", () => {
       repeatedDanglingOut,
     );
     expect(performance.now() - danglingStart).toBeLessThan(250);
+
+    const repeatedNonStrictMl = `${'bad " near x_token=1 \\n api_key=[\\n "a" '.repeat(1_000)}ok`;
+    const nsMlStart = performance.now();
+    const repeatedNonStrictMlOut = redactSensitiveUiText(repeatedNonStrictMl);
+    expect(redactSensitiveUiText(repeatedNonStrictMlOut)).toBe(
+      repeatedNonStrictMlOut,
+    );
+    expect(performance.now() - nsMlStart).toBeLessThan(250);
 
     expect(
       redactSensitiveUiText(
