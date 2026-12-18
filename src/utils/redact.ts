@@ -292,6 +292,7 @@ interface ScanStepResult {
   emitted: string;
   nextIndex: number;
   popKeyQuote?: boolean;
+  preserveCtx?: boolean;
 }
 
 interface ScanContext {
@@ -1025,11 +1026,11 @@ function mapOuterStepsToParsedSpans(
   rawInner: string,
   parsedLen: number,
   rawSteps: readonly RedactSpan[],
+  maps: JsonOffsetMap,
 ): RedactSpan[] {
   if (rawSteps.length === 0) {
     return [];
   }
-  const maps = buildJsonRawToParsedMap(rawInner, parsedLen);
   const outerSpans: RedactSpan[] = [];
   for (const rs of rawSteps) {
     const pStart = maps.startMap[rs.start];
@@ -1051,33 +1052,130 @@ function mapOuterStepsToParsedSpans(
   return outerSpans;
 }
 
+function copyScanContext(dst: ScanContext, src: ScanContext): void {
+  dst.openQuote = src.openQuote;
+  dst.quoteStack.splice(0, dst.quoteStack.length, ...src.quoteStack);
+  dst.containerStack.splice(0, dst.containerStack.length, ...src.containerStack);
+  dst.trailingBackslashes = src.trailingBackslashes;
+  dst.noUnescapedQuoteState.start = src.noUnescapedQuoteState.start;
+  dst.multilineFailBudget.remaining = src.multilineFailBudget.remaining;
+}
+
 function redactNonStrictJsonStringValue(
   input: string,
   span: JsonSpanCandidate,
   parsed: string,
   depth: number,
   ctx: ScanContext,
-): string | null {
-  const sim = simulateNonStrictOuterSpans(input, span.start, span.cursor, ctx);
-  if (!sim) {
-    return null;
-  }
+): ScanStepResult | null {
   const jsonSpans = collectRedactAtDepthSpans(parsed, depth + 1);
   if (jsonSpans.length === 0) {
     return null;
   }
+  const sim = simulateNonStrictOuterSpans(input, span.start, span.cursor, ctx);
+  // Always preserve consumed lookahead budget across retries so unclosed containers stay O(n).
+  ctx.multilineFailBudget.remaining = sim.simCtx.multilineFailBudget.remaining;
   const rawInner = input.slice(span.start + 1, span.cursor);
+  const maps = buildJsonRawToParsedMap(rawInner, parsed.length);
   const outerSpans = mapOuterStepsToParsedSpans(
     rawInner,
     parsed.length,
     sim.rawSteps,
+    maps,
   );
-  if (allSpansCoveredBy(jsonSpans, outerSpans)) {
+  const afterEnd = span.cursor + 1;
+  const cr = sim.crossing;
+  if (!cr) {
+    if (allSpansCoveredBy(jsonSpans, outerSpans)) {
+      return null;
+    }
+    const redacted = mergeAndApplySpans(parsed, jsonSpans, outerSpans);
+    return {
+      emitted: JSON.stringify(redacted),
+      nextIndex: afterEnd,
+      preserveCtx: false,
+    };
+  }
+
+  const crRel = Math.min(Math.max(0, cr.start - (span.start + 1)), rawInner.length);
+  const pStart = maps.startMap[crRel];
+  const trimRel = Math.min(
+    Math.max(0, cr.trimStart - (span.start + 1)),
+    rawInner.length,
+  );
+  const pTrim = maps.startMap[trimRel];
+
+  let mustUseB2 = jsonSpans.some((s) => s.start <= pStart && s.end > pStart);
+  if (
+    !mustUseB2 &&
+    jsonSpans.some((s) => s.start > pStart && s.start < pTrim)
+  ) {
+    const tailSpans = collectRedactAtDepthSpans(parsed.slice(pStart), depth + 1);
+    mustUseB2 = jsonSpans.some(
+      (s) =>
+        s.start > pStart &&
+        s.start < pTrim &&
+        !tailSpans.some(
+          (ts) => pStart + ts.start === s.start && pStart + ts.end === s.end,
+        ),
+    );
+  }
+
+  if (!mustUseB2) {
+    const prefixSpans = jsonSpans.filter((s) => s.end <= pStart);
+    if (allSpansCoveredBy(prefixSpans, outerSpans)) {
+      return null;
+    }
+    const prefixRedacted = mergeAndApplySpans(
+      parsed.slice(0, pStart),
+      prefixSpans,
+      outerSpans,
+    );
+    const encodedPrefix = JSON.stringify(prefixRedacted).slice(0, -1);
+    copyScanContext(ctx, sim.simCtx);
+    return {
+      emitted: encodedPrefix,
+      nextIndex: cr.start,
+      preserveCtx: true,
+    };
+  }
+
+  const coverSpans =
+    pTrim < parsed.length
+      ? [
+          ...outerSpans,
+          { start: pTrim, end: parsed.length, replacement: REDACT_MARKER },
+        ]
+      : outerSpans;
+  if (allSpansCoveredBy(jsonSpans, coverSpans)) {
     return null;
   }
-  const redacted = mergeAndApplySpans(parsed, jsonSpans, outerSpans);
-  ctx.multilineFailBudget.remaining = sim.remainingBudget;
-  return JSON.stringify(redacted);
+  const redacted = mergeAndApplySpans(parsed, jsonSpans, coverSpans);
+  let emitted = JSON.stringify(redacted);
+  if (cr.trimStart >= afterEnd) {
+    emitted +=
+      input.slice(afterEnd, cr.trimStart) +
+      cr.replacement +
+      input.slice(cr.trimEnd, cr.end);
+  } else if (cr.trimStart === span.cursor) {
+    if (cr.trimEnd > afterEnd) {
+      const tailRepl = cr.replacement.startsWith('"')
+        ? cr.replacement.slice(1)
+        : cr.replacement;
+      emitted += tailRepl + input.slice(cr.trimEnd, cr.end);
+    } else {
+      emitted += input.slice(afterEnd, cr.end);
+    }
+  } else if (cr.trimEnd > afterEnd) {
+    emitted += REDACT_MARKER + input.slice(cr.trimEnd, cr.end);
+  } else {
+    emitted += input.slice(afterEnd, cr.end);
+  }
+  return {
+    emitted,
+    nextIndex: cr.end,
+    preserveCtx: false,
+  };
 }
 
 function tryRedactDoubleQuotedStringValue(
@@ -1090,7 +1188,6 @@ function tryRedactDoubleQuotedStringValue(
     input[i] !== '"' ||
     depth >= MAX_JSON_STRING_DEPTH ||
     ctx.trailingBackslashes % 2 === 1 ||
-    hasEnclosingQuote(ctx.quoteStack, '"', 0) ||
     !isOpeningDoubleQuoteAt(input, i) ||
     (ctx.noUnescapedQuoteState.start !== -1 &&
       i >= ctx.noUnescapedQuoteState.start)
@@ -1107,15 +1204,47 @@ function tryRedactDoubleQuotedStringValue(
   const { cursor, needsJsonIsolation } = span;
   const afterEnd = cursor + 1;
   const afterWs = skipAllWs(input, afterEnd);
-  // Skip JSON property keys ("foo": ...); let tryRedactKeyValue or normal scan handle them.
+  const rawSlice = input.slice(i, afterEnd);
   if (afterWs < input.length && input[afterWs] === ":") {
-    return null;
+    if (!needsJsonIsolation || rawSlice === '""') {
+      return null;
+    }
+    let decodedKey: unknown;
+    try {
+      decodedKey = JSON.parse(rawSlice);
+    } catch {
+      return null;
+    }
+    if (
+      typeof decodedKey !== "string" ||
+      decodedKey.length === 0 ||
+      !/^[A-Za-z0-9_-]+$/.test(decodedKey)
+    ) {
+      return null;
+    }
+    const keyKind = classifySensitiveKey(decodedKey);
+    if (keyKind === "none") {
+      return null;
+    }
+    return tryRedactKeyValueBody(
+      input,
+      i,
+      {
+        pos: afterWs,
+        fullKey: decodedKey,
+        keyKind,
+        keyWasQuoted: true,
+        allowDoubleTab: false,
+      },
+      ctx.quoteStack,
+      ctx.containerStack,
+      ctx.multilineFailBudget,
+    );
   }
   if (!isClosingDoubleQuoteBoundary(input, afterEnd)) {
     return null;
   }
 
-  const rawSlice = input.slice(i, afterEnd);
   if (rawSlice === '""') {
     return { emitted: rawSlice, nextIndex: afterEnd };
   }
@@ -1123,27 +1252,22 @@ function tryRedactDoubleQuotedStringValue(
     return null;
   }
 
-  const strictStart = isStrictJsonStringStart(input, i);
+  const strictStart =
+    !hasEnclosingQuote(ctx.quoteStack, '"', 0) &&
+    isStrictJsonStringStart(input, i);
   try {
     const parsed: unknown = JSON.parse(rawSlice);
     if (typeof parsed !== "string") {
       return null;
     }
     if (!strictStart) {
-      const encoded = redactNonStrictJsonStringValue(
+      return redactNonStrictJsonStringValue(
         input,
         { start: i, cursor },
         parsed,
         depth,
         ctx,
       );
-      if (encoded === null) {
-        return null;
-      }
-      return {
-        emitted: encoded,
-        nextIndex: afterEnd,
-      };
     }
     const redacted = redactAtDepth(parsed, depth + 1);
     if (redacted === parsed) {
@@ -2646,19 +2770,7 @@ function startsNextRedactionAt(input: string, pos: number): boolean {
 function isUnquotedTokenDelimiter(input: string, idx: number): boolean {
   if (idx >= input.length) return true;
   const ch = input[idx];
-  if (ALL_WS_CHARS.has(ch) || TOKEN_STOP_CHARS.has(ch)) {
-    return true;
-  }
-  if (ch === BACKSLASH_CHAR) {
-    const k = countLeadingBackslashes(input, idx);
-    const runEnd = idx + k;
-    return (
-      k % 2 === 1 &&
-      runEnd < input.length &&
-      ESCAPABLE_QUOTE_CHARS.has(input[runEnd])
-    );
-  }
-  return false;
+  return ALL_WS_CHARS.has(ch) || TOKEN_STOP_CHARS.has(ch);
 }
 
 function splitOrConsumeUnquotedQuote(
@@ -3683,13 +3795,14 @@ function classifyQuoteEndingAt(
     return null;
   }
   const bs = countTrailingBackslashes(input, quotePos);
-  if (quoteDepthFromBackslashes(q, bs) === null) {
+  const stackDepth = quoteDepthFromBackslashes(q, bs);
+  if (stackDepth === null) {
     return null;
   }
   return {
     q,
     escapeLen: ESCAPABLE_QUOTE_CHARS.has(q) ? bs : 0,
-    stackDepth: null,
+    stackDepth,
   };
 }
 
@@ -3877,7 +3990,9 @@ function runSecretScan(
       if (!onStep(i, step.nextIndex, step.emitted)) {
         return false;
       }
-      applyRedactionStep(input, step.nextIndex, step.popKeyQuote, ctx);
+      if (!step.preserveCtx) {
+        applyRedactionStep(input, step.nextIndex, step.popKeyQuote, ctx);
+      }
       i = step.nextIndex;
       continue;
     }
@@ -4001,8 +4116,11 @@ function collectRedactAtDepthSpans(parsed: string, depth: number): RedactSpan[] 
   }
   let state: PassMapState = { text: parsed, origStarts, origEnds, spans: [] };
   state = applyPassAndMapSpans(state, collectPemSpans(state.text));
-  state = applyPassAndMapSpans(state, collectWindowsPathSpans(state.text));
-  state = applyPassAndMapSpans(state, collectSecretSpans(state.text, depth));
+  const combined = mergeSpans(
+    collectSecretSpans(state.text, depth),
+    collectWindowsPathSpans(state.text),
+  );
+  state = applyPassAndMapSpans(state, combined);
   return state.spans;
 }
 
@@ -4059,9 +4177,18 @@ function mapRawEndToParsed(
   return maps.endMap[rawEnd - 1];
 }
 
+interface CrossingStep {
+  start: number;
+  end: number;
+  trimStart: number;
+  trimEnd: number;
+  replacement: string;
+}
+
 interface NonStrictOuterSpans {
   rawSteps: RedactSpan[];
-  remainingBudget: number;
+  crossing: CrossingStep | null;
+  simCtx: ScanContext;
 }
 
 function simulateNonStrictOuterSpans(
@@ -4069,7 +4196,7 @@ function simulateNonStrictOuterSpans(
   i: number,
   cursor: number,
   ctx: ScanContext,
-): NonStrictOuterSpans | null {
+): NonStrictOuterSpans {
   const simCtx: ScanContext = {
     openQuote: ctx.openQuote,
     quoteStack: [...ctx.quoteStack],
@@ -4080,27 +4207,34 @@ function simulateNonStrictOuterSpans(
   };
   const simStart = advanceScanChar(input, i, simCtx);
   const rawSteps: RedactSpan[] = [];
-  const completed = runSecretScan(
+  let crossing: CrossingStep | null = null;
+  runSecretScan(
     input,
     { start: simStart, end: cursor, depth: MAX_JSON_STRING_DEPTH },
     simCtx,
     (stepI, nextI, emitted) => {
+      const orig = input.slice(stepI, nextI);
       if (nextI > cursor) {
+        const trimmed = trimStepSpan(orig, emitted, stepI);
+        crossing = {
+          start: stepI,
+          end: nextI,
+          trimStart: trimmed.start,
+          trimEnd: trimmed.end,
+          replacement: trimmed.replacement,
+        };
         return false;
       }
-      const orig = input.slice(stepI, nextI);
       if (emitted !== orig) {
         rawSteps.push(trimStepSpan(orig, emitted, stepI - (i + 1)));
       }
       return true;
     },
   );
-  if (!completed) {
-    return null;
-  }
   return {
     rawSteps,
-    remainingBudget: simCtx.multilineFailBudget.remaining,
+    crossing,
+    simCtx,
   };
 }
 
@@ -4124,14 +4258,13 @@ function allSpansCoveredBy(
   return true;
 }
 
-function mergeAndApplySpans(
-  parsed: string,
-  jsonSpans: readonly RedactSpan[],
-  outerSpans: readonly RedactSpan[],
-): string {
+function mergeSpans(
+  primarySpans: readonly RedactSpan[],
+  secondarySpans: readonly RedactSpan[],
+): RedactSpan[] {
   const combined = [
-    ...jsonSpans.map((s) => ({ ...s, prio: 0 })),
-    ...outerSpans.map((s) => ({ ...s, prio: 1 })),
+    ...primarySpans.map((s) => ({ ...s, prio: 0 })),
+    ...secondarySpans.map((s) => ({ ...s, prio: 1 })),
   ];
   combined.sort((a, b) => a.start - b.start || b.end - a.end || a.prio - b.prio);
   const merged: RedactSpan[] = [];
@@ -4148,7 +4281,15 @@ function mergeAndApplySpans(
       last.replacement = REDACT_MARKER;
     }
   }
-  return applySpans(parsed, merged);
+  return merged;
+}
+
+function mergeAndApplySpans(
+  parsed: string,
+  jsonSpans: readonly RedactSpan[],
+  outerSpans: readonly RedactSpan[],
+): string {
+  return applySpans(parsed, mergeSpans(jsonSpans, outerSpans));
 }
 
 function scanAndRedactSecrets(input: string, depth = 0): string {
@@ -4414,16 +4555,15 @@ function collectWindowsPathSpans(input: string): RedactSpan[] {
   return spans;
 }
 
-function redactWindowsUserPaths(input: string): string {
-  const spans = collectWindowsPathSpans(input);
-  return spans.length === 0 ? input : applySpans(input, spans);
-}
-
 function redactAtDepth(text: string, depth: number): string {
   if (!text) return text;
   const pemCleaned = redactPemBlocks(text);
-  const pathCleaned = redactWindowsUserPaths(pemCleaned);
-  return scanAndRedactSecrets(pathCleaned, depth);
+  const pathSpans = collectWindowsPathSpans(pemCleaned);
+  if (pathSpans.length === 0) {
+    return scanAndRedactSecrets(pemCleaned, depth);
+  }
+  const secretSpans = collectSecretSpans(pemCleaned, depth);
+  return mergeAndApplySpans(pemCleaned, secretSpans, pathSpans);
 }
 
 export function redactSensitiveUiText(text: string): string {

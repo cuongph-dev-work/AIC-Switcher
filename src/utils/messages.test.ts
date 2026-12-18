@@ -1898,6 +1898,134 @@ describe("message catalog, error mapping, and edge helpers", () => {
         'bad " near token=x\\u0020api_key=\\u0022my secret\\u0022 " ok',
         'bad " near token=[REDACTED] " ok',
       ],
+      [
+        "C:\\Users\\Alice\\app api_key: sk_live_secret",
+        "[REDACTED]: [REDACTED]",
+      ],
+      [
+        "C:\\Users\\Alice\\app Set-Cookie: session=sid_secret; HttpOnly",
+        "[REDACTED]: [REDACTED]",
+      ],
+      [
+        'C:\\Users\\Alice\\app token="my secret"',
+        '[REDACTED]"[REDACTED]"',
+      ],
+      [
+        "C:\\Users\\Alice\\file.json\\napi_key: secret_val",
+        "[REDACTED]: [REDACTED]",
+      ],
+      [
+        "C:\\Users\\Alice\\app Authorization: CustomScheme tok_secret",
+        "[REDACTED]: [REDACTED]",
+      ],
+      [
+        "token=C:\\Users\\John Doe\\AppData\\Local\\state.json",
+        "token=[REDACTED]",
+      ],
+      [
+        "Bearer C:\\Users\\John Doe\\state.json",
+        "Bearer [REDACTED]",
+      ],
+      [
+        'bad " near "C:\\/Users\\/John Doe\\/state.json api_key=", "sk-2"',
+        'bad " near "[REDACTED] api_key="[REDACTED]"sk-2"',
+      ],
+      [
+        'bad " near "\\u0043:\\\\Users\\\\John Doe\\\\app api_key=", "sk-2"',
+        'bad " near "[REDACTED]"[REDACTED]"sk-2"',
+      ],
+      [
+        'SyntaxError: unexpected " before {"error": "\\u0043:\\\\Users\\\\Alice\\\\state.json"}',
+        'SyntaxError: unexpected " before {"error": "[REDACTED]"}',
+      ],
+      [
+        'bad " near "token\\u003dSECRET_123 Bearer ".foo',
+        'bad " near "token=[REDACTED] Bearer "[REDACTED]',
+      ],
+      [
+        'bad " near "token\\u003dSECRET_123 api_key=", "sk-2"',
+        'bad " near "token=[REDACTED] api_key="[REDACTED]"sk-2"',
+      ],
+      [
+        'bad " near "\\u002d----BEGIN PRIVATE KEY-----\\nMIIE_SECRET\\n-----END PRIVATE KEY----- api_key=[1".", "2"]',
+        'bad " near "[REDACTED_PEM] api_key=[REDACTED]',
+      ],
+      [
+        'bad " near "https:\\/\\/user:my_secret@host\\/v1 api_key=", "sk-2"',
+        'bad " near "https://user:[REDACTED]@host/v1 api_key="[REDACTED]"sk-2"',
+      ],
+      [
+        'bad " near "token\\u003dSECRET_api_key=[1".", "2"]',
+        'bad " near "token=[REDACTED]"[REDACTED]',
+      ],
+      [
+        'SyntaxError: unexpected " before {"error": "token\\u003dSECRET_123"}',
+        'SyntaxError: unexpected " before {"error": "token=[REDACTED]"}',
+      ],
+      [
+        'SyntaxError: unexpected " near "token\\u003dSECRET_123"',
+        'SyntaxError: unexpected " near "token=[REDACTED]"',
+      ],
+      [
+        'unexpected " before {"error": "\\u002d----BEGIN PRIVATE KEY-----\\nMIIE_SECRET\\n-----END PRIVATE KEY-----"}',
+        'unexpected " before {"error": "[REDACTED_PEM]"}',
+      ],
+      [
+        '{"x\\u002dapi\\u002dkey": "SECRET"}',
+        '{"x\\u002dapi\\u002dkey": "[REDACTED]"}',
+      ],
+      [
+        '{"x\\u002dapi\\u002dkey": secret_unquoted}',
+        '{"x\\u002dapi\\u002dkey": [REDACTED]}',
+      ],
+      [
+        '{"x\\u002dapi\\u002dkey": 123456}',
+        '{"x\\u002dapi\\u002dkey": [REDACTED]}',
+      ],
+      [
+        '{"x\\u002dauthorization": CustomScheme tok_secret}',
+        '{"x\\u002dauthorization": [REDACTED]}',
+      ],
+      [
+        '{"set\\u002dcookie": "sid=SECRET"}',
+        '{"set\\u002dcookie": "[REDACTED]"}',
+      ],
+      [
+        '{"to\\u006ben": "SECRET"}',
+        '{"to\\u006ben": "[REDACTED]"}',
+      ],
+      [
+        '{"public\\u005fkey": "ssh-ed25519 AAAA"}',
+        '{"public\\u005fkey": "ssh-ed25519 AAAA"}',
+      ],
+      [
+        'bad " near api_key="sk-1"access_token":"sk-2" "token\\u003dSECRET"',
+        'bad " near api_key="[REDACTED]"access_token":"[REDACTED]" "token=[REDACTED]"',
+      ],
+      [
+        'bad " near api_key="sk-1"access_token":"sk-2" api_key=[1" "2]',
+        'bad " near api_key="[REDACTED]"access_token":"[REDACTED]" api_key=[REDACTED]',
+      ],
+      [
+        'api_key={"k":1}\\"tail\\"',
+        'api_key=[REDACTED]\\"tail\\"',
+      ],
+      [
+        'api_key=[REDACTED]\\"tail\\"',
+        'api_key=[REDACTED]\\"tail\\"',
+      ],
+      [
+        'api_key={"k":1}\\\\\\\\\\"my_secret\\\\\\"',
+        "api_key=[REDACTED]",
+      ],
+      [
+        'api_key=[REDACTED]\\\\\\\\\\"my_secret\\\\\\"',
+        "api_key=[REDACTED]",
+      ],
+      [
+        '\\"api_key=[REDACTED]\\"',
+        '\\"api_key=[REDACTED]\\"',
+      ],
     ] as const;
 
     for (const [input, expected] of [
@@ -2033,6 +2161,11 @@ describe("message catalog, error mapping, and edge helpers", () => {
       "bad \" near x_token=1 \\n api_key=[\\n  \\\"hello\\n  \", live_secret_val\"\\n] ",
       "bad \" near x_token=[REDACTED] \\n api_key=[REDACTED] ",
       1_000,
+    );
+    assertNonStrictStress(
+      "bad \", near token=1\\u0020api_key=[ \"\na\"\n",
+      "bad \", near token=[REDACTED]\"\na\"\n",
+      2_000,
     );
 
     expect(
