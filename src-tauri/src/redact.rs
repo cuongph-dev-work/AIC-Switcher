@@ -1363,15 +1363,20 @@ fn has_double_escaped_ws_before(bytes: &[u8], i: usize) -> bool {
     bs >= 2 && bs.is_multiple_of(2)
 }
 
+/// Returns `true` when `i` sits right after an escaped whitespace token (`\n`, `\r`, `\t`,
+/// `\\n`, etc., with one or more leading backslashes).
+fn has_any_escaped_ws_before(bytes: &[u8], i: usize) -> bool {
+    i >= 2
+        && matches!(bytes[i - 1], b'n' | b'r' | b't')
+        && count_trailing_backslashes(bytes, i - 1) >= 1
+}
+
 fn is_boundary_at(bytes: &[u8], i: usize) -> bool {
     i == 0 || is_key_boundary(bytes[i - 1]) || has_escaped_ws_before(bytes, i)
 }
 
 fn is_aisw_boundary_at(bytes: &[u8], i: usize) -> bool {
-    i == 0
-        || !is_ident_byte(bytes[i - 1])
-        || has_escaped_ws_before(bytes, i)
-        || has_double_escaped_ws_before(bytes, i)
+    i == 0 || !is_ident_byte(bytes[i - 1]) || has_any_escaped_ws_before(bytes, i)
 }
 
 fn match_standalone_auth_scheme(bytes: &[u8], pos: usize) -> Option<(&'static str, usize)> {
@@ -1773,8 +1778,7 @@ fn is_base64url_byte(b: u8) -> bool {
 fn is_jwt_start_boundary(bytes: &[u8], i: usize) -> bool {
     i == 0
         || (!is_base64url_byte(bytes[i - 1]) && bytes[i - 1] != b'.')
-        || has_escaped_ws_before(bytes, i)
-        || has_double_escaped_ws_before(bytes, i)
+        || has_any_escaped_ws_before(bytes, i)
 }
 
 fn scan_base64url_end(bytes: &[u8], start: usize) -> usize {
@@ -1785,53 +1789,66 @@ fn scan_base64url_end(bytes: &[u8], start: usize) -> usize {
     end
 }
 
+/// Scans a `.base64url*` segment starting at `dot_pos`, returning `(seg_start, seg_end)`.
+fn scan_dot_base64url_segment(bytes: &[u8], dot_pos: usize) -> Option<(usize, usize)> {
+    if bytes.get(dot_pos) != Some(&b'.') {
+        return None;
+    }
+    let seg_start = dot_pos + 1;
+    Some((seg_start, scan_base64url_end(bytes, seg_start)))
+}
+
+/// Extends past any remaining non-empty `.base64url+` segments (4/5-part JWE tails).
+fn scan_trailing_base64url_segments(bytes: &[u8], mut end: usize) -> usize {
+    while let Some((next_start, next_end)) = scan_dot_base64url_segment(bytes, end) {
+        if next_end <= next_start {
+            break;
+        }
+        end = next_end;
+    }
+    end
+}
+
+/// Matches the `.<iv>.<ct>.<tag>` tail of an RFC 7516 JWE `alg="dir"` 5-part compact token.
+fn scan_jwe_dir_tail(bytes: &[u8], second_dot: usize) -> Option<usize> {
+    let (seg3_start, seg3_end) = scan_dot_base64url_segment(bytes, second_dot)?;
+    if seg3_end - seg3_start < 4 {
+        return None;
+    }
+    let (seg4_start, seg4_end) = scan_dot_base64url_segment(bytes, seg3_end)?;
+    if seg4_end <= seg4_start {
+        return None;
+    }
+    let (seg5_start, seg5_end) = scan_dot_base64url_segment(bytes, seg4_end)?;
+    (seg5_end - seg5_start >= 3).then_some(seg5_end)
+}
+
 fn try_redact_jwt(bytes: &[u8], i: usize, out: &mut String) -> Option<usize> {
-    if !is_jwt_start_boundary(bytes, i) || !bytes[i..].starts_with(b"eyJ") {
+    if !bytes[i..].starts_with(b"eyJ") || !is_jwt_start_boundary(bytes, i) {
         return None;
     }
     let seg1_end = scan_base64url_end(bytes, i);
-    if seg1_end - i < 6 || bytes.get(seg1_end) != Some(&b'.') {
+    if seg1_end - i < 6 {
         return None;
     }
-    let seg2_start = seg1_end + 1;
-    let seg2_end = scan_base64url_end(bytes, seg2_start);
-    if seg2_end - seg2_start >= 6 {
-        if bytes.get(seg2_end) == Some(&b'.') {
-            let seg3_start = seg2_end + 1;
-            let seg3_end = scan_base64url_end(bytes, seg3_start);
-            if seg3_end - seg3_start >= 4 {
-                let mut jwe_end = seg3_end;
-                while bytes.get(jwe_end) == Some(&b'.') {
-                    let next_end = scan_base64url_end(bytes, jwe_end + 1);
-                    if next_end <= jwe_end + 1 {
-                        break;
-                    }
-                    jwe_end = next_end;
-                }
-                out.push_str(REDACTED_MARKER);
-                return Some(jwe_end);
-            }
-        }
-        if bytes[seg2_start..].starts_with(b"eyJ") {
-            out.push_str(REDACTED_MARKER);
-            return Some(seg2_end);
-        }
-    } else if seg2_end == seg2_start && bytes.get(seg2_end) == Some(&b'.') {
-        // RFC 7516 JWE alg="dir" 5-part compact token (<header>..<iv>.<ct>.<tag>)
-        let seg3_start = seg2_end + 1;
-        let seg3_end = scan_base64url_end(bytes, seg3_start);
-        if seg3_end - seg3_start >= 4 && bytes.get(seg3_end) == Some(&b'.') {
-            let seg4_start = seg3_end + 1;
-            let seg4_end = scan_base64url_end(bytes, seg4_start);
-            if seg4_end > seg4_start && bytes.get(seg4_end) == Some(&b'.') {
-                let seg5_start = seg4_end + 1;
-                let seg5_end = scan_base64url_end(bytes, seg5_start);
-                if seg5_end - seg5_start >= 3 {
-                    out.push_str(REDACTED_MARKER);
-                    return Some(seg5_end);
-                }
-            }
-        }
+    let (seg2_start, seg2_end) = scan_dot_base64url_segment(bytes, seg1_end)?;
+    if seg2_end == seg2_start {
+        let jwe_dir_end = scan_jwe_dir_tail(bytes, seg2_end)?;
+        out.push_str(REDACTED_MARKER);
+        return Some(jwe_dir_end);
+    }
+    if seg2_end - seg2_start < 6 {
+        return None;
+    }
+    let seg3 = scan_dot_base64url_segment(bytes, seg2_end)
+        .filter(|(seg3_start, seg3_end)| seg3_end - seg3_start >= 4);
+    if let Some((_, seg3_end)) = seg3 {
+        out.push_str(REDACTED_MARKER);
+        return Some(scan_trailing_base64url_segments(bytes, seg3_end));
+    }
+    if bytes[seg2_start..].starts_with(b"eyJ") {
+        out.push_str(REDACTED_MARKER);
+        return Some(seg2_end);
     }
     None
 }
@@ -2416,8 +2433,7 @@ fn find_windows_path_end(bytes: &[u8], body_start: usize) -> usize {
 fn match_windows_path_prefix(bytes: &[u8], i: usize) -> Option<usize> {
     let prev_is_alnum = i > 0
         && bytes[i - 1].is_ascii_alphanumeric()
-        && !has_escaped_ws_before(bytes, i)
-        && !has_double_escaped_ws_before(bytes, i);
+        && !has_any_escaped_ws_before(bytes, i);
     if bytes[i..].starts_with(b"\\\\?\\") || bytes[i..].starts_with(b"\\\\.\\") {
         let mut cur = i + 4;
         if bytes.len() >= cur + 4
@@ -4366,8 +4382,11 @@ mod tests {
                     .to_string(),
                 r#"{"msg":"[REDACTED]","api_key":"[REDACTED]"}"#,
             ),
-            // Short 3rd segment (< 4) with `eyJ` in 2nd segment still redacts 2-part prefix like TS (`src/utils/redact.ts:813`)
+            // Short 3rd segment (< 4) with `eyJ` in 2nd segment still redacts 2-part prefix like `tryRedactBareToken` in `src/utils/redact.ts`
             ("eyJhbGci.eyJsub12.sig".to_string(), "[REDACTED].sig"),
+            (format!(r"err\n{jwt3}"), r"err\n[REDACTED]"),
+            (format!(r"err\t{jwt3}"), r"err\t[REDACTED]"),
+            (format!(r"err\\n{jwt3}"), r"err\\n[REDACTED]"),
         ];
         for (input, expected) in jwt_cases {
             let out = redact_sensitive_text(&input);
@@ -4413,9 +4432,12 @@ mod tests {
         assert_eq!(redact_sensitive_text(&stress_short_seg2), stress_short_seg2);
         assert!(t2.elapsed() < std::time::Duration::from_millis(500));
 
-        // Paths containing secrets/JWT/KV must not truncate at `[` of `[REDACTED]`
+        // Paths containing secrets/JWT/KV/Unicode/markers must not truncate mid-path
         for secret_path in [
             r"C:\Users\aisw_AbCdEf123456\AppData\Local\state.json",
+            r"C:\Users\Nguyễn Văn A\aisw_AbCdEf123456\state.json",
+            r"C:\Users\John\[REDACTED_KEY]\state.json",
+            r"C:\Users\John\[REDACTED_PEM]\state.json",
             r"D:\Projects\eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjMifQ.sig1234\John Doe\proxy-keys.dpapi",
             r"\\fileserver\token=123\John Doe\vault.dpapi",
         ] {
