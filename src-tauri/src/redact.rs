@@ -1766,6 +1766,69 @@ fn redact_pem_blocks(input: &str) -> std::borrow::Cow<'_, str> {
     std::borrow::Cow::Owned(out)
 }
 
+fn is_base64url_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')
+}
+
+fn scan_base64url_end(bytes: &[u8], start: usize) -> usize {
+    let mut end = start;
+    while end < bytes.len() && is_base64url_byte(bytes[end]) {
+        end += 1;
+    }
+    end
+}
+
+fn try_redact_jwt(bytes: &[u8], i: usize, out: &mut String) -> Option<usize> {
+    if !is_aisw_boundary_at(bytes, i) || !bytes[i..].starts_with(b"eyJ") {
+        return None;
+    }
+    let seg1_end = scan_base64url_end(bytes, i);
+    if seg1_end - i < 6 || bytes.get(seg1_end) != Some(&b'.') {
+        return None;
+    }
+    let seg2_start = seg1_end + 1;
+    let seg2_end = scan_base64url_end(bytes, seg2_start);
+    if seg2_end - seg2_start >= 6 {
+        if bytes.get(seg2_end) == Some(&b'.') {
+            let seg3_start = seg2_end + 1;
+            let seg3_end = scan_base64url_end(bytes, seg3_start);
+            if seg3_end - seg3_start >= 4 {
+                let mut jwe_end = seg3_end;
+                while bytes.get(jwe_end) == Some(&b'.') {
+                    let next_end = scan_base64url_end(bytes, jwe_end + 1);
+                    if next_end <= jwe_end + 1 {
+                        break;
+                    }
+                    jwe_end = next_end;
+                }
+                out.push_str(REDACTED_MARKER);
+                return Some(jwe_end);
+            }
+        }
+        if bytes[seg2_start..].starts_with(b"eyJ") {
+            out.push_str(REDACTED_MARKER);
+            return Some(seg2_end);
+        }
+    } else if seg2_end == seg2_start && bytes.get(seg2_end) == Some(&b'.') {
+        // RFC 7516 JWE alg="dir" 5-part compact token (<header>..<iv>.<ct>.<tag>)
+        let seg3_start = seg2_end + 1;
+        let seg3_end = scan_base64url_end(bytes, seg3_start);
+        if seg3_end - seg3_start >= 4 && bytes.get(seg3_end) == Some(&b'.') {
+            let seg4_start = seg3_end + 1;
+            let seg4_end = scan_base64url_end(bytes, seg4_start);
+            if seg4_end > seg4_start && bytes.get(seg4_end) == Some(&b'.') {
+                let seg5_start = seg4_end + 1;
+                let seg5_end = scan_base64url_end(bytes, seg5_start);
+                if seg5_end - seg5_start >= 3 {
+                    out.push_str(REDACTED_MARKER);
+                    return Some(seg5_end);
+                }
+            }
+        }
+    }
+    None
+}
+
 fn try_redact_aisw_token(input: &str, bytes: &[u8], i: usize, out: &mut String) -> Option<usize> {
     if !input[i..].starts_with(AISW_PREFIX) || !is_aisw_boundary_at(bytes, i) {
         return None;
@@ -2180,6 +2243,7 @@ pub fn redact_sensitive_text(input: &str) -> String {
                     &mut out,
                 )
             })
+            .or_else(|| try_redact_jwt(bytes, i, &mut out).map(|n| (n, 0usize)))
         {
             for _ in 0..pop_count {
                 quote_stack.pop();
@@ -2394,6 +2458,7 @@ fn strip_windows_paths(s: &str) -> String {
             if copied < i {
                 out.push_str(&s[copied..i]);
             }
+            out.push_str(REDACTED_MARKER);
             i = end;
             copied = end;
             continue;
@@ -4233,7 +4298,7 @@ mod tests {
             sanitize_config_error_detail(
                 "c:/users/Alice/AppData/Local/state.json\r\n\t\\\\server\\share\\vault.dpapi"
             ),
-            "disk I/O error"
+            "[REDACTED]"
         );
         assert_eq!(sanitize_config_error_detail(" \r\n\0 "), "disk I/O error");
 
@@ -4241,12 +4306,13 @@ mod tests {
             sanitize_config_error_detail(r"D:\Projects\custom dir\proxy-keys.dpapi: Permission denied");
         assert!(!with_leading_colon.contains("custom dir"));
         assert!(!with_leading_colon.contains("proxy-keys.dpapi"));
-        assert_eq!(with_leading_colon, "Permission denied");
+        assert_eq!(with_leading_colon, "[REDACTED]: Permission denied");
 
         let unc = sanitize_config_error_detail(r"UNC failure on \\fileserver\team\keys.dpapi (os error 53)");
         assert!(!unc.contains("fileserver"));
         assert!(!unc.contains("keys.dpapi"));
         assert!(unc.contains("os error 53"));
+        assert!(unc.contains("[REDACTED]"));
 
         let long_msg = "x".repeat(220);
         let bounded = sanitize_config_error_detail(&long_msg);
@@ -4256,10 +4322,55 @@ mod tests {
         let linear_stress = format!(r"C:\Users\{} (os error 5)", " ".repeat(50_000));
         let started = std::time::Instant::now();
         let cleaned_stress = sanitize_config_error_detail(&linear_stress);
-        assert_eq!(cleaned_stress, "(os error 5)");
+        assert_eq!(cleaned_stress, "[REDACTED] (os error 5)");
         assert!(started.elapsed() < std::time::Duration::from_millis(500));
 
         let no_delim_stress = format!(r"C:\Users\{}", " ".repeat(50_000));
-        assert_eq!(sanitize_config_error_detail(&no_delim_stress), "disk I/O error");
+        assert_eq!(sanitize_config_error_detail(&no_delim_stress), "[REDACTED]");
+    }
+
+    #[test]
+    fn redact_sensitive_text_and_msg40_handle_standalone_jwts_and_profile_paths() {
+        let jwt3 = concat!(
+            "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.",
+            "eyJzdWIiOiIxMjM0NTY3ODkwIn0.",
+            "SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c"
+        );
+        assert_eq!(redact_sensitive_text(&format!("jwt {jwt3}")), "jwt [REDACTED]");
+
+        let jwe5 = "eyJhbGciOiJSU0EtT0FFUCJ9.eyJlbmMiOiJBMTI4In0.dGVzdGl2.Y2lwaGVydGV4dA.dGFnMTIz";
+        assert_eq!(redact_sensitive_text(&format!("enc {jwe5}")), "enc [REDACTED]");
+
+        let jwe_dir = "eyJhbGciOiJkaXIifQ..dGVzdGl2.Y2lwaGVydGV4dA.dGFnMTIz";
+        assert_eq!(
+            redact_sensitive_text(&format!("dir {jwe_dir}")),
+            "dir [REDACTED]"
+        );
+
+        assert_eq!(
+            redact_sensitive_text("pair eyJhbGci.eyJzdWIi end"),
+            "pair [REDACTED] end"
+        );
+
+        assert_eq!(redact_sensitive_text("eyJshort"), "eyJshort");
+        let attached = "fooeyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjMifQ.sig1234";
+        assert_eq!(redact_sensitive_text(attached), attached);
+
+        let a = crate::models::format_msg40(r"C:\Users\John Doe\AppData\state.json");
+        assert!(!a.contains("John Doe"), "leaked profile path in `{a}`");
+        assert!(!a.contains("state.json"), "leaked filename in `{a}`");
+        assert!(a.contains("[REDACTED]"), "missing [REDACTED] in `{a}`");
+
+        let b = crate::models::format_msg40("token bearer nonaisw_token_9876543210abcdef");
+        assert!(!b.contains("nonaisw_token_9876543210abcdef"), "leaked bearer in `{b}`");
+        assert!(b.contains("[REDACTED]"), "missing [REDACTED] in `{b}`");
+
+        let c = crate::models::format_msg40(&format!("jwt {jwt3}"));
+        assert!(!c.contains("eyJhbGci"), "leaked JWT in `{c}`");
+        assert!(c.contains("[REDACTED]"), "missing [REDACTED] in `{c}`");
+
+        let d = crate::models::format_msg40("key aisw_A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6");
+        assert!(!d.contains("A1b2C3d4"), "leaked aisw key in `{d}`");
+        assert!(d.contains("[REDACTED]"), "missing [REDACTED] in `{d}`");
     }
 }
