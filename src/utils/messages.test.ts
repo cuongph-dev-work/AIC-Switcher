@@ -2709,6 +2709,26 @@ describe("message catalog, error mapping, and edge helpers", () => {
     expect(indentedCookieOut).toBe(indentedCookieStress);
     expect(redactSensitiveUiText(indentedCookieOut)).toBe(indentedCookieOut);
 
+    const singleLineCookieStress = `"${'cookie: a""'.repeat(20_000)}`;
+    const singleCookieStart = performance.now();
+    const singleCookieOut = redactSensitiveUiText(singleLineCookieStress);
+    expect(performance.now() - singleCookieStart).toBeLessThan(
+      STRESS_BUDGET_MS,
+    );
+    expect(singleCookieOut).toBe(`"${'cookie: [REDACTED]""'.repeat(20_000)}`);
+    expect(redactSensitiveUiText(singleCookieOut)).toBe(singleCookieOut);
+
+    const singleEmptyCookieStress = `"${'cookie: "" '.repeat(20_000)}`;
+    const singleEmptyCookieStart = performance.now();
+    const singleEmptyCookieOut = redactSensitiveUiText(singleEmptyCookieStress);
+    expect(performance.now() - singleEmptyCookieStart).toBeLessThan(
+      STRESS_BUDGET_MS,
+    );
+    expect(singleEmptyCookieOut).toBe(singleEmptyCookieStress);
+    expect(redactSensitiveUiText(singleEmptyCookieOut)).toBe(
+      singleEmptyCookieOut,
+    );
+
     expect(
       redactSensitiveUiText(
         '{"err":"Failed \\u0043:\\\\Users\\\\Alice\\\\state.json"}',

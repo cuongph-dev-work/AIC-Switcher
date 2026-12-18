@@ -2699,13 +2699,15 @@ fn scan_cookie_single_line_end(
 fn scan_cookie_header_end(
     bytes: &[u8],
     start: usize,
-    cookie_indent: usize,
+    indent_anchor: usize,
     enclosing: &[(u8, usize)],
 ) -> usize {
     let mut end = scan_cookie_single_line_end(bytes, start, enclosing);
+    let mut cookie_indent: Option<usize> = None;
     while end < bytes.len() && matches!(bytes[end], b'\r' | b'\n') {
+        let indent = *cookie_indent.get_or_insert_with(|| line_indent_at(bytes, indent_anchor));
         let next_line = advance_single_line_break(bytes, end);
-        if !is_cookie_continuation_line(bytes, next_line, cookie_indent) {
+        if !is_cookie_continuation_line(bytes, next_line, indent) {
             break;
         }
         let line_val_start = skip_raw_horiz_ws(bytes, next_line);
@@ -2765,14 +2767,7 @@ fn try_redact_cookie_after_newline(
     if any_ws_pos >= bytes.len() {
         return None;
     }
-    let calc_line_end = || {
-        scan_cookie_header_end(
-            bytes,
-            any_ws_pos,
-            line_indent_at(bytes, any_ws_pos),
-            val_enclosing,
-        )
-    };
+    let calc_line_end = || scan_cookie_header_end(bytes, any_ws_pos, any_ws_pos, val_enclosing);
     if let Some(m_len) = preserved_marker_len_at(bytes, any_ws_pos) {
         let line_end = calc_line_end();
         let marker_end = any_ws_pos + m_len;
@@ -2819,13 +2814,14 @@ fn try_redact_cookie_header(
     out: &mut String,
 ) -> Option<usize> {
     let bytes = input.as_bytes();
-    let cookie_indent = line_indent_at(bytes, i);
     let obs_val_start = if val_pos < bytes.len() && !matches!(bytes[val_pos], b'\r' | b'\n') {
         Some(val_pos)
-    } else {
+    } else if val_pos < bytes.len() {
         let next_line = advance_single_line_break(bytes, val_pos);
-        is_cookie_continuation_line(bytes, next_line, cookie_indent)
+        is_cookie_continuation_line(bytes, next_line, line_indent_at(bytes, i))
             .then(|| skip_raw_horiz_ws(bytes, next_line))
+    } else {
+        None
     };
     let Some(vs) = obs_val_start else {
         return try_redact_cookie_after_newline(
@@ -2837,7 +2833,7 @@ fn try_redact_cookie_header(
             out,
         );
     };
-    let cookie_end = scan_cookie_header_end(bytes, vs, cookie_indent, val_enclosing);
+    let cookie_end = scan_cookie_header_end(bytes, vs, i, val_enclosing);
     if cookie_end <= vs {
         return None;
     }
@@ -9075,6 +9071,35 @@ mod tests {
         assert_eq!(
             redact_sensitive_text(&cookie_stress_out),
             cookie_stress_out
+        );
+
+        let single_line_cookie_stress = format!("\"{}", "cookie: a\"\"".repeat(20_000));
+        let single_cookie_start = std::time::Instant::now();
+        let single_cookie_out = redact_sensitive_text(&single_line_cookie_stress);
+        assert!(
+            single_cookie_start.elapsed() < DEBUG_STRESS_BUDGET,
+            "single-line enclosed cookie value stress took too long"
+        );
+        assert_eq!(
+            single_cookie_out,
+            format!("\"{}", "cookie: [REDACTED]\"\"".repeat(20_000))
+        );
+        assert_eq!(
+            redact_sensitive_text(&single_cookie_out),
+            single_cookie_out
+        );
+
+        let single_line_empty_cookie_stress = format!("\"{}", "cookie: \"\" ".repeat(20_000));
+        let single_empty_cookie_start = std::time::Instant::now();
+        let single_empty_cookie_out = redact_sensitive_text(&single_line_empty_cookie_stress);
+        assert!(
+            single_empty_cookie_start.elapsed() < DEBUG_STRESS_BUDGET,
+            "single-line empty enclosed cookie stress took too long"
+        );
+        assert_eq!(single_empty_cookie_out, single_line_empty_cookie_stress);
+        assert_eq!(
+            redact_sensitive_text(&single_empty_cookie_out),
+            single_empty_cookie_out
         );
 
         assert_eq!(

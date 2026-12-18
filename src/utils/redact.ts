@@ -542,7 +542,7 @@ function isCookieContinuationLine(
 function findCookieValueStart(
   input: string,
   afterSepPos: number,
-  cookieLineIndent: number,
+  indentAnchor: number,
 ): number {
   const inlineWsPos = skipHorizontalWs(input, afterSepPos);
   if (inlineWsPos < input.length && !LINE_BREAK_CHARS.has(input[inlineWsPos])) {
@@ -550,7 +550,9 @@ function findCookieValueStart(
   }
   if (inlineWsPos < input.length && LINE_BREAK_CHARS.has(input[inlineWsPos])) {
     const nextLine = advanceSingleLineBreak(input, inlineWsPos);
-    if (isCookieContinuationLine(input, nextLine, cookieLineIndent)) {
+    if (
+      isCookieContinuationLine(input, nextLine, getLineIndent(input, indentAnchor))
+    ) {
       return skipHorizontalWs(input, nextLine);
     }
   }
@@ -610,13 +612,15 @@ function scanCookieSingleLineEnd(
 function scanCookieHeaderSpanEnd(
   input: string,
   start: number,
-  cookieLineIndent: number,
+  indentAnchor: number,
   enclosingQuotes: readonly EnclosingQuote[],
 ): number {
   let end = scanCookieSingleLineEnd(input, start, enclosingQuotes);
+  let cookieLineIndent: number | undefined;
   while (end < input.length && LINE_BREAK_CHARS.has(input[end])) {
+    const indent = (cookieLineIndent ??= getLineIndent(input, indentAnchor));
     const nextLine = advanceSingleLineBreak(input, end);
-    if (!isCookieContinuationLine(input, nextLine, cookieLineIndent)) {
+    if (!isCookieContinuationLine(input, nextLine, indent)) {
       break;
     }
     end = scanCookieSingleLineEnd(
@@ -4195,12 +4199,7 @@ function tryRedactCookieAfterNewline(
     return null;
   }
   const getLineEnd = () =>
-    scanCookieHeaderSpanEnd(
-      input,
-      anyWsPos,
-      getLineIndent(input, anyWsPos),
-      enclosingQuotes,
-    );
+    scanCookieHeaderSpanEnd(input, anyWsPos, anyWsPos, enclosingQuotes);
   const preserved = matchPreservedMarker(input, anyWsPos);
   if (preserved) {
     const lineEnd = getLineEnd();
@@ -4259,8 +4258,7 @@ function tryRedactCookieHeader(
   enclosingQuotes: readonly EnclosingQuote[],
   containerStack: readonly ContainerFrame[],
 ): ScanStepResult | null {
-  const cookieLineIndent = getLineIndent(input, i);
-  const valStart = findCookieValueStart(input, inlineWsPos, cookieLineIndent);
+  const valStart = findCookieValueStart(input, inlineWsPos, i);
   if (valStart < 0) {
     return tryRedactCookieAfterNewline(
       input,
@@ -4273,7 +4271,7 @@ function tryRedactCookieHeader(
   const cookieEnd = scanCookieHeaderSpanEnd(
     input,
     valStart,
-    cookieLineIndent,
+    i,
     enclosingQuotes,
   );
   if (cookieEnd <= valStart) {
