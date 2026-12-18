@@ -1200,10 +1200,18 @@ impl fmt::Debug for RotateProxyKeyResponse {
     }
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[derive(Clone, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct CreateProxyKeyRequest {
     pub name: String,
+}
+
+impl fmt::Debug for CreateProxyKeyRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CreateProxyKeyRequest")
+            .field("name", &"[REDACTED]")
+            .finish()
+    }
 }
 
 #[derive(Clone, Deserialize, Serialize, PartialEq)]
@@ -1243,11 +1251,20 @@ pub struct SetProxyKeyEnabledRequest {
     pub enabled: bool,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[derive(Clone, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct RenameProxyKeyRequest {
     pub key_id: String,
     pub name: String,
+}
+
+impl fmt::Debug for RenameProxyKeyRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RenameProxyKeyRequest")
+            .field("key_id", &self.key_id)
+            .field("name", &"[REDACTED]")
+            .finish()
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]

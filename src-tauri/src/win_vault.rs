@@ -58,7 +58,7 @@ impl fmt::Debug for ProxyKeyLoaded {
         f.debug_struct("ProxyKeyLoaded")
             .field("secret", &"[REDACTED]")
             .field("key_prefix", &self.key_prefix)
-            .field("key_last4", &self.key_last4)
+            .field("key_last4", &"[REDACTED]")
             .finish()
     }
 }

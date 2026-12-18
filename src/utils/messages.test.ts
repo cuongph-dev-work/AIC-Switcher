@@ -834,7 +834,11 @@ describe("message catalog, error mapping, and edge helpers", () => {
     const pathStressStart = performance.now();
     const spaceyUserPath = `C:\\Users\\John${" ".repeat(20_000)}\\file.json (os error 5)`;
     expect(redactSensitiveUiText(spaceyUserPath)).toBe("[REDACTED] (os error 5)");
+    const linearNoSepStart = performance.now();
+    const noDotSpacesPath = `C:\\Users\\${" ".repeat(50_000)}tail`;
+    expect(redactSensitiveUiText(noDotSpacesPath)).toBe("[REDACTED]");
     expect(performance.now() - pathStressStart).toBeLessThan(250);
+    expect(performance.now() - linearNoSepStart).toBeLessThan(150);
 
     expect(
       mapErrorToMessage("proxy_key_create", { code: "ERR_CONFLICT", message: "cap" }),

@@ -471,20 +471,31 @@ pub fn atomic_write_bytes(path: &Path, bytes: &[u8]) -> Result<()> {
     write_result
 }
 
-/// Atomically writes secret bytes via a private-ACL temp file (`prepare_private_file`)
-/// created before any secret bytes touch disk, guarding both temp and destination against
-/// NTFS reparse points / non-regular targets.
+/// Atomically writes secret bytes via a private-ACL temp file created once with
+/// `CREATE_NEW | FILE_FLAG_OPEN_REPARSE_POINT` (`create_private_new_file`), eliminating
+/// reopen TOCTOU while guarding both parent and destination against reparse points.
 pub fn atomic_write_private_bytes(path: &Path, bytes: &[u8]) -> Result<()> {
     let parent = path
         .parent()
         .context("Target path has no parent directory")?;
-    fs::create_dir_all(parent)?;
-
-    let parent_meta = fs::symlink_metadata(parent)?;
-    if !parent_meta.file_type().is_dir()
-        || (parent_meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
-    {
-        anyhow::bail!("Refusing private write under non-directory or reparse-point parent");
+    match fs::symlink_metadata(parent) {
+        Ok(parent_meta) => {
+            if !parent_meta.file_type().is_dir()
+                || (parent_meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+            {
+                anyhow::bail!("Refusing private write under non-directory or reparse-point parent");
+            }
+        }
+        Err(err) if err.kind() == ErrorKind::NotFound => {
+            fs::create_dir_all(parent)?;
+            let parent_meta = fs::symlink_metadata(parent)?;
+            if !parent_meta.file_type().is_dir()
+                || (parent_meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+            {
+                anyhow::bail!("Refusing private write under non-directory or reparse-point parent");
+            }
+        }
+        Err(err) => return Err(err.into()),
     }
 
     match fs::symlink_metadata(path) {
@@ -505,23 +516,9 @@ pub fn atomic_write_private_bytes(path: &Path, bytes: &[u8]) -> Result<()> {
         .unwrap_or("private");
     let tmp_path = parent.join(format!("{file_name}.{}.tmp", Uuid::new_v4()));
 
-    match fs::symlink_metadata(&tmp_path) {
-        Err(err) if err.kind() == ErrorKind::NotFound => {}
-        Ok(_) => anyhow::bail!("Temporary private file unexpectedly already exists"),
-        Err(err) => return Err(err.into()),
-    }
-
     let write_result = (|| -> Result<()> {
-        crate::ops_store::privacy::prepare_private_file(&tmp_path)
-            .context("Failed to prepare private-ACL temporary file")?;
-        let tmp_meta = fs::symlink_metadata(&tmp_path)?;
-        if !tmp_meta.file_type().is_file()
-            || (tmp_meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
-        {
-            anyhow::bail!("Temporary private file became unsafe before write");
-        }
-
-        let mut file = OpenOptions::new().write(true).truncate(true).open(&tmp_path)?;
+        let mut file = crate::ops_store::privacy::create_private_new_file(&tmp_path)
+            .context("Failed to create private-ACL temporary file")?;
         file.write_all(bytes)?;
         file.sync_all()?;
         drop(file);

@@ -1182,7 +1182,7 @@ function isAsciiControlChar(ch: string | undefined): boolean {
 // Single-pass O(n) boundary scanner for Windows user profile paths (supports spaces in usernames).
 function findWindowsUserPathEnd(input: string, bodyStart: number): number {
   let j = bodyStart;
-  let lastSepPos = bodyStart - 1;
+  let segmentHasDot = false;
   let parenDepth = 0;
   let pendingSpaceBreak = -1;
 
@@ -1219,16 +1219,17 @@ function findWindowsUserPathEnd(input: string, bodyStart: number): number {
     }
     if (ch === BACKSLASH_CHAR || ch === "/") {
       pendingSpaceBreak = -1;
-      lastSepPos = j;
+      segmentHasDot = false;
       j += 1;
       continue;
+    }
+    if (ch === ".") {
+      segmentHasDot = true;
     }
     if (ch === " ") {
       if (pendingSpaceBreak === -1) {
         const startsParen = j + 1 < input.length && input[j + 1] === "(";
-        const tailSegment = input.slice(lastSepPos + 1, j);
-        const hasExtDot = tailSegment.includes(".");
-        if (startsParen || hasExtDot) {
+        if (startsParen || segmentHasDot) {
           pendingSpaceBreak = j;
         }
       }

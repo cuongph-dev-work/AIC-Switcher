@@ -2264,26 +2264,12 @@ pub fn redact_and_truncate(text: &str, max_chars: usize) -> String {
     out
 }
 
-fn has_path_separator_before_delim(bytes: &[u8]) -> bool {
-    for &b in bytes {
-        if b == b'\\' || b == b'/' {
-            return true;
-        }
-        if b.is_ascii_control()
-            || matches!(
-                b,
-                b'"' | b'\'' | b'`' | b';' | b'<' | b'>' | b'|' | b'?' | b'*' | b':' | b'[' | b']'
-            )
-        {
-            return false;
-        }
-    }
-    false
-}
-
 fn find_windows_path_end(bytes: &[u8], body_start: usize) -> usize {
     let mut j = body_start;
-    let mut last_sep_pos = body_start.saturating_sub(1);
+    let mut segment_has_dot = false;
+    let mut paren_depth = 0usize;
+    let mut pending_space_break: Option<usize> = None;
+
     while j < bytes.len() {
         let b = bytes[j];
         if b.is_ascii_control()
@@ -2306,6 +2292,22 @@ fn find_windows_path_end(bytes: &[u8], body_start: usize) -> usize {
         {
             break;
         }
+        if b == b'(' {
+            if pending_space_break.is_none() && j > body_start && bytes[j - 1] == b' ' {
+                pending_space_break = Some(j - 1);
+            }
+            paren_depth += 1;
+            j += 1;
+            continue;
+        }
+        if b == b')' {
+            if paren_depth == 0 {
+                break;
+            }
+            paren_depth -= 1;
+            j += 1;
+            continue;
+        }
         if b == b',' && (j + 1 >= bytes.len() || bytes[j + 1].is_ascii_whitespace()) {
             break;
         }
@@ -2316,24 +2318,24 @@ fn find_windows_path_end(bytes: &[u8], body_start: usize) -> usize {
             break;
         }
         if b == b'\\' || b == b'/' {
-            last_sep_pos = j;
+            pending_space_break = None;
+            segment_has_dot = false;
             j += 1;
             continue;
         }
-        if b == b' ' {
-            let rest = &bytes[j + 1..];
-            if !has_path_separator_before_delim(rest) {
-                let tail_segment = &bytes[last_sep_pos + 1..j];
-                let starts_paren = rest.starts_with(b"(");
-                let has_ext_dot = tail_segment.contains(&b'.');
-                if starts_paren || has_ext_dot {
-                    break;
-                }
+        if b == b'.' {
+            segment_has_dot = true;
+        }
+        if b == b' ' && pending_space_break.is_none() {
+            let starts_paren = bytes.get(j + 1) == Some(&b'(');
+            if starts_paren || segment_has_dot {
+                pending_space_break = Some(j);
             }
         }
         j += 1;
     }
-    j
+
+    pending_space_break.unwrap_or(j)
 }
 
 fn match_windows_path_prefix(bytes: &[u8], i: usize) -> Option<usize> {
@@ -4250,5 +4252,14 @@ mod tests {
         let bounded = sanitize_config_error_detail(&long_msg);
         assert_eq!(bounded.chars().count(), 160);
         assert!(bounded.ends_with("..."));
+
+        let linear_stress = format!(r"C:\Users\{} (os error 5)", " ".repeat(50_000));
+        let started = std::time::Instant::now();
+        let cleaned_stress = sanitize_config_error_detail(&linear_stress);
+        assert_eq!(cleaned_stress, "(os error 5)");
+        assert!(started.elapsed() < std::time::Duration::from_millis(500));
+
+        let no_delim_stress = format!(r"C:\Users\{}", " ".repeat(50_000));
+        assert_eq!(sanitize_config_error_detail(&no_delim_stress), "disk I/O error");
     }
 }

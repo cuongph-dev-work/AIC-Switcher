@@ -1,5 +1,6 @@
 use std::io;
 use std::os::windows::ffi::OsStrExt;
+use std::os::windows::io::{FromRawHandle, RawHandle};
 use std::path::Path;
 use std::ptr;
 use windows_sys::Win32::Foundation::{
@@ -14,9 +15,10 @@ use windows_sys::Win32::Security::{
     SECURITY_ATTRIBUTES,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    CreateFileW, FileAttributeTagInfo, GetFileInformationByHandleEx, FILE_ATTRIBUTE_NORMAL,
-    FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_TAG_INFO, FILE_FLAG_OPEN_REPARSE_POINT,
-    FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_ALWAYS, WRITE_DAC,
+    CreateFileW, FileAttributeTagInfo, GetFileInformationByHandleEx, CREATE_NEW,
+    FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_TAG_INFO,
+    FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    OPEN_ALWAYS, WRITE_DAC,
 };
 
 struct Descriptor(*mut std::ffi::c_void);
@@ -29,6 +31,13 @@ impl Drop for Descriptor {
 }
 
 struct FileHandle(HANDLE);
+impl FileHandle {
+    fn into_raw(self) -> HANDLE {
+        let raw = self.0;
+        std::mem::forget(self);
+        raw
+    }
+}
 impl Drop for FileHandle {
     fn drop(&mut self) {
         unsafe {
@@ -37,17 +46,22 @@ impl Drop for FileHandle {
     }
 }
 
-/// Keep journals private before SQLite can put telemetry in them.
-pub(crate) fn prepare_private_file(path: &Path) -> io::Result<()> {
-    match crate::win_junction::is_reparse_point(path) {
-        Ok(false) => {}
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-        Err(e) => return Err(e),
-        Ok(true) => {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "Invalid telemetry file",
-            ))
+fn open_and_protect_private_handle(
+    path: &Path,
+    creation_disposition: u32,
+    share_mode: u32,
+) -> io::Result<FileHandle> {
+    if creation_disposition == OPEN_ALWAYS {
+        match crate::win_junction::is_reparse_point(path) {
+            Ok(false) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+            Ok(true) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "Invalid private file",
+                ))
+            }
         }
     }
     // OW is the object's owner; SYSTEM retains access for OS maintenance.
@@ -77,9 +91,9 @@ pub(crate) fn prepare_private_file(path: &Path) -> io::Result<()> {
         CreateFileW(
             wide.as_ptr(),
             GENERIC_READ | GENERIC_WRITE | WRITE_DAC,
-            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            share_mode,
             &attributes,
-            OPEN_ALWAYS,
+            creation_disposition,
             FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT,
             ptr::null_mut(),
         )
@@ -103,7 +117,7 @@ pub(crate) fn prepare_private_file(path: &Path) -> io::Result<()> {
     if tag.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
-            "Invalid telemetry file",
+            "Invalid private file",
         ));
     }
     let (mut present, mut defaulted, mut dacl) = (0, 0, ptr::null_mut());
@@ -128,7 +142,24 @@ pub(crate) fn prepare_private_file(path: &Path) -> io::Result<()> {
     if result != 0 {
         return Err(io::Error::from_raw_os_error(result as i32));
     }
-    Ok(())
+    Ok(handle)
+}
+
+/// Keep journals private before SQLite can put telemetry in them.
+pub(crate) fn prepare_private_file(path: &Path) -> io::Result<()> {
+    open_and_protect_private_handle(
+        path,
+        OPEN_ALWAYS,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+    )
+    .map(|_| ())
+}
+
+/// Atomically creates a brand-new private-ACL regular file (`CREATE_NEW | FILE_FLAG_OPEN_REPARSE_POINT`)
+/// and returns its already-open `File` handle so callers write without a reopen TOCTOU gap.
+pub(crate) fn create_private_new_file(path: &Path) -> io::Result<std::fs::File> {
+    let handle = open_and_protect_private_handle(path, CREATE_NEW, 0)?;
+    Ok(unsafe { std::fs::File::from_raw_handle(handle.into_raw() as RawHandle) })
 }
 
 #[cfg(test)]
@@ -188,6 +219,18 @@ mod tests {
             assert_eq!(aces, "A;;FA;;;OW)(A;;FA;;;SY)");
             drop(output_guard);
         }
+
+        // Verify create_private_new_file enforces CREATE_NEW and writes via the single protected handle.
+        use std::io::Write;
+        let new_path = root.join("private-new.tmp");
+        let mut f = create_private_new_file(&new_path).unwrap();
+        f.write_all(b"secret-payload").unwrap();
+        f.sync_all().unwrap();
+        drop(f);
+        assert_eq!(std::fs::read(&new_path).unwrap(), b"secret-payload");
+        let second_err = create_private_new_file(&new_path).unwrap_err();
+        assert_eq!(second_err.kind(), io::ErrorKind::AlreadyExists);
+
         std::fs::remove_dir_all(root).unwrap();
     }
 }
