@@ -3102,7 +3102,7 @@ fn prev_horiz_non_ws_byte(bytes: &[u8], i: usize) -> Option<u8> {
 
 fn prev_all_ws_non_ws_byte(bytes: &[u8], i: usize) -> Option<u8> {
     let mut j = i;
-    while j > 0 && matches!(bytes[j - 1], b' ' | b'\t' | b'\r' | b'\n') {
+    while j > 0 && is_ascii_ws_byte(bytes[j - 1]) {
         j -= 1;
     }
     j.checked_sub(1).map(|idx| bytes[idx])
@@ -3309,19 +3309,30 @@ fn collect_secret_spans(input: &str, depth: usize, strip_paths: bool) -> Vec<Red
     spans
 }
 
-fn apply_pass_and_map_spans(
+fn apply_pass_and_map_spans_inner(
     text: String,
-    orig_starts: Vec<usize>,
-    orig_ends: Vec<usize>,
+    orig_starts: &[usize],
+    orig_ends: &[usize],
     spans: Vec<RedactSpan>,
     pass_spans: Vec<RedactSpan>,
+    rebuild_text: bool,
 ) -> (String, Vec<usize>, Vec<usize>, Vec<RedactSpan>) {
     if pass_spans.is_empty() {
-        return (text, orig_starts, orig_ends, spans);
+        return if rebuild_text {
+            (text, orig_starts.to_vec(), orig_ends.to_vec(), spans)
+        } else {
+            (String::new(), Vec::new(), Vec::new(), spans)
+        };
     }
-    let mut next_text = String::with_capacity(text.len());
-    let mut next_starts = Vec::with_capacity(orig_starts.len());
-    let mut next_ends = Vec::with_capacity(orig_ends.len());
+    let (mut next_text, mut next_starts, mut next_ends) = if rebuild_text {
+        (
+            String::with_capacity(text.len()),
+            Vec::with_capacity(orig_starts.len()),
+            Vec::with_capacity(orig_ends.len()),
+        )
+    } else {
+        (String::new(), Vec::new(), Vec::new())
+    };
     let mut next_spans = Vec::with_capacity(spans.len() + pass_spans.len());
     let mut span_idx = 0usize;
     let mut cursor = 0usize;
@@ -3341,27 +3352,29 @@ fn apply_pass_and_map_spans(
             orig_end = orig_end.max(spans[span_idx].end);
             span_idx += 1;
         }
-        if cursor < ps.start {
-            next_text.push_str(&text[cursor..ps.start]);
-            next_starts.extend_from_slice(&orig_starts[cursor..ps.start]);
-            next_ends.extend_from_slice(&orig_ends[cursor..ps.start]);
+        if rebuild_text {
+            if cursor < ps.start {
+                next_text.push_str(&text[cursor..ps.start]);
+                next_starts.extend_from_slice(&orig_starts[cursor..ps.start]);
+                next_ends.extend_from_slice(&orig_ends[cursor..ps.start]);
+            }
+            let repl_len = ps.replacement.len();
+            next_text.push_str(&ps.replacement);
+            next_starts.extend(std::iter::repeat_n(orig_start, repl_len));
+            next_ends.extend(std::iter::repeat_n(orig_end, repl_len));
+            cursor = ps.end;
         }
-        let repl_len = ps.replacement.len();
-        next_text.push_str(&ps.replacement);
-        next_starts.extend(std::iter::repeat_n(orig_start, repl_len));
-        next_ends.extend(std::iter::repeat_n(orig_end, repl_len));
         next_spans.push(RedactSpan {
             start: orig_start,
             end: orig_end,
             replacement: ps.replacement,
         });
-        cursor = ps.end;
     }
     while span_idx < spans.len() {
         next_spans.push(spans[span_idx].clone());
         span_idx += 1;
     }
-    if cursor < text.len() {
+    if rebuild_text && cursor < text.len() {
         next_text.push_str(&text[cursor..]);
         next_starts.extend_from_slice(&orig_starts[cursor..]);
         next_ends.extend_from_slice(&orig_ends[cursor..]);
@@ -3373,6 +3386,15 @@ fn collect_redact_at_depth_spans(parsed: &str, depth: usize, strip_paths: bool) 
     if parsed.is_empty() {
         return Vec::new();
     }
+    let pem_spans = collect_pem_spans(parsed);
+    if pem_spans.is_empty() {
+        let secret_spans = collect_secret_spans(parsed, depth, strip_paths);
+        return if strip_paths {
+            merge_spans(secret_spans, collect_windows_path_spans(parsed))
+        } else {
+            secret_spans
+        };
+    }
     let n = parsed.len();
     let mut orig_starts = Vec::with_capacity(n);
     let mut orig_ends = Vec::with_capacity(n);
@@ -3381,20 +3403,29 @@ fn collect_redact_at_depth_spans(parsed: &str, depth: usize, strip_paths: bool) 
         orig_starts.extend(std::iter::repeat_n(idx, ch_len));
         orig_ends.extend(std::iter::repeat_n(idx + ch_len, ch_len));
     }
-    let mut text = parsed.to_string();
-    let mut spans = Vec::new();
-    let pem_spans = collect_pem_spans(&text);
-    (text, orig_starts, orig_ends, spans) =
-        apply_pass_and_map_spans(text, orig_starts, orig_ends, spans, pem_spans);
+    let (text, orig_starts, orig_ends, spans) = apply_pass_and_map_spans_inner(
+        parsed.to_string(),
+        &orig_starts,
+        &orig_ends,
+        Vec::new(),
+        pem_spans,
+        true,
+    );
     let secret_spans = collect_secret_spans(&text, depth, strip_paths);
     let combined_spans = if strip_paths {
         merge_spans(secret_spans, collect_windows_path_spans(&text))
     } else {
         secret_spans
     };
-    let (_, _, _, spans) =
-        apply_pass_and_map_spans(text, orig_starts, orig_ends, spans, combined_spans);
-    spans
+    let (_, _, _, final_spans) = apply_pass_and_map_spans_inner(
+        String::new(),
+        &orig_starts,
+        &orig_ends,
+        spans,
+        combined_spans,
+        false,
+    );
+    final_spans
 }
 
 struct JsonOffsetMap {
@@ -3944,9 +3975,11 @@ fn locate_quoted_span_inner(parsed: &str, s: &RedactSpan) -> Option<(usize, usiz
     while scheme_end < s.end && !matches!(bytes[scheme_end], b' ' | b'\t') {
         scheme_end += 1;
     }
+    let raw_scheme = &parsed[s.start..scheme_end];
+    let scheme = raw_scheme.strip_suffix(':').unwrap_or(raw_scheme);
     if scheme_end <= s.start
         || scheme_end >= s.end
-        || !is_auth_scheme_word(&parsed[s.start..scheme_end], true)
+        || !is_auth_scheme_word(scheme, true)
     {
         return None;
     }
@@ -7769,6 +7802,26 @@ mod tests {
                 r#"{"error": "Authorization: Bearer \"my_real_secret; token=\""my_secret_value"}"#,
                 r#"{"error": "Authorization: [REDACTED]; token=\""[REDACTED]"}"#,
                 &["my_real_secret", "my_secret_value"][..],
+            ),
+            (
+                r#"{"cookie": Bearer my_secret_value}"#,
+                r#"{"cookie": [REDACTED]}"#,
+                &["my_secret_value"][..],
+            ),
+            (
+                r#"{"set-cookie": Basic dXNlcjpwYXNz}"#,
+                r#"{"set-cookie": [REDACTED]}"#,
+                &["dXNlcjpwYXNz"][..],
+            ),
+            (
+                r#"{"cookie": CustomAuth public_tail}"#,
+                r#"{"cookie": [REDACTED] public_tail}"#,
+                &["CustomAuth"][..],
+            ),
+            (
+                r#"err="-----BEGIN PRIVATE KEY-----\nMIIE_secret_body\n-----END PRIVATE KEY-----\ntoken\u003dSECRET_1"hello""#,
+                r#"err="[REDACTED_PEM]\ntoken=[REDACTED]"hello""#,
+                &["MIIE_secret_body", "SECRET_1"][..],
             ),
         ];
         for (input, expected, forbidden) in secret_cases {

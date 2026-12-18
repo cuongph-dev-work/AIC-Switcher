@@ -1419,10 +1419,12 @@ function locateQuotedSpanInner(
   while (schemeEnd < s.end && !HORIZONTAL_WS.has(parsed[schemeEnd])) {
     schemeEnd += 1;
   }
+  const rawScheme = parsed.slice(s.start, schemeEnd);
+  const scheme = rawScheme.endsWith(":") ? rawScheme.slice(0, -1) : rawScheme;
   if (
     schemeEnd <= s.start ||
     schemeEnd >= s.end ||
-    !isAuthSchemeWord(parsed.slice(s.start, schemeEnd), true)
+    !isAuthSchemeWord(scheme, true)
   ) {
     return null;
   }
@@ -4428,7 +4430,7 @@ function tryRedactKeyValueBody(
     input,
     inlineWsPos,
     enclosingQuotes,
-    !isCookieKey && isAuthHeader,
+    isAuthHeader,
   );
   if (valEnd <= inlineWsPos) {
     return null;
@@ -4443,7 +4445,7 @@ function tryRedactKeyValueBody(
   }
 
   const authCandidate = firstTok.endsWith(":") ? firstTok.slice(0, -1) : firstTok;
-  if (!isCookieKey && isAuthSchemeWord(authCandidate, isAuthHeader)) {
+  if (isAuthSchemeWord(authCandidate, isAuthHeader)) {
     valEnd = extendAuthSchemeValueEnd(
       input,
       valEnd,
@@ -4754,12 +4756,15 @@ interface PassMapState {
   spans: RedactSpan[];
 }
 
-function applyPassAndMapSpans(
+function applyPassAndMapSpansInner(
   state: PassMapState,
   passSpans: readonly RedactSpan[],
+  rebuildText: boolean,
 ): PassMapState {
   if (passSpans.length === 0) {
-    return state;
+    return rebuildText
+      ? state
+      : { text: "", origStarts: [], origEnds: [], spans: state.spans };
   }
   const { text, origStarts, origEnds, spans } = state;
   let nextText = "";
@@ -4784,30 +4789,32 @@ function applyPassAndMapSpans(
       origEnd = Math.max(origEnd, spans[spanIdx].end);
       spanIdx += 1;
     }
-    if (cursor < ps.start) {
-      nextText += text.slice(cursor, ps.start);
-      for (let k = cursor; k < ps.start; k += 1) {
-        nextOrigStarts.push(origStarts[k]);
-        nextOrigEnds.push(origEnds[k]);
+    if (rebuildText) {
+      if (cursor < ps.start) {
+        nextText += text.slice(cursor, ps.start);
+        for (let k = cursor; k < ps.start; k += 1) {
+          nextOrigStarts.push(origStarts[k]);
+          nextOrigEnds.push(origEnds[k]);
+        }
       }
+      nextText += ps.replacement;
+      for (let k = 0; k < ps.replacement.length; k += 1) {
+        nextOrigStarts.push(origStart);
+        nextOrigEnds.push(origEnd);
+      }
+      cursor = ps.end;
     }
     nextSpans.push({
       start: origStart,
       end: origEnd,
       replacement: ps.replacement,
     });
-    nextText += ps.replacement;
-    for (let k = 0; k < ps.replacement.length; k += 1) {
-      nextOrigStarts.push(origStart);
-      nextOrigEnds.push(origEnd);
-    }
-    cursor = ps.end;
   }
   while (spanIdx < spans.length) {
     nextSpans.push(spans[spanIdx]);
     spanIdx += 1;
   }
-  if (cursor < text.length) {
+  if (rebuildText && cursor < text.length) {
     nextText += text.slice(cursor);
     for (let k = cursor; k < text.length; k += 1) {
       nextOrigStarts.push(origStarts[k]);
@@ -4826,6 +4833,13 @@ function collectRedactAtDepthSpans(parsed: string, depth: number): RedactSpan[] 
   if (!parsed) {
     return [];
   }
+  const pemSpans = collectPemSpans(parsed);
+  if (pemSpans.length === 0) {
+    return mergeSpans(
+      collectSecretSpans(parsed, depth),
+      collectWindowsPathSpans(parsed),
+    );
+  }
   const n = parsed.length;
   const origStarts = new Array<number>(n);
   const origEnds = new Array<number>(n);
@@ -4833,14 +4847,16 @@ function collectRedactAtDepthSpans(parsed: string, depth: number): RedactSpan[] 
     origStarts[k] = k;
     origEnds[k] = k + 1;
   }
-  let state: PassMapState = { text: parsed, origStarts, origEnds, spans: [] };
-  state = applyPassAndMapSpans(state, collectPemSpans(state.text));
+  const state = applyPassAndMapSpansInner(
+    { text: parsed, origStarts, origEnds, spans: [] },
+    pemSpans,
+    true,
+  );
   const combined = mergeSpans(
     collectSecretSpans(state.text, depth),
     collectWindowsPathSpans(state.text),
   );
-  state = applyPassAndMapSpans(state, combined);
-  return state.spans;
+  return applyPassAndMapSpansInner(state, combined, false).spans;
 }
 
 interface JsonOffsetMap {

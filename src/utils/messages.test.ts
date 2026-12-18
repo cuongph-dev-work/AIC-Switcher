@@ -2577,6 +2577,26 @@ describe("message catalog, error mapping, and edge helpers", () => {
         '{"error": "Authorization: [REDACTED]; token=\\""[REDACTED]"}',
         ["my_real_secret", "my_secret_value"],
       ],
+      [
+        '{"cookie": Bearer my_secret_value}',
+        '{"cookie": [REDACTED]}',
+        ["my_secret_value"],
+      ],
+      [
+        '{"set-cookie": Basic dXNlcjpwYXNz}',
+        '{"set-cookie": [REDACTED]}',
+        ["dXNlcjpwYXNz"],
+      ],
+      [
+        '{"cookie": CustomAuth public_tail}',
+        '{"cookie": [REDACTED] public_tail}',
+        ["CustomAuth"],
+      ],
+      [
+        'err="-----BEGIN PRIVATE KEY-----\\nMIIE_secret_body\\n-----END PRIVATE KEY-----\\ntoken\\u003dSECRET_1"hello"',
+        'err="[REDACTED_PEM]\\ntoken=[REDACTED]"hello"',
+        ["MIIE_secret_body", "SECRET_1"],
+      ],
     ];
     for (const [input, expected, forbidden] of decodedRegressionCases) {
       const out = redactSensitiveUiText(input);
