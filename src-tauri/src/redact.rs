@@ -3280,10 +3280,37 @@ fn scan_quote_parity_in_range(
 struct SqQuoteInfo {
     pos: usize,
     alnum_prev: bool,
-    bad_close: bool,
+    closing_after_ws: bool,
+    plain_bad_close: bool,
+    plain_soft_bad_close: bool,
 }
 
-const KEY_VALUE_SEPARATOR_BYTES: &[u8] = b":=";
+fn is_kv_separator_byte(b: u8) -> bool {
+    matches!(b, b':' | b'=')
+}
+
+/// Walks backwards from `p` over inline ASCII whitespace (`' '`, `'\t'`, `\v`, `\f`) and
+/// escaped tab runs (`\t`, `\\t`, ...), matching `skip_horiz_ws_standalone` before a quote.
+/// Returns `Some((prev_byte, skipped_ws))` where `skipped_ws` is `true` if any delimiter
+/// whitespace or escaped tab was skipped.
+fn prev_kv_delim_non_ws_byte(bytes: &[u8], p: usize) -> Option<(u8, bool)> {
+    let mut j = p;
+    while j > 0 {
+        if is_inline_ascii_ws_byte(bytes[j - 1]) {
+            j -= 1;
+            continue;
+        }
+        if bytes[j - 1] == b't' {
+            let bs = count_trailing_backslashes(bytes, j - 1);
+            if bs > 0 {
+                j -= bs + 1;
+                continue;
+            }
+        }
+        break;
+    }
+    j.checked_sub(1).map(|idx| (bytes[idx], j < p))
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 struct SqDpScore {
@@ -3293,11 +3320,18 @@ struct SqDpScore {
     first_bad_rev: std::cmp::Reverse<usize>,
 }
 
-/// Returns `true` when `'` at `p` follows `:` or `=` (after optional horizontal whitespace),
-/// indicating a value opener (e.g. `cookie: ' ...`), or is not followed by a closing delimiter.
-fn is_bad_single_quote_close(bytes: &[u8], p: usize) -> bool {
-    prev_horiz_non_ws_byte(bytes, p).is_some_and(|b| KEY_VALUE_SEPARATOR_BYTES.contains(&b))
-        || !is_closing_quote_after_ws(bytes, p + 1)
+/// Classifies how `'` at `p` behaves when closing a plain/stray quote vs a value quote.
+/// Preceding `:`/`=` after inline whitespace or escaped `\t` marks a hard bad close on plain
+/// quotes; adjacent `:`/`=` with a closing delimiter acts only as a soft tie-breaker so
+/// single-quoted values ending in `=`/`:` (e.g. base64 `'sid=YWJj='`) remain valid closes.
+fn classify_single_quote_close(bytes: &[u8], p: usize) -> (bool, bool, bool) {
+    let closing_after_ws = is_closing_quote_after_ws(bytes, p + 1);
+    let prev = prev_kv_delim_non_ws_byte(bytes, p);
+    let after_kv_sep = prev.is_some_and(|(b, _)| is_kv_separator_byte(b));
+    let skipped_ws = prev.is_some_and(|(_, skipped)| skipped);
+    let plain_bad_close = (after_kv_sep && skipped_ws) || !closing_after_ws;
+    let plain_soft_bad_close = !plain_bad_close && after_kv_sep;
+    (closing_after_ws, plain_bad_close, plain_soft_bad_close)
 }
 
 fn should_suppress_stray_single_quote(bytes: &[u8], i: usize, ctx: &mut ScanContext) -> bool {
@@ -3311,47 +3345,70 @@ fn should_suppress_stray_single_quote(bytes: &[u8], i: usize, ctx: &mut ScanCont
     let mut quotes = vec![SqQuoteInfo {
         pos: i,
         alnum_prev: false,
-        bad_close: false,
+        closing_after_ws: true,
+        plain_bad_close: false,
+        plain_soft_bad_close: false,
     }];
     let line_end = for_each_quote_on_line(bytes, i + 1, bytes.len(), b'\'', 0, |p, cur_bs| {
         let alnum_prev = cur_bs == 0 && p > 0 && bytes[p - 1].is_ascii_alphanumeric();
-        let bad_close = is_bad_single_quote_close(bytes, p);
+        let (closing_after_ws, plain_bad_close, plain_soft_bad_close) =
+            classify_single_quote_close(bytes, p);
         quotes.push(SqQuoteInfo {
             pos: p,
             alnum_prev,
-            bad_close,
+            closing_after_ws,
+            plain_bad_close,
+            plain_soft_bad_close,
         });
     });
     // Minimize `(bad_closes, end_open, Reverse(first_bad_pos))`; exact ties fail-closed (suppress).
     let mut decisions = vec![(0usize, false); quotes.len()];
-    let mut false_score = SqDpScore {
+    let mut closed_score = SqDpScore {
         bad_closes: 0,
         end_open: false,
         first_bad_rev: std::cmp::Reverse(line_end),
     };
-    let mut true_score = SqDpScore {
+    let mut open_plain_score = SqDpScore {
+        bad_closes: 0,
+        end_open: true,
+        first_bad_rev: std::cmp::Reverse(line_end),
+    };
+    let mut open_value_score = SqDpScore {
         bad_closes: 0,
         end_open: true,
         first_bad_rev: std::cmp::Reverse(line_end),
     };
     for (k, &info) in quotes.iter().enumerate().rev() {
-        decisions[k] = (info.pos, false_score <= true_score);
-        let next_true = SqDpScore {
-            bad_closes: false_score.bad_closes + usize::from(info.bad_close),
-            end_open: false_score.end_open,
-            first_bad_rev: if info.bad_close {
+        decisions[k] = (info.pos, closed_score <= open_plain_score);
+        let next_open_plain = SqDpScore {
+            bad_closes: closed_score.bad_closes + usize::from(info.plain_bad_close),
+            end_open: closed_score.end_open,
+            first_bad_rev: if info.plain_bad_close || info.plain_soft_bad_close {
                 std::cmp::Reverse(info.pos)
             } else {
-                false_score.first_bad_rev
+                closed_score.first_bad_rev
             },
         };
-        let next_false = if info.alnum_prev {
-            false_score
-        } else {
-            true_score
+        let val_bad = !info.closing_after_ws;
+        let next_open_value = SqDpScore {
+            bad_closes: closed_score.bad_closes + usize::from(val_bad),
+            end_open: closed_score.end_open,
+            first_bad_rev: if val_bad {
+                std::cmp::Reverse(info.pos)
+            } else {
+                closed_score.first_bad_rev
+            },
         };
-        false_score = next_false;
-        true_score = next_true;
+        let next_closed = if info.alnum_prev {
+            closed_score
+        } else if info.closing_after_ws {
+            open_plain_score
+        } else {
+            open_value_score
+        };
+        closed_score = next_closed;
+        open_plain_score = next_open_plain;
+        open_value_score = next_open_value;
     }
     let suppress = decisions[0].1;
     ctx.sq_line_parity = Some(std::rc::Rc::new(SqLineParityCache {
@@ -9806,6 +9863,116 @@ mod tests {
             (
                 "a='line1\n{}' cookie: ' s1\\\\'=s2",
                 "a='line1\n{}' cookie: [REDACTED]",
+                &["s1", "s2"][..],
+            ),
+            (
+                "a='line1\n{}' cookie: 'sid=YWJj=' session=top_secret '",
+                "a='line1\n{}' cookie: [REDACTED]",
+                &["sid=YWJj=", "top_secret"][..],
+            ),
+            (
+                "a='line1\n{}' cookie: 'sid=YWJj==' session=top_secret '",
+                "a='line1\n{}' cookie: [REDACTED]",
+                &["sid=YWJj==", "top_secret"][..],
+            ),
+            (
+                "a='line1\n{}' cookie: 's1:' s2 '",
+                "a='line1\n{}' cookie: [REDACTED]",
+                &["s1:", "s2"][..],
+            ),
+            (
+                "a='line1\n{}' cookie: a='b=' s2 '",
+                "a='line1\n{}' cookie: [REDACTED]",
+                &["b=", "s2"][..],
+            ),
+            (
+                "a='line1\n{}' cookie: 's1=' s2 ' 's3'",
+                "a='line1\n{}' cookie: [REDACTED]",
+                &["s1=", "s2", "s3"][..],
+            ),
+            (
+                "a='line1\n{}' cookie: 's1=' s2; s3 '",
+                "a='line1\n{}' cookie: [REDACTED]",
+                &["s1=", "s2", "s3"][..],
+            ),
+            (
+                "a='line1\n{}' cookie: 's1= ' s2 '",
+                "a='line1\n{}' cookie: [REDACTED]",
+                &["s1=", "s2"][..],
+            ),
+            (
+                "a='line1\n{}' cookie: 's1: ' s2 '",
+                "a='line1\n{}' cookie: [REDACTED]",
+                &["s1:", "s2"][..],
+            ),
+            (
+                "a='line1\n{}' foo:' cookie: 's1' s2",
+                "a='line1\n{}' foo:' cookie: [REDACTED]",
+                &["s1", "s2"][..],
+            ),
+            (
+                "a='line1\n{}' foo=' cookie: 's1' s2",
+                "a='line1\n{}' foo=' cookie: [REDACTED]",
+                &["s1", "s2"][..],
+            ),
+            (
+                "a='line1\n{}' foo:t ' cookie: 's1' s2",
+                "a='line1\n{}' foo:t ' cookie: [REDACTED]",
+                &["s1", "s2"][..],
+            ),
+            (
+                "{\"k\": \"v\"}' safe text ' cookie: 's1=' s2 '",
+                "{\"k\": \"v\"}' safe text ' cookie: [REDACTED]",
+                &["s1=", "s2"][..],
+            ),
+            (
+                "a='line1\n{}' cookie:\x0b' ''='s2",
+                "a='line1\n{}' cookie:\x0b[REDACTED]",
+                &["s2"][..],
+            ),
+            (
+                "a='line1\n{}' cookie:\x0b' 's1' 's2",
+                "a='line1\n{}' cookie:\x0b[REDACTED]",
+                &["s1", "s2"][..],
+            ),
+            (
+                "a='line1\n{}' cookie:\x0c' sid_'=secret",
+                "a='line1\n{}' cookie:\x0c[REDACTED]",
+                &["sid_", "secret"][..],
+            ),
+            (
+                "a='line1\n{}' cookie: k=\x0b' s1's2",
+                "a='line1\n{}' cookie: [REDACTED]",
+                &["s1", "s2"][..],
+            ),
+            (
+                "a='line1\n{}' cookie: k=\x0c' s1's2",
+                "a='line1\n{}' cookie: [REDACTED]",
+                &["s1", "s2"][..],
+            ),
+            (
+                "{\"k\": \"v\"}' safe text ' cookie:\x0b' s1'=s2 ' s3",
+                "{\"k\": \"v\"}' safe text ' cookie:\x0b[REDACTED]",
+                &["s1", "s2", "s3"][..],
+            ),
+            (
+                "a='line1\n{}' cookie:\\t ' ''='s2",
+                "a='line1\n{}' cookie:\\t [REDACTED]",
+                &["s2"][..],
+            ),
+            (
+                "a='line1\n{}' cookie:\\\\t ' sid_'=secret",
+                "a='line1\n{}' cookie:\\\\t [REDACTED]",
+                &["sid_", "secret"][..],
+            ),
+            (
+                "a='line1\n{}' cookie: k=\\t ' s1's2",
+                "a='line1\n{}' cookie: [REDACTED]",
+                &["s1", "s2"][..],
+            ),
+            (
+                "a='line1\n{}' cookie:' 's1 's2'",
+                "a='line1\n{}' cookie:[REDACTED]",
                 &["s1", "s2"][..],
             ),
         ];

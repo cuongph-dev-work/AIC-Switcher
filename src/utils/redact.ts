@@ -5231,7 +5231,9 @@ function lookupSqDecision(
 interface SqQuoteInfo {
   readonly pos: number;
   readonly alnumPrev: boolean;
-  readonly badClose: boolean;
+  readonly closingAfterWs: boolean;
+  readonly plainBadClose: boolean;
+  readonly plainSoftBadClose: boolean;
 }
 
 interface SqDpScore {
@@ -5240,14 +5242,49 @@ interface SqDpScore {
   readonly firstBadPos: number;
 }
 
-// Returns true when `'` at `p` follows `:` or `=` (after optional horizontal whitespace),
-// indicating a value opener (e.g. `cookie: ' ...`), or is not followed by a closing delimiter.
-function isBadSingleQuoteClose(input: string, p: number): boolean {
-  const prevNonWs = prevHorizNonWsChar(input, p);
-  return (
-    (prevNonWs !== null && KEY_VALUE_SEPARATORS.has(prevNonWs)) ||
-    !isClosingQuoteAfterWs(input, p + 1)
-  );
+// Walks backwards from `p` over inline whitespace (' ', '\t', '\v', '\f') and
+// escaped tab runs (\t, \\t, ...), matching standalone KV delimiter whitespace before a quote.
+function prevKvDelimNonWsChar(
+  input: string,
+  p: number,
+): { readonly ch: string; readonly skippedWs: boolean } | null {
+  let j = p;
+  while (j > 0) {
+    if (isInlineWsChar(input[j - 1])) {
+      j -= 1;
+      continue;
+    }
+    if (ESCAPED_TAB_LETTERS.has(input[j - 1])) {
+      const bs = countTrailingBackslashes(input, j - 1);
+      if (bs > 0) {
+        j -= bs + 1;
+        continue;
+      }
+    }
+    break;
+  }
+  return j === 0 ? null : { ch: input[j - 1], skippedWs: j < p };
+}
+
+// Classifies how `'` at `p` behaves when closing a plain/stray quote vs a value quote.
+// Preceding `:`/`=` after inline whitespace or escaped `\t` marks a hard bad close on plain
+// quotes; adjacent `:`/`=` with a closing delimiter acts only as a soft tie-breaker so
+// single-quoted values ending in `=`/`:` (e.g. base64 `'sid=YWJj='`) remain valid closes.
+function classifySingleQuoteClose(
+  input: string,
+  p: number,
+): {
+  readonly closingAfterWs: boolean;
+  readonly plainBadClose: boolean;
+  readonly plainSoftBadClose: boolean;
+} {
+  const closingAfterWs = isClosingQuoteAfterWs(input, p + 1);
+  const prev = prevKvDelimNonWsChar(input, p);
+  const afterKvSep = prev !== null && KEY_VALUE_SEPARATORS.has(prev.ch);
+  const skippedWs = prev !== null && prev.skippedWs;
+  const plainBadClose = (afterKvSep && skippedWs) || !closingAfterWs;
+  const plainSoftBadClose = !plainBadClose && afterKvSep;
+  return { closingAfterWs, plainBadClose, plainSoftBadClose };
 }
 
 // Minimize `(badCloses asc, endOpen asc, firstBadPos desc)`; exact ties return true (fail-closed).
@@ -5274,7 +5311,13 @@ function shouldSuppressStraySingleQuote(
     }
   }
   const quotes: SqQuoteInfo[] = [
-    { pos: i, alnumPrev: false, badClose: false },
+    {
+      pos: i,
+      alnumPrev: false,
+      closingAfterWs: true,
+      plainBadClose: false,
+      plainSoftBadClose: false,
+    },
   ];
   const lineEnd = forEachQuoteOnLine(
     input,
@@ -5285,17 +5328,29 @@ function shouldSuppressStraySingleQuote(
     (p, curBs) => {
       const alnumPrev =
         curBs === 0 && p > 0 && isAsciiAlnumChar(input[p - 1]);
-      const badClose = isBadSingleQuoteClose(input, p);
-      quotes.push({ pos: p, alnumPrev, badClose });
+      const { closingAfterWs, plainBadClose, plainSoftBadClose } =
+        classifySingleQuoteClose(input, p);
+      quotes.push({
+        pos: p,
+        alnumPrev,
+        closingAfterWs,
+        plainBadClose,
+        plainSoftBadClose,
+      });
     },
   );
   const decisions = new Array<SqLineDecision>(quotes.length);
-  let falseScore: SqDpScore = {
+  let closedScore: SqDpScore = {
     badCloses: 0,
     endOpen: false,
     firstBadPos: lineEnd,
   };
-  let trueScore: SqDpScore = {
+  let openPlainScore: SqDpScore = {
+    badCloses: 0,
+    endOpen: true,
+    firstBadPos: lineEnd,
+  };
+  let openValueScore: SqDpScore = {
     badCloses: 0,
     endOpen: true,
     firstBadPos: lineEnd,
@@ -5304,16 +5359,30 @@ function shouldSuppressStraySingleQuote(
     const info = quotes[k];
     decisions[k] = {
       pos: info.pos,
-      suppress: isSqScoreLe(falseScore, trueScore),
+      suppress: isSqScoreLe(closedScore, openPlainScore),
     };
-    const nextTrue: SqDpScore = {
-      badCloses: falseScore.badCloses + (info.badClose ? 1 : 0),
-      endOpen: falseScore.endOpen,
-      firstBadPos: info.badClose ? info.pos : falseScore.firstBadPos,
+    const nextOpenPlain: SqDpScore = {
+      badCloses: closedScore.badCloses + (info.plainBadClose ? 1 : 0),
+      endOpen: closedScore.endOpen,
+      firstBadPos:
+        info.plainBadClose || info.plainSoftBadClose
+          ? info.pos
+          : closedScore.firstBadPos,
     };
-    const nextFalse: SqDpScore = info.alnumPrev ? falseScore : trueScore;
-    falseScore = nextFalse;
-    trueScore = nextTrue;
+    const valBad = !info.closingAfterWs;
+    const nextOpenValue: SqDpScore = {
+      badCloses: closedScore.badCloses + (valBad ? 1 : 0),
+      endOpen: closedScore.endOpen,
+      firstBadPos: valBad ? info.pos : closedScore.firstBadPos,
+    };
+    const nextClosed: SqDpScore = info.alnumPrev
+      ? closedScore
+      : info.closingAfterWs
+        ? openPlainScore
+        : openValueScore;
+    closedScore = nextClosed;
+    openPlainScore = nextOpenPlain;
+    openValueScore = nextOpenValue;
   }
   ctx.sqLineParity = { start: i, lineEnd, decisions };
   return decisions[0].suppress;
