@@ -1135,6 +1135,94 @@ describe("message catalog, error mapping, and edge helpers", () => {
         'token=abc\\\\t\\\\\\\\\\\\\\\\"api_key\\\\\\\\\\\\\\\\": \\\\\\\\\\\\\\\\"secret\\\\\\\\\\\\\\\\"',
         'token=[REDACTED]\\\\t\\\\\\\\\\\\\\\\"api_key\\\\\\\\\\\\\\\\": \\\\\\\\\\\\\\\\"[REDACTED]"',
       ],
+      [
+        'msg="api_key: ["; token=" "sk-1"',
+        'msg="api_key: [REDACTED]"; token="[REDACTED]"sk-1"',
+      ],
+      [
+        'msg="api_key: ["; token="sk-1"',
+        'msg="api_key: [REDACTED]"; token="[REDACTED]"',
+      ],
+      [
+        'msg="api_key: [" " "user=bob"',
+        'msg="api_key: [REDACTED]" " "user=bob"',
+      ],
+      [
+        'msg="api_key=[\\"\\n\\", \\"sk-live-secret\\"]"',
+        'msg="api_key=[REDACTED]"',
+      ],
+      [
+        'msg="api_key=["\\n", "sk-live-secret"]"',
+        'msg="api_key=[REDACTED]"',
+      ],
+      [
+        '{"msg":"api_key=[\\"\\n\\", \\"sk-live-secret\\"]"}',
+        '{"msg":"api_key=[REDACTED]"}',
+      ],
+      [
+        'api_key=["\n", "sk-live-secret"]',
+        "api_key=[REDACTED]",
+      ],
+      [
+        'msg="api_key: [" "; user=bob',
+        'msg="api_key: [REDACTED]" "; user=bob',
+      ],
+      [
+        'msg="api_key: [" "\nuser=bob',
+        'msg="api_key: [REDACTED]" "\nuser=bob',
+      ],
+      [
+        'msg="api_key: ["\n", user=bob"',
+        'msg="api_key: [REDACTED]"\n", user=bob"',
+      ],
+      ["token=abc\\\\t\\\\secret_val", "token=[REDACTED]"],
+      ["token=abc\\\\n\\\\Bearer sk-secret", "token=[REDACTED]\\\\n\\\\Bearer [REDACTED]"],
+      ["'token'\\t: 'secret'", "'token'\\t: '[REDACTED]'"],
+      ["'token:v1'\\t: 'secret'", "'token:v1'\\t: '[REDACTED]'"],
+      [
+        '{"err":"\\"token\\"\\t: \\"secret\\"',
+        '{"err":"\\"token\\"\\t: \\"[REDACTED]\\"',
+      ],
+      [
+        '{"error": "bad \\" near api_key=[\\"\\";\\"sk-secret\\"]"}',
+        '{"error": "bad \\" near api_key=[REDACTED]"}',
+      ],
+      [
+        '{"error": "bad \\" near api_key=[\\"}\\";\\"sk-secret\\"]"}',
+        '{"error": "bad \\" near api_key=[REDACTED]"}',
+      ],
+      [
+        '{"arr": ["missing api_key=", "sk-secret"]}',
+        '{"arr": ["missing api_key=", "sk-secret"]}',
+      ],
+      [
+        'api_key="my_real_secret; token=", "sk-secret"]',
+        'api_key="[REDACTED]; token="[REDACTED]',
+      ],
+      [
+        '{"error": "api_key=\\"prefix {\\"k\\":\\"sk-secret\\"}\\"", "safe": "ok"}',
+        '{"error": "api_key=\\"[REDACTED]\\"", "safe": "ok"}',
+      ],
+      [
+        `token=${"[".repeat(40)}secret${"]".repeat(40)}`,
+        "token=[REDACTED]",
+      ],
+      [
+        "https://secret_token_only@token.local/v1",
+        "https://[REDACTED]@token.local/v1",
+      ],
+      [
+        "redis://bare_pass@cache.local:6379",
+        "redis://[REDACTED]@cache.local:6379",
+      ],
+      [
+        "https://user:p@ss@host/v1",
+        "https://user:[REDACTED]@host/v1",
+      ],
+      [
+        "https://host/path?email=user@example.com",
+        "https://host/path?email=user@example.com",
+      ],
     ] as const) {
       const out = redactSensitiveUiText(tabOrCookieIn);
       expect(out).toBe(tabOrCookieExpected);
@@ -1143,7 +1231,7 @@ describe("message catalog, error mapping, and edge helpers", () => {
 
     const evenTabStressA = `token=a${"\\\\t".repeat(15_000)}x`;
     const evenTabStartA = performance.now();
-    expect(redactSensitiveUiText(evenTabStressA)).toBe(evenTabStressA.replace(/^token=a/, "token=[REDACTED]"));
+    expect(redactSensitiveUiText(evenTabStressA)).toBe("token=[REDACTED]");
     expect(performance.now() - evenTabStartA).toBeLessThan(250);
     const evenTabStressB = `token=${"1\\\\t".repeat(15_000)}`;
     const evenTabStartB = performance.now();

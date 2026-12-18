@@ -1,7 +1,20 @@
-const DSN_CREDENTIALS_REGEX =
-  /(?<![a-zA-Z0-9+.-])([a-zA-Z][a-zA-Z0-9+.-]{0,31}:\/\/)([^/\s:@]*):([^/\s@]+)@/g;
 const WINDOWS_USER_PATH_PREFIX_REGEX =
   /(?:\\\\[?.]\\)?[A-Za-z]:(?:\\{1,2}|\/)users(?:\\{1,2}|\/)/gi;
+const WINDOWS_PATH_HARD_STOP_CHARS = new Set([
+  '"',
+  "`",
+  ";",
+  "<",
+  ">",
+  "|",
+  "?",
+  "*",
+  ":",
+  "[",
+  "]",
+  "{",
+  "}",
+]);
 
 const PEM_BEGIN_MARKER = "-----BEGIN ";
 const PEM_END_MARKER = "-----END ";
@@ -20,7 +33,6 @@ const AUTHORIZATION_SUFFIX = "authorization";
 const REDACT_MARKER = "[REDACTED]";
 const REDACT_PEM_MARKER = "[REDACTED_PEM]";
 const REDACT_KEY_MARKER = "[REDACTED_KEY]";
-const DSN_REPLACEMENT = `$1$2:${REDACT_MARKER}@`;
 const PRESERVED_MARKER_SET: ReadonlySet<string> = new Set([
   REDACT_PEM_MARKER,
   REDACT_KEY_MARKER,
@@ -35,44 +47,91 @@ const ALL_WS_CHARS = new Set([" ", "\t", "\n", "\r", "\v", "\f"]);
 const PLAIN_QUOTE_CHARS = new Set(['"', "'", "`"]);
 const ESCAPABLE_QUOTE_CHARS = new Set(['"', "'"]);
 const TOKEN_STOP_CHARS = new Set(["&", ",", ";", '"', "'", "`", ")", "}", "]"]);
+const STRUCTURAL_WS_CHARS: ReadonlySet<string> = new Set([
+  " ",
+  "\t",
+  ",",
+  "}",
+  "]",
+  ";",
+]);
+const ESCAPED_TAB_LETTERS: ReadonlySet<string> = new Set(["t"]);
+const ESCAPED_LINE_BREAK_LETTERS: ReadonlySet<string> = new Set(["n", "r"]);
+const ALL_ESCAPED_WS_LETTERS: ReadonlySet<string> = new Set(["n", "r", "t"]);
+const CONTAINER_DELIM_CHARS: ReadonlySet<string> = new Set([
+  ",",
+  "]",
+  "}",
+  ":",
+  ";",
+  "\r",
+  "\n",
+]);
+const STRICT_JSON_CONTAINER_DELIMS: ReadonlySet<string> = new Set([
+  ",",
+  "]",
+  "}",
+  ":",
+]);
+const NEXT_REDACTION_NAMESPACE_SEPS: ReadonlySet<string> = new Set([".", "/", ":"]);
+const URI_AUTH_STOP_CHARS: ReadonlySet<string> = new Set([
+  "/",
+  "?",
+  "#",
+  '"',
+  "'",
+  "\\",
+  " ",
+  "\t",
+  "\r",
+  "\n",
+]);
+const CLOSING_DOUBLE_QUOTE_BOUNDARY_CHARS = new Set([
+  ",",
+  "}",
+  "]",
+  ")",
+  ";",
+  ".",
+  "!",
+  "?",
+  "&",
+  "|",
+  "+",
+  "/",
+  "'",
+  ">",
+]);
+const OPENING_DOUBLE_QUOTE_PREV_CHARS = new Set([
+  "",
+  ":",
+  ",",
+  "[",
+  "=",
+  "(",
+  "\n",
+  "\r",
+]);
 
 const IDENT_CHAR_REGEX = /^[a-zA-Z0-9_]$/;
 const ASCII_ALPHA_REGEX = /^[a-zA-Z]$/;
 const AUTH_SCHEME_TCHAR_REGEX = /^[a-zA-Z0-9._+-]+$/;
-const CAMEL_SECRET_SUFFIXES = [
-  "Token",
-  "TOKEN",
-  "Secret",
-  "SECRET",
-  "Password",
-  "PASSWORD",
-  "Passwd",
-  "PASSWD",
-  "ApiKey",
-  "APIKey",
-  "APIKEY",
-  "AuthKey",
-  "AUTHKey",
-  "AUTHKEY",
-  "SecretKey",
-  "SECRETKey",
-  "SECRETKEY",
-  "PrivateKey",
-  "PRIVATEKey",
-  "PRIVATEKEY",
-  "AccessKey",
-  "ACCESSKey",
-  "ACCESSKEY",
-  "Authorization",
-  "AUTHORIZATION",
-  "Cookie",
-  "COOKIE",
-  "SetCookie",
-  "SETCookie",
-  "SETCOOKIE",
-] as const;
 
 const MAX_CUSTOM_AUTH_SCHEME_LEN = 24;
+const MAX_URI_SCHEME_LEN = 32;
+const MAX_ESCAPED_QUOTE_BS = 7;
+const MAX_JSON_STRING_DEPTH = 12;
+const MAX_ENCLOSING_QUOTE_DEPTH = 16;
+const MAX_CONTAINER_STACK_DEPTH = 16;
+const MAX_EMBEDDED_JSON_CONTAINER_BYTES = 512;
+const MAX_JSON_ARRAY_TAIL_BYTES = 512;
+const MAX_JSON_ARRAY_TAIL_ELEMS = 32;
+const MAX_JSON_TAIL_STEPS = 16;
+const MAX_JSON_KEY_SCAN_LEN = 128;
+const MAX_JSON_NUMBER_LEN = 32;
+const MAX_NEXT_REDACTION_WRAPPER_SKIP = 8;
+const MAX_NEXT_REDACTION_KEY_LEN = 64;
+const MAX_NEXT_REDACTION_WS_SKIP = 8;
 const BARE_TOKEN_PREFIX_MIN_SUFFIX: ReadonlyArray<readonly [string, number, boolean]> = [
   ["github_pat_", 12, false],
   ["ghp_", 12, false],
@@ -173,6 +232,39 @@ const KNOWN_AUTH_SCHEMES = new Set<string>([
 
 type SensitiveKeyKind = "none" | "quoted_only" | "secret";
 
+const CAMEL_SECRET_SUFFIXES = [
+  "Token",
+  "TOKEN",
+  "Secret",
+  "SECRET",
+  "Password",
+  "PASSWORD",
+  "Passwd",
+  "PASSWD",
+  "ApiKey",
+  "APIKey",
+  "APIKEY",
+  "AuthKey",
+  "AUTHKey",
+  "AUTHKEY",
+  "SecretKey",
+  "SECRETKey",
+  "SECRETKEY",
+  "PrivateKey",
+  "PRIVATEKey",
+  "PRIVATEKEY",
+  "AccessKey",
+  "ACCESSKey",
+  "ACCESSKEY",
+  "Authorization",
+  "AUTHORIZATION",
+  "Cookie",
+  "COOKIE",
+  "SetCookie",
+  "SETCookie",
+  "SETCOOKIE",
+] as const;
+
 interface QuoteState {
   q: string;
   escapeLen: number;
@@ -222,17 +314,15 @@ function countTrailingBackslashes(input: string, i: number): number {
 
 function hasAnyEscapedWsBefore(input: string, i: number): boolean {
   if (i < 2) return false;
-  const prev = input[i - 1];
   return (
-    (prev === "n" || prev === "r" || prev === "t") &&
+    ALL_ESCAPED_WS_LETTERS.has(input[i - 1]) &&
     countTrailingBackslashes(input, i - 1) >= 1
   );
 }
 
 function hasDoubleEscapedWsBefore(input: string, i: number): boolean {
   if (i < 3) return false;
-  const prev = input[i - 1];
-  if (prev !== "n" && prev !== "r" && prev !== "t") return false;
+  if (!ALL_ESCAPED_WS_LETTERS.has(input[i - 1])) return false;
   const bs = countTrailingBackslashes(input, i - 1);
   return bs >= 2 && bs % 2 === 0;
 }
@@ -248,23 +338,6 @@ function skipHorizontalWs(input: string, pos: number): number {
   }
   return cursor;
 }
-
-const ESCAPED_TAB_LETTERS: ReadonlySet<string> = new Set(["t"]);
-const ESCAPED_LINE_BREAK_LETTERS: ReadonlySet<string> = new Set(["n", "r"]);
-const ALL_ESCAPED_WS_LETTERS: ReadonlySet<string> = new Set(["n", "r", "t"]);
-const CONTAINER_DELIM_CHARS: ReadonlySet<string> = new Set([
-  ",",
-  "]",
-  "}",
-  ":",
-  ";",
-  "\r",
-  "\n",
-]);
-const NEXT_REDACTION_NAMESPACE_SEPS: ReadonlySet<string> = new Set([".", "/", ":"]);
-const MAX_NEXT_REDACTION_WRAPPER_SKIP = 8;
-const MAX_NEXT_REDACTION_KEY_LEN = 64;
-const MAX_NEXT_REDACTION_WS_SKIP = 8;
 
 function countLeadingBackslashes(input: string, pos: number): number {
   let runEnd = pos;
@@ -301,16 +374,20 @@ function skipHorizontalWsAndTabRuns(
   input: string,
   pos: number,
   allowEven: boolean,
+  maxSteps = input.length,
 ): number {
   let cursor = pos;
-  while (cursor < input.length) {
+  let steps = 0;
+  while (cursor < input.length && steps < maxSteps) {
     if (HORIZONTAL_WS.has(input[cursor])) {
       cursor += 1;
+      steps += 1;
       continue;
     }
     const tabLen = escapedTabLenAt(input, cursor);
     if (tabLen > 0 && (allowEven || (tabLen - 1) % 2 === 1)) {
       cursor += tabLen;
+      steps += 1;
       continue;
     }
     break;
@@ -318,7 +395,32 @@ function skipHorizontalWsAndTabRuns(
   return cursor;
 }
 
-const MAX_ESCAPED_QUOTE_BS = 7;
+function skipKvDelimWs(
+  input: string,
+  pos: number,
+  allowNewlines: boolean,
+  allowEvenTab: boolean,
+  maxSteps = input.length,
+): number {
+  let cursor = pos;
+  let steps = 0;
+  while (cursor < input.length && steps < maxSteps) {
+    const ch = input[cursor];
+    if (allowNewlines ? ALL_WS_CHARS.has(ch) : HORIZONTAL_WS.has(ch)) {
+      cursor += 1;
+      steps += 1;
+      continue;
+    }
+    const tabLen = escapedTabLenAt(input, cursor);
+    if (tabLen > 0 && (allowEvenTab || (tabLen - 1) % 2 === 1)) {
+      cursor += tabLen;
+      steps += 1;
+      continue;
+    }
+    break;
+  }
+  return cursor;
+}
 
 function escapedQuoteDepth(k: number): number {
   let ones = 0;
@@ -360,34 +462,6 @@ function isBase64UrlChar(ch: string | undefined): boolean {
     ch === "_"
   );
 }
-
-const MAX_JSON_STRING_DEPTH = 12;
-const OPENING_DOUBLE_QUOTE_PREV_CHARS = new Set([
-  "",
-  ":",
-  ",",
-  "[",
-  "=",
-  "(",
-  "\n",
-  "\r",
-]);
-const CLOSING_DOUBLE_QUOTE_BOUNDARY_CHARS = new Set([
-  ",",
-  "}",
-  "]",
-  ")",
-  ";",
-  ".",
-  "!",
-  "?",
-  "&",
-  "|",
-  "+",
-  "/",
-  "'",
-  ">",
-]);
 
 function isAsciiWhitespace(ch: string | undefined): boolean {
   return ch !== undefined && (HORIZONTAL_WS.has(ch) || LINE_BREAK_CHARS.has(ch));
@@ -550,7 +624,10 @@ function scanCookieHeaderSpanEnd(
   return end;
 }
 
-const MAX_CONTAINER_STACK_DEPTH = 32;
+interface ContainerFrame {
+  ch: string;
+  quoteDepth: number;
+}
 
 function skipJsonInlineWs(input: string, pos: number): number {
   let cursor = pos;
@@ -569,27 +646,122 @@ function skipJsonInlineWs(input: string, pos: number): number {
   return cursor;
 }
 
-function isContainerOrSameQuoteAfter(
-  input: string,
-  nextI: number,
-  opener: QuoteOpener,
-): boolean {
-  const afterWs = skipJsonInlineWs(input, nextI);
-  if (afterWs >= input.length || CONTAINER_DELIM_CHARS.has(input[afterWs])) {
-    return true;
+function skipJsonWs(input: string, pos: number): number {
+  let cursor = pos;
+  while (cursor < input.length) {
+    const ch = input[cursor];
+    if (HORIZONTAL_WS.has(ch) || LINE_BREAK_CHARS.has(ch)) {
+      cursor += 1;
+      continue;
+    }
+    const seqLen = escapedWsSeqLenAt(input, cursor, ALL_ESCAPED_WS_LETTERS);
+    if (seqLen > 0) {
+      cursor += seqLen;
+      continue;
+    }
+    break;
   }
-  const nextOpener = detectQuoteOpenerAt(input, afterWs);
-  return (
-    nextOpener !== null &&
-    nextOpener.depth === opener.depth &&
-    nextOpener.q === opener.q
-  );
+  return cursor;
+}
+
+function matchStructuralQuotedStringAt(
+  input: string,
+  p: number,
+  opener: QuoteOpener,
+  sameInEnclosing: boolean,
+): number | null {
+  let cursor = p + opener.openLen;
+  while (cursor < input.length) {
+    if (
+      STRUCTURAL_WS_CHARS.has(input[cursor]) ||
+      (!sameInEnclosing && LINE_BREAK_CHARS.has(input[cursor]))
+    ) {
+      cursor += 1;
+      continue;
+    }
+    const seqLen = escapedWsSeqLenAt(input, cursor, ALL_ESCAPED_WS_LETTERS);
+    if (seqLen > 0) {
+      cursor += seqLen;
+      continue;
+    }
+    break;
+  }
+  const closeOpener = detectQuoteOpenerAt(input, cursor);
+  if (
+    !closeOpener ||
+    closeOpener.depth !== opener.depth ||
+    closeOpener.q !== opener.q
+  ) {
+    return null;
+  }
+  const after = cursor + closeOpener.openLen;
+  const nextNonWs = skipJsonInlineWs(input, after);
+  let semiContinuesContainer = false;
+  if (nextNonWs < input.length && input[nextNonWs] === ";") {
+    const afterSemi = skipJsonInlineWs(input, nextNonWs + 1);
+    const semiQuote = detectQuoteOpenerAt(input, afterSemi);
+    semiContinuesContainer =
+      (afterSemi < input.length &&
+        (input[afterSemi] === "]" || input[afterSemi] === "}")) ||
+      (semiQuote !== null &&
+        semiQuote.depth === opener.depth &&
+        semiQuote.q === opener.q);
+  }
+  const hasValidDelim =
+    semiContinuesContainer ||
+    (sameInEnclosing
+      ? nextNonWs < input.length &&
+        STRICT_JSON_CONTAINER_DELIMS.has(input[nextNonWs])
+      : nextNonWs >= input.length ||
+        STRICT_JSON_CONTAINER_DELIMS.has(input[nextNonWs]) ||
+        LINE_BREAK_CHARS.has(input[nextNonWs]));
+  return hasValidDelim ? after : null;
+}
+
+function stepContainerQuoteOrBs(
+  input: string,
+  pos: number,
+  enclosingQuotes: readonly EnclosingQuote[],
+): { kind: "next"; pos: number } | { kind: "cut"; cut: number } | null {
+  const opener = detectQuoteOpenerAt(input, pos);
+  if (opener) {
+    const quoted = parseQuotedValueSpan(input, pos, enclosingQuotes, [], false);
+    if (quoted) {
+      return { kind: "next", pos: quoted.nextI > pos ? quoted.nextI : pos + 1 };
+    }
+    const sameInEnclosing = hasEnclosingQuote(
+      enclosingQuotes,
+      opener.q,
+      opener.depth,
+    );
+    const emptyEnd = matchStructuralQuotedStringAt(
+      input,
+      pos,
+      opener,
+      sameInEnclosing,
+    );
+    if (emptyEnd !== null) {
+      return { kind: "next", pos: emptyEnd };
+    }
+    if (sameInEnclosing) {
+      return {
+        kind: "cut",
+        cut: pos + (opener.openLen - 1) - opener.depth,
+      };
+    }
+    return { kind: "next", pos: pos + opener.openLen };
+  }
+  if (input[pos] === BACKSLASH_CHAR) {
+    return { kind: "next", pos: pos + countLeadingBackslashes(input, pos) };
+  }
+  return null;
 }
 
 function scanStructuredContainerEnd(
   input: string,
   startPos: number,
   enclosingQuotes: readonly EnclosingQuote[],
+  allowNewlines = false,
 ): { end: number; balanced: boolean } {
   if (
     startPos >= input.length ||
@@ -599,52 +771,44 @@ function scanStructuredContainerEnd(
     return { end: startPos, balanced: false };
   }
 
-  const stack: string[] = [input[startPos]];
-  let cursor = startPos + 1;
-  while (cursor < input.length && stack.length > 0) {
-    const opener = detectQuoteOpenerAt(input, cursor);
-    if (opener) {
-      const sameInEnclosing = hasEnclosingQuote(
-        enclosingQuotes,
-        opener.q,
-        opener.depth,
-      );
-      const quoted = parseQuotedValueSpan(input, cursor, enclosingQuotes);
-      if (
-        quoted &&
-        (!sameInEnclosing ||
-          quoted.nextI <= quoted.valEnd ||
-          isContainerOrSameQuoteAfter(input, quoted.nextI, opener))
-      ) {
-        cursor = quoted.nextI > cursor ? quoted.nextI : cursor + 1;
-        continue;
+  const stack: string[] = [];
+  let overflowDepth = 0;
+  let cursor = startPos;
+  while (
+    cursor < input.length &&
+    (allowNewlines || !LINE_BREAK_CHARS.has(input[cursor]))
+  ) {
+    const step = stepContainerQuoteOrBs(input, cursor, enclosingQuotes);
+    if (step) {
+      if (step.kind === "cut") {
+        return { end: step.cut, balanced: false };
       }
-      if (sameInEnclosing) {
-        return {
-          end: cursor + (opener.openLen - 1) - opener.depth,
-          balanced: false,
-        };
-      }
-      cursor += opener.openLen;
+      cursor = step.pos;
       continue;
     }
     const ch = input[cursor];
-    if (ch === BACKSLASH_CHAR) {
-      cursor += countLeadingBackslashes(input, cursor);
-      continue;
-    }
-    if ((ch === "[" || ch === "{") && stack.length < MAX_CONTAINER_STACK_DEPTH) {
-      stack.push(ch);
+    if (ch === "[" || ch === "{") {
+      if (stack.length < MAX_CONTAINER_STACK_DEPTH) {
+        stack.push(ch);
+      } else {
+        overflowDepth += 1;
+      }
     } else if (ch === "]" || ch === "}") {
-      const expectedOpen = ch === "]" ? "[" : "{";
-      if (stack[stack.length - 1] === expectedOpen) {
+      if (overflowDepth > 0) {
+        overflowDepth -= 1;
+      } else if (stack.length === 0) {
+        return { end: cursor, balanced: false };
+      } else if (stack[stack.length - 1] === (ch === "]" ? "[" : "{")) {
         stack.pop();
+        if (stack.length === 0) {
+          return { end: cursor + 1, balanced: true };
+        }
       }
     }
     cursor += 1;
   }
 
-  return { end: cursor, balanced: stack.length === 0 };
+  return { end: cursor, balanced: stack.length === 0 && overflowDepth === 0 };
 }
 
 function tryRedactStructuredValue(
@@ -652,18 +816,21 @@ function tryRedactStructuredValue(
   startPos: number,
   emitStart: number,
   enclosingQuotes: readonly EnclosingQuote[] = [],
+  containerStack: readonly ContainerFrame[] = [],
+  allowNewlines = false,
 ): ScanStepResult | null {
   const container = scanStructuredContainerEnd(
     input,
     startPos,
     enclosingQuotes,
+    allowNewlines,
   );
   if (container.end <= startPos) {
     return null;
   }
   let end = container.end;
   if (container.balanced && !isUnquotedTokenDelimiter(input, end)) {
-    end = scanUnquotedTokenEnd(input, end, enclosingQuotes);
+    end = scanUnquotedTokenEnd(input, end, enclosingQuotes, containerStack);
   }
   return {
     emitted: `${input.slice(emitStart, startPos)}${REDACT_MARKER}`,
@@ -906,19 +1073,813 @@ function stepQuotedBackslash(
   return { kind: "continue", nextPos };
 }
 
-function parseQuotedValueSpan(
-  input: string,
-  pos: number,
-  enclosingQuotes: readonly EnclosingQuote[] = [],
-): ValueSpan | null {
-  const opener = detectQuoteOpenerAt(input, pos);
-  if (!opener) {
+function stripOneTrailingEscapedWs(slice: string): string | null {
+  if (slice.length < 2) {
     return null;
   }
+  const last = slice[slice.length - 1];
+  if (!ALL_ESCAPED_WS_LETTERS.has(last)) {
+    return null;
+  }
+  const bs = countTrailingBackslashes(slice, slice.length - 1);
+  return bs >= 1 ? slice.slice(0, slice.length - 1 - bs) : null;
+}
 
+function trimTrailingWithEscapedWs(
+  s: string,
+  charPred: (ch: string) => boolean,
+): string {
+  let end = s.length;
+  while (end > 0) {
+    if (charPred(s[end - 1])) {
+      end -= 1;
+      continue;
+    }
+    const rest = stripOneTrailingEscapedWs(s.slice(0, end));
+    if (rest === null) {
+      break;
+    }
+    end = rest.length;
+  }
+  return s.slice(0, end);
+}
+
+function trimHorizBridgeWsEnd(slice: string): string {
+  let end = slice.length;
+  while (end > 0) {
+    const ch = slice[end - 1];
+    if (HORIZONTAL_WS.has(ch)) {
+      end -= 1;
+      continue;
+    }
+    if (ch === "t") {
+      const rest = stripOneTrailingEscapedWs(slice.slice(0, end));
+      if (rest !== null) {
+        end = rest.length;
+        continue;
+      }
+    }
+    break;
+  }
+  return slice.slice(0, end);
+}
+
+function trimAllBridgeWsEnd(slice: string): string {
+  return trimTrailingWithEscapedWs(slice, (ch) => HORIZONTAL_WS.has(ch));
+}
+
+function isOnlyStructuralWsOrEscapedWs(slice: string): boolean {
+  return (
+    trimTrailingWithEscapedWs(slice, (ch) => STRUCTURAL_WS_CHARS.has(ch))
+      .length === 0
+  );
+}
+
+function skipEscapedWsPrefix(slice: string, segStart: number): number {
+  if (
+    segStart > 0 &&
+    segStart < slice.length &&
+    hasAnyEscapedWsBefore(slice, segStart + 1)
+  ) {
+    return segStart + 1;
+  }
+  return segStart;
+}
+
+function sensitiveKeyAssignmentSpan(
+  slice: string,
+): { start: number; key: string } | null {
+  const trimmed = trimHorizBridgeWsEnd(slice);
+  if (trimmed.length === 0) {
+    return null;
+  }
+  const last = trimmed[trimmed.length - 1];
+  if (!KEY_VALUE_SEPARATORS.has(last)) {
+    return null;
+  }
+  const keyPart = trimHorizBridgeWsEnd(trimmed.slice(0, -1));
+  let idx = keyPart.length - 1;
+  while (idx >= 0 && !isKeyBoundaryChar(keyPart[idx])) {
+    idx -= 1;
+  }
+  const rawStart = idx + 1;
+  const segStart = skipEscapedWsPrefix(keyPart, rawStart);
+  const key = keyPart.slice(segStart);
+  if (!key || classifySensitiveKey(key) === "none") {
+    return null;
+  }
+  let fullStart = rawStart;
+  while (fullStart > 0 && isKeyNamespaceChar(keyPart[fullStart - 1])) {
+    fullStart -= 1;
+  }
+  return { start: skipEscapedWsPrefix(keyPart, fullStart), key };
+}
+
+function standaloneAuthWordStart(trimmed: string): number | null {
+  const lower = trimmed.toLowerCase();
+  for (const kw of STANDALONE_AUTH_SCHEMES) {
+    if (!lower.endsWith(kw)) {
+      continue;
+    }
+    const prefixLen = trimmed.length - kw.length;
+    if (
+      prefixLen === 0 ||
+      isKeyBoundaryChar(trimmed[prefixLen - 1]) ||
+      hasAnyEscapedWsBefore(trimmed, prefixLen)
+    ) {
+      return prefixLen;
+    }
+  }
+  return null;
+}
+
+function danglingSecretBridgeCoreStart(slice: string): number | null {
+  const kvSpan = sensitiveKeyAssignmentSpan(slice);
+  if (kvSpan) {
+    return kvSpan.start;
+  }
+  const trimmed = trimHorizBridgeWsEnd(slice);
+  if (trimmed.length === slice.length) {
+    return null;
+  }
+  let idx = trimmed.length - 1;
+  while (
+    idx >= 0 &&
+    !HORIZONTAL_WS.has(trimmed[idx]) &&
+    trimmed[idx] !== "=" &&
+    trimmed[idx] !== ":" &&
+    trimmed[idx] !== BACKSLASH_CHAR
+  ) {
+    idx -= 1;
+  }
+  const wordStart = skipEscapedWsPrefix(trimmed, idx + 1);
+  if (wordStart > 0 && wordStart < trimmed.length) {
+    const outerKv = sensitiveKeyAssignmentSpan(trimmed.slice(0, wordStart));
+    if (outerKv) {
+      const isAuthHeader = outerKv.key
+        .toLowerCase()
+        .endsWith(AUTHORIZATION_SUFFIX);
+      if (isAuthSchemeWord(trimmed.slice(wordStart), isAuthHeader)) {
+        return outerKv.start;
+      }
+    }
+  }
+  return standaloneAuthWordStart(trimmed);
+}
+
+function stripTrailingContainerOpeners(slice: string): string | null {
+  let end = slice.length;
+  let cutAt: number | null = null;
+  while (true) {
+    const trimmed = trimAllBridgeWsEnd(slice.slice(0, end));
+    if (trimmed.endsWith("[") || trimmed.endsWith("{")) {
+      end = trimmed.length - 1;
+      cutAt = end;
+    } else {
+      break;
+    }
+  }
+  return cutAt === null ? null : slice.slice(0, cutAt);
+}
+
+function danglingSecretBridgeStart(slice: string): number | null {
+  const core = danglingSecretBridgeCoreStart(slice);
+  if (core !== null) {
+    return core;
+  }
+  const stripped = stripTrailingContainerOpeners(slice);
+  return stripped === null ? null : danglingSecretBridgeCoreStart(stripped);
+}
+
+function endsWithBridgeDelim(
+  input: string,
+  start: number,
+  end: number,
+): boolean {
+  if (end <= start) {
+    return false;
+  }
+  const prev = input[end - 1];
+  return (
+    HORIZONTAL_WS.has(prev) ||
+    prev === "," ||
+    prev === "{" ||
+    prev === "[" ||
+    prev === ";" ||
+    hasAnyEscapedWsBefore(input, end)
+  );
+}
+
+function skipJsonStringAt(
+  input: string,
+  pos: number,
+  depth: number,
+  q: string,
+  limit: number,
+): number | null {
+  const opener = detectQuoteOpenerAt(input, pos);
+  if (!opener || opener.depth !== depth || opener.q !== q) {
+    return null;
+  }
+  let k = pos + opener.openLen;
+  while (k < limit && !LINE_BREAK_CHARS.has(input[k])) {
+    if (depth === 0 && input[k] === BACKSLASH_CHAR && k + 1 < limit) {
+      k += 2;
+      continue;
+    }
+    const innerOpener = detectQuoteOpenerAt(input, k);
+    if (innerOpener) {
+      if (innerOpener.depth === depth && innerOpener.q === q) {
+        return k + innerOpener.openLen <= limit ? k + innerOpener.openLen : null;
+      }
+      if (
+        innerOpener.depth < depth &&
+        (innerOpener.q === q || innerOpener.q === '"')
+      ) {
+        return null;
+      }
+      k += innerOpener.openLen;
+      continue;
+    }
+    if (input[k] === BACKSLASH_CHAR) {
+      k += countLeadingBackslashes(input, k);
+      continue;
+    }
+    k += 1;
+  }
+  return null;
+}
+
+function startsSameDepthJsonKeyAt(
+  input: string,
+  pos: number,
+  bsDepth: number,
+  q: string,
+): boolean {
+  const opener = detectQuoteOpenerAt(input, pos);
+  if (!opener || opener.depth !== bsDepth || opener.q !== q) {
+    return false;
+  }
+  const limit = Math.min(
+    input.length,
+    pos + opener.openLen + MAX_JSON_KEY_SCAN_LEN,
+  );
+  const end = skipJsonStringAt(input, pos, bsDepth, q, limit);
+  if (end === null || end <= pos + opener.openLen * 2) {
+    return false;
+  }
+  const delimPos = skipJsonInlineWs(input, end);
+  return delimPos < input.length && input[delimPos] === ":";
+}
+
+function scanJsonNumberEnd(input: string, pos: number): number | null {
+  const limit = Math.min(input.length, pos + MAX_JSON_NUMBER_LEN);
+  let p = pos;
+  if (p < limit && input[p] === "-") {
+    p += 1;
+  }
+  const intStart = p;
+  while (p < limit && input[p] >= "0" && input[p] <= "9") {
+    p += 1;
+  }
+  if (p === intStart) {
+    return null;
+  }
+  if (p < limit && input[p] === ".") {
+    p += 1;
+    const fracStart = p;
+    while (p < limit && input[p] >= "0" && input[p] <= "9") {
+      p += 1;
+    }
+    if (p === fracStart) {
+      return null;
+    }
+  }
+  if (p < limit && (input[p] === "e" || input[p] === "E")) {
+    p += 1;
+    if (p < limit && (input[p] === "+" || input[p] === "-")) {
+      p += 1;
+    }
+    const expStart = p;
+    while (p < limit && input[p] >= "0" && input[p] <= "9") {
+      p += 1;
+    }
+    if (p === expStart) {
+      return null;
+    }
+  }
+  return p;
+}
+
+function skipJsonContainerAt(
+  input: string,
+  pos: number,
+  depth: number,
+  q: string,
+  limit: number,
+): number | null {
+  const stack: string[] = [];
+  let k = pos;
+  while (k < limit && !LINE_BREAK_CHARS.has(input[k])) {
+    const opener = detectQuoteOpenerAt(input, k);
+    if (opener) {
+      if (opener.depth === depth && opener.q === q) {
+        const strEnd = skipJsonStringAt(input, k, depth, q, limit);
+        if (strEnd === null) return null;
+        k = strEnd;
+        continue;
+      }
+      if (opener.depth < depth && (opener.q === q || opener.q === '"')) {
+        return null;
+      }
+      k += opener.openLen;
+      continue;
+    }
+    const ch = input[k];
+    if (ch === BACKSLASH_CHAR) {
+      k += countLeadingBackslashes(input, k);
+      continue;
+    }
+    if (ch === "{" || ch === "[") {
+      if (stack.length >= MAX_CONTAINER_STACK_DEPTH) return null;
+      stack.push(ch === "{" ? "}" : "]");
+    } else if (ch === "}" || ch === "]") {
+      if (stack.length === 0 || stack[stack.length - 1] !== ch) return null;
+      stack.pop();
+      if (stack.length === 0) return k + 1;
+    }
+    k += 1;
+  }
+  return null;
+}
+
+function skipJsonValueAt(
+  input: string,
+  pos: number,
+  depth: number,
+  q: string,
+  limit: number,
+): number | null {
+  if (pos >= limit) {
+    return null;
+  }
+  if (input[pos] === "{" || input[pos] === "[") {
+    return skipJsonContainerAt(input, pos, depth, q, limit);
+  }
+  const opener = detectQuoteOpenerAt(input, pos);
+  if (opener && opener.depth === depth && opener.q === q) {
+    return skipJsonStringAt(input, pos, depth, q, limit);
+  }
+  for (const kw of ["true", "false", "null"]) {
+    if (pos + kw.length <= limit && input.startsWith(kw, pos)) {
+      return pos + kw.length;
+    }
+  }
+  const numEnd = scanJsonNumberEnd(input, pos);
+  return numEnd !== null && numEnd <= limit ? numEnd : null;
+}
+
+function findJsonArrayCloseAfterComma(
+  input: string,
+  pos: number,
+  depth: number,
+  q: string,
+  allowNewlines: boolean,
+): number | null {
+  const limit = Math.min(input.length, pos + MAX_JSON_ARRAY_TAIL_BYTES);
+  let p = pos;
+  for (let i = 0; i < MAX_JSON_ARRAY_TAIL_ELEMS; i += 1) {
+    const valEnd = skipJsonValueAt(input, p, depth, q, limit);
+    if (valEnd === null) {
+      return null;
+    }
+    const next = allowNewlines
+      ? skipJsonWs(input, valEnd)
+      : skipJsonInlineWs(input, valEnd);
+    if (next >= limit) {
+      return null;
+    }
+    if (input[next] === "]") {
+      return next;
+    }
+    if (input[next] !== ",") {
+      return null;
+    }
+    p = allowNewlines
+      ? skipJsonWs(input, next + 1)
+      : skipJsonInlineWs(input, next + 1);
+  }
+  return null;
+}
+
+function isClosedJsonValueTail(
+  input: string,
+  nextI: number,
+  bsDepth: number,
+  q: string,
+  allowDirectArrayComma: boolean,
+): boolean {
+  let depth = bsDepth;
+  let curQ = q;
+  let allowArrayComma = allowDirectArrayComma;
+  let p = skipJsonInlineWs(input, nextI);
+  for (let step = 0; step < MAX_JSON_TAIL_STEPS; step += 1) {
+    if (p >= input.length || LINE_BREAK_CHARS.has(input[p])) {
+      return true;
+    }
+    if (input[p] === "}" || input[p] === "]") {
+      allowArrayComma = true;
+      p = skipJsonInlineWs(input, p + 1);
+      continue;
+    }
+    if (depth > 0) {
+      const opener = detectQuoteOpenerAt(input, p);
+      if (opener && opener.depth < depth && (opener.q === curQ || opener.q === '"')) {
+        depth = opener.depth;
+        curQ = opener.q;
+        allowArrayComma = true;
+        p = skipJsonInlineWs(input, p + opener.openLen);
+        continue;
+      }
+    }
+    if (input[p] === ",") {
+      const afterComma = skipJsonWs(input, p + 1);
+      if (startsSameDepthJsonKeyAt(input, afterComma, depth, curQ)) {
+        return true;
+      }
+      if (allowArrayComma) {
+        const closeBracket = findJsonArrayCloseAfterComma(
+          input,
+          afterComma,
+          depth,
+          curQ,
+          true,
+        );
+        if (closeBracket !== null) {
+          p = closeBracket;
+          continue;
+        }
+      }
+    }
+    return false;
+  }
+  return false;
+}
+
+function skipTrailingJsonContainerAt(
+  input: string,
+  valStart: number,
+  valEnd: number,
+  opener: QuoteOpener,
+): { before: string; containerEnd: number } | null {
+  const slice = input.slice(valStart, valEnd);
+  const trimmed = trimAllBridgeWsEnd(slice);
+  if (!trimmed.endsWith("{") && !trimmed.endsWith("[")) {
+    return null;
+  }
+  const bracePos = valStart + trimmed.length - 1;
+  const limit = Math.min(input.length, bracePos + MAX_EMBEDDED_JSON_CONTAINER_BYTES);
+  const containerEnd = skipJsonContainerAt(
+    input,
+    bracePos,
+    opener.depth,
+    opener.q,
+    limit,
+  );
+  if (containerEnd === null) {
+    return null;
+  }
+  return {
+    before: slice.slice(0, trimmed.length - 1),
+    containerEnd,
+  };
+}
+
+function isClosedWsContainerPrefix(
+  input: string,
+  before: string,
+  containerEnd: number,
+  opener: QuoteOpener,
+  inOpenArray: boolean,
+): boolean {
+  return (
+    before.length > 0 &&
+    isOnlyStructuralWsOrEscapedWs(before) &&
+    (!before.includes(",") || inOpenArray) &&
+    isClosedJsonValueTail(input, containerEnd, opener.depth, opener.q, inOpenArray)
+  );
+}
+
+function trimPreservedMarkerTail(span: ValueSpan, slice: string): ValueSpan | null {
+  if (span.nextI !== span.valEnd) {
+    return null;
+  }
+  const trimmed = trimAllBridgeWsEnd(slice);
+  if (!PRESERVED_MARKER_SET.has(trimmed)) {
+    return null;
+  }
+  const cut = span.valStart + trimmed.length;
+  return { valStart: span.valStart, valEnd: cut, nextI: cut };
+}
+
+function startsWithSensitiveQuotedKey(
+  input: string,
+  nextI: number,
+  opener: QuoteOpener,
+): boolean {
+  const limit = Math.min(input.length, nextI + MAX_NEXT_REDACTION_KEY_LEN);
+  let k = nextI;
+  while (k < limit && isKeyNamespaceChar(input[k])) {
+    k += 1;
+  }
+  if (k === nextI) {
+    return false;
+  }
+  const closeOpener = detectQuoteOpenerAt(input, k);
+  if (
+    !closeOpener ||
+    closeOpener.depth !== opener.depth ||
+    closeOpener.q !== opener.q
+  ) {
+    return false;
+  }
+  const delimPos = skipKvDelimWs(
+    input,
+    k + closeOpener.openLen,
+    false,
+    false,
+  );
+  if (delimPos >= input.length || !KEY_VALUE_SEPARATORS.has(input[delimPos])) {
+    return false;
+  }
+  for (const seg of input.slice(nextI, k).split(/[^a-zA-Z0-9_-]/)) {
+    if (seg.length > 0 && classifySensitiveKey(seg) !== "none") {
+      return true;
+    }
+  }
+  return false;
+}
+
+function isInOpenArray(
+  enclosingQuotes: readonly EnclosingQuote[],
+  containerStack: readonly ContainerFrame[],
+  q: string,
+  depth: number,
+): boolean {
+  let parentDepth = -1;
+  for (let idx = enclosingQuotes.length - 1; idx >= 0; idx -= 1) {
+    if (enclosingQuotes[idx].q === q && enclosingQuotes[idx].depth === depth) {
+      parentDepth = idx;
+      break;
+    }
+  }
+  if (parentDepth < 0) {
+    return false;
+  }
+  for (let idx = containerStack.length - 1; idx >= 0; idx -= 1) {
+    if (containerStack[idx].quoteDepth <= parentDepth) {
+      return (
+        containerStack[idx].ch === "[" &&
+        containerStack[idx].quoteDepth === parentDepth
+      );
+    }
+  }
+  return false;
+}
+
+function resolveContainerSpanBridge(
+  input: string,
+  span: ValueSpan,
+  opener: QuoteOpener,
+  sameInEnclosing: boolean,
+): ValueSpan | null {
+  if (!sameInEnclosing) {
+    return span;
+  }
+  const slice = input.slice(span.valStart, span.valEnd);
+  if (isOnlyStructuralWsOrEscapedWs(slice)) {
+    return null;
+  }
+  const preservedTail = trimPreservedMarkerTail(span, slice);
+  if (preservedTail) {
+    return preservedTail;
+  }
+  const afterWs = skipJsonInlineWs(input, span.nextI);
+  const atContainerDelim =
+    afterWs >= input.length || CONTAINER_DELIM_CHARS.has(input[afterWs]);
+  if (
+    atContainerDelim ||
+    span.nextI <= span.valEnd ||
+    span.nextI >= input.length
+  ) {
+    return span;
+  }
+  const nextOpener = detectQuoteOpenerAt(input, afterWs);
+  const nextIsSameQuote =
+    nextOpener !== null &&
+    nextOpener.depth === opener.depth &&
+    nextOpener.q === opener.q;
+  if (!nextIsSameQuote) {
+    return null;
+  }
+  const bridgeRel = danglingSecretBridgeStart(slice);
+  if (bridgeRel !== null) {
+    const bp = slice.slice(0, bridgeRel);
+    const hasContainerPunct =
+      bp.includes("}") || bp.includes("]") || bp.includes(",") || bp.includes(";");
+    if (isOnlyStructuralWsOrEscapedWs(bp) && hasContainerPunct) {
+      return null;
+    }
+  }
+  return span;
+}
+
+function resolveQuotedSpanBridge(
+  input: string,
+  span: ValueSpan,
+  opener: QuoteOpener,
+  sameInEnclosing: boolean,
+  inContainer: boolean,
+  inOpenArray: boolean,
+): ValueSpan | null {
+  if (inContainer) {
+    return resolveContainerSpanBridge(input, span, opener, sameInEnclosing);
+  }
+  const slice = input.slice(span.valStart, span.valEnd);
+  if (sameInEnclosing && isOnlyStructuralWsOrEscapedWs(slice)) {
+    return null;
+  }
+  if (sameInEnclosing) {
+    const containerPrefix = skipTrailingJsonContainerAt(
+      input,
+      span.valStart,
+      span.valEnd,
+      opener,
+    );
+    if (
+      containerPrefix &&
+      isClosedWsContainerPrefix(
+        input,
+        containerPrefix.before,
+        containerPrefix.containerEnd,
+        opener,
+        inOpenArray,
+      )
+    ) {
+      return null;
+    }
+  }
+  const preservedTail = trimPreservedMarkerTail(span, slice);
+  if (preservedTail) {
+    return preservedTail;
+  }
+  const trimmedSlice = trimHorizBridgeWsEnd(slice);
+  for (const marker of PRESERVED_MARKER_SET) {
+    if (!trimmedSlice.endsWith(marker)) {
+      continue;
+    }
+    const before = trimmedSlice.slice(0, trimmedSlice.length - marker.length);
+    const rel = danglingSecretBridgeCoreStart(before);
+    if (rel !== null && isOnlyStructuralWsOrEscapedWs(before.slice(0, rel))) {
+      return null;
+    }
+  }
+  if (
+    span.nextI > span.valEnd &&
+    span.nextI < input.length &&
+    !isClosedJsonValueTail(input, span.nextI, opener.depth, opener.q, false)
+  ) {
+    const bridgeRel = danglingSecretBridgeStart(slice);
+    if (bridgeRel !== null) {
+      const bridgePrefix = slice.slice(0, bridgeRel);
+      if (isOnlyStructuralWsOrEscapedWs(bridgePrefix)) {
+        return null;
+      }
+      const delimTrimmed = trimTrailingWithEscapedWs(
+        bridgePrefix,
+        (ch) => HORIZONTAL_WS.has(ch) || ch === "," || ch === ";",
+      );
+      const cut = span.valStart + delimTrimmed.length;
+      return { valStart: span.valStart, valEnd: cut, nextI: cut };
+    }
+    if (
+      endsWithBridgeDelim(input, span.valStart, span.valEnd) &&
+      startsWithSensitiveQuotedKey(input, span.nextI, opener)
+    ) {
+      return null;
+    }
+  }
+  return span;
+}
+
+type SpanCloseAction =
+  | { kind: "accept"; span: ValueSpan }
+  | { kind: "resume"; nextPos: number };
+
+function trySkipEmbeddedJsonContainer(
+  input: string,
+  span: ValueSpan,
+  opener: QuoteOpener,
+  sameInEnclosing: boolean,
+  allowBridgeSplit: boolean,
+  inOpenArray: boolean,
+): number | null {
+  if (
+    !allowBridgeSplit ||
+    (opener.q !== '"' && opener.q !== "'") ||
+    span.nextI <= span.valEnd ||
+    span.valEnd <= span.valStart
+  ) {
+    return null;
+  }
+  const slice = input.slice(span.valStart, span.valEnd);
+  if (danglingSecretBridgeStart(slice) !== null) {
+    return null;
+  }
+  const trailing = skipTrailingJsonContainerAt(
+    input,
+    span.valStart,
+    span.valEnd,
+    opener,
+  );
+  if (!trailing) {
+    return null;
+  }
+  if (isClosedJsonValueTail(input, span.nextI, opener.depth, opener.q, false)) {
+    return null;
+  }
+  if (
+    sameInEnclosing &&
+    isClosedWsContainerPrefix(
+      input,
+      trailing.before,
+      trailing.containerEnd,
+      opener,
+      inOpenArray,
+    )
+  ) {
+    return null;
+  }
+  return trailing.containerEnd;
+}
+
+function resolveSpanCloseCandidate(
+  input: string,
+  span: ValueSpan,
+  opener: QuoteOpener,
+  sameInEnclosing: boolean,
+  allowBridgeSplit: boolean,
+  inOpenArray: boolean,
+): SpanCloseAction {
+  const containerEnd = trySkipEmbeddedJsonContainer(
+    input,
+    span,
+    opener,
+    sameInEnclosing,
+    allowBridgeSplit,
+    inOpenArray,
+  );
+  if (containerEnd !== null && containerEnd > span.valEnd) {
+    return { kind: "resume", nextPos: containerEnd };
+  }
+  if (
+    allowBridgeSplit &&
+    !inOpenArray &&
+    span.nextI > span.valEnd &&
+    span.valEnd > span.valStart &&
+    trimAllBridgeWsEnd(input.slice(span.valStart, span.valEnd)).endsWith(",") &&
+    !isClosedJsonValueTail(input, span.nextI, opener.depth, opener.q, false)
+  ) {
+    const closeBracket = findJsonArrayCloseAfterComma(
+      input,
+      span.valEnd,
+      opener.depth,
+      opener.q,
+      false,
+    );
+    if (closeBracket !== null) {
+      return {
+        kind: "accept",
+        span: {
+          valStart: span.valStart,
+          valEnd: closeBracket + 1,
+          nextI: closeBracket + 1,
+        },
+      };
+    }
+  }
+  return { kind: "accept", span };
+}
+
+function scanRawQuotedSpan(
+  input: string,
+  valStart: number,
+  scanFrom: number,
+  opener: QuoteOpener,
+  enclosingQuotes: readonly EnclosingQuote[],
+): ValueSpan | null {
   const allowsEscapes = ESCAPABLE_QUOTE_CHARS.has(opener.q);
-  const valStart = pos + opener.openLen;
-  let valEnd = valStart;
+  let valEnd = scanFrom;
   let fallbackEnclosing: number | null = null;
 
   while (valEnd < input.length && !LINE_BREAK_CHARS.has(input[valEnd])) {
@@ -958,6 +1919,118 @@ function parseQuotedValueSpan(
 
   const cut = fallbackEnclosing ?? valEnd;
   return cut === valStart ? null : { valStart, valEnd: cut, nextI: cut };
+}
+
+function parseQuotedValueSpan(
+  input: string,
+  pos: number,
+  enclosingQuotes: readonly EnclosingQuote[] = [],
+  containerStack: readonly ContainerFrame[] = [],
+  allowBridgeSplit = true,
+): ValueSpan | null {
+  const opener = detectQuoteOpenerAt(input, pos);
+  if (!opener) {
+    return null;
+  }
+  const valStart = pos + opener.openLen;
+  const sameInEnclosing = hasEnclosingQuote(
+    enclosingQuotes,
+    opener.q,
+    opener.depth,
+  );
+  const inOpenArray = isInOpenArray(
+    enclosingQuotes,
+    containerStack,
+    opener.q,
+    opener.depth,
+  );
+  let scanFrom = valStart;
+
+  while (scanFrom <= input.length) {
+    const span = scanRawQuotedSpan(
+      input,
+      valStart,
+      scanFrom,
+      opener,
+      enclosingQuotes,
+    );
+    if (!span) {
+      return null;
+    }
+    const action = resolveSpanCloseCandidate(
+      input,
+      span,
+      opener,
+      sameInEnclosing,
+      allowBridgeSplit,
+      inOpenArray,
+    );
+    if (action.kind === "accept") {
+      return resolveQuotedSpanBridge(
+        input,
+        action.span,
+        opener,
+        sameInEnclosing,
+        !allowBridgeSplit,
+        inOpenArray,
+      );
+    }
+    scanFrom = action.nextPos;
+  }
+  return null;
+}
+
+function parseEscapedThenOuterQuotedSpan(
+  input: string,
+  valPos: number,
+  enclosingQuotes: readonly EnclosingQuote[],
+  containerStack: readonly ContainerFrame[],
+): ValueSpan | null {
+  const inner = detectQuoteOpenerAt(input, valPos);
+  if (!inner || inner.depth === 0) {
+    return null;
+  }
+  const nextPos = valPos + inner.openLen;
+  const outer = detectQuoteOpenerAt(input, nextPos);
+  if (
+    !outer ||
+    outer.depth >= inner.depth ||
+    (outer.q !== '"' && outer.q !== inner.q)
+  ) {
+    return null;
+  }
+  if (
+    isClosedJsonValueTail(
+      input,
+      nextPos + outer.openLen,
+      outer.depth,
+      outer.q,
+      true,
+    )
+  ) {
+    return null;
+  }
+  const filteredEnclosing = enclosingQuotes.filter(
+    (item) => item.depth <= outer.depth || item.q !== outer.q,
+  );
+  return parseQuotedValueSpan(input, nextPos, filteredEnclosing, containerStack);
+}
+
+function parseQuotedOrEscapedOuterSpan(
+  input: string,
+  pos: number,
+  enclosingQuotes: readonly EnclosingQuote[] = [],
+  containerStack: readonly ContainerFrame[] = [],
+): ValueSpan | null {
+  return (
+    parseQuotedValueSpan(input, pos, enclosingQuotes, containerStack) ??
+    parseEscapedThenOuterQuotedSpan(
+      input,
+      pos,
+      enclosingQuotes,
+      containerStack,
+    )
+  );
 }
 
 function isUnquotedAuthScheme(
@@ -1022,26 +2095,18 @@ function hasSensitiveKvPrefixAt(input: string, start: number): boolean {
       continue;
     }
     const afterQuote = consumeOptionalClosingKeyQuote(input, p, opener);
-    const sepPos = skipBoundedWs(input, afterQuote, afterQuote > p);
+    const sepPos = skipKvDelimWs(
+      input,
+      afterQuote,
+      afterQuote > p,
+      true,
+      MAX_NEXT_REDACTION_WS_SKIP,
+    );
     if (sepPos < input.length && KEY_VALUE_SEPARATORS.has(input[sepPos])) {
       return true;
     }
   }
   return false;
-}
-
-function hasStandaloneAuthArgAfter(input: string, after: number): boolean {
-  if (input[after] === ":" || HORIZONTAL_WS.has(input[after])) {
-    const start = input[after] === ":" ? after + 1 : after;
-    const next = skipBoundedWs(input, start, false);
-    return next < input.length && !LINE_BREAK_CHARS.has(input[next]);
-  }
-  const tabLen = escapedTabLenAt(input, after);
-  return (
-    tabLen > 0 &&
-    after + tabLen < input.length &&
-    !LINE_BREAK_CHARS.has(input[after + tabLen])
-  );
 }
 
 function startsNextRedactionAt(input: string, pos: number): boolean {
@@ -1055,47 +2120,31 @@ function startsNextRedactionAt(input: string, pos: number): boolean {
     wrappers += 1;
     p = skipBoundedWs(input, p + 1, false);
   }
+  if (p < input.length && input[p] === BACKSLASH_CHAR) {
+    const k = countLeadingBackslashes(input, p);
+    const afterBs = p + k;
+    const nextCh = afterBs < input.length ? input[afterBs] : "";
+    if (
+      afterBs >= input.length ||
+      ALL_ESCAPED_WS_LETTERS.has(nextCh) ||
+      (k % 2 === 1 && ESCAPABLE_QUOTE_CHARS.has(nextCh))
+    ) {
+      return false;
+    }
+    p = afterBs;
+  }
   if (p >= input.length) {
     return false;
   }
   if (
     input.startsWith(PROXY_KEY_PREFIX, p) ||
     matchPreservedMarker(input, p) !== null ||
-    tryRedactBareToken(input, p) !== null
+    tryRedactBareToken(input, p) !== null ||
+    findStandaloneAuthTokStart(input, p, MAX_NEXT_REDACTION_WS_SKIP) >= 0
   ) {
     return true;
   }
-  for (const scheme of STANDALONE_AUTH_SCHEMES) {
-    const after = p + scheme.length;
-    if (
-      after < input.length &&
-      input.slice(p, after).toLowerCase() === scheme &&
-      hasStandaloneAuthArgAfter(input, after)
-    ) {
-      return true;
-    }
-  }
   return hasSensitiveKvPrefixAt(input, p);
-}
-
-function shouldBreakOnEvenEscapedTab(
-  input: string,
-  start: number,
-  end: number,
-  runEnd: number,
-  isAuthHeader: boolean,
-): boolean {
-  if (runEnd + 1 >= input.length) {
-    return false;
-  }
-  const nextCh = input[runEnd + 1];
-  return (
-    HORIZONTAL_WS.has(nextCh) ||
-    PLAIN_QUOTE_CHARS.has(nextCh) ||
-    nextCh === BACKSLASH_CHAR ||
-    isUnquotedAuthScheme(input, start, end, isAuthHeader) ||
-    startsNextRedactionAt(input, runEnd + 1)
-  );
 }
 
 function isUnquotedTokenDelimiter(input: string, idx: number): boolean {
@@ -1144,17 +2193,10 @@ function stepUnquotedBackslash(
   if (
     k >= 2 &&
     end > start &&
-    (nextCh === "n" || nextCh === "r") &&
+    ALL_ESCAPED_WS_LETTERS.has(nextCh) &&
     runEnd + 1 < input.length &&
-    startsNextRedactionAt(input, runEnd + 1)
-  ) {
-    return { stop: true, pos: end };
-  }
-  if (
-    k >= 2 &&
-    end > start &&
-    nextCh === "t" &&
-    shouldBreakOnEvenEscapedTab(input, start, end, runEnd, isAuthHeader)
+    (startsNextRedactionAt(input, runEnd + 1) ||
+      (nextCh === "t" && isUnquotedAuthScheme(input, start, end, isAuthHeader)))
   ) {
     return { stop: true, pos: end };
   }
@@ -1165,6 +2207,7 @@ function scanUnquotedTokenEnd(
   input: string,
   start: number,
   enclosingQuotes: readonly EnclosingQuote[] = [],
+  containerStack: readonly ContainerFrame[] = [],
   isAuthHeader = false,
 ): number {
   let end = start;
@@ -1178,7 +2221,12 @@ function scanUnquotedTokenEnd(
       continue;
     }
     if (input[end] === "{" || input[end] === "[") {
-      const container = scanStructuredContainerEnd(input, end, enclosingQuotes);
+      const container = scanStructuredContainerEnd(
+        input,
+        end,
+        enclosingQuotes,
+        false,
+      );
       if (container.end > end) {
         end = container.end;
         continue;
@@ -1197,6 +2245,7 @@ function scanUnquotedTokenEnd(
     }
     end += 1;
   }
+  void containerStack;
   return end;
 }
 
@@ -1249,22 +2298,83 @@ function redactPemBlocks(input: string): string {
   return output;
 }
 
-function tryRedactQuotedValue(
+function emitQuotedSpan(
   input: string,
-  quotePos: number,
   emitStart: number,
-  enclosingQuotes: readonly EnclosingQuote[] = [],
-): ScanStepResult | null {
-  const quoted = parseQuotedValueSpan(input, quotePos, enclosingQuotes);
-  if (!quoted) {
-    return null;
-  }
-
+  quoted: ValueSpan,
+): ScanStepResult {
   const inner = replacementForText(input.slice(quoted.valStart, quoted.valEnd));
   return {
     emitted: `${input.slice(emitStart, quoted.valStart)}${inner}${input.slice(quoted.valEnd, quoted.nextI)}`,
     nextIndex: quoted.nextI,
   };
+}
+
+function tryRedactQuotedValue(
+  input: string,
+  quotePos: number,
+  emitStart: number,
+  enclosingQuotes: readonly EnclosingQuote[] = [],
+  containerStack: readonly ContainerFrame[] = [],
+): ScanStepResult | null {
+  const quoted = parseQuotedOrEscapedOuterSpan(
+    input,
+    quotePos,
+    enclosingQuotes,
+    containerStack,
+  );
+  return quoted ? emitQuotedSpan(input, emitStart, quoted) : null;
+}
+
+function isUriSchemeChar(ch: string | undefined): boolean {
+  return isAsciiAlnumChar(ch) || ch === "+" || ch === "-" || ch === ".";
+}
+
+function redactUriCredentials(input: string): string {
+  let cursor = 0;
+  let out = "";
+  while (cursor < input.length) {
+    const sepIdx = input.indexOf("://", cursor);
+    if (sepIdx < 0) {
+      out += input.slice(cursor);
+      break;
+    }
+    let schemeStart = sepIdx;
+    while (schemeStart > cursor && isUriSchemeChar(input[schemeStart - 1])) {
+      schemeStart -= 1;
+    }
+    const schemeValid =
+      schemeStart < sepIdx &&
+      sepIdx - schemeStart <= MAX_URI_SCHEME_LEN &&
+      ASCII_ALPHA_REGEX.test(input[schemeStart]);
+    if (!schemeValid) {
+      out += input.slice(cursor, sepIdx + 3);
+      cursor = sepIdx + 3;
+      continue;
+    }
+    const authStart = sepIdx + 3;
+    let authEnd = authStart;
+    while (
+      authEnd < input.length &&
+      !URI_AUTH_STOP_CHARS.has(input[authEnd]) &&
+      !input.startsWith("://", authEnd)
+    ) {
+      authEnd += 1;
+    }
+    const userinfoEnd = input.slice(authStart, authEnd).lastIndexOf("@");
+    if (userinfoEnd <= 0) {
+      out += input.slice(cursor, authEnd);
+      cursor = authEnd;
+      continue;
+    }
+    const userinfo = input.slice(authStart, authStart + userinfoEnd);
+    const colonIdx = userinfo.indexOf(":");
+    const userPrefix = colonIdx >= 0 ? userinfo.slice(0, colonIdx + 1) : "";
+    out += input.slice(cursor, authStart);
+    out += `${userPrefix}${REDACT_MARKER}@`;
+    cursor = authStart + userinfoEnd + 1;
+  }
+  return out;
 }
 
 function tryRedactProxyKey(input: string, i: number): ScanStepResult | null {
@@ -1412,7 +2522,11 @@ function tryRedactBareToken(input: string, i: number): ScanStepResult | null {
   return tryRedactJwt(input, i);
 }
 
-function findStandaloneAuthTokStart(input: string, i: number): number {
+function findStandaloneAuthTokStart(
+  input: string,
+  i: number,
+  maxWsSkip?: number,
+): number {
   for (const scheme of STANDALONE_AUTH_SCHEMES) {
     const after = i + scheme.length;
     if (
@@ -1421,20 +2535,22 @@ function findStandaloneAuthTokStart(input: string, i: number): number {
     ) {
       continue;
     }
-    if (HORIZONTAL_WS.has(input[after]) || escapedTabLenAt(input, after) > 0) {
-      return skipHorizontalWsAndTabRuns(input, after, true);
-    }
-    if (
-      input[after] !== ":" ||
-      after + 1 >= input.length ||
-      LINE_BREAK_CHARS.has(input[after + 1])
-    ) {
+    const hasWsOrTab =
+      HORIZONTAL_WS.has(input[after]) || escapedTabLenAt(input, after) > 0;
+    if (!hasWsOrTab && input[after] !== ":") {
       continue;
     }
-    const tokStart = skipHorizontalWsAndTabRuns(input, after + 1, true);
+    const wsStart = input[after] === ":" ? after + 1 : after;
+    const tokStart = skipHorizontalWsAndTabRuns(
+      input,
+      wsStart,
+      true,
+      maxWsSkip,
+    );
     if (
       tokStart >= input.length ||
-      (tokStart === after + 1 && escapedLineBreakLenAt(input, tokStart) > 0)
+      LINE_BREAK_CHARS.has(input[tokStart]) ||
+      escapedLineBreakLenAt(input, tokStart) > 0
     ) {
       return -1;
     }
@@ -1447,6 +2563,7 @@ function tryRedactStandaloneAuth(
   input: string,
   i: number,
   quoteStack: readonly EnclosingQuote[] = [],
+  containerStack: readonly ContainerFrame[] = [],
 ): ScanStepResult | null {
   if (
     i > 0 &&
@@ -1462,13 +2579,13 @@ function tryRedactStandaloneAuth(
   }
 
   const quotedStep =
-    tryRedactQuotedValue(input, tokStart, i, quoteStack) ??
-    tryRedactStructuredValue(input, tokStart, i, quoteStack);
+    tryRedactQuotedValue(input, tokStart, i, quoteStack, containerStack) ??
+    tryRedactStructuredValue(input, tokStart, i, quoteStack, containerStack);
   if (quotedStep) {
     return quotedStep;
   }
 
-  const tokEnd = scanUnquotedTokenEnd(input, tokStart, quoteStack);
+  const tokEnd = scanUnquotedTokenEnd(input, tokStart, quoteStack, containerStack);
   if (tokEnd <= tokStart) {
     return null;
   }
@@ -1496,7 +2613,13 @@ function trySkipQuotedKeyInternalColon(
   if (closePos <= k) {
     return null;
   }
-  const delimPos = skipHorizontalWs(input, closePos);
+  const openDepth = quoteDepthFromBackslashes(openQuote.q, openQuote.escapeLen);
+  const delimPos = skipKvDelimWs(
+    input,
+    closePos,
+    false,
+    openDepth !== null && openDepth > 0,
+  );
   return delimPos < input.length && KEY_VALUE_SEPARATORS.has(input[delimPos])
     ? closePos
     : null;
@@ -1527,13 +2650,19 @@ function extendAuthSchemeValueEnd(
   input: string,
   valEnd: number,
   enclosingQuotes: readonly EnclosingQuote[],
+  containerStack: readonly ContainerFrame[],
 ): number {
   const ws = skipHorizontalWsAndTabRuns(input, valEnd, true);
   if (ws <= valEnd || ws >= input.length) {
     return valEnd;
   }
 
-  const tok2Quoted = parseQuotedValueSpan(input, ws, enclosingQuotes);
+  const tok2Quoted = parseQuotedOrEscapedOuterSpan(
+    input,
+    ws,
+    enclosingQuotes,
+    containerStack,
+  );
   if (tok2Quoted) {
     return tok2Quoted.nextI;
   }
@@ -1542,12 +2671,13 @@ function extendAuthSchemeValueEnd(
     ws,
     ws,
     enclosingQuotes,
+    containerStack,
   );
   if (tok2Structured) {
     return tok2Structured.nextIndex;
   }
 
-  const tok2End = scanUnquotedTokenEnd(input, ws, enclosingQuotes);
+  const tok2End = scanUnquotedTokenEnd(input, ws, enclosingQuotes, containerStack);
   return tok2End > ws ? tok2End : valEnd;
 }
 
@@ -1600,6 +2730,7 @@ function tryRedactCookieAfterNewline(
   i: number,
   anyWsPos: number,
   enclosingQuotes: readonly EnclosingQuote[],
+  containerStack: readonly ContainerFrame[],
 ): ScanStepResult | null {
   if (anyWsPos >= input.length) {
     return null;
@@ -1622,13 +2753,20 @@ function tryRedactCookieAfterNewline(
     anyWsPos,
     i,
     enclosingQuotes,
+    containerStack,
+    true,
   );
   if (structuredStep && structuredStep.nextIndex >= lineEnd) {
     return structuredStep;
   }
-  const quotedSpan = parseQuotedValueSpan(input, anyWsPos, enclosingQuotes);
+  const quotedSpan = parseQuotedOrEscapedOuterSpan(
+    input,
+    anyWsPos,
+    enclosingQuotes,
+    containerStack,
+  );
   if (quotedSpan && quotedSpan.nextI >= lineEnd) {
-    return tryRedactQuotedValue(input, anyWsPos, i, enclosingQuotes);
+    return emitQuotedSpan(input, i, quotedSpan);
   }
   if (!preserved && !structuredStep && !quotedSpan) {
     return null;
@@ -1645,11 +2783,18 @@ function tryRedactCookieHeader(
   inlineWsPos: number,
   anyWsPos: number,
   enclosingQuotes: readonly EnclosingQuote[],
+  containerStack: readonly ContainerFrame[],
 ): ScanStepResult | null {
   const cookieLineIndent = getLineIndent(input, i);
   const valStart = findCookieValueStart(input, inlineWsPos, cookieLineIndent);
   if (valStart < 0) {
-    return tryRedactCookieAfterNewline(input, i, anyWsPos, enclosingQuotes);
+    return tryRedactCookieAfterNewline(
+      input,
+      i,
+      anyWsPos,
+      enclosingQuotes,
+      containerStack,
+    );
   }
   const cookieEnd = scanCookieHeaderSpanEnd(
     input,
@@ -1660,14 +2805,15 @@ function tryRedactCookieHeader(
   if (cookieEnd <= valStart) {
     return null;
   }
-  const quotedSpan =
-    valStart > inlineWsPos
-      ? parseQuotedValueSpan(input, valStart, enclosingQuotes)
-      : null;
-  if (quotedSpan && quotedSpan.nextI >= cookieEnd) {
-    const quotedStep = tryRedactQuotedValue(input, valStart, i, enclosingQuotes);
-    if (quotedStep) {
-      return quotedStep;
+  if (valStart > inlineWsPos) {
+    const quotedSpan = parseQuotedOrEscapedOuterSpan(
+      input,
+      valStart,
+      enclosingQuotes,
+      containerStack,
+    );
+    if (quotedSpan && quotedSpan.nextI >= cookieEnd) {
+      return emitQuotedSpan(input, i, quotedSpan);
     }
   }
   const structuredStep = tryRedactStructuredValue(
@@ -1675,6 +2821,8 @@ function tryRedactCookieHeader(
     valStart,
     i,
     enclosingQuotes,
+    containerStack,
+    true,
   );
   const finalEnd = structuredStep
     ? Math.max(structuredStep.nextIndex, cookieEnd)
@@ -1694,6 +2842,7 @@ function tryRedactKeyValue(
   i: number,
   openQuote: QuoteState | null,
   quoteStack: readonly EnclosingQuote[],
+  containerStack: readonly ContainerFrame[],
 ): ScanStepResult | null {
   if (
     i > 0 &&
@@ -1739,9 +2888,13 @@ function tryRedactKeyValue(
     }
   }
   const keyWasQuoted = openQuote !== null && keyQuoteEnd > keyEnd;
-  const pos = keyWasQuoted
-    ? skipAllWs(input, keyQuoteEnd)
-    : skipHorizontalWs(input, keyQuoteEnd);
+  const openDepth = openQuote
+    ? quoteDepthFromBackslashes(openQuote.q, openQuote.escapeLen)
+    : null;
+  const allowEvenTab =
+    quoteStack.some((item) => item.depth > 0) ||
+    (keyWasQuoted && openDepth !== null && openDepth > 0);
+  const pos = skipKvDelimWs(input, keyQuoteEnd, keyWasQuoted, allowEvenTab);
   if (pos >= input.length || !KEY_VALUE_SEPARATORS.has(input[pos])) {
     return null;
   }
@@ -1766,6 +2919,7 @@ function tryRedactKeyValue(
     keyKind,
     keyWasQuoted,
     enclosingQuotes,
+    containerStack,
   );
   if (!step || !shouldPopKeyQuote) {
     return step;
@@ -1781,6 +2935,7 @@ function tryRedactKeyValueBody(
   keyKind: SensitiveKeyKind,
   keyWasQuoted: boolean,
   enclosingQuotes: readonly EnclosingQuote[],
+  containerStack: readonly ContainerFrame[],
 ): ScanStepResult | null {
   const isAuthHeader = fullKey.toLowerCase().endsWith(AUTHORIZATION_SUFFIX);
   const inlineWsPos = resolveKvInlineValuePos(input, pos + 1, isAuthHeader);
@@ -1797,7 +2952,21 @@ function tryRedactKeyValueBody(
       inlineWsPos,
       anyWsPos,
       enclosingQuotes,
+      containerStack,
     );
+  }
+  if (isCookieKey && keyWasQuoted) {
+    const cookieContainer = tryRedactStructuredValue(
+      input,
+      anyWsPos,
+      i,
+      enclosingQuotes,
+      containerStack,
+      true,
+    );
+    if (cookieContainer) {
+      return cookieContainer;
+    }
   }
 
   if (keyKind === "secret") {
@@ -1813,13 +2982,20 @@ function tryRedactKeyValueBody(
       anyWsPos,
       i,
       enclosingQuotes,
+      containerStack,
     );
     if (structuredStep) {
       return structuredStep;
     }
   }
 
-  const quotedStep = tryRedactQuotedValue(input, anyWsPos, i, enclosingQuotes);
+  const quotedStep = tryRedactQuotedValue(
+    input,
+    anyWsPos,
+    i,
+    enclosingQuotes,
+    containerStack,
+  );
   if (quotedStep) {
     return quotedStep;
   }
@@ -1832,6 +3008,7 @@ function tryRedactKeyValueBody(
     input,
     inlineWsPos,
     enclosingQuotes,
+    containerStack,
     !isCookieKey && isAuthHeader,
   );
   if (valEnd <= inlineWsPos) {
@@ -1848,7 +3025,12 @@ function tryRedactKeyValueBody(
 
   const authCandidate = firstTok.endsWith(":") ? firstTok.slice(0, -1) : firstTok;
   if (!isCookieKey && isAuthSchemeWord(authCandidate, isAuthHeader)) {
-    valEnd = extendAuthSchemeValueEnd(input, valEnd, enclosingQuotes);
+    valEnd = extendAuthSchemeValueEnd(
+      input,
+      valEnd,
+      enclosingQuotes,
+      containerStack,
+    );
   }
 
   return {
@@ -1857,7 +3039,44 @@ function tryRedactKeyValueBody(
   };
 }
 
-const MAX_ENCLOSING_QUOTE_DEPTH = 16;
+function pruneContainerStack(
+  containerStack: ContainerFrame[],
+  quoteDepth: number,
+): void {
+  while (
+    containerStack.length > 0 &&
+    containerStack[containerStack.length - 1].quoteDepth > quoteDepth
+  ) {
+    containerStack.pop();
+  }
+}
+
+function updateContainerStack(
+  ch: string,
+  quoteDepth: number,
+  containerStack: ContainerFrame[],
+): void {
+  if (
+    (ch === "[" || ch === "{") &&
+    containerStack.length < MAX_CONTAINER_STACK_DEPTH
+  ) {
+    containerStack.push({ ch, quoteDepth });
+    return;
+  }
+  if (ch !== "]" && ch !== "}") {
+    return;
+  }
+  const openCh = ch === "]" ? "[" : "{";
+  for (let idx = containerStack.length - 1; idx >= 0; idx -= 1) {
+    if (
+      containerStack[idx].ch === openCh &&
+      containerStack[idx].quoteDepth === quoteDepth
+    ) {
+      containerStack.length = idx;
+      break;
+    }
+  }
+}
 
 function classifyQuoteEndingAt(
   input: string,
@@ -1923,6 +3142,7 @@ function scanAndRedactSecrets(input: string, depth = 0): string {
   let i = 0;
   let openQuote: QuoteState | null = null;
   const quoteStack: EnclosingQuote[] = [];
+  const containerStack: ContainerFrame[] = [];
   let trailingBackslashes = 0;
   let lastNonWsChar = "";
   const noUnescapedQuoteState = { start: -1 };
@@ -1931,8 +3151,8 @@ function scanAndRedactSecrets(input: string, depth = 0): string {
     const isEscapedOpen = trailingBackslashes % 2 === 1;
     const step =
       tryRedactProxyKey(input, i) ??
-      tryRedactStandaloneAuth(input, i, quoteStack) ??
-      tryRedactKeyValue(input, i, openQuote, quoteStack) ??
+      tryRedactStandaloneAuth(input, i, quoteStack, containerStack) ??
+      tryRedactKeyValue(input, i, openQuote, quoteStack, containerStack) ??
       tryRedactBareToken(input, i) ??
       tryRedactDoubleQuotedStringValue(
         input,
@@ -1947,6 +3167,7 @@ function scanAndRedactSecrets(input: string, depth = 0): string {
       if (step.popKeyQuote && quoteStack.length > 0) {
         quoteStack.pop();
       }
+      pruneContainerStack(containerStack, quoteStack.length);
       out += step.emitted;
       i = step.nextIndex;
       openQuote =
@@ -1963,6 +3184,7 @@ function scanAndRedactSecrets(input: string, depth = 0): string {
     const ch = input[i];
     if (LINE_BREAK_CHARS.has(ch)) {
       quoteStack.length = 0;
+      containerStack.length = 0;
       openQuote = null;
       trailingBackslashes = 0;
       lastNonWsChar = ch;
@@ -1978,10 +3200,12 @@ function scanAndRedactSecrets(input: string, depth = 0): string {
       const pushed =
         qDepth !== null &&
         updateEnclosingQuoteStack(input, i, ch, qDepth, quoteStack);
+      pruneContainerStack(containerStack, quoteStack.length);
       openQuote = { q: ch, escapeLen, stackDepth: pushed ? qDepth : null };
       lastNonWsChar = ch;
     } else {
       trailingBackslashes = 0;
+      updateContainerStack(ch, quoteStack.length, containerStack);
       if (!isKeyNamespaceChar(ch)) {
         openQuote = null;
       }
@@ -1995,22 +3219,6 @@ function scanAndRedactSecrets(input: string, depth = 0): string {
 
   return out;
 }
-
-const WINDOWS_PATH_HARD_STOP_CHARS = new Set([
-  '"',
-  "`",
-  ";",
-  "<",
-  ">",
-  "|",
-  "?",
-  "*",
-  ":",
-  "[",
-  "]",
-  "{",
-  "}",
-]);
 
 function isAsciiControlChar(ch: string | undefined): boolean {
   if (ch === undefined) return false;
@@ -2075,7 +3283,7 @@ function isInternalPathApostrophe(
   }
   if (next === BACKSLASH_CHAR) {
     const afterNext = j + 2 < input.length ? input[j + 2] : "";
-    return afterNext !== "n" && afterNext !== "r" && afterNext !== "t";
+    return !ALL_ESCAPED_WS_LETTERS.has(afterNext);
   }
   return false;
 }
@@ -2204,7 +3412,7 @@ function redactWindowsUserPaths(input: string): string {
 function redactAtDepth(text: string, depth: number): string {
   if (!text) return text;
   const pemCleaned = redactPemBlocks(text);
-  const dsnCleaned = pemCleaned.replace(DSN_CREDENTIALS_REGEX, DSN_REPLACEMENT);
+  const dsnCleaned = redactUriCredentials(pemCleaned);
   const pathCleaned = redactWindowsUserPaths(dsnCleaned);
   return scanAndRedactSecrets(pathCleaned, depth);
 }

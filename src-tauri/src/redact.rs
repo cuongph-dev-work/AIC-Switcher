@@ -1028,15 +1028,9 @@ fn resolve_container_span_bridge(
     }
     let is_outer_dangling_bridge = dangling_secret_bridge_start(slice).is_some_and(|rel| {
         let bp = &slice[..rel];
-        is_only_ws_or_escaped_ws(bp)
-            && (bp.iter().any(|&b| matches!(b, b'}' | b']' | b',' | b';')) || opener.depth == 0)
+        is_only_ws_or_escaped_ws(bp) && bp.iter().any(|&b| matches!(b, b'}' | b']' | b',' | b';'))
     });
     if is_outer_dangling_bridge {
-        return None;
-    }
-    if ends_with_bridge_delim(bytes, start, end)
-        && starts_with_sensitive_quoted_key(bytes, next_i, opener.depth, opener.quote)
-    {
         return None;
     }
     Some((start, end, next_i))
@@ -1693,67 +1687,135 @@ fn scan_unquoted_token_end(
     end
 }
 
+fn escaped_ws_seq_len_at(bytes: &[u8], pos: usize) -> Option<usize> {
+    if bytes.get(pos) != Some(&b'\\') {
+        return None;
+    }
+    let k = count_leading_backslashes(bytes, pos);
+    (k >= 1 && matches!(bytes.get(pos + k), Some(b'n' | b'r' | b't'))).then_some(k + 1)
+}
+
 fn match_structural_quoted_string_at(
     bytes: &[u8],
     p: usize,
-    bs_depth: usize,
-    q: u8,
+    opener: QuoteOpener,
     qlen: usize,
+    same_in_enclosing: bool,
 ) -> Option<usize> {
     let mut cursor = p + qlen;
-    while cursor < bytes.len() && is_structural_ws_byte(bytes[cursor]) {
-        cursor += 1;
+    while cursor < bytes.len() {
+        if is_structural_ws_byte(bytes[cursor])
+            || (!same_in_enclosing && matches!(bytes[cursor], b'\r' | b'\n'))
+        {
+            cursor += 1;
+        } else if let Some(seq_len) = escaped_ws_seq_len_at(bytes, cursor) {
+            cursor += seq_len;
+        } else {
+            break;
+        }
     }
     let (cd, cq, cqlen) = detect_quote_opener_at(bytes, cursor)?;
-    if cd != bs_depth || cq != q {
+    if cd != opener.depth || cq != opener.quote {
         return None;
     }
     let after = cursor + cqlen;
     let next_non_ws = skip_json_inline_ws(bytes, after);
-    bytes
-        .get(next_non_ws)
-        .is_none_or(|&b| matches!(b, b',' | b']' | b'}' | b':' | b';' | b'\r' | b'\n'))
-        .then_some(after)
+    let semi_continues_container = bytes.get(next_non_ws) == Some(&b';') && {
+        let after_semi = skip_json_inline_ws(bytes, next_non_ws + 1);
+        matches!(bytes.get(after_semi), Some(b']' | b'}'))
+            || detect_quote_opener_at(bytes, after_semi)
+                .is_some_and(|(sd, sq, _)| sd == opener.depth && sq == opener.quote)
+    };
+    let has_valid_delim = if same_in_enclosing {
+        semi_continues_container
+            || bytes
+                .get(next_non_ws)
+                .is_some_and(|&b| matches!(b, b',' | b']' | b'}' | b':'))
+    } else {
+        semi_continues_container
+            || bytes
+                .get(next_non_ws)
+                .is_none_or(|&b| matches!(b, b',' | b']' | b'}' | b':' | b'\r' | b'\n'))
+    };
+    has_valid_delim.then_some(after)
 }
 
-fn scan_json_container_end(bytes: &[u8], start: usize, enclosing: &[(u8, usize)]) -> usize {
-    let len = bytes.len();
-    let mut p = start;
-    let mut depth = 0usize;
-
-    while p < len && !matches!(bytes[p], b'\r' | b'\n') {
-        if let Some((bs_depth, q, qlen)) = detect_quote_opener_at(bytes, p) {
-            if let Some((_, _, next_i)) =
-                parse_quoted_value_span_inner(bytes, p, enclosing, &[], false)
-            {
-                p = next_i.max(p + 1);
-                continue;
-            }
-            if let Some(after_empty) =
-                match_structural_quoted_string_at(bytes, p, bs_depth, q, qlen)
-            {
-                p = after_empty;
-                continue;
-            }
-            if enclosing.contains(&(q, bs_depth)) {
-                return p + (qlen - 1).saturating_sub(bs_depth);
-            }
-            p += qlen;
-            continue;
+fn step_container_quote_or_bs(
+    bytes: &[u8],
+    pos: usize,
+    enclosing: &[(u8, usize)],
+) -> Option<Result<usize, usize>> {
+    if let Some((bs_depth, q, qlen)) = detect_quote_opener_at(bytes, pos) {
+        if let Some((_, _, next_i)) =
+            parse_quoted_value_span_inner(bytes, pos, enclosing, &[], false)
+        {
+            return Some(Ok(next_i.max(pos + 1)));
         }
-        if bytes[p] == b'\\' {
-            p += count_leading_backslashes(bytes, p);
-            continue;
+        let same_in_enclosing = enclosing.contains(&(q, bs_depth));
+        if let Some(after_empty) = match_structural_quoted_string_at(
+            bytes,
+            pos,
+            QuoteOpener {
+                quote: q,
+                depth: bs_depth,
+            },
+            qlen,
+            same_in_enclosing,
+        ) {
+            return Some(Ok(after_empty));
+        }
+        if same_in_enclosing {
+            return Some(Err(pos + (qlen - 1).saturating_sub(bs_depth)));
+        }
+        return Some(Ok(pos + qlen));
+    }
+    (bytes[pos] == b'\\').then(|| Ok(pos + count_leading_backslashes(bytes, pos)))
+}
+
+fn scan_container_end(
+    bytes: &[u8],
+    start: usize,
+    enclosing: &[(u8, usize)],
+    allow_newlines: bool,
+) -> (usize, bool) {
+    let len = bytes.len();
+    let mut stack = [0u8; MAX_CONTAINER_STACK_DEPTH];
+    let mut top = 0usize;
+    let mut overflow_depth = 0usize;
+    let mut p = start;
+
+    while p < len && (allow_newlines || !matches!(bytes[p], b'\r' | b'\n')) {
+        if let Some(step) = step_container_quote_or_bs(bytes, p, enclosing) {
+            match step {
+                Ok(next) => {
+                    p = next;
+                    continue;
+                }
+                Err(cut) => return (cut, false),
+            }
         }
         match bytes[p] {
-            b'{' | b'[' => depth += 1,
-            b'}' | b']' => {
-                if depth == 0 {
-                    return p;
+            b'{' | b'[' => {
+                if top < MAX_CONTAINER_STACK_DEPTH {
+                    stack[top] = bytes[p];
+                    top += 1;
+                } else {
+                    overflow_depth += 1;
                 }
-                depth -= 1;
-                if depth == 0 {
-                    return p + 1;
+            }
+            b'}' | b']' => {
+                if overflow_depth > 0 {
+                    overflow_depth -= 1;
+                } else if top == 0 {
+                    return (p, false);
+                } else {
+                    let expected = if bytes[p] == b']' { b'[' } else { b'{' };
+                    if stack[top - 1] == expected {
+                        top -= 1;
+                        if top == 0 {
+                            return (p + 1, true);
+                        }
+                    }
                 }
             }
             _ => {}
@@ -1761,7 +1823,11 @@ fn scan_json_container_end(bytes: &[u8], start: usize, enclosing: &[(u8, usize)]
         p += 1;
     }
 
-    p
+    (p, top == 0 && overflow_depth == 0)
+}
+
+fn scan_json_container_end(bytes: &[u8], start: usize, enclosing: &[(u8, usize)]) -> usize {
+    scan_container_end(bytes, start, enclosing, false).0
 }
 
 fn find_pem_footer_end(bytes: &[u8], start: usize) -> usize {
@@ -2345,44 +2411,8 @@ fn scan_multiline_container_end(
     if !matches!(first, b'[' | b'{') || preserved_marker_len_at(bytes, start).is_some() {
         return None;
     }
-    let mut stack = vec![first];
-    let mut cursor = start + 1;
-    while cursor < bytes.len() && !stack.is_empty() {
-        if let Some((bs_depth, q, qlen)) = detect_quote_opener_at(bytes, cursor) {
-            if let Some((_, _, next_i)) =
-                parse_quoted_value_span_inner(bytes, cursor, enclosing, &[], false)
-            {
-                cursor = next_i.max(cursor + 1);
-                continue;
-            }
-            if let Some(after_empty) =
-                match_structural_quoted_string_at(bytes, cursor, bs_depth, q, qlen)
-            {
-                cursor = after_empty;
-                continue;
-            }
-            if enclosing.contains(&(q, bs_depth)) {
-                return Some(cursor + (qlen - 1).saturating_sub(bs_depth));
-            }
-            cursor += qlen;
-            continue;
-        }
-        let b = bytes[cursor];
-        if b == b'\\' {
-            cursor += count_leading_backslashes(bytes, cursor);
-            continue;
-        }
-        if matches!(b, b'[' | b'{') {
-            stack.push(b);
-        } else if matches!(b, b']' | b'}') {
-            let expected = if b == b']' { b'[' } else { b'{' };
-            if stack.last() == Some(&expected) {
-                stack.pop();
-            }
-        }
-        cursor += 1;
-    }
-    if stack.is_empty() && cursor < bytes.len() && !is_unquoted_delimiter(bytes[cursor]) {
+    let (mut cursor, balanced) = scan_container_end(bytes, start, enclosing, true);
+    if balanced && cursor < bytes.len() && !is_unquoted_delimiter(bytes[cursor]) {
         cursor = scan_unquoted_token_end(input, bytes, cursor, enclosing, false);
     }
     Some(cursor)
@@ -5234,6 +5264,54 @@ mod tests {
                 r#"{"outer":"{\"err\":\"Cookie: [a\\\\\"","safe":"ok"}"#,
                 r#"{"outer":"{\"err\":\"Cookie: [REDACTED]\"","safe":"ok"}"#,
             ),
+            (
+                r#"msg="api_key=[\"\n\", \"sk-live-secret\"]""#,
+                r#"msg="api_key=[REDACTED]""#,
+            ),
+            (
+                r#"msg="api_key=["\n", "sk-live-secret"]""#,
+                r#"msg="api_key=[REDACTED]""#,
+            ),
+            (
+                r#"{"access_token": [1, }, "raw_leak"]}"#,
+                r#"{"access_token": [REDACTED]}"#,
+            ),
+            (
+                r#"msg="api_key: ["; token=" "sk-1""#,
+                r#"msg="api_key: [REDACTED]"; token="[REDACTED]"sk-1""#,
+            ),
+            (
+                r#"msg="api_key: ["; token="sk-1""#,
+                r#"msg="api_key: [REDACTED]"; token="[REDACTED]""#,
+            ),
+            (
+                r#"msg="api_key: [" " "user=bob""#,
+                r#"msg="api_key: [REDACTED]" " "user=bob""#,
+            ),
+            (
+                r#"{"msg":"api_key=[\"\n\", \"sk-live-secret\"]"}"#,
+                r#"{"msg":"api_key=[REDACTED]"}"#,
+            ),
+            (
+                "api_key=[\"\n\", \"sk-live-secret\"]",
+                "api_key=[REDACTED]",
+            ),
+            (
+                r#"msg="api_key: [" "; user=bob"#,
+                r#"msg="api_key: [REDACTED]" "; user=bob"#,
+            ),
+            (
+                "msg=\"api_key: [\" \"\nuser=bob",
+                "msg=\"api_key: [REDACTED]\" \"\nuser=bob",
+            ),
+            (
+                "msg=\"api_key: [\"\n\", user=bob\"",
+                "msg=\"api_key: [REDACTED]\"\n\", user=bob\"",
+            ),
+            (
+                r#"{"err":"\"token\"\t: \"secret\""#,
+                r#"{"err":"\"token\"\t: \"[REDACTED]\""#,
+            ),
         ] {
             let out = redact_sensitive_text(cookie_in);
             assert_eq!(out, cookie_expected, "mismatch for `{cookie_in}`");
@@ -5243,6 +5321,9 @@ mod tests {
                 "not idempotent for `{cookie_in}`"
             );
         }
+
+        let deep_container = format!("token={}secret{}", "[".repeat(40), "]".repeat(40));
+        assert_eq!(redact_sensitive_text(&deep_container), "token=[REDACTED]");
 
         let backslash_container = format!("token=[{}]", "\\".repeat(50_000));
         let container_start = std::time::Instant::now();
