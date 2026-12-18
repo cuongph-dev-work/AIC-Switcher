@@ -1,50 +1,237 @@
-use std::fs;
-use std::io;
+pub use crate::platform::types::format_size_label;
+use crate::platform::types::{AuthFileLockError, DirScanStats, ORPHAN_IN_USE_WINDOW};
+use anyhow::{Context, Result};
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, ErrorKind, Read, Write};
 use std::mem::size_of;
 use std::os::windows::ffi::OsStrExt;
+use std::os::windows::fs::OpenOptionsExt;
+use std::os::windows::io::AsRawHandle;
 use std::path::{Component, Path, PathBuf};
 use std::ptr;
 use std::time::{Duration, SystemTime};
+use uuid::Uuid;
 use windows_sys::Win32::Foundation::{
-    CloseHandle, GetLastError, ERROR_ACCESS_DENIED, ERROR_SHARING_VIOLATION, FILETIME,
-    GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE,
+    CloseHandle, GetLastError, LocalFree, ERROR_ACCESS_DENIED, ERROR_SHARING_VIOLATION, FILETIME,
+    GENERIC_READ, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE,
+};
+use windows_sys::Win32::Security::Authorization::{
+    ConvertStringSecurityDescriptorToSecurityDescriptorW, SetSecurityInfo, SDDL_REVISION_1,
+    SE_FILE_OBJECT,
+};
+use windows_sys::Win32::Security::{
+    GetSecurityDescriptorDacl, DACL_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION,
+    SECURITY_ATTRIBUTES,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, FileAttributeTagInfo, GetFileInformationByHandle, GetFileInformationByHandleEx,
-    RemoveDirectoryW, SetFileAttributesW, BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_DIRECTORY,
-    FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_READONLY, FILE_ATTRIBUTE_REPARSE_POINT,
-    FILE_ATTRIBUTE_TAG_INFO, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
-    FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+    MoveFileExW, RemoveDirectoryW, SetFileAttributesW, BY_HANDLE_FILE_INFORMATION,
+    FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_READONLY,
+    FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_TAG_INFO, FILE_FLAG_BACKUP_SEMANTICS,
+    FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ,
+    FILE_SHARE_WRITE, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, OPEN_ALWAYS,
+    OPEN_EXISTING, WRITE_DAC,
 };
 use windows_sys::Win32::System::Ioctl::FSCTL_SET_REPARSE_POINT;
 use windows_sys::Win32::System::IO::DeviceIoControl;
 
 const IO_REPARSE_TAG_MOUNT_POINT: u32 = 0xA000_0003;
-const ORPHAN_IN_USE_WINDOW: Duration = Duration::from_secs(15 * 60);
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct DirScanStats {
-    pub size_bytes: u64,
-    pub latest_mtime: Option<SystemTime>,
-    pub in_use: bool,
+pub fn ensure_private_dir(path: &Path) -> io::Result<()> {
+    fs::create_dir_all(path)
 }
 
-pub fn format_size_label(size_bytes: u64) -> String {
-    const KB: f64 = 1024.0;
-    const MB: f64 = KB * 1024.0;
-    const GB: f64 = MB * 1024.0;
+pub fn open_private_append_file(path: &Path) -> io::Result<File> {
+    OpenOptions::new().create(true).append(true).open(path)
+}
 
-    if size_bytes == 0 {
-        "0 B".to_string()
-    } else if (size_bytes as f64) < KB {
-        format!("{size_bytes} B")
-    } else if (size_bytes as f64) < MB {
-        format!("{:.1} KB", size_bytes as f64 / KB)
-    } else if (size_bytes as f64) < GB {
-        format!("{:.1} MB", size_bytes as f64 / MB)
-    } else {
-        format!("{:.1} GB", size_bytes as f64 / GB)
+pub fn read_file_bytes_retry(path: &Path) -> Result<Option<Vec<u8>>> {
+    for attempt in 0..=3 {
+        match fs::read(path) {
+            Ok(bytes) => return Ok(Some(bytes)),
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(e) if e.raw_os_error() == Some(ERROR_SHARING_VIOLATION as i32) && attempt < 3 => {
+                std::thread::sleep(Duration::from_millis(25));
+                continue;
+            }
+            Err(e) => {
+                return Err(e).with_context(|| format!("Failed to read '{}'", path.display()));
+            }
+        }
     }
+    unreachable!()
+}
+
+pub fn read_file_bytes_bounded(path: &Path, max_bytes: usize) -> Result<Option<Vec<u8>>> {
+    for attempt in 0..=3 {
+        match OpenOptions::new()
+            .read(true)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(path)
+        {
+            Ok(file) => {
+                let hmeta = inspect_handle_meta(file.as_raw_handle() as HANDLE)
+                    .with_context(|| format!("Failed to inspect '{}'", path.display()))?;
+                if hmeta.is_reparse() || hmeta.is_dir() {
+                    return Err(io::Error::new(
+                        ErrorKind::PermissionDenied,
+                        format!(
+                            "Refusing reparse point or non-regular file '{}'",
+                            path.display()
+                        ),
+                    ))
+                    .with_context(|| format!("Failed to read '{}'", path.display()));
+                }
+                let limit = (max_bytes as u64).saturating_add(1);
+                let mut buf = Vec::with_capacity(hmeta.size_bytes.min(max_bytes as u64) as usize);
+                file.take(limit)
+                    .read_to_end(&mut buf)
+                    .with_context(|| format!("Failed to read '{}'", path.display()))?;
+                if buf.len() > max_bytes {
+                    anyhow::bail!("File '{}' exceeds {} byte limit", path.display(), max_bytes);
+                }
+                return Ok(Some(buf));
+            }
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(e) if e.raw_os_error() == Some(ERROR_SHARING_VIOLATION as i32) && attempt < 3 => {
+                std::thread::sleep(Duration::from_millis(25));
+                continue;
+            }
+            Err(e) => {
+                return Err(e).with_context(|| format!("Failed to read '{}'", path.display()));
+            }
+        }
+    }
+    unreachable!()
+}
+
+pub fn to_wide_null(path: &Path) -> Vec<u16> {
+    path.as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect()
+}
+
+pub fn atomic_move_file(src: &Path, dst: &Path) -> Result<()> {
+    let src_w = to_wide_null(src);
+    let dst_w = to_wide_null(dst);
+    let flags = MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH;
+    for attempt in 0..=3 {
+        let ok = unsafe { MoveFileExW(src_w.as_ptr(), dst_w.as_ptr(), flags) };
+        if ok != 0 {
+            return Ok(());
+        }
+        let err = unsafe { GetLastError() };
+        if err == ERROR_SHARING_VIOLATION && attempt < 3 {
+            std::thread::sleep(Duration::from_millis(25));
+            continue;
+        }
+        return Err(io::Error::from_raw_os_error(err as i32)).with_context(|| {
+            format!(
+                "MoveFileExW failed moving '{}' to '{}' (win32 error {})",
+                src.display(),
+                dst.display(),
+                err
+            )
+        });
+    }
+    unreachable!()
+}
+
+pub fn atomic_write_bytes(path: &Path, bytes: &[u8]) -> Result<()> {
+    let parent = path
+        .parent()
+        .context("Target path has no parent directory")?;
+    fs::create_dir_all(parent)?;
+
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("temp");
+    let tmp_path = parent.join(format!("{file_name}.{}.tmp", Uuid::new_v4()));
+
+    let write_result = (|| -> Result<()> {
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        drop(file);
+        atomic_move_file(&tmp_path, path)?;
+        Ok(())
+    })();
+
+    if write_result.is_err() {
+        let _ = fs::remove_file(&tmp_path);
+    }
+    write_result
+}
+
+pub struct AuthFileLockGuard {
+    file: Option<File>,
+    path: PathBuf,
+}
+
+impl AuthFileLockGuard {
+    pub fn acquire_sync(config_dir: &Path) -> Result<Self, AuthFileLockError> {
+        if !config_dir.is_dir() {
+            return Err(AuthFileLockError::MissingDir);
+        }
+        let lock_path = config_dir.join("auth.json.lock");
+        for attempt in 0..40 {
+            match OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .share_mode(0)
+                .open(&lock_path)
+            {
+                Ok(file) => {
+                    return Ok(Self {
+                        file: Some(file),
+                        path: lock_path,
+                    });
+                }
+                Err(e) if e.kind() == ErrorKind::NotFound => {
+                    return Err(AuthFileLockError::MissingDir);
+                }
+                Err(e)
+                    if e.raw_os_error() == Some(ERROR_SHARING_VIOLATION as i32) && attempt < 39 =>
+                {
+                    std::thread::sleep(Duration::from_millis(25));
+                }
+                Err(_) => return Err(AuthFileLockError::Io),
+            }
+        }
+        Err(AuthFileLockError::Io)
+    }
+}
+
+impl Drop for AuthFileLockGuard {
+    fn drop(&mut self) {
+        drop(self.file.take());
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
+pub fn paths_refer_to_same_dir(a: &Path, b: &Path) -> bool {
+    let norm_a = a.to_string_lossy().replace('/', "\\").to_ascii_lowercase();
+    let norm_b = b.to_string_lossy().replace('/', "\\").to_ascii_lowercase();
+    if norm_a.trim_end_matches('\\') == norm_b.trim_end_matches('\\') {
+        return true;
+    }
+    match (fs::canonicalize(a), fs::canonicalize(b)) {
+        (Ok(ca), Ok(cb)) => ca == cb,
+        _ => false,
+    }
+}
+
+pub fn canonical_path_starts_with(path: &Path, prefix: &Path) -> bool {
+    let p_norm = path.to_string_lossy().to_ascii_lowercase();
+    let prefix_norm = prefix.to_string_lossy().to_ascii_lowercase();
+    Path::new(&p_norm).starts_with(Path::new(&prefix_norm))
 }
 
 struct HandleGuard(HANDLE);
@@ -57,13 +244,6 @@ impl Drop for HandleGuard {
             }
         }
     }
-}
-
-fn to_wide_null(path: &Path) -> Vec<u16> {
-    path.as_os_str()
-        .encode_wide()
-        .chain(std::iter::once(0))
-        .collect()
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -195,7 +375,7 @@ fn remove_reparse_file_win_retry(path: &Path) -> io::Result<()> {
     for attempt in 0..=3 {
         match fs::remove_file(path) {
             Ok(()) => return Ok(()),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
             Err(e) if e.raw_os_error() == Some(ERROR_SHARING_VIOLATION as i32) && attempt < 3 => {
                 std::thread::sleep(Duration::from_millis(25));
                 continue;
@@ -214,7 +394,7 @@ fn remove_file_win_retry(path: &Path) -> io::Result<()> {
     loop {
         let meta = match inspect_no_follow_handle(path) {
             Ok(m) => m,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
             Err(e) => return Err(e),
         };
         if meta.is_reparse() {
@@ -225,22 +405,21 @@ fn remove_file_win_retry(path: &Path) -> io::Result<()> {
         }
         if meta.is_dir() {
             return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
+                ErrorKind::InvalidInput,
                 "Expected regular file, found directory",
             ));
         }
 
         match fs::remove_file(path) {
             Ok(()) => return Ok(()),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
             Err(e)
                 if !cleared_readonly
                     && e.raw_os_error() == Some(ERROR_ACCESS_DENIED as i32) =>
             {
-                // Re-verify non-reparse regular file on handle before clearing FILE_ATTRIBUTE_READONLY.
                 let latest = match inspect_no_follow_handle(path) {
                     Ok(m) => m,
-                    Err(ne) if ne.kind() == io::ErrorKind::NotFound => return Ok(()),
+                    Err(ne) if ne.kind() == ErrorKind::NotFound => return Ok(()),
                     Err(_) => return Err(e),
                 };
                 if latest.is_reparse() {
@@ -290,7 +469,7 @@ fn encode_utf16_le_bytes(s: &str) -> Vec<u8> {
 pub fn create_directory_junction(link_path: &Path, target_dir: &Path) -> io::Result<()> {
     if !target_dir.is_dir() {
         return Err(io::Error::new(
-            io::ErrorKind::NotFound,
+            ErrorKind::NotFound,
             "Junction target directory does not exist",
         ));
     }
@@ -301,7 +480,7 @@ pub fn create_directory_junction(link_path: &Path, target_dir: &Path) -> io::Res
         .unwrap_or(canonical_str.as_ref());
     if clean_target.starts_with(r"UNC\") || clean_target.starts_with(r"\\") {
         return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
+            ErrorKind::InvalidInput,
             "NTFS junction target cannot be a UNC path",
         ));
     }
@@ -312,12 +491,12 @@ pub fn create_directory_junction(link_path: &Path, target_dir: &Path) -> io::Res
     let print_bytes = encode_utf16_le_bytes(print_name);
 
     let subst_len = u16::try_from(subst_bytes.len())
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "Target path too long"))?;
+        .map_err(|_| io::Error::new(ErrorKind::InvalidInput, "Target path too long"))?;
     let print_len = u16::try_from(print_bytes.len())
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "Target path too long"))?;
+        .map_err(|_| io::Error::new(ErrorKind::InvalidInput, "Target path too long"))?;
     let path_buf_len = subst_bytes.len() + 2 + print_bytes.len() + 2;
     let reparse_data_len = u16::try_from(8 + path_buf_len)
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "Reparse buffer too large"))?;
+        .map_err(|_| io::Error::new(ErrorKind::InvalidInput, "Reparse buffer too large"))?;
 
     let total_bytes = 8 + reparse_data_len as usize;
     let mut reparse_buf = vec![0u32; total_bytes.div_ceil(4)];
@@ -396,7 +575,7 @@ pub fn create_directory_junction(link_path: &Path, target_dir: &Path) -> io::Res
 pub fn remove_reparse_point(path: &Path) -> io::Result<()> {
     if !is_reparse_point(path)? {
         return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
+            ErrorKind::InvalidInput,
             "Path is not a reparse point",
         ));
     }
@@ -479,7 +658,7 @@ pub fn safe_remove_dir_tree_guarded(
     if let Some(protected) = protected_root {
         if lexical_paths_match_case_insensitive(root, protected) {
             return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
+                ErrorKind::PermissionDenied,
                 "Refusing to remove protected .codex directory",
             ));
         }
@@ -487,13 +666,11 @@ pub fn safe_remove_dir_tree_guarded(
 
     let guard = match open_no_follow_handle(root) {
         Ok(g) => g,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
         Err(e) => return Err(e),
     };
     let meta = inspect_handle_meta(guard.0)?;
 
-    // Check reparse point status BEFORE canonicalize / protected target comparison so a junction
-    // pointing to the protected directory is unlinked safely without touching the target.
     if meta.is_reparse() {
         drop(guard);
         if meta.is_dir() {
@@ -505,7 +682,7 @@ pub fn safe_remove_dir_tree_guarded(
     if let Some(protected) = protected_root {
         if is_protected_non_reparse_target(root, &meta, protected) {
             return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
+                ErrorKind::PermissionDenied,
                 "Refusing to remove protected .codex directory",
             ));
         }
@@ -552,7 +729,7 @@ pub fn scan_dir_stats_no_follow(
         while let Some(dir) = stack.pop() {
             let dir_guard = match open_no_follow_handle(&dir) {
                 Ok(g) => g,
-                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                Err(e) if e.kind() == ErrorKind::NotFound => continue,
                 Err(e) => return Err(e),
             };
             let dir_meta = inspect_handle_meta(dir_guard.0)?;
@@ -564,11 +741,10 @@ pub fn scan_dir_stats_no_follow(
                 let path = entry.path();
                 let meta = match inspect_no_follow_handle(&path) {
                     Ok(m) => m,
-                    Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                    Err(e) if e.kind() == ErrorKind::NotFound => continue,
                     Err(e) => return Err(e),
                 };
                 if meta.is_reparse() {
-                    // Never follow NTFS junctions or symlinks when scanning orphan dirs.
                     continue;
                 }
                 latest_mtime = max_time(latest_mtime, meta.modified);
@@ -596,6 +772,107 @@ pub fn scan_dir_stats_no_follow(
         latest_mtime,
         in_use,
     })
+}
+
+struct Descriptor(*mut std::ffi::c_void);
+impl Drop for Descriptor {
+    fn drop(&mut self) {
+        unsafe {
+            LocalFree(self.0);
+        }
+    }
+}
+
+pub fn prepare_private_file(path: &Path) -> io::Result<()> {
+    match is_reparse_point(path) {
+        Ok(false) => {}
+        Err(e) if e.kind() == ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+        Ok(true) => {
+            return Err(io::Error::new(
+                ErrorKind::PermissionDenied,
+                "Invalid telemetry file",
+            ))
+        }
+    }
+    let sddl: Vec<u16> = "D:P(A;;FA;;;OW)(A;;FA;;;SY)"
+        .encode_utf16()
+        .chain(Some(0))
+        .collect();
+    let mut descriptor = Descriptor(ptr::null_mut());
+    if unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            sddl.as_ptr(),
+            SDDL_REVISION_1,
+            &mut descriptor.0,
+            ptr::null_mut(),
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    let attributes = SECURITY_ATTRIBUTES {
+        nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+        lpSecurityDescriptor: descriptor.0,
+        bInheritHandle: 0,
+    };
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+    let handle = unsafe {
+        CreateFileW(
+            wide.as_ptr(),
+            GENERIC_READ | GENERIC_WRITE | WRITE_DAC,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            &attributes,
+            OPEN_ALWAYS,
+            FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT,
+            ptr::null_mut(),
+        )
+    };
+    if handle == INVALID_HANDLE_VALUE {
+        return Err(io::Error::last_os_error());
+    }
+    let handle = HandleGuard(handle);
+    let mut tag: FILE_ATTRIBUTE_TAG_INFO = unsafe { std::mem::zeroed() };
+    if unsafe {
+        GetFileInformationByHandleEx(
+            handle.0,
+            FileAttributeTagInfo,
+            &mut tag as *mut _ as *mut _,
+            std::mem::size_of_val(&tag) as u32,
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    if tag.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        return Err(io::Error::new(
+            ErrorKind::PermissionDenied,
+            "Invalid telemetry file",
+        ));
+    }
+    let (mut present, mut defaulted, mut dacl) = (0, 0, ptr::null_mut());
+    if unsafe { GetSecurityDescriptorDacl(descriptor.0, &mut present, &mut dacl, &mut defaulted) }
+        == 0
+        || present == 0
+        || dacl.is_null()
+    {
+        return Err(io::Error::last_os_error());
+    }
+    let result = unsafe {
+        SetSecurityInfo(
+            handle.0,
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+            ptr::null_mut(),
+            ptr::null_mut(),
+            dacl,
+            ptr::null_mut(),
+        )
+    };
+    if result != 0 {
+        return Err(io::Error::from_raw_os_error(result as i32));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -629,7 +906,6 @@ mod tests {
             )
         };
         assert_ne!(handle, INVALID_HANDLE_VALUE, "open failed for {path:?}");
-        // Windows FILETIME epoch: 1601-01-01, 100ns ticks; Unix epoch offset = 11644473600s
         let unix_ns = mtime
             .duration_since(SystemTime::UNIX_EPOCH)
             .unwrap()
@@ -662,7 +938,6 @@ mod tests {
         assert!(!is_reparse_point(&target).unwrap());
         assert!(junction_path.join("keep.txt").exists());
 
-        // Direct remove_reparse_point must detach the junction while leaving target files intact.
         let direct_junction = profile.join("rules");
         create_directory_junction(&direct_junction, &target).unwrap();
         assert!(is_reparse_point(&direct_junction).unwrap());
@@ -675,9 +950,8 @@ mod tests {
         assert!(sentinel.exists());
         assert_eq!(fs::read(&sentinel).unwrap(), b"do not delete me");
 
-        // Protected default root must never be deleted.
         let err = safe_remove_dir_tree_guarded(&target, Some(&target)).unwrap_err();
-        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(err.kind(), ErrorKind::PermissionDenied);
         assert!(sentinel.exists());
 
         let _ = fs::remove_dir_all(&root);
@@ -700,19 +974,14 @@ mod tests {
 
         let now = SystemTime::now();
         let old_time = now - Duration::from_secs(30 * 60);
-        // Make target file very fresh (< 15m) while orphan file and orphan root are old (> 15m).
         set_path_mtime(&fresh_target_file, now);
         set_path_mtime(&old_file, old_time);
         set_path_mtime(&orphan, old_time);
 
         let stats = scan_dir_stats_no_follow(&orphan, Some(now)).unwrap();
         assert_eq!(stats.size_bytes, 5);
-        assert!(
-            !stats.in_use,
-            "must not follow junction into fresh target directory"
-        );
+        assert!(!stats.in_use);
 
-        // Touching the orphan root itself marks it in_use == true.
         set_path_mtime(&orphan, now);
         let touched = scan_dir_stats_no_follow(&orphan, Some(now)).unwrap();
         assert!(touched.in_use);
@@ -729,7 +998,6 @@ mod tests {
         let sentinel = protected.join("auth.json");
         fs::write(&sentinel, b"protected-auth").unwrap();
 
-        // Direct junction targeting the protected directory must unlink cleanly without touching target.
         let direct_junction = root.join("junction_to_protected");
         create_directory_junction(&direct_junction, &protected).unwrap();
         assert!(is_reparse_point(&direct_junction).unwrap());
@@ -737,7 +1005,6 @@ mod tests {
         assert!(fs::symlink_metadata(&direct_junction).is_err());
         assert!(sentinel.exists());
 
-        // Tree containing read-only files and nested junction targeting protected dir must remove cleanly.
         let tree = root.join("profile_with_readonly");
         let nested_dir = tree.join("sub");
         fs::create_dir_all(&nested_dir).unwrap();
@@ -756,10 +1023,9 @@ mod tests {
         assert!(sentinel.exists());
         assert_eq!(fs::read(&sentinel).unwrap(), b"protected-auth");
 
-        // Protected directory itself (even via lexical '..' variant) must still be refused.
         let lexical_variant = protected.join("..").join("protected_codex");
         let err = safe_remove_dir_tree_guarded(&lexical_variant, Some(&protected)).unwrap_err();
-        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(err.kind(), ErrorKind::PermissionDenied);
         assert!(sentinel.exists());
 
         let _ = fs::remove_dir_all(&root);

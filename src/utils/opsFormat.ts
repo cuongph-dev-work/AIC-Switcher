@@ -527,6 +527,7 @@ export function formatDiagnosticCodeGuidance(
   key: DiagnosticKey,
   status: DiagnosticStatus,
   code: DiagnosticCode | null,
+  platformOs: "windows" | "macos" = "windows",
 ): string {
   if (key === "client" || status === "manual") {
     return "Mở Synara hoặc IDE client của bạn để xác nhận endpoint và model thực tế; công cụ không tự nhận client đã kết nối.";
@@ -543,13 +544,17 @@ export function formatDiagnosticCodeGuidance(
         ? "Chưa tìm thấy Codex CLI. Kiểm tra đường dẫn trong Settings hoặc dùng hộp Ask AI để xem hướng dẫn cài."
         : "Thiếu hồ sơ đăng nhập Codex. Hãy đăng nhập hoặc import ~/.codex.";
     case "invalid":
-      return "Hồ sơ hoặc cấu hình không hợp lệ; hãy đăng nhập lại slot tương ứng.";
+      return platformOs === "macos" && key === "profile"
+        ? "Hồ sơ không hợp lệ, bị chặn vì là symlink hoặc sai quyền; hãy tạo/đăng nhập lại slot tương ứng."
+        : "Hồ sơ hoặc cấu hình không hợp lệ; hãy đăng nhập lại slot tương ứng.";
     case "stopped":
       return "Local Codex Proxy đang dừng. Hãy nhấn Start proxy hoặc bật auto-start.";
     case "occupied":
       return "Cổng loopback hiện đang bị tiến trình khác chiếm giữ; hãy đổi cổng trong Settings.";
     case "unauthorized":
-      return "Proxy API Key không khớp hoặc chưa được nạp; thử xoay khóa hoặc kiểm tra lại client.";
+      return platformOs === "macos"
+        ? "Apple Keychain bị khóa, bị từ chối quyền hoặc Proxy API Key không khớp; mở khóa Keychain hoặc xoay khóa rồi thử lại."
+        : "Proxy API Key không khớp hoặc chưa được nạp; thử xoay khóa hoặc kiểm tra lại client.";
     case "timeout":
       return "Quá thời gian phản hồi trên loopback; kiểm tra tải hệ thống hoặc tiến trình treo.";
     case "unreachable":

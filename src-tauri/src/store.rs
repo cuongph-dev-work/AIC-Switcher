@@ -5,23 +5,17 @@ use crate::models::{
     StoredCodexAccount, ToolId, ToolSetupsSnapshot, AUTO_PRIME_LOG_ROTATE_BYTES,
     DEFAULT_KEY_PREFIX, DEFAULT_PROXY_BIND_HOST, MAX_API_USAGE_ROWS, MSG22_CORRUPT_STATE,
 };
+use crate::platform;
+pub use crate::platform::filesystem::{atomic_move_file, atomic_write_bytes, read_file_bytes_retry};
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
-use directories::ProjectDirs;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashSet;
-use std::fs::{self, OpenOptions};
-use std::io::{ErrorKind, Write};
-use std::os::windows::ffi::OsStrExt;
+use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::time::Duration;
-use uuid::Uuid;
-use windows_sys::Win32::Foundation::{GetLastError, ERROR_SHARING_VIOLATION};
-use windows_sys::Win32::Storage::FileSystem::{
-    MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
-};
 
 pub static STATE_IO_LOCK: Mutex<()> = Mutex::new(());
 pub static API_USAGE_LOCK: Mutex<()> = Mutex::new(());
@@ -77,24 +71,29 @@ pub struct StateLoadOutcome {
 #[derive(Clone, Debug)]
 pub struct Store {
     root: PathBuf,
+    is_test: bool,
 }
 
 impl Store {
     pub fn new() -> Result<Self> {
-        let dirs = ProjectDirs::from("dev", "hoangphan", "AI Account Switcher")
-            .context("Could not determine OS app data directory")?;
-        let root = dirs.data_local_dir().to_path_buf();
-        Self::init_at_root(root)
+        let root = platform::app_data_dir()?;
+        Self::init_at_root(root, false)
     }
 
     pub fn for_test(root: PathBuf) -> Result<Self> {
-        Self::init_at_root(root)
+        Self::init_at_root(root, true)
     }
 
-    fn init_at_root(root: PathBuf) -> Result<Self> {
-        fs::create_dir_all(root.join("accounts").join("codex"))?;
-        fs::create_dir_all(root.join("accounts").join("antigravity"))?;
-        Ok(Self { root })
+    fn init_at_root(root: PathBuf, is_test: bool) -> Result<Self> {
+        platform::filesystem::ensure_private_dir(&root)?;
+        platform::filesystem::ensure_private_dir(&root.join("accounts"))?;
+        platform::filesystem::ensure_private_dir(&root.join("accounts").join("codex"))?;
+        platform::filesystem::ensure_private_dir(&root.join("accounts").join("antigravity"))?;
+        Ok(Self { root, is_test })
+    }
+
+    pub fn is_test(&self) -> bool {
+        self.is_test
     }
 
     pub fn root(&self) -> &Path {
@@ -345,10 +344,10 @@ impl Store {
 
     pub fn append_auto_prime_log(&self, line: &str) -> Result<()> {
         let _guard = PRIME_LOG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        fs::create_dir_all(&self.root)?;
+        platform::filesystem::ensure_private_dir(&self.root)?;
         let log_path = self.auto_prime_log_path();
-        if let Ok(meta) = fs::metadata(&log_path) {
-            if meta.len() >= AUTO_PRIME_LOG_ROTATE_BYTES {
+        if let Ok(meta) = fs::symlink_metadata(&log_path) {
+            if !meta.file_type().is_symlink() && meta.len() >= AUTO_PRIME_LOG_ROTATE_BYTES {
                 let _ = atomic_move_file(&log_path, &self.auto_prime_log_backup_path());
             }
         }
@@ -362,94 +361,11 @@ impl Store {
             std::borrow::Cow::Borrowed(line)
         };
         let sanitized = crate::redact::redact_sensitive_text(normalized.as_ref());
-        let mut file = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&log_path)?;
+        let mut file = platform::filesystem::open_private_append_file(&log_path)?;
         writeln!(file, "{sanitized}")?;
         file.flush()?;
         Ok(())
     }
-}
-
-pub(crate) fn read_file_bytes_retry(path: &Path) -> Result<Option<Vec<u8>>> {
-    for attempt in 0..=3 {
-        match fs::read(path) {
-            Ok(bytes) => return Ok(Some(bytes)),
-            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
-            Err(e) if e.raw_os_error() == Some(ERROR_SHARING_VIOLATION as i32) && attempt < 3 => {
-                std::thread::sleep(Duration::from_millis(25));
-                continue;
-            }
-            Err(e) => {
-                return Err(e).with_context(|| format!("Failed to read '{}'", path.display()));
-            }
-        }
-    }
-    unreachable!()
-}
-
-fn to_wide_null(path: &Path) -> Vec<u16> {
-    path.as_os_str()
-        .encode_wide()
-        .chain(std::iter::once(0))
-        .collect()
-}
-
-pub fn atomic_move_file(src: &Path, dst: &Path) -> Result<()> {
-    let src_w = to_wide_null(src);
-    let dst_w = to_wide_null(dst);
-    let flags = MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH;
-    for attempt in 0..=3 {
-        let ok = unsafe { MoveFileExW(src_w.as_ptr(), dst_w.as_ptr(), flags) };
-        if ok != 0 {
-            return Ok(());
-        }
-        let err = unsafe { GetLastError() };
-        if err == ERROR_SHARING_VIOLATION && attempt < 3 {
-            std::thread::sleep(Duration::from_millis(25));
-            continue;
-        }
-        return Err(std::io::Error::from_raw_os_error(err as i32)).with_context(|| {
-            format!(
-                "MoveFileExW failed moving '{}' to '{}' (win32 error {})",
-                src.display(),
-                dst.display(),
-                err
-            )
-        });
-    }
-    unreachable!()
-}
-
-pub fn atomic_write_bytes(path: &Path, bytes: &[u8]) -> Result<()> {
-    let parent = path
-        .parent()
-        .context("Target path has no parent directory")?;
-    fs::create_dir_all(parent)?;
-
-    let file_name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("temp");
-    let tmp_path = parent.join(format!("{file_name}.{}.tmp", Uuid::new_v4()));
-
-    let write_result = (|| -> Result<()> {
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp_path)?;
-        file.write_all(bytes)?;
-        file.sync_all()?;
-        drop(file);
-        atomic_move_file(&tmp_path, path)?;
-        Ok(())
-    })();
-
-    if write_result.is_err() {
-        let _ = fs::remove_file(&tmp_path);
-    }
-    write_result
 }
 
 pub fn normalize_stored_state(state: &mut StoredState) {
@@ -523,6 +439,7 @@ mod tests {
     use super::*;
     use crate::models::WeeklyLock;
     use chrono::Duration;
+    use uuid::Uuid;
 
     fn temp_store(tag: &str) -> (PathBuf, Store) {
         let dir = std::env::temp_dir().join(format!("aisw-store-{tag}-{}", Uuid::new_v4()));
@@ -808,36 +725,13 @@ mod tests {
 
     #[test]
     fn unreadable_files_propagate_error_without_wiping_or_creating_corrupt_backup() {
-        use std::ptr;
-        use windows_sys::Win32::Foundation::{
-            CloseHandle, GENERIC_READ, HANDLE, INVALID_HANDLE_VALUE,
-        };
-        use windows_sys::Win32::Storage::FileSystem::{
-            CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
-        };
-
-        struct HandleClose(HANDLE);
-        impl Drop for HandleClose {
-            fn drop(&mut self) {
-                if !self.0.is_null() && self.0 != INVALID_HANDLE_VALUE {
-                    unsafe {
-                        CloseHandle(self.0);
-                    }
-                }
-            }
-        }
-
-        // 1. Directory at state.json / api_usage.json triggers PermissionDenied on Windows fs::read.
+        // 1. Directory at state.json / api_usage.json triggers an error without corrupt backup.
         let (dir_perm, store_perm) = temp_store("perm-denied");
         fs::create_dir_all(store_perm.state_path()).unwrap();
         fs::create_dir_all(store_perm.api_usage_path()).unwrap();
 
-        let state_err = store_perm.load_state_resilient().unwrap_err();
-        let state_io = state_err.downcast_ref::<std::io::Error>().unwrap();
-        assert_eq!(state_io.kind(), ErrorKind::PermissionDenied);
-        let usage_err = store_perm.load_api_usage_resilient().unwrap_err();
-        let usage_io = usage_err.downcast_ref::<std::io::Error>().unwrap();
-        assert_eq!(usage_io.kind(), ErrorKind::PermissionDenied);
+        assert!(store_perm.load_state_resilient().is_err());
+        assert!(store_perm.load_api_usage_resilient().is_err());
 
         let has_any_corrupt = fs::read_dir(&dir_perm)
             .unwrap()
@@ -846,75 +740,99 @@ mod tests {
         assert!(!has_any_corrupt);
         let _ = fs::remove_dir_all(&dir_perm);
 
-        // 2. Exclusive sharing lock on state.json / api_usage.json prevents read and never wipes data.
-        let (dir_lock, store_lock) = temp_store("locked-read");
-        fs::write(store_lock.state_path(), br#"{"version":1}"#).unwrap();
-        fs::write(store_lock.api_usage_path(), br#"{"version":1}"#).unwrap();
-        let state_w = to_wide_null(&store_lock.state_path());
-        let usage_w = to_wide_null(&store_lock.api_usage_path());
-        let h_state = unsafe {
-            CreateFileW(
-                state_w.as_ptr(),
-                GENERIC_READ,
-                0,
-                ptr::null(),
+        #[cfg(windows)]
+        {
+            use crate::platform::filesystem::to_wide_null;
+            use std::ptr;
+            use windows_sys::Win32::Foundation::{
+                CloseHandle, GENERIC_READ, HANDLE, INVALID_HANDLE_VALUE,
+            };
+            use windows_sys::Win32::Storage::FileSystem::{
+                CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ, FILE_SHARE_WRITE,
                 OPEN_EXISTING,
-                FILE_ATTRIBUTE_NORMAL,
-                ptr::null_mut(),
-            )
-        };
-        assert_ne!(h_state, INVALID_HANDLE_VALUE);
-        let state_guard = HandleClose(h_state);
-        assert!(store_lock.load_state_resilient().is_err());
-        drop(state_guard);
-        assert_eq!(fs::read(store_lock.state_path()).unwrap(), br#"{"version":1}"#);
+            };
 
-        let h_usage = unsafe {
-            CreateFileW(
-                usage_w.as_ptr(),
-                GENERIC_READ,
-                0,
-                ptr::null(),
-                OPEN_EXISTING,
-                FILE_ATTRIBUTE_NORMAL,
-                ptr::null_mut(),
-            )
-        };
-        assert_ne!(h_usage, INVALID_HANDLE_VALUE);
-        let usage_guard = HandleClose(h_usage);
-        assert!(store_lock.load_api_usage_resilient().is_err());
-        drop(usage_guard);
-        assert_eq!(
-            fs::read(store_lock.api_usage_path()).unwrap(),
-            br#"{"version":1}"#
-        );
-        let _ = fs::remove_dir_all(&dir_lock);
+            struct HandleClose(HANDLE);
+            impl Drop for HandleClose {
+                fn drop(&mut self) {
+                    if !self.0.is_null() && self.0 != INVALID_HANDLE_VALUE {
+                        unsafe {
+                            CloseHandle(self.0);
+                        }
+                    }
+                }
+            }
 
-        // 3. Corrupt JSON where backup move fails (no FILE_SHARE_DELETE) must NOT overwrite primary file.
-        let (dir_move_fail, store_move_fail) = temp_store("corrupt-backup-fail");
-        let corrupt_payload = b"{ broken json !!!";
-        fs::write(store_move_fail.state_path(), corrupt_payload).unwrap();
-        let move_w = to_wide_null(&store_move_fail.state_path());
-        let h_no_delete = unsafe {
-            CreateFileW(
-                move_w.as_ptr(),
-                GENERIC_READ,
-                FILE_SHARE_READ | FILE_SHARE_WRITE,
-                ptr::null(),
-                OPEN_EXISTING,
-                FILE_ATTRIBUTE_NORMAL,
-                ptr::null_mut(),
-            )
-        };
-        assert_ne!(h_no_delete, INVALID_HANDLE_VALUE);
-        let no_delete_guard = HandleClose(h_no_delete);
-        assert!(store_move_fail.load_state_resilient().is_err());
-        drop(no_delete_guard);
-        assert_eq!(
-            fs::read(store_move_fail.state_path()).unwrap(),
-            corrupt_payload
-        );
-        let _ = fs::remove_dir_all(&dir_move_fail);
+            // 2. Exclusive sharing lock on state.json / api_usage.json prevents read and never wipes data.
+            let (dir_lock, store_lock) = temp_store("locked-read");
+            fs::write(store_lock.state_path(), br#"{"version":1}"#).unwrap();
+            fs::write(store_lock.api_usage_path(), br#"{"version":1}"#).unwrap();
+            let state_w = to_wide_null(&store_lock.state_path());
+            let usage_w = to_wide_null(&store_lock.api_usage_path());
+            let h_state = unsafe {
+                CreateFileW(
+                    state_w.as_ptr(),
+                    GENERIC_READ,
+                    0,
+                    ptr::null(),
+                    OPEN_EXISTING,
+                    FILE_ATTRIBUTE_NORMAL,
+                    ptr::null_mut(),
+                )
+            };
+            assert_ne!(h_state, INVALID_HANDLE_VALUE);
+            let state_guard = HandleClose(h_state);
+            assert!(store_lock.load_state_resilient().is_err());
+            drop(state_guard);
+            assert_eq!(fs::read(store_lock.state_path()).unwrap(), br#"{"version":1}"#);
+
+            let h_usage = unsafe {
+                CreateFileW(
+                    usage_w.as_ptr(),
+                    GENERIC_READ,
+                    0,
+                    ptr::null(),
+                    OPEN_EXISTING,
+                    FILE_ATTRIBUTE_NORMAL,
+                    ptr::null_mut(),
+                )
+            };
+            assert_ne!(h_usage, INVALID_HANDLE_VALUE);
+            let usage_guard = HandleClose(h_usage);
+            assert!(store_lock.load_api_usage_resilient().is_err());
+            drop(usage_guard);
+            assert_eq!(
+                fs::read(store_lock.api_usage_path()).unwrap(),
+                br#"{"version":1}"#
+            );
+            let _ = fs::remove_dir_all(&dir_lock);
+
+            // 3. Corrupt JSON where backup move fails (no FILE_SHARE_DELETE) must NOT overwrite primary file.
+            let (dir_move_fail, store_move_fail) = temp_store("corrupt-backup-fail");
+            let corrupt_payload = b"{ broken json !!!";
+            fs::write(store_move_fail.state_path(), corrupt_payload).unwrap();
+            let move_w = to_wide_null(&store_move_fail.state_path());
+            let h_no_delete = unsafe {
+                CreateFileW(
+                    move_w.as_ptr(),
+                    GENERIC_READ,
+                    FILE_SHARE_READ | FILE_SHARE_WRITE,
+                    ptr::null(),
+                    OPEN_EXISTING,
+                    FILE_ATTRIBUTE_NORMAL,
+                    ptr::null_mut(),
+                )
+            };
+            assert_ne!(h_no_delete, INVALID_HANDLE_VALUE);
+            let no_delete_guard = HandleClose(h_no_delete);
+            assert!(store_move_fail.load_state_resilient().is_err());
+            drop(no_delete_guard);
+            assert_eq!(
+                fs::read(store_move_fail.state_path()).unwrap(),
+                corrupt_payload
+            );
+            let _ = fs::remove_dir_all(&dir_move_fail);
+        }
     }
 
     #[test]

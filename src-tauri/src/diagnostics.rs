@@ -5,11 +5,10 @@ use crate::models::{
     ErrorPayload,
 };
 use crate::ops_store::storage_error;
+use crate::platform;
 use crate::runtime::resolve_codex_config_dir;
-use crate::win_cli;
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use std::future::Future;
-use std::io::Read;
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::atomic::Ordering;
@@ -59,7 +58,7 @@ pub struct LoopbackProbe {
 }
 impl Drop for LoopbackProbe {
     fn drop(&mut self) {
-        crate::win_vault::zeroize_string(&mut self.secret);
+        platform::vault::zeroize_string(&mut self.secret);
     }
 }
 
@@ -90,18 +89,18 @@ impl DiagnosticBackend for RealDiagnosticBackend {
                 let path = setup
                     .binary_path
                     .as_deref()
-                    .and_then(|path| win_cli::validate_manual_cli_path(path).ok())
+                    .and_then(|path| platform::cli::validate_manual_cli_path(path).ok())
                     .or_else(|| {
                         (setup.source != CliSetupSource::Manual)
-                            .then(win_cli::first_codex_candidate)
+                            .then(platform::cli::first_codex_candidate)
                             .flatten()
                     });
                 let Some(path) = path else {
                     return ProbeResult::fail(DiagnosticCode::Missing);
                 };
-                match win_cli::run_codex_action(
+                match platform::cli::run_codex_action(
                     &path,
-                    win_cli::CodexAction::Version,
+                    platform::CodexAction::Version,
                     None,
                     Duration::from_secs(4),
                 ) {
@@ -134,20 +133,15 @@ impl DiagnosticBackend for RealDiagnosticBackend {
                 let Some(path) = path else {
                     return ProbeResult::fail(DiagnosticCode::Missing);
                 };
-                let file = match std::fs::File::open(path.join("auth.json")) {
-                    Ok(file) => file,
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                        return ProbeResult::fail(DiagnosticCode::Missing)
-                    }
-                    Err(_) => return ProbeResult::fail(DiagnosticCode::Invalid),
-                };
-                let mut bytes = Vec::new();
-                if file.take(1024 * 1024 + 1).read_to_end(&mut bytes).is_err()
-                    || bytes.len() > 1024 * 1024
-                {
-                    return ProbeResult::fail(DiagnosticCode::Invalid);
-                }
+                let auth_path = path.join("auth.json");
+                let mut bytes =
+                    match platform::filesystem::read_file_bytes_bounded(&auth_path, 1024 * 1024) {
+                        Ok(Some(bytes)) => bytes,
+                        Ok(None) => return ProbeResult::fail(DiagnosticCode::Missing),
+                        Err(_) => return ProbeResult::fail(DiagnosticCode::Invalid),
+                    };
                 let parsed: Result<serde_json::Value, _> = serde_json::from_slice(&bytes);
+                platform::vault::zeroize_vec(&mut bytes);
                 let valid = parsed
                     .ok()
                     .and_then(|value| {
@@ -286,10 +280,11 @@ pub struct DiagnosticContext {
     pub port: u16,
     pub owned: bool,
     pub secret: String,
+    pub keychain_unauthorized: bool,
 }
 impl Drop for DiagnosticContext {
     fn drop(&mut self) {
-        crate::win_vault::zeroize_string(&mut self.secret);
+        platform::vault::zeroize_string(&mut self.secret);
     }
 }
 
@@ -381,6 +376,13 @@ impl Diagnostics {
             )
             .await
             .0
+        } else if context.keychain_unauthorized {
+            Step {
+                key: DiagnosticKey::Models,
+                status: DiagnosticStatus::Fail,
+                code: Some(DiagnosticCode::Unauthorized),
+                at: Utc::now(),
+            }
         } else {
             Step {
                 key: DiagnosticKey::Models,
@@ -434,15 +436,26 @@ impl Diagnostics {
             .and_then(|c| c.version.as_deref())
             .and_then(safe_version)
             .unwrap_or_else(|| "not checked".into());
-        let instruction=match kind {
-            AssistanceKind::Install=>"Explain how to detect or install Codex CLI on Windows and verify its version. Show manual steps; do not execute them.",
-            AssistanceKind::Import=>"Explain how to choose a Codex profile, check duplicates and import credentials into an isolated copy while keeping the source unchanged. Use placeholders for paths and credentials.",
-            AssistanceKind::Provider=>"Explain how to configure a Codex provider with the local endpoint below, model <MODEL> and credential <API_KEY>. Include backup, manual validation and rollback steps.",
-            AssistanceKind::Synara=>"Explain how to configure a Synara API Gateway profile with the local endpoint below, model <MODEL> and credential <API_KEY>. Check the authentication method without requesting real secrets. Include backup and rollback steps.",
-            AssistanceKind::Troubleshoot=>"Help interpret the diagnostic steps below and suggest manual fixes and validation. Client connectivity still requires a manual check. Do not execute commands.",
-            AssistanceKind::Report=>unreachable!(),
+        let instruction = match kind {
+            AssistanceKind::Install => {
+                if cfg!(target_os = "macos") {
+                    "Explain how to detect or install Codex CLI on macOS (npm, Homebrew, or Volta) and verify its version. Show manual steps; do not execute them."
+                } else {
+                    "Explain how to detect or install Codex CLI on Windows and verify its version. Show manual steps; do not execute them."
+                }
+            }
+            AssistanceKind::Import => "Explain how to choose a Codex profile, check duplicates and import credentials into an isolated copy while keeping the source unchanged. Use placeholders for paths and credentials.",
+            AssistanceKind::Provider => "Explain how to configure a Codex provider with the local endpoint below, model <MODEL> and credential <API_KEY>. Include backup, manual validation and rollback steps.",
+            AssistanceKind::Synara => "Explain how to configure a Synara API Gateway profile with the local endpoint below, model <MODEL> and credential <API_KEY>. Check the authentication method without requesting real secrets. Include backup and rollback steps.",
+            AssistanceKind::Troubleshoot => "Help interpret the diagnostic steps below and suggest manual fixes and validation. Client connectivity still requires a manual check. Do not execute commands.",
+            AssistanceKind::Report => unreachable!(),
         };
-        let text=format!("{instruction}\n\nOS: Windows\nChecked Codex version: {version}\nLocal endpoint: http://127.0.0.1:{port}/v1\n\nDiagnostics:\n{report}");
+        let os_label = if cfg!(target_os = "macos") {
+            "macOS"
+        } else {
+            "Windows"
+        };
+        let text = format!("{instruction}\n\nOS: {os_label}\nChecked Codex version: {version}\nLocal endpoint: http://127.0.0.1:{port}/v1\n\nDiagnostics:\n{report}");
         Ok(AssistancePreview {
             text,
             generated_at: now,
@@ -512,6 +525,25 @@ impl AppController {
             String::new()
         };
         drop(handle);
+        #[cfg(target_os = "macos")]
+        let keychain_unauthorized = if !owned {
+            let _rotate_guard = self.rotate_key_lock.lock().await;
+            let store = self.store.clone();
+            let vault_backend = Arc::clone(&self.vault_backend);
+            tokio::task::spawn_blocking(move || match vault_backend.read(&store) {
+                Ok(mut secret) => {
+                    platform::vault::zeroize_string(&mut secret);
+                    false
+                }
+                Err(e) => e.code == ErrorCode::ErrCredentialStore,
+            })
+            .await
+            .unwrap_or(false)
+        } else {
+            false
+        };
+        #[cfg(not(target_os = "macos"))]
+        let keychain_unauthorized = false;
         let context = DiagnosticContext {
             account_id: account.map(|a| a.id),
             setup: state.tool_setups.codex,
@@ -519,6 +551,7 @@ impl AppController {
             port,
             owned,
             secret,
+            keychain_unauthorized,
         };
         let backend: Arc<dyn DiagnosticBackend> = match &self.diagnostic_backend {
             Some(backend) => Arc::clone(backend),
@@ -704,6 +737,7 @@ mod tests {
             port: 8783,
             owned: true,
             secret: "CANARY_SECRET".into(),
+            keychain_unauthorized: false,
         };
         let report = diagnostics
             .run(context, Arc::new(FakeBackend))
@@ -724,6 +758,7 @@ mod tests {
             port: 8783,
             owned: false,
             secret: String::new(),
+            keychain_unauthorized: false,
         };
         assert_eq!(
             diagnostics
@@ -819,5 +854,86 @@ mod tests {
             .unwrap()
             .text
             .contains("No fresh"));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn diagnostics_models_step_reports_unauthorized_when_keychain_locked() {
+        use crate::app_state::ProxyKeyVaultBackend;
+        use crate::models::{ErrorCode, ErrorPayload};
+        use crate::platform::vault::{ProxyKeyLoaded, RotatedProxyKey};
+        use crate::store::Store;
+
+        struct LockedVault;
+        impl ProxyKeyVaultBackend for LockedVault {
+            fn load_or_init(&self, _store: &Store) -> Result<ProxyKeyLoaded, ErrorPayload> {
+                Err(ErrorPayload::new(
+                    ErrorCode::ErrCredentialStore,
+                    "Apple Keychain is locked",
+                ))
+            }
+            fn read(&self, _store: &Store) -> Result<String, ErrorPayload> {
+                Err(ErrorPayload::new(
+                    ErrorCode::ErrCredentialStore,
+                    "Apple Keychain is locked",
+                ))
+            }
+            fn rotate(&self, _store: &Store) -> Result<RotatedProxyKey, ErrorPayload> {
+                Err(ErrorPayload::new(
+                    ErrorCode::ErrCredentialStore,
+                    "Apple Keychain is locked",
+                ))
+            }
+            fn restore(&self, _store: &Store, _prev: Option<&[u8]>) -> Result<(), ErrorPayload> {
+                Ok(())
+            }
+        }
+
+        let diagnostics = Diagnostics::default();
+        let unit_report = diagnostics
+            .run(
+                DiagnosticContext {
+                    account_id: None,
+                    setup: CliSetupInfo::empty(ToolId::Codex),
+                    profile: None,
+                    port: 8783,
+                    owned: false,
+                    secret: String::new(),
+                    keychain_unauthorized: true,
+                },
+                Arc::new(FakeBackend),
+            )
+            .await
+            .unwrap();
+        let unit_models = unit_report
+            .steps
+            .iter()
+            .find(|s| s.key == DiagnosticKey::Models)
+            .unwrap();
+        assert_eq!(unit_models.status, DiagnosticStatus::Fail);
+        assert_eq!(unit_models.code, Some(DiagnosticCode::Unauthorized));
+
+        let root = std::env::temp_dir().join(format!(
+            "aisw-diag-kc-unauth-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let store = Store::for_test(root.clone()).unwrap();
+        let mut controller = AppController::new(store, Arc::new(crate::models::NoopEventSink));
+        controller.vault_backend = Arc::new(LockedVault);
+        controller.diagnostic_backend = Some(Arc::new(FakeBackend));
+        let report = controller
+            .run_diagnostics(DiagnosticQuery { account_id: None })
+            .await
+            .unwrap();
+        let models_step = report
+            .steps
+            .iter()
+            .find(|s| s.key == DiagnosticKey::Models)
+            .unwrap();
+        assert_eq!(models_step.status, DiagnosticStatus::Fail);
+        assert_eq!(models_step.code, Some(DiagnosticCode::Unauthorized));
+        assert!(!serde_json::to_string(&report).unwrap().contains("aisw_"));
+        drop(controller);
+        let _ = std::fs::remove_dir_all(root);
     }
 }

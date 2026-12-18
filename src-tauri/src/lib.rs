@@ -6,6 +6,7 @@ pub mod models;
 pub mod ops;
 pub mod ops_ipc;
 pub mod ops_store;
+pub mod platform;
 pub mod prime;
 pub mod proxy;
 pub mod quota;
@@ -18,10 +19,6 @@ pub mod store;
 pub mod telemetry;
 pub mod tray;
 pub mod usage;
-pub mod win_cli;
-pub mod win_junction;
-pub mod win_registry;
-pub mod win_vault;
 
 use app_state::AppController;
 use models::{
@@ -403,17 +400,54 @@ async fn window_control(
 }
 
 pub fn run() {
-    tauri::Builder::default()
+    let builder = tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
             if !args.iter().any(|a| a == "--minimized") {
                 tray::show_main_window(app);
             }
-        }))
+        }));
+
+    #[cfg(target_os = "macos")]
+    let builder = builder
+        .plugin(tauri_plugin_autostart::init(
+            tauri_plugin_autostart::MacosLauncher::LaunchAgent,
+            Some(vec!["--minimized"]),
+        ))
+        .on_menu_event(|app, event| match event.id().as_ref() {
+            "app:settings" => {
+                tray::show_main_window(app);
+                if let Some(ctrl) = app.try_state::<Arc<AppController>>() {
+                    if let Some(ev) =
+                        AppController::build_navigate_event(Some(models::AppTab::Settings), None)
+                    {
+                        ctrl.sink.emit_navigate_tab(&ev);
+                    }
+                }
+            }
+            "window:close" => {
+                if let Some(w) = app.get_webview_window("main") {
+                    let _ = w.hide();
+                }
+            }
+            "app:quit" => {
+                tray::trigger_quit(app);
+            }
+            _ => {}
+        });
+
+    builder
         .plugin(
             tauri::plugin::Builder::<tauri::Wry, ()>::new("ai-switcher-state")
                 .setup(|app, _api| {
                     let store = Store::new()?;
                     let sink: Arc<dyn AppEventSink> = Arc::new(TauriEventSink { app: app.clone() });
+                    #[cfg(target_os = "macos")]
+                    let controller = Arc::new(AppController::new(store, sink).with_startup_backend(
+                        Arc::new(crate::platform::startup::TauriAutostartBackend::new(
+                            app.clone(),
+                        )),
+                    ));
+                    #[cfg(not(target_os = "macos"))]
                     let controller = Arc::new(AppController::new(store, sink));
                     app.manage(controller);
                     app.manage(tray::TrayVisibilityState::default());
@@ -425,6 +459,75 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_notification::init())
         .setup(|app| {
+            #[cfg(target_os = "macos")]
+            {
+                crate::platform::system::init_system_monitors();
+
+                use tauri::menu::{Menu, MenuItem, PredefinedMenuItem, Submenu};
+                let settings_item = MenuItem::with_id(
+                    app,
+                    "app:settings",
+                    "Settings...",
+                    true,
+                    Some("CmdOrCtrl+,"),
+                )?;
+                let quit_item = MenuItem::with_id(
+                    app,
+                    "app:quit",
+                    "Quit AI Switcher",
+                    true,
+                    Some("CmdOrCtrl+Q"),
+                )?;
+                let close_win_item = MenuItem::with_id(
+                    app,
+                    "window:close",
+                    "Close Window",
+                    true,
+                    Some("CmdOrCtrl+W"),
+                )?;
+                let app_menu = Submenu::with_items(
+                    app,
+                    "AI Account Switcher",
+                    true,
+                    &[
+                        &settings_item,
+                        &PredefinedMenuItem::separator(app)?,
+                        &PredefinedMenuItem::services(app, None)?,
+                        &PredefinedMenuItem::separator(app)?,
+                        &PredefinedMenuItem::hide(app, None)?,
+                        &PredefinedMenuItem::hide_others(app, None)?,
+                        &PredefinedMenuItem::show_all(app, None)?,
+                        &PredefinedMenuItem::separator(app)?,
+                        &quit_item,
+                    ],
+                )?;
+                let edit_menu = Submenu::with_items(
+                    app,
+                    "Edit",
+                    true,
+                    &[
+                        &PredefinedMenuItem::undo(app, None)?,
+                        &PredefinedMenuItem::redo(app, None)?,
+                        &PredefinedMenuItem::separator(app)?,
+                        &PredefinedMenuItem::cut(app, None)?,
+                        &PredefinedMenuItem::copy(app, None)?,
+                        &PredefinedMenuItem::paste(app, None)?,
+                        &PredefinedMenuItem::select_all(app, None)?,
+                    ],
+                )?;
+                let window_menu = Submenu::with_items(
+                    app,
+                    "Window",
+                    true,
+                    &[
+                        &close_win_item,
+                        &PredefinedMenuItem::minimize(app, None)?,
+                    ],
+                )?;
+                let menu = Menu::with_items(app, &[&app_menu, &edit_menu, &window_menu])?;
+                app.set_menu(menu)?;
+            }
+
             let controller = Arc::clone(&*app.state::<Arc<AppController>>());
             let store = controller.store.clone();
             let sink = Arc::clone(&controller.sink);
@@ -491,6 +594,9 @@ pub fn run() {
                     }
                     if *shutdown_rx.borrow() {
                         break;
+                    }
+                    if crate::platform::system::is_sleeping() {
+                        continue;
                     }
                     tokio::select! {
                         biased;
@@ -571,6 +677,7 @@ pub fn run() {
             ops_ipc::clear_telemetry,
             ops_ipc::export_usage,
             ops_ipc::retry_wakeup,
+            ops_ipc::get_antigravity_login_status,
             load_snapshot,
             get_snapshot,
             refresh_all_quotas,
@@ -599,6 +706,25 @@ pub fn run() {
             window_control,
             update_cli_tool,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running tauri application");
+        .build(tauri::generate_context!())
+        .expect("error while building tauri application")
+        .run(|app_handle, event| match event {
+            #[cfg(target_os = "macos")]
+            tauri::RunEvent::Reopen {
+                has_visible_windows,
+                ..
+            } if !has_visible_windows => {
+                tray::show_main_window(app_handle);
+            }
+            tauri::RunEvent::ExitRequested { api, code, .. }
+                if code.is_none()
+                    && app_handle
+                        .try_state::<Arc<AppController>>()
+                        .is_some_and(|c| !c.is_shutdown_complete()) =>
+            {
+                api.prevent_exit();
+                tray::trigger_quit(app_handle);
+            }
+            _ => {}
+        });
 }

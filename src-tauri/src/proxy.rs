@@ -807,10 +807,10 @@ pub fn sanitize_codex_body(body: &mut Value) {
     if let Some(object) = body.as_object_mut() {
         object.insert("store".to_string(), Value::Bool(false));
         object.insert("stream".to_string(), Value::Bool(true));
-        if !object
+        if object
             .get("instructions")
             .and_then(Value::as_str)
-            .is_some_and(|s| !s.trim().is_empty())
+            .is_none_or(|s| s.trim().is_empty())
         {
             object.insert(
                 "instructions".to_string(),

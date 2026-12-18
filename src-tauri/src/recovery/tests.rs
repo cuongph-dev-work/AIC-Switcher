@@ -119,8 +119,8 @@ async fn foreign_port_is_terminal_and_never_receives_a_key() {
 
 struct FakeVault;
 impl crate::app_state::ProxyKeyVaultBackend for FakeVault {
-    fn load_or_init(&self, _: &Store) -> Result<crate::win_vault::ProxyKeyLoaded, ErrorPayload> {
-        Ok(crate::win_vault::ProxyKeyLoaded {
+    fn load_or_init(&self, _: &Store) -> Result<crate::platform::vault::ProxyKeyLoaded, ErrorPayload> {
+        Ok(crate::platform::vault::ProxyKeyLoaded {
             secret: "synthetic-key".into(),
             key_prefix: "synthetic".into(),
             key_last4: "-key".into(),
@@ -129,7 +129,7 @@ impl crate::app_state::ProxyKeyVaultBackend for FakeVault {
     fn read(&self, _: &Store) -> Result<String, ErrorPayload> {
         Ok("synthetic-key".into())
     }
-    fn rotate(&self, _: &Store) -> Result<crate::win_vault::RotatedProxyKey, ErrorPayload> {
+    fn rotate(&self, _: &Store) -> Result<crate::platform::vault::RotatedProxyKey, ErrorPayload> {
         unreachable!()
     }
     fn restore(&self, _: &Store, _: Option<&[u8]>) -> Result<(), ErrorPayload> {
@@ -342,7 +342,7 @@ async fn latest_stop_wins_while_recovery_is_waiting_for_the_vault() {
         fn load_or_init(
             &self,
             store: &Store,
-        ) -> Result<crate::win_vault::ProxyKeyLoaded, ErrorPayload> {
+        ) -> Result<crate::platform::vault::ProxyKeyLoaded, ErrorPayload> {
             self.entered.notify_one();
             let (lock, wake) = &*self.release;
             let guard = lock.lock().unwrap();
@@ -354,7 +354,7 @@ async fn latest_stop_wins_while_recovery_is_waiting_for_the_vault() {
         fn read(&self, store: &Store) -> Result<String, ErrorPayload> {
             FakeVault.read(store)
         }
-        fn rotate(&self, store: &Store) -> Result<crate::win_vault::RotatedProxyKey, ErrorPayload> {
+        fn rotate(&self, store: &Store) -> Result<crate::platform::vault::RotatedProxyKey, ErrorPayload> {
             FakeVault.rotate(store)
         }
         fn restore(&self, store: &Store, bytes: Option<&[u8]>) -> Result<(), ErrorPayload> {

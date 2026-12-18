@@ -27,6 +27,9 @@ interface AppShellProps {
 }
 
 function getAgyRailSubtitle(snapshot: AppSnapshot): string {
+  if (snapshot.platformCapabilities && !snapshot.platformCapabilities.supportsAgySwitch) {
+    return snapshot.toolSetups.antigravity.detected ? "Manual mode" : "Not found";
+  }
   const activeId = snapshot.activeAntigravityAccountId;
   if (!activeId) {
     return "Not signed in";
@@ -72,14 +75,22 @@ export function AppShell({
   const proxyMeta = getProxyStatusMeta(proxyStatus, proxyConfig.port);
   const proxyStateLabel = proxyMeta.label;
   const proxySubline = proxyMeta.shellSubline;
+  const { supportsCliUpdate } = snapshot.platformCapabilities;
   const hasCliUpdate =
-    snapshot.toolSetups.codex.updateAvailable ||
-    snapshot.toolSetups.antigravity.updateAvailable;
+    (supportsCliUpdate.codex && snapshot.toolSetups.codex.updateAvailable) ||
+    (supportsCliUpdate.agy && snapshot.toolSetups.antigravity.updateAvailable);
 
   const primaryWarning = !activeAlert && visibleWarnings.length > 0 ? visibleWarnings[0] : null;
   const secondaryWarnings = activeAlert
     ? visibleWarnings
     : visibleWarnings.slice(1);
+
+  const usesNativeWindowControls =
+    snapshot.platformCapabilities?.usesNativeWindowControls ?? false;
+  const settingsSubtitle =
+    snapshot.platformCapabilities?.os === "macos"
+      ? "CLI & macOS"
+      : "CLI & Windows";
 
   return (
     <div className="app-shell">
@@ -98,45 +109,47 @@ export function AppShell({
           </span>
         </div>
         <div className="titlebar-drag-spacer" data-tauri-drag-region />
-        <div className="titlebar-controls">
-          <button
-            type="button"
-            className="win-btn win-btn--tray"
-            data-testid="win-hide-tray-btn"
-            title="Minimize to tray"
-            aria-label="Minimize to tray"
-            onClick={() => onWindowControl("hide_to_tray")}
-          >
-            <ArrowDownToLine size={13} />
-          </button>
-          <button
-            type="button"
-            className="win-btn"
-            data-testid="win-minimize-btn"
-            aria-label="Minimize window"
-            onClick={() => onWindowControl("minimize")}
-          >
-            <Minus size={14} />
-          </button>
-          <button
-            type="button"
-            className="win-btn"
-            data-testid="win-maximize-btn"
-            aria-label="Maximize or restore window"
-            onClick={() => onWindowControl("maximize_toggle")}
-          >
-            <Square size={12} />
-          </button>
-          <button
-            type="button"
-            className="win-btn win-btn--close"
-            data-testid="win-close-btn"
-            aria-label="Close window"
-            onClick={() => onWindowControl("close")}
-          >
-            <X size={14} />
-          </button>
-        </div>
+        {!usesNativeWindowControls ? (
+          <div className="titlebar-controls">
+            <button
+              type="button"
+              className="win-btn win-btn--tray"
+              data-testid="win-hide-tray-btn"
+              title="Minimize to tray"
+              aria-label="Minimize to tray"
+              onClick={() => onWindowControl("hide_to_tray")}
+            >
+              <ArrowDownToLine size={13} />
+            </button>
+            <button
+              type="button"
+              className="win-btn"
+              data-testid="win-minimize-btn"
+              aria-label="Minimize window"
+              onClick={() => onWindowControl("minimize")}
+            >
+              <Minus size={14} />
+            </button>
+            <button
+              type="button"
+              className="win-btn"
+              data-testid="win-maximize-btn"
+              aria-label="Maximize or restore window"
+              onClick={() => onWindowControl("maximize_toggle")}
+            >
+              <Square size={12} />
+            </button>
+            <button
+              type="button"
+              className="win-btn win-btn--close"
+              data-testid="win-close-btn"
+              aria-label="Close window"
+              onClick={() => onWindowControl("close")}
+            >
+              <X size={14} />
+            </button>
+          </div>
+        ) : null}
       </header>
 
       <div className="shell-body">
@@ -270,7 +283,7 @@ export function AppShell({
                     />
                   ) : null}
                 </span>
-                <span className="nav-item-subtitle">CLI &amp; Windows</span>
+                <span className="nav-item-subtitle">{settingsSubtitle}</span>
               </span>
             </button>
           </div>

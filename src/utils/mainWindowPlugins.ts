@@ -33,6 +33,7 @@ export async function copyPreviewWithFallback(
 export async function browseCliExecutable(
   title: string,
   defaultPath?: string | null,
+  platformOs?: "windows" | "macos",
 ): Promise<string | null> {
   if (!isTauriRuntime()) {
     const picked = window.prompt(title, defaultPath ?? "");
@@ -43,12 +44,16 @@ export async function browseCliExecutable(
     multiple: false,
     directory: false,
     defaultPath: defaultPath ?? undefined,
-    filters: [
-      {
-        name: "CLI Executables",
-        extensions: ["exe", "cmd", "bat"],
-      },
-    ],
+    ...(platformOs === "macos"
+      ? {}
+      : {
+          filters: [
+            {
+              name: "CLI Executables",
+              extensions: ["exe", "cmd", "bat"],
+            },
+          ],
+        }),
   });
   return typeof selected === "string" && selected.trim() ? selected : null;
 }

@@ -15,59 +15,10 @@ const COALESCE: Duration = Duration::from_secs(10);
 const ATTEMPT_BUDGET: Duration = Duration::from_secs(30);
 const RETRY_WAITS: [Duration; 2] = [Duration::from_secs(5), Duration::from_secs(20)];
 
-#[derive(Clone, Copy)]
-pub(crate) struct PlatformSample {
-    pub(crate) uptime_ms: u64,
-    pub(crate) active_ms: u64,
-    pub(crate) online: Option<bool>,
-}
-
-fn platform_sample() -> PlatformSample {
-    #[cfg(windows)]
-    {
-        use windows_sys::Win32::{
-            NetworkManagement::IpHelper::GetNetworkConnectivityHint,
-            Networking::WinSock::{NetworkConnectivityLevelHintNone, NL_NETWORK_CONNECTIVITY_HINT},
-            System::{
-                SystemInformation::GetTickCount64, WindowsProgramming::QueryUnbiasedInterruptTime,
-            },
-        };
-        let mut active = 0;
-        let mut network = std::mem::MaybeUninit::<NL_NETWORK_CONNECTIVITY_HINT>::zeroed();
-        // Both APIs write fixed-size process-local output buffers and retain no pointers.
-        let (uptime, unbiased_ok, network_ok) = unsafe {
-            (
-                GetTickCount64(),
-                QueryUnbiasedInterruptTime(&mut active) != 0,
-                GetNetworkConnectivityHint(network.as_mut_ptr()) == 0,
-            )
-        };
-        let online = network_ok.then(|| unsafe {
-            network.assume_init().ConnectivityLevel != NetworkConnectivityLevelHintNone
-        });
-        PlatformSample {
-            uptime_ms: uptime,
-            active_ms: if unbiased_ok { active / 10_000 } else { uptime },
-            online,
-        }
-    }
-    #[cfg(not(windows))]
-    {
-        static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
-        let elapsed = START
-            .get_or_init(std::time::Instant::now)
-            .elapsed()
-            .as_millis() as u64;
-        PlatformSample {
-            uptime_ms: elapsed,
-            active_ms: elapsed,
-            online: None,
-        }
-    }
-}
+pub(crate) use crate::platform::PlatformSample;
 
 pub(crate) fn scheduler_sample() -> (u64, Option<bool>) {
-    let sample = platform_sample();
+    let sample = crate::platform::system::platform_sample();
     (sample.active_ms, sample.online)
 }
 
@@ -425,7 +376,7 @@ pub(crate) async fn episode(controller: Arc<AppController>, since: Instant) {
 }
 
 pub async fn run(controller: Arc<AppController>) {
-    run_with_samples(controller, platform_sample).await;
+    run_with_samples(controller, crate::platform::system::platform_sample).await;
 }
 
 async fn run_with_samples(
@@ -441,7 +392,23 @@ async fn run_with_samples(
     let mut task = crate::runtime::AbortOnDrop(None);
     let mut last_report = None;
     loop {
-        tokio::select! { biased; _ = shutdown.changed() => break, _ = interval.tick() => {} }
+        tokio::select! {
+            biased;
+            _ = shutdown.changed() => break,
+            _ = crate::platform::system::wait_for_system_event() => {},
+            _ = interval.tick() => {},
+        }
+        if crate::platform::system::is_sleeping() {
+            if task.is_finished() {
+                if let Some(done) = task.take() {
+                    if done.await.is_err() {
+                        set_state(&controller, RecoveryState::Degraded);
+                    }
+                }
+                controller.recovery.finish_episode();
+            }
+            continue;
+        }
         let before = controller.recovery.interruption_epoch();
         controller.recovery.observe(sample(), Instant::now());
         if controller.recovery.interruption_epoch() != before {

@@ -57,6 +57,31 @@ describe("message catalog, error mapping, and edge helpers", () => {
       mapErrorToMessage("import_default", { code: "ERR_NOT_FOUND", message: "missing" }),
     ).toBe(MESSAGES.MSG24);
     expect(
+      mapErrorToMessage(
+        "import_default",
+        {
+          code: "ERR_NOT_FOUND",
+          message:
+            "Không tìm thấy tệp auth.json tại ~/.codex (trên macOS, Codex CLI có thể lưu đăng nhập trong Apple Keychain).",
+        },
+        { platformOs: "macos" },
+      ),
+    ).toContain("Apple Keychain");
+    expect(
+      mapErrorToMessage(
+        "proxy_key",
+        { code: "ERR_CREDENTIAL_STORE", message: "disk write error" },
+        { platformOs: "macos" },
+      ),
+    ).toBe("disk write error");
+    expect(
+      mapErrorToMessage(
+        "proxy_toggle",
+        { code: "ERR_CREDENTIAL_STORE", message: "" },
+        { platformOs: "macos" },
+      ),
+    ).toContain("Apple Keychain");
+    expect(
       mapErrorToMessage("import_default", { code: "ERR_CONFLICT", message: "dup" }),
     ).toBe(MESSAGES.MSG25);
 

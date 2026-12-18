@@ -1,169 +1,28 @@
+use super::process::{
+    run_command_with_timeout, system_cmd_exe, ManagedProcess, ProcessJob,
+};
 use crate::models::{
     is_version_outdated, CliSetupInfo, CliSetupSource, ErrorCode, ErrorPayload, ToolId,
     ToolSetupsSnapshot, MSG15_INVALID_CLI_PATH,
 };
-use crate::redact::redact_and_truncate;
+pub use crate::platform::types::{AgyAction, CodexAction};
+use crate::platform::types::{
+    extract_cli_failure_detail, has_unsafe_cli_chars, normalize_lexical_path,
+    CodexInstallSource, CLI_FAST_TIMEOUT,
+};
 use std::env;
 use std::ffi::OsStr;
 use std::fs;
-use std::io::Read;
-use std::os::windows::io::AsRawHandle;
 use std::os::windows::process::CommandExt;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
-use std::ptr;
-use std::sync::mpsc;
-use std::time::{Duration, Instant};
-use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
-use windows_sys::Win32::System::JobObjects::{
-    AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
-    SetInformationJobObject, TerminateJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
-    JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
-};
-use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
+use std::time::Duration;
 use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
-
-pub const CLI_FAST_TIMEOUT: Duration = Duration::from_secs(5);
-pub const CLI_SLOW_TIMEOUT: Duration = Duration::from_secs(15);
-pub const CLI_UPDATE_TIMEOUT: Duration = Duration::from_secs(180);
-pub const MAX_CLI_OUTPUT_BYTES: usize = 4 * 1024 * 1024;
-
-pub struct ProcessJob(HANDLE);
-
-// SAFETY: Win32 job handles are kernel objects safe to transfer/close across threads.
-unsafe impl Send for ProcessJob {}
-unsafe impl Sync for ProcessJob {}
-
-impl ProcessJob {
-    pub fn attach(child: &Child) -> Option<Self> {
-        let job = unsafe { CreateJobObjectW(ptr::null(), ptr::null()) };
-        if job.is_null() || job == INVALID_HANDLE_VALUE {
-            return None;
-        }
-        let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { std::mem::zeroed() };
-        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-        let set_ok = unsafe {
-            SetInformationJobObject(
-                job,
-                JobObjectExtendedLimitInformation,
-                &info as *const _ as *const _,
-                std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
-            )
-        };
-        if set_ok == 0 {
-            unsafe { CloseHandle(job) };
-            return None;
-        }
-        let proc_handle = child.as_raw_handle() as HANDLE;
-        let assign_ok = unsafe { AssignProcessToJobObject(job, proc_handle) };
-        if assign_ok == 0 {
-            unsafe { CloseHandle(job) };
-            return None;
-        }
-        Some(Self(job))
-    }
-
-    pub fn terminate(&self) {
-        if !self.0.is_null() && self.0 != INVALID_HANDLE_VALUE {
-            unsafe {
-                TerminateJobObject(self.0, 1);
-            }
-        }
-    }
-}
-
-impl Drop for ProcessJob {
-    fn drop(&mut self) {
-        if !self.0.is_null() && self.0 != INVALID_HANDLE_VALUE {
-            unsafe {
-                CloseHandle(self.0);
-            }
-            self.0 = ptr::null_mut();
-        }
-    }
-}
-
-pub struct ManagedProcess {
-    pub child: Child,
-    pub job: Option<ProcessJob>,
-}
-
-impl ManagedProcess {
-    pub fn try_wait_exited(&mut self) -> Result<Option<bool>, std::io::Error> {
-        match self.child.try_wait()? {
-            Some(status) => Ok(Some(status.success())),
-            None => Ok(None),
-        }
-    }
-
-    pub fn kill_and_wait(&mut self) {
-        kill_process_tree(&mut self.child, self.job.as_ref());
-        self.job.take();
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum CodexAction {
-    Version,
-    Login,
-    AppServerStdio,
-}
-
-impl CodexAction {
-    pub fn args(self) -> &'static [&'static str] {
-        match self {
-            CodexAction::Version => &["--version"],
-            CodexAction::Login => &["login"],
-            CodexAction::AppServerStdio => &["app-server", "--stdio"],
-        }
-    }
-
-    pub fn is_background(self) -> bool {
-        !matches!(self, CodexAction::Login)
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum AgyAction {
-    Version,
-    Login,
-    LoginStatus,
-    Logout,
-    UsageJson,
-    Update,
-}
-
-impl AgyAction {
-    pub fn args(self) -> &'static [&'static str] {
-        match self {
-            AgyAction::Version => &["--version"],
-            AgyAction::Login => &["login"],
-            AgyAction::LoginStatus => &["login", "--status"],
-            AgyAction::Logout => &["logout"],
-            AgyAction::UsageJson => &["usage", "--json"],
-            AgyAction::Update => &["update"],
-        }
-    }
-
-    pub fn is_background(self) -> bool {
-        !matches!(self, AgyAction::Login)
-    }
-}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ResolvedNodeShim {
     pub node_exe: PathBuf,
     pub script_js: PathBuf,
-}
-
-fn has_unsafe_cli_chars(s: &str) -> bool {
-    s.chars().any(|c| {
-        c.is_control()
-            || matches!(
-                c,
-                '&' | '|' | ';' | '>' | '<' | '^' | '%' | '!' | '"' | '\'' | '`'
-            )
-    })
 }
 
 fn is_supported_cli_ext(path: &Path) -> bool {
@@ -172,7 +31,7 @@ fn is_supported_cli_ext(path: &Path) -> bool {
         .is_some_and(|ext| matches!(ext.to_ascii_lowercase().as_str(), "exe" | "cmd" | "bat"))
 }
 
-fn is_safe_local_drive_path(path: &str) -> bool {
+pub(crate) fn is_safe_local_drive_path(path: &str) -> bool {
     if has_unsafe_cli_chars(path) {
         return false;
     }
@@ -221,25 +80,6 @@ fn strip_dp0_prefix(token: &str) -> Option<&str> {
         }
     }
     None
-}
-
-fn normalize_lexical_path(path: &Path) -> PathBuf {
-    let mut out = PathBuf::new();
-    for comp in path.components() {
-        match comp {
-            Component::CurDir => {}
-            Component::ParentDir => {
-                if !matches!(
-                    out.components().next_back(),
-                    Some(Component::RootDir | Component::Prefix(_))
-                ) {
-                    out.pop();
-                }
-            }
-            other => out.push(other.as_os_str()),
-        }
-    }
-    out
 }
 
 pub fn resolve_cmd_script_path(cmd_path: &Path) -> Option<PathBuf> {
@@ -443,113 +283,6 @@ pub fn resolve_codex_native_exe(script_js: &Path) -> Option<PathBuf> {
     validate_contained_exe(vendor, &norm_pkg_root)
 }
 
-fn system_tool_exe(exe_name: &str) -> Option<PathBuf> {
-    let mut buf = [0u16; 260];
-    let len = unsafe { GetSystemDirectoryW(buf.as_mut_ptr(), buf.len() as u32) };
-    let sys_dir = if len > 0 && (len as usize) < buf.len() {
-        Some(String::from_utf16_lossy(&buf[..len as usize]))
-    } else if len as usize >= buf.len() {
-        let mut large = vec![0u16; len as usize + 1];
-        let len2 = unsafe { GetSystemDirectoryW(large.as_mut_ptr(), large.len() as u32) };
-        if len2 > 0 && (len2 as usize) < large.len() {
-            Some(String::from_utf16_lossy(&large[..len2 as usize]))
-        } else {
-            None
-        }
-    } else {
-        None
-    };
-
-    if let Some(dir) = sys_dir {
-        if is_safe_local_drive_path(&dir) {
-            let candidate = PathBuf::from(&dir).join(exe_name);
-            if candidate.to_str().is_some_and(is_safe_local_drive_path) && candidate.is_file() {
-                return Some(candidate);
-            }
-        }
-    }
-
-    if let Some(root) = env::var_os("SystemRoot") {
-        if let Some(root_str) = root.to_str() {
-            if is_safe_local_drive_path(root_str) {
-                let candidate = PathBuf::from(root_str).join("System32").join(exe_name);
-                if candidate.to_str().is_some_and(is_safe_local_drive_path) && candidate.is_file() {
-                    return Some(candidate);
-                }
-            }
-        }
-    }
-
-    let fallback = PathBuf::from(r"C:\Windows\System32").join(exe_name);
-    if fallback.is_file() {
-        Some(fallback)
-    } else {
-        None
-    }
-}
-
-fn system_cmd_exe() -> Option<PathBuf> {
-    system_tool_exe("cmd.exe")
-}
-
-fn wait_child_briefly(child: &mut Child, max_wait: Duration) {
-    let deadline = Instant::now() + max_wait;
-    loop {
-        match child.try_wait() {
-            Ok(Some(_)) | Err(_) => return,
-            Ok(None) => {
-                if Instant::now() >= deadline {
-                    return;
-                }
-                std::thread::sleep(Duration::from_millis(10));
-            }
-        }
-    }
-}
-
-pub fn kill_process_tree(child: &mut Child, job: Option<&ProcessJob>) {
-    if let Some(j) = job {
-        j.terminate();
-    } else {
-        let pid = child.id();
-        if let Some(taskkill) = system_tool_exe("taskkill.exe") {
-            let mut tk = Command::new(taskkill);
-            tk.args(["/F", "/T", "/PID", &pid.to_string()])
-                .creation_flags(CREATE_NO_WINDOW)
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null());
-            if let Ok(mut tk_child) = tk.spawn() {
-                wait_child_briefly(&mut tk_child, Duration::from_millis(800));
-                let _ = tk_child.kill();
-                let _ = tk_child.try_wait();
-            }
-        }
-    }
-    let _ = child.kill();
-    wait_child_briefly(child, Duration::from_millis(500));
-}
-
-fn read_pipe_bounded(mut pipe: impl Read, max_bytes: usize) -> Vec<u8> {
-    let mut buf = Vec::new();
-    let mut chunk = [0u8; 8192];
-    loop {
-        match pipe.read(&mut chunk) {
-            Ok(0) => break,
-            Ok(n) => {
-                if buf.len() < max_bytes {
-                    let avail = max_bytes - buf.len();
-                    let take = n.min(avail);
-                    buf.extend_from_slice(&chunk[..take]);
-                }
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(_) => break,
-        }
-    }
-    buf
-}
-
 fn build_cli_command(
     binary_path: &Path,
     static_args: &[&str],
@@ -607,79 +340,6 @@ fn build_cli_command(
         cmd.env("CODEX_HOME", home);
     }
     Ok(cmd)
-}
-
-fn run_command_with_timeout(mut cmd: Command, timeout: Duration) -> Result<Output, ErrorPayload> {
-    cmd.stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| ErrorPayload::new(ErrorCode::ErrCliMissing, format!("Failed to spawn CLI: {e}")))?;
-    let mut job = ProcessJob::attach(&child);
-
-    let stdout_pipe = child.stdout.take();
-    let stderr_pipe = child.stderr.take();
-
-    let (stdout_tx, stdout_rx) = mpsc::sync_channel::<Vec<u8>>(1);
-    std::thread::spawn(move || {
-        let buf = stdout_pipe
-            .map(|p| read_pipe_bounded(p, MAX_CLI_OUTPUT_BYTES))
-            .unwrap_or_default();
-        let _ = stdout_tx.send(buf);
-    });
-
-    let (stderr_tx, stderr_rx) = mpsc::sync_channel::<Vec<u8>>(1);
-    std::thread::spawn(move || {
-        let buf = stderr_pipe
-            .map(|p| read_pipe_bounded(p, MAX_CLI_OUTPUT_BYTES))
-            .unwrap_or_default();
-        let _ = stderr_tx.send(buf);
-    });
-
-    let deadline = Instant::now() + timeout;
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) => {
-                if Instant::now() >= deadline {
-                    kill_process_tree(&mut child, job.as_ref());
-                    drop(job.take());
-                    let _ = stdout_rx.recv_timeout(Duration::from_millis(300));
-                    let _ = stderr_rx.recv_timeout(Duration::from_millis(300));
-                    return Err(ErrorPayload::new(
-                        ErrorCode::ErrUpstream,
-                        "CLI process timed out",
-                    ));
-                }
-                std::thread::sleep(Duration::from_millis(15));
-            }
-            Err(e) => {
-                kill_process_tree(&mut child, job.as_ref());
-                drop(job.take());
-                let _ = stdout_rx.recv_timeout(Duration::from_millis(300));
-                let _ = stderr_rx.recv_timeout(Duration::from_millis(300));
-                return Err(ErrorPayload::new(
-                    ErrorCode::ErrUpstream,
-                    format!("Failed waiting on CLI process: {e}"),
-                ));
-            }
-        }
-    };
-
-    drop(job.take());
-    let stdout = stdout_rx
-        .recv_timeout(Duration::from_millis(500))
-        .unwrap_or_default();
-    let stderr = stderr_rx
-        .recv_timeout(Duration::from_millis(500))
-        .unwrap_or_default();
-    Ok(Output {
-        status,
-        stdout,
-        stderr,
-    })
 }
 
 pub fn run_codex_action(
@@ -792,19 +452,6 @@ pub fn resolve_npm_cli_js(npm_path: &Path) -> Option<ResolvedNodeShim> {
         node_exe,
         script_js,
     })
-}
-
-fn extract_cli_failure_detail(output: &Output, fallback: &str) -> String {
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let line = stderr
-        .lines()
-        .rev()
-        .map(str::trim)
-        .find(|l| !l.is_empty())
-        .or_else(|| stdout.lines().rev().map(str::trim).find(|l| !l.is_empty()))
-        .unwrap_or(fallback);
-    redact_and_truncate(line, 240)
 }
 
 pub fn run_codex_npm_update(
@@ -966,6 +613,20 @@ pub fn default_codex_config_dir() -> Option<String> {
         .map(PathBuf::from)
         .or_else(|| directories::BaseDirs::new().map(|d| d.home_dir().to_path_buf()))
         .map(|home| home.join(".codex").to_string_lossy().to_string())
+}
+
+pub fn detect_codex_install_source(_binary_path: Option<&Path>) -> CodexInstallSource {
+    CodexInstallSource::Npm
+}
+
+pub fn prepare_isolated_codex_config(default_dir: Option<&Path>, prep_dir: &Path) -> std::io::Result<()> {
+    if let Some(def) = default_dir {
+        let src_toml = def.join("config.toml");
+        if src_toml.is_file() {
+            let _ = fs::copy(&src_toml, prep_dir.join("config.toml"));
+        }
+    }
+    Ok(())
 }
 
 fn collect_codex_candidates() -> Vec<(PathBuf, CliSetupSource)> {
@@ -1141,6 +802,7 @@ pub fn detect_cli_setups(existing: Option<&ToolSetupsSnapshot>) -> ToolSetupsSna
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::platform::types::{read_pipe_bounded, MAX_CLI_OUTPUT_BYTES};
     use uuid::Uuid;
 
     fn temp_dir(tag: &str) -> PathBuf {
@@ -1237,7 +899,6 @@ endLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & "%_prog%"  "%dp0%\node_
             fs::canonicalize(&js_file).unwrap()
         );
 
-        // Also test custom batch fallback when no .js file is wrapped (inside a path with spaces).
         let custom_cmd = shim_dir.join("custom agy.bat");
         fs::write(&custom_cmd, "@echo off\r\necho agy-batch %1\r\n").unwrap();
         let out = run_agy_action(&custom_cmd, AgyAction::Version, CLI_FAST_TIMEOUT).unwrap();
@@ -1353,7 +1014,6 @@ echo "%~dp0\node_modules\@openai\codex\bin\codex.js"
             );
         }
 
-        // Valid fnm/npm style shim must still resolve cleanly.
         let fnm_cmd = shim_dir.join("codex.cmd");
         fs::write(
             &fnm_cmd,
@@ -1393,7 +1053,6 @@ REM ignore "%~dp0..\escape.js"
         let found = find_node_exe_in_paths(&cmd_dir, Some(path_list.as_os_str())).unwrap();
         assert_eq!(found, safe_node);
 
-        // When PATH only contains relative or UNC entries, nothing is returned.
         let unsafe_only = env::join_paths([
             PathBuf::from("."),
             PathBuf::from("relative\\dir"),
@@ -1423,7 +1082,7 @@ REM ignore "%~dp0..\escape.js"
         )
         .unwrap();
 
-        let started = Instant::now();
+        let started = std::time::Instant::now();
         let err = probe_cli_version_with_timeout(
             ToolId::Codex,
             &slow_bat,
@@ -1437,7 +1096,6 @@ REM ignore "%~dp0..\escape.js"
         assert_eq!(err.code, ErrorCode::ErrCliMissing);
         assert_eq!(err.message, MSG15_INVALID_CLI_PATH);
 
-        // Verify read_pipe_bounded enforces MAX_CLI_OUTPUT_BYTES cap without truncating smaller payloads.
         let large = vec![b'A'; MAX_CLI_OUTPUT_BYTES + 1024];
         let bounded = read_pipe_bounded(std::io::Cursor::new(large), MAX_CLI_OUTPUT_BYTES);
         assert_eq!(bounded.len(), MAX_CLI_OUTPUT_BYTES);
@@ -1514,13 +1172,11 @@ REM ignore "%~dp0..\escape.js"
         assert_eq!(resolve_codex_native_exe(&other_js), None);
         assert_eq!(resolve_codex_native_exe(&codex_js), None);
 
-        // 3. Fallback: vendor directory inside @openai/codex
         let vendor_exe = codex_pkg.join("vendor").join(triple).join("bin/codex.exe");
         fs::create_dir_all(vendor_exe.parent().unwrap()).unwrap();
         fs::write(&vendor_exe, b"").unwrap();
         assert_eq!(resolve_codex_native_exe(&codex_js), Some(vendor_exe));
 
-        // 2. Higher precedence: hoisted sibling @openai/codex-win32-*
         let hoisted_exe = openai_dir
             .join(pkg_dir)
             .join("vendor")
@@ -1530,7 +1186,6 @@ REM ignore "%~dp0..\escape.js"
         fs::write(&hoisted_exe, b"").unwrap();
         assert_eq!(resolve_codex_native_exe(&codex_js), Some(hoisted_exe));
 
-        // 1. Highest precedence: nested node_modules/@openai/codex-win32-*
         let nested_exe = codex_pkg
             .join("node_modules/@openai")
             .join(pkg_dir)

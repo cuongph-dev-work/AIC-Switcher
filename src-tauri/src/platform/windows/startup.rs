@@ -72,7 +72,6 @@ fn validate_startup_exe_path(exe_path: &Path) -> Result<String, ErrorPayload> {
     if raw.chars().any(char::is_control) || raw.contains('"') {
         return Err(err());
     }
-    // Trailing backslash before the closing quote would escape the quote in CreateProcess parsing.
     if raw.ends_with('\\') || raw.ends_with('/') {
         return Err(err());
     }
@@ -160,7 +159,6 @@ mod tests {
 
         set_launch_on_startup_at(&test_subkey, STARTUP_VALUE_NAME, &fake_exe, false).unwrap();
         assert!(!is_launch_on_startup_enabled_at(&test_subkey, STARTUP_VALUE_NAME).unwrap());
-        // Disabling again when already absent must succeed.
         set_launch_on_startup_at(&test_subkey, STARTUP_VALUE_NAME, &fake_exe, false).unwrap();
     }
 

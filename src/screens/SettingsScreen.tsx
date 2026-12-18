@@ -13,6 +13,11 @@ import type {
 } from "../types";
 import { browseCliExecutable } from "../utils/mainWindowPlugins";
 import { mapErrorToMessage } from "../utils/messages";
+import {
+  checkNotificationPermission,
+  requestNotificationPermission,
+  type NotificationPermissionState,
+} from "../utils/notifications";
 import { validateProxyMaxBodyMb, validateProxyPort } from "../utils/validation";
 
 interface SettingsScreenProps {
@@ -31,6 +36,30 @@ type BooleanSettingKey =
   | "launchOnStartup"
   | "minimizeToTrayOnClose";
 
+function getMacosManualUpdateHint(
+  toolId: "codex" | "antigravity",
+  binaryPath: string | null,
+): string {
+  if (toolId !== "codex") {
+    return "Update agy CLI manually via the official Antigravity installer.";
+  }
+  const pathLower = (binaryPath ?? "").toLowerCase();
+  if (pathLower.includes("/.volta/")) {
+    return "Update manually: volta install @openai/codex@latest";
+  }
+  if (pathLower.includes("/node_modules/")) {
+    return "Update Codex using your npm global installation or reinstall npm.";
+  }
+  if (
+    pathLower.includes("/opt/homebrew/") ||
+    pathLower.includes("/cellar/") ||
+    pathLower.includes("/usr/local/homebrew/")
+  ) {
+    return "Update manually: brew upgrade codex";
+  }
+  return "Update Codex using your original installer (Homebrew/Volta/npm).";
+}
+
 export function SettingsScreen({
   snapshot,
   opsUnauthorized = false,
@@ -41,6 +70,16 @@ export function SettingsScreen({
   onOpenDiagnostics,
 }: SettingsScreenProps) {
   const savedMaxBodyMb = Math.round(snapshot.proxyConfig.maxBodyBytes / 1_048_576);
+  const platformOs = snapshot.platformCapabilities?.os ?? "windows";
+  const isMac = platformOs === "macos";
+  const supportsCliUpdate = snapshot.platformCapabilities?.supportsCliUpdate ?? {
+    codex: true,
+    agy: true,
+  };
+  const supportsNotifications =
+    snapshot.platformCapabilities?.supportsNotifications ?? false;
+  const [notifPermission, setNotifPermission] =
+    useState<NotificationPermissionState>("unsupported");
 
   const [redetecting, setRedetecting] = useState(false);
   const [busyCliTools, setBusyCliTools] = useState<Set<ToolId>>(() => new Set());
@@ -85,6 +124,19 @@ export function SettingsScreen({
       mountedRef.current = false;
     };
   }, []);
+
+  useEffect(() => {
+    if (!isMac || !supportsNotifications) return;
+    let active = true;
+    void checkNotificationPermission().then((state) => {
+      if (active && mountedRef.current) {
+        setNotifPermission(state);
+      }
+    });
+    return () => {
+      active = false;
+    };
+  }, [isMac, supportsNotifications]);
 
   useEffect(() => {
     setPortInput(String(snapshot.proxyConfig.port));
@@ -198,7 +250,7 @@ export function SettingsScreen({
     try {
       let picked: string | null = null;
       try {
-        picked = await browseCliExecutable(title, setup.binaryPath);
+        picked = await browseCliExecutable(title, setup.binaryPath, platformOs);
       } catch {
         onShowAlert("Failed to open file picker dialog.", "error", true);
         return;
@@ -466,6 +518,10 @@ export function SettingsScreen({
   ) => {
     const isUpdating = updatingCliTools.has(toolId);
     const rowBusy = busyCliTools.has(toolId) || isUpdating || redetecting;
+    const canInAppUpdate =
+      toolId === "codex" ? supportsCliUpdate.codex : supportsCliUpdate.agy;
+    const manualHint = isMac ? getMacosManualUpdateHint(toolId, setup.binaryPath) : null;
+
     return (
       <div className="settings-row">
         <div className="settings-row-info">
@@ -474,7 +530,10 @@ export function SettingsScreen({
             <span className="plan-pill">
               {setup.detected ? `${setup.source} · ${setup.version ?? "ok"}` : "Not found"}
             </span>
-            {setup.detected && setup.updateAvailable && setup.latestVersion ? (
+            {canInAppUpdate &&
+            setup.detected &&
+            setup.updateAvailable &&
+            setup.latestVersion ? (
               <span
                 className="plan-pill plan-pill--update mono tabular"
                 data-testid={outdatedBadgeTestId}
@@ -489,22 +548,27 @@ export function SettingsScreen({
           >
             {setup.binaryPath ?? "No executable detected"}
           </div>
+          {!canInAppUpdate && setup.detected && manualHint ? (
+            <span className="settings-row-desc">{manualHint}</span>
+          ) : null}
         </div>
         <div className="settings-row-controls">
-          <button
-            type="button"
-            className={`btn btn--sm${setup.updateAvailable ? " btn--primary" : ""}`}
-            data-testid={updateTestId}
-            disabled={!setup.detected || rowBusy}
-            onClick={() => void handleUpdateCli(toolId)}
-          >
-            {isUpdating ? (
-              <RefreshCw size={12} className="spin" />
-            ) : (
-              <ArrowUpCircle size={12} />
-            )}
-            <span>{isUpdating ? "Updating..." : "Update"}</span>
-          </button>
+          {canInAppUpdate ? (
+            <button
+              type="button"
+              className={`btn btn--sm${setup.updateAvailable ? " btn--primary" : ""}`}
+              data-testid={updateTestId}
+              disabled={!setup.detected || rowBusy}
+              onClick={() => void handleUpdateCli(toolId)}
+            >
+              {isUpdating ? (
+                <RefreshCw size={12} className="spin" />
+              ) : (
+                <ArrowUpCircle size={12} />
+              )}
+              <span>{isUpdating ? "Updating..." : "Update"}</span>
+            </button>
+          ) : null}
           <button
             type="button"
             className="btn btn--sm"
@@ -536,7 +600,9 @@ export function SettingsScreen({
         <div>
           <h1 className="page-title">Settings</h1>
           <p className="page-subtitle">
-            CLI paths, Local Codex Proxy, and Windows integration
+            {isMac
+              ? "CLI paths, Local Codex Proxy, and macOS integration"
+              : "CLI paths, Local Codex Proxy, and Windows integration"}
           </p>
         </div>
         {onOpenDiagnostics ? (
@@ -757,24 +823,33 @@ export function SettingsScreen({
         </div>
       </section>
 
-      {/* Group 3: Windows & storage */}
-      <section className="card settings-group" aria-label="Windows and storage">
+      {/* Group 3: Platform & storage */}
+      <section
+        className="card settings-group"
+        aria-label={isMac ? "macOS and storage" : "Windows and storage"}
+      >
         <div className="settings-group-header">
-          <h2 className="settings-group-title">Windows &amp; storage</h2>
+          <h2 className="settings-group-title">
+            {isMac ? "macOS & storage" : "Windows & storage"}
+          </h2>
         </div>
 
         <div className="settings-row">
           <div className="settings-row-info">
-            <span className="settings-row-label">Launch on Windows startup</span>
+            <span className="settings-row-label">
+              {isMac ? "Launch at Login" : "Launch on Windows startup"}
+            </span>
             <span className="settings-row-desc">
-              Register HKCU startup entry to start minimized in the system tray.
+              {isMac
+                ? "Register macOS LaunchAgent to start minimized in the menu bar."
+                : "Register HKCU startup entry to start minimized in the system tray."}
             </span>
           </div>
           <button
             type="button"
             role="switch"
             aria-checked={snapshot.settings.launchOnStartup}
-            aria-label="Launch on Windows startup"
+            aria-label={isMac ? "Launch at Login" : "Launch on Windows startup"}
             data-testid="settings-windows-startup-toggle"
             className={`switch ${
               snapshot.settings.launchOnStartup ? "switch--on" : ""
@@ -791,9 +866,43 @@ export function SettingsScreen({
           </button>
         </div>
 
+        {isMac && supportsNotifications ? (
+          <div className="settings-row">
+            <div className="settings-row-info">
+              <span className="settings-row-label">Desktop notifications</span>
+              <span className="settings-row-desc">
+                Alert on failover, expired logins, low quota, and missed schedule recovery ({notifPermission}).
+              </span>
+            </div>
+            <div className="settings-row-controls">
+              <button
+                type="button"
+                className="btn btn--sm"
+                data-testid="settings-enable-notifications-btn"
+                disabled={notifPermission === "granted"}
+                onClick={() => {
+                  void requestNotificationPermission().then((next) => {
+                    if (mountedRef.current) {
+                      setNotifPermission(next);
+                    }
+                  });
+                }}
+              >
+                <span>
+                  {notifPermission === "granted"
+                    ? "Enabled"
+                    : "Enable notifications"}
+                </span>
+              </button>
+            </div>
+          </div>
+        ) : null}
+
         <div className="settings-row">
           <div className="settings-row-info">
-            <span className="settings-row-label">Minimize to system tray on close</span>
+            <span className="settings-row-label">
+              {isMac ? "Minimize to menu bar on close" : "Minimize to system tray on close"}
+            </span>
             <span className="settings-row-desc">
               Keep Codex Local Proxy running in the background when closing the main window.
             </span>
@@ -802,7 +911,9 @@ export function SettingsScreen({
             type="button"
             role="switch"
             aria-checked={snapshot.settings.minimizeToTrayOnClose}
-            aria-label="Minimize to system tray on close"
+            aria-label={
+              isMac ? "Minimize to menu bar on close" : "Minimize to system tray on close"
+            }
             data-testid="settings-minimize-tray-toggle"
             className={`switch ${
               snapshot.settings.minimizeToTrayOnClose ? "switch--on" : ""
