@@ -183,9 +183,18 @@ export function ProxyKeysModal({
       const modal =
         modalStackRef.current ??
         document.querySelector<HTMLElement>('[data-testid="codex-proxy-keys-modal"]');
+      const isFocusable = (el: HTMLElement | null | undefined): el is HTMLElement =>
+        Boolean(el && !("disabled" in el && (el as HTMLButtonElement).disabled));
       const target = modal?.querySelector<HTMLElement>(selector);
-      if (target && !("disabled" in target && (target as HTMLButtonElement).disabled)) {
+      if (isFocusable(target)) {
         target.focus();
+      } else if (selector !== '[data-testid="proxy-key-name-input"]') {
+        const fallback = modal?.querySelector<HTMLElement>(
+          '[data-testid="proxy-key-name-input"]',
+        );
+        if (isFocusable(fallback)) {
+          fallback.focus();
+        }
       }
     };
     if (typeof window !== "undefined" && typeof window.requestAnimationFrame === "function") {

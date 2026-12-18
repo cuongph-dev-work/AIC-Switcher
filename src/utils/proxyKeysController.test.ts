@@ -319,7 +319,18 @@ describe("proxyKeysController", () => {
     expect(resolveCreateButtonLabel({ isAtLimit: false, creating: false })).toBe("Create");
   });
 
-  it("keeps inlinePending locked when a removed inline row still has an active IPC in flight", () => {
+  it("defers focus cleanly when a removed inline row still has an active IPC in flight and falls back when absent on errors", () => {
+    expect(
+      decideRemovedInlineRowEffect({
+        inlineMode: null,
+        inlinePending: null,
+        extraKeys: [],
+      }),
+    ).toEqual({
+      closeInlineMode: false,
+      focusSelector: null,
+    });
+
     // Still present -> no-op
     expect(
       decideRemovedInlineRowEffect({
@@ -329,7 +340,6 @@ describe("proxyKeysController", () => {
       }),
     ).toEqual({
       closeInlineMode: false,
-      clearInlinePending: false,
       focusSelector: null,
     });
 
@@ -342,11 +352,10 @@ describe("proxyKeysController", () => {
       }),
     ).toEqual({
       closeInlineMode: true,
-      clearInlinePending: false,
       focusSelector: '[data-testid="proxy-key-name-input"]',
     });
 
-    // Removed by snapshot-changed while CMD-40/41 on pkey_1 is still pending -> close inlineMode only, keep inlinePending locked and defer focus until IPC settles
+    // Removed by snapshot-changed while CMD-40/41 on pkey_1 is still pending -> close inlineMode only and defer focus until IPC settles
     expect(
       decideRemovedInlineRowEffect({
         inlineMode: { kind: "delete", keyId: "pkey_1" },
@@ -355,7 +364,6 @@ describe("proxyKeysController", () => {
       }),
     ).toEqual({
       closeInlineMode: true,
-      clearInlinePending: false,
       focusSelector: null,
     });
 
@@ -367,8 +375,26 @@ describe("proxyKeysController", () => {
       }),
     ).toEqual({
       closeInlineMode: true,
-      clearInlinePending: false,
       focusSelector: null,
     });
+
+    // Non-ERR_NOT_FOUND errors when row disappeared from snapshot -> close inline & focus create input
+    for (const code of ["ERR_UPSTREAM", "ERR_CREDENTIAL_STORE", "ERR_VALIDATION"] as const) {
+      const renameOut = decideRenameErrorOutcome(
+        { code, message: "err" },
+        "pkey_1",
+        [],
+      );
+      expect(renameOut.keepInline).toBe(false);
+      expect(renameOut.focusSelector).toBe('[data-testid="proxy-key-name-input"]');
+
+      const deleteOut = decideDeleteErrorOutcome(
+        { code, message: "err" },
+        "pkey_1",
+        [],
+      );
+      expect(deleteOut.keepInline).toBe(false);
+      expect(deleteOut.focusSelector).toBe('[data-testid="proxy-key-name-input"]');
+    }
   });
 });

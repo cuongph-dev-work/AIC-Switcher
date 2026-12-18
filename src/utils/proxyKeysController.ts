@@ -144,25 +144,25 @@ export function resolveCreateButtonLabel(params: {
   return "Create";
 }
 
+export interface RemovedInlineRowEffectDecision {
+  closeInlineMode: boolean;
+  focusSelector: string | null;
+}
+
 export function decideRemovedInlineRowEffect(params: {
   inlineMode: ProxyKeysInlineMode;
   inlinePending: ProxyKeysInlinePending;
   extraKeys: readonly ProxyApiKeyMeta[];
-}): {
-  closeInlineMode: boolean;
-  clearInlinePending: false;
-  focusSelector: string | null;
-} {
+}): RemovedInlineRowEffectDecision {
   if (
     !params.inlineMode ||
     params.extraKeys.some((item) => item.id === params.inlineMode?.keyId)
   ) {
-    return { closeInlineMode: false, clearInlinePending: false, focusSelector: null };
+    return { closeInlineMode: false, focusSelector: null };
   }
   const isSameRowPending = params.inlinePending?.keyId === params.inlineMode.keyId;
   return {
     closeInlineMode: true,
-    clearInlinePending: false,
     focusSelector: isSameRowPending ? null : '[data-testid="proxy-key-name-input"]',
   };
 }
@@ -272,13 +272,18 @@ export function decideRenameErrorOutcome(
 ): { keepInline: boolean; alertMessage: string; focusSelector: string } {
   const alertMessage = mapErrorToMessage("proxy_key_rename", payload);
   const existsInSnapshot = extraKeys.some((k) => k.id === keyId);
+  if (!existsInSnapshot) {
+    return {
+      keepInline: false,
+      alertMessage,
+      focusSelector: '[data-testid="proxy-key-name-input"]',
+    };
+  }
   if (payload.code === "ERR_NOT_FOUND") {
     return {
       keepInline: false,
       alertMessage,
-      focusSelector: existsInSnapshot
-        ? `[data-testid="proxy-key-rename-${keyId}-btn"]`
-        : '[data-testid="proxy-key-name-input"]',
+      focusSelector: `[data-testid="proxy-key-rename-${keyId}-btn"]`,
     };
   }
   return {
@@ -295,13 +300,18 @@ export function decideDeleteErrorOutcome(
 ): { keepInline: boolean; alertMessage: string; focusSelector: string } {
   const alertMessage = mapErrorToMessage("proxy_key_delete", payload);
   const existsInSnapshot = extraKeys.some((k) => k.id === keyId);
+  if (!existsInSnapshot) {
+    return {
+      keepInline: false,
+      alertMessage,
+      focusSelector: '[data-testid="proxy-key-name-input"]',
+    };
+  }
   if (payload.code === "ERR_NOT_FOUND") {
     return {
       keepInline: false,
       alertMessage,
-      focusSelector: existsInSnapshot
-        ? `[data-testid="proxy-key-delete-${keyId}-btn"]`
-        : '[data-testid="proxy-key-name-input"]',
+      focusSelector: `[data-testid="proxy-key-delete-${keyId}-btn"]`,
     };
   }
   return {
