@@ -1573,6 +1573,30 @@ describe("message catalog, error mapping, and edge helpers", () => {
         '{"error":"token=abc\\\\nLỗi kết nối"}',
         '{"error":"token=[REDACTED] kết nối"}',
       ],
+      [
+        'bad " near Bearer \\u0043:\\\\Users\\\\John Doe\\\\state.json " ok',
+        'bad " near Bearer [REDACTED] " ok',
+      ],
+      [
+        'bad " near Bearer C:\\/Users\\/John Doe\\/state.json " ok',
+        'bad " near Bearer [REDACTED] " ok',
+      ],
+      [
+        'bad " near Bearer \\u0043:\\\\Users\\\\John Doe\\\\state.json \\n api_key=[\\n  live_secret_val\\n  "',
+        'bad " near Bearer [REDACTED] \\n api_key=[REDACTED]"',
+      ],
+      [
+        '{"err":"C:\\\\Users\\\\Alice\\\\key -----BEGIN PRIVATE KEY-----\\nMIIEsecret\\n-----END PRIVATE KEY-----"}',
+        '{"err":"[REDACTED]"}',
+      ],
+      [
+        'bad " near C:\\\\Users\\\\Alice\\\\key -----BEGIN PRIVATE KEY-----\\nMIIEsecret\\n-----END PRIVATE KEY----- " ok',
+        'bad " near [REDACTED]" ok',
+      ],
+      [
+        'bad " near aisw_\\u002d----BEGIN A-----\\nsecret\\n-----END A----- " ok',
+        'bad " near [REDACTED_KEY] " ok',
+      ],
     ] as const;
 
     const escapeAndAuthParityCases = [
@@ -1842,6 +1866,38 @@ describe("message catalog, error mapping, and edge helpers", () => {
         'bad " near {\\"a\\":\\"token\\\\u003dmy_secret\\"} api_key=[\\n  live_secret_val\\n  " msg="ok"',
         'bad " near {\\"a\\":\\"token=[REDACTED]\\"} api_key=[REDACTED]" msg="ok"',
       ],
+      [
+        'bad " near token=\\u002d----BEGIN A-----\\nsecret\\n-----END A-----more " ok',
+        'bad " near token=[REDACTED] " ok',
+      ],
+      [
+        'bad " near https://user:\\u002d----BEGIN A-----\\nsecret\\n-----END A-----@host/v1 " ok',
+        'bad " near https://user:[REDACTED]@host/v1 " ok',
+      ],
+      [
+        'bad " near Bearer \\u002d----BEGIN A-----\\nsecret\\n-----END A-----more " ok',
+        'bad " near Bearer [REDACTED] " ok',
+      ],
+      [
+        'bad " near token=\\u005bREDACTED " ok',
+        'bad " near token=[REDACTED]" ok',
+      ],
+      [
+        'bad " near \\uD83D\\uDE00 é token\\u003dhidden \\n api_key=[\\n  live_secret_val\\n  " msg="ok"',
+        'bad " near 😀 é token=[REDACTED] \\n api_key=[REDACTED]" msg="ok"',
+      ],
+      [
+        'bad " near \\n Authorization: Bearer\\u000b\\"my secret\\" " ok',
+        'bad " near \\n Authorization: [REDACTED] " ok',
+      ],
+      [
+        'bad " near \\n Bearer\\u000b\\"my secret\\" " ok',
+        'bad " near \\n Bearer\\u000b\\"[REDACTED]\\" " ok',
+      ],
+      [
+        'bad " near token=x\\u0020api_key=\\u0022my secret\\u0022 " ok',
+        'bad " near token=[REDACTED] " ok',
+      ],
     ] as const;
 
     for (const [input, expected] of [
@@ -1984,25 +2040,6 @@ describe("message catalog, error mapping, and edge helpers", () => {
         '{"err":"Failed \\u0043:\\\\Users\\\\Alice\\\\state.json"}',
       ),
     ).toBe('{"err":"Failed [REDACTED]"}');
-
-    for (const [pathInput, pathExpected] of [
-      [
-        'bad " near Bearer \\u0043:\\\\Users\\\\John Doe\\\\state.json " ok',
-        'bad " near Bearer [REDACTED] " ok',
-      ],
-      [
-        'bad " near Bearer C:\\/Users\\/John Doe\\/state.json " ok',
-        'bad " near Bearer [REDACTED] " ok',
-      ],
-      [
-        'bad " near Bearer \\u0043:\\\\Users\\\\John Doe\\\\state.json \\n api_key=[\\n  live_secret_val\\n  "',
-        'bad " near Bearer [REDACTED] \\n api_key=[REDACTED]"',
-      ],
-    ] as const) {
-      const pathOut = redactSensitiveUiText(pathInput);
-      expect(pathOut).toBe(pathExpected);
-      expect(redactSensitiveUiText(pathOut)).toBe(pathOut);
-    }
 
     const pathStressStart = performance.now();
     const spaceyUserPath = `C:\\Users\\John${" ".repeat(20_000)}\\file.json (os error 5)`;
