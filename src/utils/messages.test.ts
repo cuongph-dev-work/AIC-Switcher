@@ -942,8 +942,16 @@ describe("message catalog, error mapping, and edge helpers", () => {
         "msg=`Cookie: [REDACTED]`, user='bob'",
       ],
       [
+        '{"outer":"{\\"err\\":\\"line1\\\\nCookie: sid=abc\\", \\"user\\": \\"bob\\"}"}',
+        '{"outer":"{\\"err\\":\\"line1\\\\nCookie: [REDACTED]\\", \\"user\\": \\"bob\\"}"}',
+      ],
+      [
         '{"outer":"{\\"err\\":\\"line1\\nCookie: sid=abc\\", \\"user\\": \\"bob\\"',
         '{"outer":"{\\"err\\":\\"line1\\nCookie: [REDACTED]\\", \\"user\\": \\"bob\\"',
+      ],
+      [
+        '{"error":"line1\nCookie: sid=\\"secret\\"; auth=xyz","user":"bob"}',
+        '{"error":"line1\nCookie: [REDACTED]","user":"bob"}',
       ],
       [
         '{"error":"line1\\nCookie: sid=\\"secret\\"; auth=xyz","user":"bob"',
@@ -974,11 +982,78 @@ describe("message catalog, error mapping, and edge helpers", () => {
         '{"outer":"{\\"err\\":\\"Cookie: [REDACTED]\\\\\\\\\\", \\"user\\": \\"bob\\"',
       ],
       ["Cookie:\\\\\\t\n\n  safe text", "Cookie:\\\\\\t\n\n  safe text"],
+      [
+        'Bearer "sk-1"api_key":"sk-2"',
+        'Bearer "[REDACTED]"api_key":"[REDACTED]"',
+      ],
+      [
+        'api_key="sk-1"access_token":"sk-2"',
+        'api_key="[REDACTED]"access_token":"[REDACTED]"',
+      ],
+      [
+        "token=abc\\\\tBearer my_secret",
+        "token=[REDACTED]\\\\tBearer [REDACTED]",
+      ],
+      [
+        'token=abc\\\\tapi_key="my secret"',
+        'token=[REDACTED]\\\\tapi_key="[REDACTED]"',
+      ],
+      [
+        'Authorization: Bearer\\\\t["my secret"]',
+        "Authorization: [REDACTED]",
+      ],
+      ["Authorization: Bearer\\\\tmy_secret", "Authorization: [REDACTED]"],
+      [
+        '{"outer":"{\\"api_key\\": \\"abc\\\\\\\\\\", \\"user\\": \\"bob\\"',
+        '{"outer":"{\\"api_key\\": \\"[REDACTED]\\", \\"user\\": \\"bob\\"',
+      ],
+      [
+        'api_key=\\\\\\\\\\"abc\\\\\\"def\\\\\\\\\\"',
+        'api_key=\\\\\\\\\\"[REDACTED]\\"',
+      ],
+      [
+        '\\\\\\\\\\"api_key\\\\\\\\\\": \\\\\\\\\\"secret\\\\\\\\\\"',
+        '\\\\\\\\\\"api_key\\\\\\\\\\": \\\\\\\\\\"[REDACTED]\\"',
+      ],
+      [
+        '{"err":"Cookie:\n  \\"sid=secret", "safe":"ok"',
+        '{"err":"Cookie:\n  \\"[REDACTED]", "safe":"ok"',
+      ],
+      [
+        '{"err":"Cookie:\n  \'sid=secret", "safe":"ok"',
+        '{"err":"Cookie:\n  \'[REDACTED]", "safe":"ok"',
+      ],
+      [
+        '{"err":"Cookie:\n  [sid=secret", "safe":"ok"',
+        '{"err":"Cookie:\n  [REDACTED]", "safe":"ok"',
+      ],
+      [
+        "msg='api_key=\"sk-secret', safe='ok'",
+        "msg='api_key=\"[REDACTED]', safe='ok'",
+      ],
+      ["Cookie: sid=abc\\", "Cookie: [REDACTED]"],
+      [
+        "\"'`\\\"\\\\\\\"Cookie: sid=secret\\\\\\\", safe=ok",
+        "\"'`\\\"\\\\\\\"Cookie: [REDACTED]\\\\\\\", safe=ok",
+      ],
+      [
+        `${"\"".repeat(17)}'api_key':"secret", 'safe':'ok'`,
+        `${"\"".repeat(17)}'api_key':"[REDACTED]", 'safe':'ok'`,
+      ],
     ] as const) {
       const out = redactSensitiveUiText(tabOrCookieIn);
       expect(out).toBe(tabOrCookieExpected);
       expect(redactSensitiveUiText(out)).toBe(out);
     }
+
+    const evenTabStressA = `token=a${"\\\\t".repeat(15_000)}x`;
+    const evenTabStartA = performance.now();
+    expect(redactSensitiveUiText(evenTabStressA)).toBe(evenTabStressA.replace(/^token=a/, "token=[REDACTED]"));
+    expect(performance.now() - evenTabStartA).toBeLessThan(250);
+    const evenTabStressB = `token=${"1\\\\t".repeat(15_000)}`;
+    const evenTabStartB = performance.now();
+    expect(redactSensitiveUiText(evenTabStressB)).toBe("token=[REDACTED]");
+    expect(performance.now() - evenTabStartB).toBeLessThan(250);
 
     const skDotStress = `sk-${".".repeat(20_000)}`;
     const skDotStart = performance.now();

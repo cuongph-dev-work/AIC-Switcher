@@ -1,6 +1,6 @@
 const MAX_CUSTOM_AUTH_SCHEME_LEN: usize = 24;
 const AUTHORIZATION_KEY_SUFFIX: &str = "authorization";
-const MAX_QUOTE_STACK_DEPTH: usize = 4;
+const MAX_QUOTE_STACK_DEPTH: usize = 16;
 const MAX_CONTAINER_STACK_DEPTH: usize = 16;
 const MAX_ESCAPED_QUOTE_BS: usize = 7;
 const MAX_KEY_NAMESPACE_SCAN_LEN: usize = 64;
@@ -401,19 +401,12 @@ fn classify_quote_ending_at(bytes: &[u8], quote_pos: usize) -> Option<(u8, usize
 }
 
 fn detect_quote_opener_at(bytes: &[u8], pos: usize) -> Option<(usize, u8, usize)> {
-    let q_offset = if pos + MAX_ESCAPED_QUOTE_BS < bytes.len()
-        && bytes[pos..pos + MAX_ESCAPED_QUOTE_BS] == [b'\\'; MAX_ESCAPED_QUOTE_BS]
-    {
-        MAX_ESCAPED_QUOTE_BS
-    } else if pos + 3 < bytes.len() && bytes[pos..pos + 3] == [b'\\'; 3] {
-        3
-    } else if pos + 1 < bytes.len() && bytes[pos] == b'\\' {
-        1
-    } else {
-        0
-    };
-    let (q, depth) = classify_quote_ending_at(bytes, pos + q_offset)?;
-    (depth == q_offset).then_some((depth, q, q_offset + 1))
+    let k = count_leading_backslashes(bytes, pos);
+    let (q, depth) = classify_quote_ending_at(bytes, pos + k)?;
+    if k > 0 && q == b'`' {
+        return None;
+    }
+    Some((depth, q, k + 1))
 }
 
 enum QuoteScanStep {
@@ -657,6 +650,12 @@ fn skip_json_string_at(
             if cd < depth && (cq == q || cq == b'"') {
                 return None;
             }
+            k += clen;
+            continue;
+        }
+        if bytes[k] == b'\\' {
+            k += count_leading_backslashes(bytes, k);
+            continue;
         }
         k += 1;
     }
@@ -730,7 +729,7 @@ fn skip_json_container_at(
     let mut top = 0usize;
     let mut k = pos;
     while k < limit && !matches!(bytes[k], b'\r' | b'\n') {
-        if let Some((cd, cq, _)) = detect_quote_opener_at(bytes, k) {
+        if let Some((cd, cq, clen)) = detect_quote_opener_at(bytes, k) {
             if cd == depth && cq == q {
                 k = skip_json_string_at(bytes, k, depth, q, limit)?;
                 continue;
@@ -738,6 +737,12 @@ fn skip_json_container_at(
             if cd < depth && (cq == q || cq == b'"') {
                 return None;
             }
+            k += clen;
+            continue;
+        }
+        if bytes[k] == b'\\' {
+            k += count_leading_backslashes(bytes, k);
+            continue;
         }
         match bytes[k] {
             b'{' | b'[' => {
@@ -1733,6 +1738,12 @@ fn scan_json_container_end(bytes: &[u8], start: usize, enclosing: &[(u8, usize)]
             if enclosing.contains(&(q, bs_depth)) {
                 return p;
             }
+            p += qlen;
+            continue;
+        }
+        if bytes[p] == b'\\' {
+            p += count_leading_backslashes(bytes, p);
+            continue;
         }
         match bytes[p] {
             b'{' | b'[' => depth += 1,
@@ -2255,7 +2266,9 @@ fn step_cookie_backslash(
 ) -> Option<usize> {
     let k = count_leading_backslashes(bytes, pos);
     let after_bs = pos + k;
-    let next_b = bytes.get(after_bs).copied()?;
+    let Some(next_b) = bytes.get(after_bs).copied() else {
+        return Some(after_bs);
+    };
     if matches!(next_b, b'n' | b'r') {
         return None;
     }
@@ -2335,6 +2348,11 @@ fn scan_multiline_container_end(
     let mut stack = vec![first];
     let mut cursor = start + 1;
     while cursor < bytes.len() && !stack.is_empty() {
+        if detect_quote_opener_at(bytes, cursor)
+            .is_some_and(|(d, q, _)| enclosing.contains(&(q, d)))
+        {
+            break;
+        }
         if let Some((_, _, next_i)) =
             parse_quoted_value_span_inner(bytes, cursor, enclosing, &[], false)
         {
@@ -4103,7 +4121,7 @@ mod tests {
             ),
             (
                 r#"api_key=\\\\\"sk-secret\""#,
-                r#"api_key=[REDACTED]"#,
+                r#"api_key=\\\\\"[REDACTED]\""#,
                 &["sk-secret"][..],
             ),
             (
@@ -5163,6 +5181,35 @@ mod tests {
                 r#"{"outer":"{\"err\":\"Cookie: sid=abc\\\\\", \"user\": \"bob\""#,
                 r#"{"outer":"{\"err\":\"Cookie: [REDACTED]\\\\\", \"user\": \"bob\""#,
             ),
+            (
+                r#"\\"api_key\\": \\"secret\\""#,
+                r#"\\"api_key\\": \\"[REDACTED]""#,
+            ),
+            (
+                r#"\\\\\"api_key\\\\\": \\\\\"secret\\\\\""#,
+                r#"\\\\\"api_key\\\\\": \\\\\"[REDACTED]\""#,
+            ),
+            (
+                r#"Authorization: Bearer \\"my secret\\""#,
+                r#"Authorization: [REDACTED]"#,
+            ),
+            (
+                r#"Bearer \\"my secret\\""#,
+                r#"Bearer \\"[REDACTED]""#,
+            ),
+            (
+                r#"{"error": "Authorization: Bearer \\", "user": "bob"}"#,
+                r#"{"error": "Authorization: [REDACTED]", "user": "bob"}"#,
+            ),
+            (
+                "{\"err\":\"Cookie:\n  [sid=secret\", \"safe\":\"ok\"",
+                "{\"err\":\"Cookie:\n  [REDACTED]\", \"safe\":\"ok\"",
+            ),
+            ("Cookie: sid=abc\\", "Cookie: [REDACTED]"),
+            (
+                concat!("\"'`", r#"\"\\\"Cookie: sid=secret\\\", safe=ok"#),
+                concat!("\"'`", r#"\"\\\"Cookie: [REDACTED]\\\", safe=ok"#),
+            ),
         ] {
             let out = redact_sensitive_text(cookie_in);
             assert_eq!(out, cookie_expected, "mismatch for `{cookie_in}`");
@@ -5172,6 +5219,24 @@ mod tests {
                 "not idempotent for `{cookie_in}`"
             );
         }
+
+        let backslash_container = format!("token=[{}]", "\\".repeat(50_000));
+        let container_start = std::time::Instant::now();
+        assert_eq!(redact_sensitive_text(&backslash_container), "token=[REDACTED]");
+        assert!(
+            container_start.elapsed().as_millis() < 250,
+            "redact_sensitive_text took too long on backslash container"
+        );
+        let backslash_quote_container = format!("token=[{}\"]", "\\".repeat(50_000));
+        let container_q_start = std::time::Instant::now();
+        assert_eq!(
+            redact_sensitive_text(&backslash_quote_container),
+            "token=[REDACTED]"
+        );
+        assert!(
+            container_q_start.elapsed().as_millis() < 250,
+            "redact_sensitive_text took too long on backslash-quote container"
+        );
 
         assert_eq!(
             sanitize_config_error_detail(r"'C:\Users\Alice'\nPermission denied"),
