@@ -1224,23 +1224,6 @@ describe("message catalog, error mapping, and edge helpers", () => {
         "https://host/path?email=user@example.com",
       ],
       [
-        "https://http://user:pass@host",
-        "https://http://user:[REDACTED]@host",
-      ],
-      ["http://a://:secret@host", "http://a://:[REDACTED]@host"],
-      [
-        "a.upstream.service.connector.https://:my_secret@host/v1",
-        "a.upstream.service.connector.https://:[REDACTED]@host/v1",
-      ],
-      [
-        "https://token:my_secret@proxy.local/v1",
-        "https://token:[REDACTED]@proxy.local/v1",
-      ],
-      [
-        "https://api_key:my_secret@proxy.local/v1",
-        "https://api_key:[REDACTED]@proxy.local/v1",
-      ],
-      [
         "\\\" [ 'missing api_key=\\\\\\\'', 'hello' ] \\\"",
         "\\\" [ 'missing api_key=\\\\\\\'', 'hello' ] \\\"",
       ],
@@ -1259,30 +1242,6 @@ describe("message catalog, error mapping, and edge helpers", () => {
       [
         '{"arr": [{"msg": "missing api_key="}, {"k": "v"}, "hello"]}',
         '{"arr": [{"msg": "missing api_key="}, {"k": "v"}, "hello"]}',
-      ],
-      [
-        "token=abc\\\\nsk-proj-1234567890abcdef",
-        "token=[REDACTED]\\\\n[REDACTED]",
-      ],
-      [
-        "token=abc\\\\n\\\\tBearer my_secret",
-        "token=[REDACTED]\\\\n\\\\tBearer [REDACTED]",
-      ],
-      [
-        'token=abc\\\\n\\"token\\":\\"secret\\"',
-        'token=[REDACTED]\\\\n\\"token\\":\\"[REDACTED]\\"',
-      ],
-      [
-        '{\n  "access_token":\n  "ya29.super-secret-value",\n  "user":"ok"\n}',
-        '{\n  "access_token":\n  "[REDACTED]",\n  "user":"ok"\n}',
-      ],
-      [
-        '{\n  "access_token"\n  :\n  "sec-val"\n}',
-        '{\n  "access_token"\n  :\n  "[REDACTED]"\n}',
-      ],
-      [
-        '{\n  "access_token":\n  {"value": "raw-secret [keep-depth]"}\n}',
-        '{\n  "access_token":\n  [REDACTED]\n}',
       ],
       [
         '{"error": "bad \\" near api_key=[\\"\\"\\\\t, \\"sk-secret\\"]"}',
@@ -1304,6 +1263,104 @@ describe("message catalog, error mapping, and edge helpers", () => {
         'token=[\\\\\\"\\\\\\"\\\\\\t, sk-live-secret123456]',
         "token=[REDACTED]",
       ],
+    ] as const) {
+      const out = redactSensitiveUiText(tabOrCookieIn);
+      expect(out).toBe(tabOrCookieExpected);
+      expect(redactSensitiveUiText(out)).toBe(out);
+    }
+
+    const uriParityCases = [
+      ["https://http://user:pass@host", "https://http://user:[REDACTED]@host"],
+      ["http://a://:secret@host", "http://a://:[REDACTED]@host"],
+      [
+        "a.upstream.service.connector.https://:my_secret@host/v1",
+        "a.upstream.service.connector.https://:[REDACTED]@host/v1",
+      ],
+      [
+        "https://token:my_secret@proxy.local/v1",
+        "https://token:[REDACTED]@proxy.local/v1",
+      ],
+      [
+        "https://api_key:my_secret@proxy.local/v1",
+        "https://api_key:[REDACTED]@proxy.local/v1",
+      ],
+      [
+        "req_1-https://user:secret@host/v1",
+        "req_1-https://user:[REDACTED]@host/v1",
+      ],
+      ["1.https://:secret@host", "1.https://:[REDACTED]@host"],
+      [
+        "http://123.https://user:secret@host",
+        "http://123.https://user:[REDACTED]@host",
+      ],
+      ["1foo://user:secret@host", "1foo://user:secret@host"],
+      [
+        "`https://proxy.local`:alice@example.com",
+        "`https://proxy.local`:alice@example.com",
+      ],
+      [
+        "<https://proxy.local>,alice@example.com",
+        "<https://proxy.local>,alice@example.com",
+      ],
+    ] as const;
+
+    const multilineAndContainerCases = [
+      [
+        '{\n  "access_token":\n  "ya29.super-secret-value",\n  "user":"ok"\n}',
+        '{\n  "access_token":\n  "[REDACTED]",\n  "user":"ok"\n}',
+      ],
+      [
+        '{\n  "access_token"\n  :\n  "sec-val"\n}',
+        '{\n  "access_token"\n  :\n  "[REDACTED]"\n}',
+      ],
+      [
+        '{\n  "access_token":\n  {"value": "raw-secret [keep-depth]"}\n}',
+        '{\n  "access_token":\n  [REDACTED]\n}',
+      ],
+      [
+        '{\n  "access_token": [\n    "raw-secret-1"\n  ]\n}',
+        '{\n  "access_token": [REDACTED]\n}',
+      ],
+      [
+        '{\n  "api_key": {\n    "value": "raw-secret-1"\n  }\n}',
+        '{\n  "api_key": [REDACTED]\n}',
+      ],
+      [
+        '{\n  "access_token": [\n    "raw-secret-1",\n    "raw-secret-2',
+        '{\n  "access_token": [REDACTED]\n    "raw-secret-1",\n    "raw-secret-2',
+      ],
+      ['api_key: [\n  "raw-secret-1"\n]', "api_key: [REDACTED]"],
+      ["api_key: [\nuser=bob", "api_key: [REDACTED]\nuser=bob"],
+      ['msg="api_key: ["\nuser=bob', 'msg="api_key: [REDACTED]"\nuser=bob'],
+      ['x "token=\n  ""', 'x "token=\n  "[REDACTED]"'],
+      ['x "token=\n  "sk-secret""', 'x "token=\n  "[REDACTED]""'],
+      [
+        '{"error": "bad \\" near api_key=[\\"token=\\"\\n, \\"sk-secret\\"]"}',
+        '{"error": "bad \\" near api_key=[REDACTED]"}',
+      ],
+      [
+        '{"error": "bad \\" near api_key=[\\"\\"\\n, \\"sk-secret\\"]"}',
+        '{"error": "bad \\" near api_key=[REDACTED]"}',
+      ],
+      [
+        '{"error": "bad \\" near api_key=\\"my_real_secret; token=\\",\\n \\"sk-secret\\"]"}',
+        '{"error": "bad \\" near api_key=\\"[REDACTED]; token=\\"[REDACTED]"}',
+      ],
+      [
+        '{"error": "bad \\" near api_key=\\"my_real_secret; token=\\",\\r \\"sk-secret\\"]"}',
+        '{"error": "bad \\" near api_key=\\"[REDACTED]; token=\\"[REDACTED]"}',
+      ],
+      [
+        '{"error": "\\"missing api_key=\\" {\\n\\"k\\": \\"v\\"}"}',
+        '{"error": "\\"missing api_key=\\" {\\n\\"k\\": \\"v\\"}"}',
+      ],
+      [
+        '{"error": "api_key=\\" {\\n\\"k\\": \\"sk-secret\\"}"}',
+        '{"error": "api_key=\\"[REDACTED]"}',
+      ],
+    ] as const;
+
+    const jsonIsolationAndPathCases = [
       [
         '{"err": "Failed \\"C:\\Users\\Alice\\state.json\\"", "token": "sk-secret"}',
         '{"err": "Failed \\"[REDACTED]\\"", "token": "[REDACTED]"}',
@@ -1324,21 +1381,30 @@ describe("message catalog, error mapping, and edge helpers", () => {
         '{"err": "C:\\\\Users\\\\Alice\\\\file.json\\npermission denied"}',
         '{"err": "[REDACTED]\\npermission denied"}',
       ],
+      ['{"error":"token\\u003dmy_secret"}', '{"error":"token=[REDACTED]"}'],
       [
-        'basic "dXNlcjpwYXNz"',
-        'basic "[REDACTED]"',
+        '{"error":"{\\"msg\\":\\"token=abc\\\\nLỗi kết nối\\"}"}',
+        '{"error":"{\\"msg\\":\\"token=[REDACTED]\\\\nLỗi kết nối\\"}"}',
       ],
       [
-        "token=abc\\\\nmsg=Bearer sk-secret",
-        "token=[REDACTED]\\\\nmsg=Bearer [REDACTED]",
+        '{"outer":"{\\"err\\":\\"Cookie: sid=abc\\\\\\\\\\", \\"user\\": \\"bob\\"}"}',
+        '{"outer":"{\\"err\\":\\"Cookie: [REDACTED]\\", \\"user\\": \\"bob\\"}"}',
       ],
       [
-        "token=abc\\\\n—Bearer sk-1",
-        "token=[REDACTED]\\\\n—Bearer [REDACTED]",
+        '{"error":"{\\"msg\\":\\"api_key=prefix\\\\tsecret_suffix\\"}"}',
+        '{"error":"{\\"msg\\":\\"api_key=[REDACTED]\\\\tsecret_suffix\\"}"}',
       ],
       [
-        'token=abc\\\\ndef\\"access_token\\":\\"sk-1\\"',
-        'token=[REDACTED]\\"access_token\\":\\"[REDACTED]\\"',
+        '{"error":"{\\"msg\\":\\"api_key=prefix\\\\t\\\\\\"sk-secret\\\\\\"\\"}"}',
+        '{"error":"{\\"msg\\":\\"api_key=[REDACTED]\\\\t\\\\\\"sk-secret\\\\\\"\\"}"}',
+      ],
+      [
+        '{"error": "{\\"msg\\":\\"api_key=foo\\\\t\\\\\\"bar; token=\\\\\\"sk-2\\\\\\"\\"}"}',
+        '{"error": "{\\"msg\\":\\"api_key=[REDACTED]\\\\t\\\\\\"bar; token=\\\\\\"[REDACTED]\\\\\\"\\"}"}',
+      ],
+      [
+        '{"error": "{\\"msg\\":\\"api_key=foo\\\\t\\\\\\"bar; Bearer \\\\\\"sk-2\\\\\\"\\"}"}',
+        '{"error": "{\\"msg\\":\\"api_key=[REDACTED]\\\\t\\\\\\"bar; Bearer \\\\\\"[REDACTED]\\\\\\"\\"}"}',
       ],
       [
         '{"error":"token=abc\\\\ndef\\"access_token\\":\\"sk-1\\""}',
@@ -1348,11 +1414,83 @@ describe("message catalog, error mapping, and edge helpers", () => {
         '{"error":"token=abc\\\\nLỗi kết nối"}',
         '{"error":"token=[REDACTED] kết nối"}',
       ],
-    ] as const) {
-      const out = redactSensitiveUiText(tabOrCookieIn);
-      expect(out).toBe(tabOrCookieExpected);
+    ] as const;
+
+    const escapeAndAuthParityCases = [
+      ["token=abc\\\\nsk-proj-1234567890abcdef", "token=[REDACTED]\\\\n[REDACTED]"],
+      ["token=abc\\\\n\\\\tBearer my_secret", "token=[REDACTED]\\\\n\\\\tBearer [REDACTED]"],
+      ['token=abc\\\\n\\"token\\":\\"secret\\"', 'token=[REDACTED]\\\\n\\"token\\":\\"[REDACTED]\\"'],
+      ['basic "dXNlcjpwYXNz"', 'basic "[REDACTED]"'],
+      ["token=abc\\\\nmsg=Bearer sk-secret", "token=[REDACTED]\\\\nmsg=Bearer [REDACTED]"],
+      ["token=abc\\\\n—Bearer sk-1", "token=[REDACTED]\\\\n—Bearer [REDACTED]"],
+      [
+        'token=abc\\\\ndef\\"access_token\\":\\"sk-1\\"',
+        'token=[REDACTED]\\"access_token\\":\\"[REDACTED]\\"',
+      ],
+      ["token=`abc\\` safe=ok", "token=`[REDACTED]` safe=ok"],
+      ["token=abc\\\\ntoken\\\\t: secret", "token=[REDACTED]\\\\ntoken\\\\t: secret"],
+      [
+        '\\"token=abc\\\\ntoken\\\\t: secret\\"',
+        '\\"token=[REDACTED]\\\\ntoken\\\\t: [REDACTED]\\"',
+      ],
+      [
+        'token=abc\\\\n"token"         : "secret"',
+        'token=[REDACTED]\\\\n"token"         : "[REDACTED]"',
+      ],
+      [
+        "token=abc\\\\nBearer         sk-secret",
+        "token=[REDACTED]\\\\nBearer         [REDACTED]",
+      ],
+      [
+        "token=abc\\\\nBearer         \nhello",
+        "token=[REDACTED]         \nhello",
+      ],
+      ['\\"api_key\\": \\\\tmy_secret', '\\"api_key\\": \\\\t[REDACTED]'],
+      [
+        '{"outer":"{\\"err\\":\\"token=\\\\\\\\tmy_secret',
+        '{"outer":"{\\"err\\":\\"token=\\\\\\\\t[REDACTED]',
+      ],
+      ["api_key=prefix\\\\tsecret_suffix", "api_key=[REDACTED]"],
+      ['api_key=prefix\\\\t\\"sk-secret\\"', "api_key=[REDACTED]"],
+      [
+        'api_key=foo\\\\\\\\\\"bar; token=\\"sk-2\\"',
+        'api_key=[REDACTED]; token=\\"[REDACTED]\\"',
+      ],
+      [
+        'api_key=foo\\\\\\\\\\"bar; Bearer \\"sk-2\\"',
+        'api_key=[REDACTED]; Bearer \\"[REDACTED]\\"',
+      ],
+      [
+        'api_key=foo\\\\\\\\\\"bar}token=\\"sk-2\\"',
+        'api_key=[REDACTED]token=\\"[REDACTED]\\"',
+      ],
+      [
+        'api_key=foo\\\\\\\\\\"bar!headers.x-api-key=\\"sk-2\\"',
+        'api_key=[REDACTED]headers.x-api-key=\\"[REDACTED]\\"',
+      ],
+      [
+        'api_key=foo\\\\\\\\\\"bar!token=\\"sk-2\\"',
+        'api_key=[REDACTED]token=\\"[REDACTED]\\"',
+      ],
+    ] as const;
+
+    for (const [input, expected] of [
+      ...uriParityCases,
+      ...multilineAndContainerCases,
+      ...jsonIsolationAndPathCases,
+      ...escapeAndAuthParityCases,
+    ]) {
+      const out = redactSensitiveUiText(input);
+      expect(out).toBe(expected);
       expect(redactSensitiveUiText(out)).toBe(out);
     }
+
+    const multilineUnclosedStart = performance.now();
+    const multilineUnclosedStress = "api_key=[\n".repeat(10_000);
+    expect(redactSensitiveUiText(multilineUnclosedStress)).toMatch(
+      /^api_key=\[REDACTED\]\n/,
+    );
+    expect(performance.now() - multilineUnclosedStart).toBeLessThan(250);
 
     const nsChainStart = performance.now();
     const nsChain = `{"error":"{\\"msg\\":\\"token=abc\\\\n${"a.".repeat(10_000)}Bearer sk-tail\\"}"}`;
