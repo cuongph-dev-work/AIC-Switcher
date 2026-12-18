@@ -338,7 +338,9 @@ describe("message catalog, error mapping, and edge helpers", () => {
     expect(redactSensitiveUiText(bearerStress)).toBe(
       "Bearer [REDACTED] ".repeat(2_500),
     );
-    expect(performance.now() - redosStart).toBeLessThan(250);
+    // Hosted Windows runners can be slower than local macOS by a few hundred
+    // milliseconds; keep the guard focused on rejecting pathological regressions.
+    expect(performance.now() - redosStart).toBeLessThan(1_000);
 
     expect(
       redactSensitiveUiText(

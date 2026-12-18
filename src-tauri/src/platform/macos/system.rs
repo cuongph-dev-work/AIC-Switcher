@@ -148,7 +148,12 @@ fn clock_ms(clock_id: libc::clockid_t) -> Option<u64> {
 pub fn platform_sample() -> PlatformSample {
     init_network_monitor();
     let uptime_ms = clock_ms(libc::CLOCK_MONOTONIC).unwrap_or(0);
-    let active_ms = clock_ms(libc::CLOCK_UPTIME_RAW).unwrap_or(uptime_ms);
+    // `CLOCK_UPTIME_RAW` and `CLOCK_MONOTONIC` are read independently.  Keep
+    // the active clock bounded by uptime so a small read-order discrepancy (or
+    // platform clock semantics) cannot produce an impossible sample.
+    let active_ms = clock_ms(libc::CLOCK_UPTIME_RAW)
+        .unwrap_or(uptime_ms)
+        .min(uptime_ms);
     let online = match NETWORK_STATUS.load(Ordering::Acquire) {
         1 => Some(true),
         0 => Some(false),
