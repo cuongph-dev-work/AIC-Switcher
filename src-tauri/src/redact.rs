@@ -107,6 +107,8 @@ fn classify_sensitive_key(full_key: &str) -> SensitiveKeyKind {
         "xaccesstoken",
         "xsecretkey",
         "apisecret",
+        "cookie",
+        "setcookie",
     ];
     if SECRET_EXACT_COMPACT
         .iter()
@@ -145,6 +147,8 @@ fn classify_sensitive_key(full_key: &str) -> SensitiveKeyKind {
         "-accesskey",
         "_authorization",
         "-authorization",
+        "_cookie",
+        "-cookie",
     ];
     if SECRET_SUFFIXES
         .iter()
@@ -178,6 +182,11 @@ fn classify_sensitive_key(full_key: &str) -> SensitiveKeyKind {
         "ACCESSKEY",
         "Authorization",
         "AUTHORIZATION",
+        "Cookie",
+        "COOKIE",
+        "SetCookie",
+        "SETCookie",
+        "SETCOOKIE",
     ];
     if CAMEL_SECRET_SUFFIXES.iter().any(|&suffix| {
         full_key.len() > suffix.len()
@@ -1381,20 +1390,39 @@ fn is_aisw_boundary_at(bytes: &[u8], i: usize) -> bool {
 
 fn match_standalone_auth_scheme(bytes: &[u8], pos: usize) -> Option<(&'static str, usize)> {
     let len = bytes.len();
-    let (scheme_prefix, scheme_len) =
+    let (ws_prefix, colon_ws_prefix, colon_prefix, scheme_len) =
         if pos + 6 < len && bytes[pos..pos + 6].eq_ignore_ascii_case(b"bearer") {
-            ("Bearer ", 6usize)
+            ("Bearer ", "Bearer: ", "Bearer:", 6usize)
         } else if pos + 5 < len && bytes[pos..pos + 5].eq_ignore_ascii_case(b"basic") {
-            ("Basic ", 5usize)
+            ("Basic ", "Basic: ", "Basic:", 5usize)
         } else {
             return None;
         };
     let after_kw = pos + scheme_len;
+    if bytes[after_kw] == b':' {
+        if after_kw + 1 >= len || matches!(bytes[after_kw + 1], b'\n' | b'\r') {
+            return None;
+        }
+        let tok_start = skip_horiz_ws_standalone(bytes, after_kw + 1);
+        if tok_start >= len
+            || (tok_start == after_kw + 1
+                && (is_escaped_ws_seq_at(bytes, tok_start, b"nr")
+                    || even_escaped_ws_len(bytes, tok_start, b"nr").is_some()))
+        {
+            return None;
+        }
+        let prefix = if tok_start > after_kw + 1 {
+            colon_ws_prefix
+        } else {
+            colon_prefix
+        };
+        return Some((prefix, tok_start));
+    }
     let tok_start = skip_horiz_ws_standalone(bytes, after_kw);
     if tok_start == after_kw || tok_start >= len {
         return None;
     }
-    Some((scheme_prefix, tok_start))
+    Some((ws_prefix, tok_start))
 }
 
 fn starts_scheme_auth_ci(bytes: &[u8], pos: usize) -> bool {
@@ -1853,6 +1881,47 @@ fn try_redact_jwt(bytes: &[u8], i: usize, out: &mut String) -> Option<usize> {
     None
 }
 
+const BARE_TOKEN_PREFIX_MIN_SUFFIX: &[(&[u8], usize, bool)] = &[
+    (b"github_pat_", 12, false),
+    (b"ghp_", 12, false),
+    (b"gho_", 12, false),
+    (b"ghu_", 12, false),
+    (b"ghs_", 12, false),
+    (b"sk-", 12, true),
+    (b"ya29.", 8, true),
+];
+
+/// Scans and redacts bare `eyJ...` JWT/JWE tokens and known provider token prefixes (`sk-`, `ya29.`, `gh*`).
+fn try_redact_bare_token(bytes: &[u8], i: usize, out: &mut String) -> Option<usize> {
+    if !matches!(bytes[i], b'e' | b'g' | b's' | b'y') || !is_jwt_start_boundary(bytes, i) {
+        return None;
+    }
+    if bytes[i] == b'e' {
+        return try_redact_jwt(bytes, i, out);
+    }
+    for &(prefix, min_suffix, allow_dot_or_dash) in BARE_TOKEN_PREFIX_MIN_SUFFIX {
+        if !bytes[i..].starts_with(prefix) {
+            continue;
+        }
+        let body_start = i + prefix.len();
+        let mut end = body_start;
+        while end < bytes.len()
+            && (is_ident_byte(bytes[end])
+                || (allow_dot_or_dash && matches!(bytes[end], b'-' | b'.')))
+        {
+            end += 1;
+        }
+        while end > body_start && bytes[end - 1] == b'.' {
+            end -= 1;
+        }
+        if end - body_start >= min_suffix {
+            out.push_str(REDACTED_MARKER);
+            return Some(end);
+        }
+    }
+    None
+}
+
 fn try_redact_aisw_token(input: &str, bytes: &[u8], i: usize, out: &mut String) -> Option<usize> {
     if !input[i..].starts_with(AISW_PREFIX) || !is_aisw_boundary_at(bytes, i) {
         return None;
@@ -1888,7 +1957,7 @@ fn try_redact_standalone_auth(
     container_stack: &[(u8, usize)],
     out: &mut String,
 ) -> Option<usize> {
-    if !is_boundary_at(bytes, i) && !has_double_escaped_ws_before(bytes, i) {
+    if i > 0 && !is_key_boundary(bytes[i - 1]) && !has_any_escaped_ws_before(bytes, i) {
         return None;
     }
     let (scheme_prefix, tok_start) = match_standalone_auth_scheme(bytes, i)?;
@@ -2084,6 +2153,44 @@ fn extend_kv_auth_scheme_span(
     }
 }
 
+/// Scans an unquoted `Cookie` / `Set-Cookie` header value until line break, escaped `\n`/`\r`,
+/// or a matching enclosing quote so embedded JSON cookie headers never swallow closing delimiters.
+fn scan_cookie_header_end(bytes: &[u8], start: usize, enclosing: &[(u8, usize)]) -> usize {
+    let mut end = start;
+    while end < bytes.len() {
+        let b = bytes[end];
+        if matches!(b, b'\r' | b'\n') {
+            break;
+        }
+        if b == b'\\' {
+            let k = count_leading_backslashes(bytes, end);
+            let after_bs = end + k;
+            let next_b = bytes.get(after_bs).copied();
+            if matches!(next_b, Some(b'n' | b'r')) {
+                break;
+            }
+            if k % 2 == 1 {
+                if let Some(q @ (b'"' | b'\'')) = next_b {
+                    if quote_depth_from_backslashes(q, k)
+                        .is_some_and(|depth| enclosing.contains(&(q, depth)))
+                    {
+                        break;
+                    }
+                    end = after_bs + 1;
+                    continue;
+                }
+            }
+            end = after_bs;
+            continue;
+        }
+        if matches!(b, b'"' | b'\'' | b'`') && enclosing.contains(&(b, 0)) {
+            break;
+        }
+        end += 1;
+    }
+    end
+}
+
 fn try_redact_key_value(
     input: &str,
     bytes: &[u8],
@@ -2136,6 +2243,19 @@ fn try_redact_key_value(
     } else {
         quote_stack
     };
+
+    let is_cookie_header = !consumed_key_quote
+        && key_kind == SensitiveKeyKind::Secret
+        && ends_with_ignore_ascii_case(full_key, "cookie");
+    if is_cookie_header && val_pos < bytes.len() {
+        let cookie_end = scan_cookie_header_end(bytes, val_pos, val_enclosing);
+        if cookie_end > val_pos {
+            out.push_str(&input[i..val_pos]);
+            out.push_str(preserved_marker_or_redacted(&input[val_pos..cookie_end]));
+            return Some((cookie_end, pop_count));
+        }
+        return None;
+    }
 
     if let Some((val_start, val_end, next_i)) =
         parse_quoted_or_escaped_outer_span(bytes, val_pos, val_enclosing, container_stack)
@@ -2267,7 +2387,7 @@ pub fn redact_sensitive_text(input: &str) -> String {
                     &mut out,
                 )
             })
-            .or_else(|| try_redact_jwt(bytes, i, &mut out).map(|n| (n, 0usize)))
+            .or_else(|| try_redact_bare_token(bytes, i, &mut out).map(|n| (n, 0usize)))
         {
             for _ in 0..pop_count {
                 quote_stack.pop();
@@ -2284,7 +2404,9 @@ pub fn redact_sensitive_text(input: &str) -> String {
             continue;
         }
 
-        let ch = input[i..].chars().next().unwrap();
+        let Some(ch) = input[i..].chars().next() else {
+            break;
+        };
         if ch == '\r' || ch == '\n' {
             quote_stack.clear();
             container_stack.clear();
@@ -2352,6 +2474,46 @@ pub fn redact_and_truncate(text: &str, max_chars: usize) -> String {
     out
 }
 
+/// Walks back over consecutive escaped whitespace tokens (`\n`, `\r`, `\t`, `\\n`, ...) before `i`.
+fn escaped_ws_prefix_start(bytes: &[u8], i: usize) -> Option<usize> {
+    let mut cur = i;
+    while has_any_escaped_ws_before(bytes, cur) {
+        let bs = count_trailing_backslashes(bytes, cur - 1);
+        cur = cur - 1 - bs;
+    }
+    (cur < i).then_some(cur)
+}
+
+/// Returns `true` if `j` starts a second Windows path (`\\?\`, `\\.\`, `<Drive>:\`, or UNC `\\host`).
+fn starts_adjacent_windows_path(bytes: &[u8], j: usize) -> bool {
+    if bytes[j..].starts_with(b"\\\\?\\") || bytes[j..].starts_with(b"\\\\.\\") {
+        return true;
+    }
+    if bytes.len() >= j + 3
+        && bytes[j].is_ascii_alphabetic()
+        && bytes[j + 1] == b':'
+        && matches!(bytes[j + 2], b'\\' | b'/')
+    {
+        return j == 0 || !bytes[j - 1].is_ascii_alphanumeric() || has_any_escaped_ws_before(bytes, j);
+    }
+    j > 0
+        && bytes[j..].starts_with(b"\\\\")
+        && bytes
+            .get(j + 2)
+            .is_some_and(|&c| !c.is_ascii_whitespace() && c != b'\\')
+        && (bytes[j - 1] == b' ' || has_any_escaped_ws_before(bytes, j))
+}
+
+/// Keeps apostrophes inside Windows profile/directory names (`O'Connor`, `John's PC`) intact
+/// while letting trailing closing single quotes (`'C:\Users\O'Connor\state.json': denied`) break.
+fn is_internal_path_apostrophe(bytes: &[u8], j: usize, body_start: usize) -> bool {
+    j > body_start
+        && !bytes[j - 1].is_ascii_whitespace()
+        && bytes
+            .get(j + 1)
+            .is_some_and(|&n| n.is_ascii_alphanumeric() || n >= 0x80 || matches!(n, b'\\' | b'/'))
+}
+
 fn find_windows_path_end(bytes: &[u8], body_start: usize) -> usize {
     let mut j = body_start;
     let mut segment_has_dot = false;
@@ -2363,12 +2525,17 @@ fn find_windows_path_end(bytes: &[u8], body_start: usize) -> usize {
             j += m_len;
             continue;
         }
+        if j > body_start && starts_adjacent_windows_path(bytes, j) {
+            let stop = escaped_ws_prefix_start(bytes, j)
+                .filter(|&esc_start| esc_start >= body_start)
+                .unwrap_or_else(|| if bytes[j - 1] == b' ' { j - 1 } else { j });
+            return pending_space_break.unwrap_or(stop);
+        }
         let b = bytes[j];
         if b.is_ascii_control()
             || matches!(
                 b,
-                b'"' | b'\''
-                    | b'`'
+                b'"' | b'`'
                     | b';'
                     | b'<'
                     | b'>'
@@ -2382,6 +2549,13 @@ fn find_windows_path_end(bytes: &[u8], body_start: usize) -> usize {
                     | b'}'
             )
         {
+            break;
+        }
+        if b == b'\'' {
+            if is_internal_path_apostrophe(bytes, j, body_start) {
+                j += 1;
+                continue;
+            }
             break;
         }
         if b == b'(' {
@@ -2504,16 +2678,16 @@ fn strip_windows_paths(s: &str) -> String {
 }
 
 /// Sanitizes local config/registry error details before placing them in `MSG40`/`MSG41`:
-/// removes control chars, runs token/header redaction, strips Windows user/absolute/UNC paths,
+/// removes control chars, strips Windows user/absolute/UNC paths, runs token/header redaction,
 /// collapses excess whitespace, and caps output at 160 Unicode scalar chars.
 pub fn sanitize_config_error_detail(raw: &str) -> String {
     let replaced_ctrl: String = raw
         .chars()
         .map(|c| if c.is_control() { ' ' } else { c })
         .collect();
-    let redacted = redact_sensitive_text(&replaced_ctrl);
-    let stripped = strip_windows_paths(&redacted);
-    let collapsed = stripped
+    let stripped = strip_windows_paths(&replaced_ctrl);
+    let redacted = redact_sensitive_text(&stripped);
+    let collapsed = redacted
         .split_whitespace()
         .collect::<Vec<_>>()
         .join(" ");
@@ -4328,7 +4502,7 @@ mod tests {
             sanitize_config_error_detail(
                 "c:/users/Alice/AppData/Local/state.json\r\n\t\\\\server\\share\\vault.dpapi"
             ),
-            "[REDACTED]"
+            "[REDACTED] [REDACTED]"
         );
         assert_eq!(sanitize_config_error_detail(" \r\n\0 "), "disk I/O error");
 
@@ -4485,5 +4659,144 @@ mod tests {
         let d = crate::models::format_msg40("key aisw_A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6");
         assert!(!d.contains("A1b2C3d4"), "leaked aisw key in `{d}`");
         assert!(d.contains("aisw_[REDACTED]"), "missing aisw_[REDACTED] in `{d}`");
+
+        // Secret keywords immediately before spaced Windows paths must strip paths completely
+        for (raw_msg, forbidden_parts) in [
+            (
+                r"Bearer C:\Users\John Doe\AppData\Local\auth.json",
+                &["John", "Doe", "AppData", "auth.json"][..],
+            ),
+            (
+                r"token=C:\Users\John Doe\AppData\Local\state.json",
+                &["John", "Doe", "AppData", "state.json"][..],
+            ),
+            (
+                r"api_key=D:\Projects\custom dir\proxy-keys.dpapi",
+                &["Projects", "custom dir", "proxy-keys.dpapi"][..],
+            ),
+            (
+                r"token=sec\\nC:\Users\John Doe\state.json",
+                &["sec", "John", "Doe", "state.json"][..],
+            ),
+        ] {
+            let clean = sanitize_config_error_detail(raw_msg);
+            for part in forbidden_parts {
+                assert!(!clean.contains(part), "leaked `{part}` in `{clean}`");
+            }
+            assert!(clean.contains("[REDACTED]"), "missing [REDACTED] in `{clean}`");
+        }
+
+        // Adjacent Windows paths separated by whitespace or escaped whitespace stay split cleanly
+        assert_eq!(
+            strip_windows_paths(r"C:\Users\Alice\nD:\Projects\custom dir\proxy-keys.dpapi"),
+            r"[REDACTED]\n[REDACTED]"
+        );
+        assert_eq!(
+            strip_windows_paths(
+                r"C:\Users\John\AppData\Local\AI Account Switcher\auth.json\nD:\Projects\custom dir\proxy-keys.dpapi"
+            ),
+            r"[REDACTED]\n[REDACTED]"
+        );
+        let moved = sanitize_config_error_detail(
+            r"Failed moving C:\Users\John\AppData\Local\AI Account Switcher to D:\Vault\John Doe\proxy-keys.dpapi",
+        );
+        for part in ["John", "Doe", "AppData", "Vault", "proxy-keys.dpapi"] {
+            assert!(!moved.contains(part), "leaked `{part}` in `{moved}`");
+        }
+        assert_eq!(moved, "Failed moving [REDACTED] [REDACTED]");
+        assert_eq!(
+            strip_windows_paths(r"C:\Users\Alice\n\\?\D:\Vault\secret.dpapi"),
+            r"[REDACTED]\n[REDACTED]"
+        );
+        assert_eq!(
+            strip_windows_paths(r"C:\Users\Alice to \\fileserver\Bob\secret.dpapi"),
+            "[REDACTED] [REDACTED]"
+        );
+        for preserved_single in [
+            r"C:\Users\John\temp\auth.json",
+            r"C:\\Users\\John Doe\\AppData\\Local\\state.json",
+        ] {
+            assert_eq!(strip_windows_paths(preserved_single), "[REDACTED]");
+        }
+
+        // Apostrophes inside Windows profile/dir names vs closing single quotes
+        assert_eq!(
+            sanitize_config_error_detail(r"C:\Users\O'Connor\AppData\Local\state.json"),
+            "[REDACTED]"
+        );
+        assert_eq!(
+            sanitize_config_error_detail(r"C:\Users\John's PC\proxy-keys.dpapi"),
+            "[REDACTED]"
+        );
+        assert_eq!(
+            sanitize_config_error_detail(r"Failed to open 'C:\Users\O'Connor\state.json': denied"),
+            "Failed to open '[REDACTED]': denied"
+        );
+
+        // Rust/TS parity: Bearer:/Basic:, Cookie/Set-Cookie, and bare tokens
+        assert_eq!(
+            redact_sensitive_text("Bearer: secret-tok and Basic: dXNlcjpwYXNz and Bearer:nospace"),
+            "Bearer: [REDACTED] and Basic: [REDACTED] and Bearer:[REDACTED]"
+        );
+        assert_eq!(
+            redact_sensitive_text(
+                "Cookie: sid=abc; tok=xyz\nSet-Cookie: session=secret; Path=/; HttpOnly"
+            ),
+            "Cookie: [REDACTED]\nSet-Cookie: [REDACTED]"
+        );
+        assert_eq!(
+            redact_sensitive_text("Set-Cookie: sid=\"top_secret_123\"; Path=/; HttpOnly"),
+            "Set-Cookie: [REDACTED]"
+        );
+        assert_eq!(
+            redact_sensitive_text(r#"{"error":"Cookie: sid=\"secret_val\"; auth=xyz"}"#),
+            r#"{"error":"Cookie: [REDACTED]"}"#
+        );
+        assert_eq!(
+            redact_sensitive_text(r#"{"error":"Cookie: foo\\"}"#),
+            r#"{"error":"Cookie: [REDACTED]"}"#
+        );
+        assert_eq!(
+            redact_sensitive_text(r#"{"Cookie": "sid=\"secret\"; auth=xyz", "user": "bob"}"#),
+            r#"{"Cookie": "[REDACTED]", "user": "bob"}"#
+        );
+        assert_eq!(
+            redact_sensitive_text(r#"{"set-cookie": ["session=secret_val", "csrf=tok"]}"#),
+            r#"{"set-cookie": [REDACTED]}"#
+        );
+        assert_eq!(redact_sensitive_text("Cookie: [REDACTED]"), "Cookie: [REDACTED]");
+
+        for (bare_in, bare_expected) in [
+            ("sk-proj-1234567890abcdef".to_string(), "[REDACTED]"),
+            ("ya29.abcdef12345678".to_string(), "[REDACTED]"),
+            ("ghp_1234567890ab".to_string(), "[REDACTED]"),
+            ("github_pat_1234567890ab".to_string(), "[REDACTED]"),
+            ("sk-proj-1234567890ab.".to_string(), "[REDACTED]."),
+            (r"err\nsk-proj-1234567890abcdef".to_string(), r"err\n[REDACTED]"),
+            (format!(r"\n{jwt3}"), r"\n[REDACTED]"),
+        ] {
+            assert_eq!(redact_sensitive_text(&bare_in), bare_expected);
+        }
+        for safe_bare in [
+            format!("errn{jwt3}"),
+            "sk-short123".to_string(),
+            "foo-sk-proj-1234567890abcdef".to_string(),
+        ] {
+            assert_eq!(redact_sensitive_text(&safe_bare), safe_bare);
+        }
+        let sk_stress = "sk-".repeat(20_000);
+        let t_sk = std::time::Instant::now();
+        assert_eq!(redact_sensitive_text(&sk_stress), "[REDACTED]");
+        assert!(t_sk.elapsed() < std::time::Duration::from_millis(500));
+
+        let sk_neg_stress = "foo-sk-".repeat(10_000);
+        let t_sk_neg = std::time::Instant::now();
+        assert_eq!(redact_sensitive_text(&sk_neg_stress), sk_neg_stress);
+        assert!(t_sk_neg.elapsed() < std::time::Duration::from_millis(500));
+
+        let sk_dot_stress = format!("sk-{}", ".".repeat(20_000));
+        let t_sk_dot = std::time::Instant::now();
+        assert_eq!(redact_sensitive_text(&sk_dot_stress), sk_dot_stress);
+        assert!(t_sk_dot.elapsed() < std::time::Duration::from_millis(500));
     }
 }

@@ -831,6 +831,69 @@ describe("message catalog, error mapping, and edge helpers", () => {
       ),
     ).toBe('{"error":"[REDACTED] and BeArEr [REDACTED]"}');
 
+    // Synchronized path markers, adjacent Windows paths, escaped-whitespace boundaries & apostrophes
+    for (const markerPath of [
+      "C:\\Users\\John\\aisw_[REDACTED]\\AppData\\Local\\auth.json",
+      "C:\\Users\\John\\[REDACTED_KEY]\\AppData\\Local\\state.json",
+      "C:\\Users\\John\\[REDACTED_PEM]\\AppData\\Local\\state.json",
+      "C:\\Users\\John\\temp\\auth.json",
+    ]) {
+      expect(redactSensitiveUiText(markerPath)).toBe("[REDACTED]");
+    }
+    expect(
+      redactSensitiveUiText("C:\\Users\\Alice\\nD:\\Users\\Bob\\state.json"),
+    ).toBe("[REDACTED]\\n[REDACTED]");
+    const movedPathMsg = redactSensitiveUiText(
+      "Moved C:\\Users\\Alice\\AppData to D:\\Users\\Bob\\state.json",
+    );
+    expect(movedPathMsg).not.toMatch(/Alice|Bob|state\.json/);
+    expect(movedPathMsg).toBe("Moved [REDACTED] [REDACTED]");
+
+    expect(
+      redactSensitiveUiText("open\\nC:\\Users\\Alice\\AppData\\Local\\state.json"),
+    ).toBe("open\\n[REDACTED]");
+    expect(
+      redactSensitiveUiText("open\\\\nC:\\Users\\Alice\\state.json"),
+    ).toBe("open\\\\n[REDACTED]");
+    expect(
+      redactSensitiveUiText(
+        '{"err":"line1\\neyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjMifQ.sig1234',
+      ),
+    ).toBe('{"err":"line1\\n[REDACTED]');
+    expect(
+      redactSensitiveUiText("err\\nBearer sk-secret\\nBearer tok2"),
+    ).toBe("err\\nBearer [REDACTED]\\nBearer [REDACTED]");
+    expect(redactSensitiveUiText("err\\naisw_AbCdEf123456")).toBe(
+      "err\\n[REDACTED_KEY]",
+    );
+    expect(
+      redactSensitiveUiText("err\\nsk-proj-1234567890abcdef"),
+    ).toBe("err\\n[REDACTED]");
+    expect(redactSensitiveUiText("err\\nya29.abcdefgh1234")).toBe(
+      "err\\n[REDACTED]",
+    );
+    expect(redactSensitiveUiText("err\\naccess_token=my_secret")).toBe(
+      "err\\naccess_token=[REDACTED]",
+    );
+
+    const noEscPath = "openC:\\Users\\Alice\\state.json";
+    expect(redactSensitiveUiText(noEscPath)).toBe(noEscPath);
+    const noEscJwt = "errneyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjMifQ.sig1234";
+    expect(redactSensitiveUiText(noEscJwt)).toBe(noEscJwt);
+    expect(redactSensitiveUiText("\\\\non_secret=false")).toBe(
+      "\\\\non_secret=false",
+    );
+
+    expect(
+      redactSensitiveUiText("C:\\Users\\O'Connor\\AppData\\Local\\state.json"),
+    ).toBe("[REDACTED]");
+    expect(
+      redactSensitiveUiText("C:\\Users\\John's PC\\proxy-keys.dpapi"),
+    ).toBe("[REDACTED]");
+    expect(
+      redactSensitiveUiText("open 'C:\\Users\\O'Connor\\state.json': denied"),
+    ).toBe("open '[REDACTED]': denied");
+
     const pathStressStart = performance.now();
     const spaceyUserPath = `C:\\Users\\John${" ".repeat(20_000)}\\file.json (os error 5)`;
     expect(redactSensitiveUiText(spaceyUserPath)).toBe("[REDACTED] (os error 5)");

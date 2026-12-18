@@ -1,7 +1,7 @@
 const DSN_CREDENTIALS_REGEX =
   /(?<![a-zA-Z0-9+.-])([a-zA-Z][a-zA-Z0-9+.-]{0,31}:\/\/)([^/\s:@]*):([^/\s@]+)@/g;
 const WINDOWS_USER_PATH_PREFIX_REGEX =
-  /(?<![A-Za-z0-9])(?:\\\\[?.]\\)?[A-Za-z]:(?:\\{1,2}|\/)users(?:\\{1,2}|\/)/gi;
+  /(?:\\\\[?.]\\)?[A-Za-z]:(?:\\{1,2}|\/)users(?:\\{1,2}|\/)/gi;
 
 const PEM_BEGIN_MARKER = "-----BEGIN ";
 const PEM_END_MARKER = "-----END ";
@@ -149,6 +149,43 @@ interface ScanStepResult {
 
 function isIdentChar(ch: string | undefined): boolean {
   return ch !== undefined && IDENT_CHAR_REGEX.test(ch);
+}
+
+function isAsciiAlnumChar(ch: string | undefined): boolean {
+  if (ch === undefined) return false;
+  const code = ch.charCodeAt(0);
+  return (
+    (code >= 65 && code <= 90) ||
+    (code >= 97 && code <= 122) ||
+    (code >= 48 && code <= 57)
+  );
+}
+
+function countTrailingBackslashes(input: string, i: number): number {
+  let bs = 0;
+  let k = i;
+  while (k > 0 && input[k - 1] === BACKSLASH_CHAR) {
+    bs += 1;
+    k -= 1;
+  }
+  return bs;
+}
+
+function hasAnyEscapedWsBefore(input: string, i: number): boolean {
+  if (i < 2) return false;
+  const prev = input[i - 1];
+  return (
+    (prev === "n" || prev === "r" || prev === "t") &&
+    countTrailingBackslashes(input, i - 1) >= 1
+  );
+}
+
+function hasDoubleEscapedWsBefore(input: string, i: number): boolean {
+  if (i < 3) return false;
+  const prev = input[i - 1];
+  if (prev !== "n" && prev !== "r" && prev !== "t") return false;
+  const bs = countTrailingBackslashes(input, i - 1);
+  return bs >= 2 && bs % 2 === 0;
 }
 
 function isKeyBoundaryChar(ch: string | undefined): boolean {
@@ -636,6 +673,12 @@ function scanUnquotedTokenEnd(input: string, start: number): number {
         runEnd += 1;
       }
       if (
+        runEnd < input.length &&
+        (input[runEnd] === "n" || input[runEnd] === "r" || input[runEnd] === "t")
+      ) {
+        break;
+      }
+      if (
         (runEnd - end) % 2 === 1 &&
         runEnd < input.length &&
         ESCAPABLE_QUOTE_CHARS.has(input[runEnd])
@@ -722,7 +765,7 @@ function tryRedactQuotedValue(
 function tryRedactProxyKey(input: string, i: number): ScanStepResult | null {
   if (
     !input.startsWith(PROXY_KEY_PREFIX, i) ||
-    (i > 0 && isIdentChar(input[i - 1]))
+    (i > 0 && isIdentChar(input[i - 1]) && !hasAnyEscapedWsBefore(input, i))
   ) {
     return null;
   }
@@ -744,7 +787,10 @@ function tryRedactProxyKey(input: string, i: number): ScanStepResult | null {
 function isBareTokenStartBoundary(input: string, i: number): boolean {
   if (i === 0) return true;
   const prev = input[i - 1];
-  return !isIdentChar(prev) && prev !== PEM_DASH_CHAR && prev !== ".";
+  return (
+    (!isIdentChar(prev) && prev !== PEM_DASH_CHAR && prev !== ".") ||
+    hasAnyEscapedWsBefore(input, i)
+  );
 }
 
 function tryRedactBareToken(input: string, i: number): ScanStepResult | null {
@@ -878,7 +924,11 @@ function tryRedactStandaloneAuth(
   input: string,
   i: number,
 ): ScanStepResult | null {
-  if (i > 0 && !isKeyBoundaryChar(input[i - 1])) {
+  if (
+    i > 0 &&
+    !isKeyBoundaryChar(input[i - 1]) &&
+    !hasAnyEscapedWsBefore(input, i)
+  ) {
     return null;
   }
 
@@ -955,7 +1005,11 @@ function tryRedactKeyValue(
   i: number,
   openQuote: QuoteState | null,
 ): ScanStepResult | null {
-  if (i > 0 && !isKeyBoundaryChar(input[i - 1])) {
+  if (
+    i > 0 &&
+    !isKeyBoundaryChar(input[i - 1]) &&
+    !hasAnyEscapedWsBefore(input, i)
+  ) {
     return null;
   }
 
@@ -964,6 +1018,19 @@ function tryRedactKeyValue(
     keyEnd += 1;
   }
   const fullKey = input.slice(i, keyEnd);
+  if (
+    i > 0 &&
+    !isKeyBoundaryChar(input[i - 1]) &&
+    hasDoubleEscapedWsBefore(input, i)
+  ) {
+    const combinedCompact = input
+      .slice(i - 1, keyEnd)
+      .toLowerCase()
+      .replace(/[-_]/g, "");
+    if (NON_SECRET_COMPACT.has(combinedCompact)) {
+      return null;
+    }
+  }
   const keyKind = classifySensitiveKey(fullKey);
   if (keyKind === "none") {
     return null;
@@ -1158,7 +1225,6 @@ function scanAndRedactSecrets(input: string, depth = 0): string {
 
 const WINDOWS_PATH_HARD_STOP_CHARS = new Set([
   '"',
-  "'",
   "`",
   ";",
   "<",
@@ -1179,6 +1245,59 @@ function isAsciiControlChar(ch: string | undefined): boolean {
   return code < 0x20 || code === 0x7f;
 }
 
+function escapedWsPrefixStart(input: string, i: number): number {
+  let cur = i;
+  while (hasAnyEscapedWsBefore(input, cur)) {
+    const bs = countTrailingBackslashes(input, cur - 1);
+    cur = cur - 1 - bs;
+  }
+  return cur;
+}
+
+function startsAdjacentWindowsPath(input: string, j: number): boolean {
+  if (input.startsWith("\\\\?\\", j) || input.startsWith("\\\\.\\", j)) {
+    return true;
+  }
+  if (
+    j + 2 < input.length &&
+    ASCII_ALPHA_REGEX.test(input[j]) &&
+    input[j + 1] === ":" &&
+    (input[j + 2] === BACKSLASH_CHAR || input[j + 2] === "/")
+  ) {
+    return (
+      j === 0 ||
+      !isAsciiAlnumChar(input[j - 1]) ||
+      hasAnyEscapedWsBefore(input, j)
+    );
+  }
+  if (j > 0 && input.startsWith("\\\\", j) && j + 2 < input.length) {
+    const nextCh = input[j + 2];
+    return (
+      !isAsciiWhitespace(nextCh) &&
+      nextCh !== BACKSLASH_CHAR &&
+      (input[j - 1] === " " || hasAnyEscapedWsBefore(input, j))
+    );
+  }
+  return false;
+}
+
+function isInternalPathApostrophe(
+  input: string,
+  j: number,
+  bodyStart: number,
+): boolean {
+  if (j <= bodyStart || isAsciiWhitespace(input[j - 1]) || j + 1 >= input.length) {
+    return false;
+  }
+  const next = input[j + 1];
+  return (
+    isAsciiAlnumChar(next) ||
+    next.charCodeAt(0) >= 0x80 ||
+    next === BACKSLASH_CHAR ||
+    next === "/"
+  );
+}
+
 // Single-pass O(n) boundary scanner for Windows user profile paths (supports spaces in usernames).
 function findWindowsUserPathEnd(input: string, bodyStart: number): number {
   let j = bodyStart;
@@ -1187,8 +1306,30 @@ function findWindowsUserPathEnd(input: string, bodyStart: number): number {
   let pendingSpaceBreak = -1;
 
   while (j < input.length) {
+    const preserved = matchPreservedMarker(input, j);
+    if (preserved) {
+      j += preserved.length;
+      continue;
+    }
+    if (j > bodyStart && startsAdjacentWindowsPath(input, j)) {
+      const escStart = escapedWsPrefixStart(input, j);
+      const stop =
+        escStart < j && escStart >= bodyStart
+          ? escStart
+          : input[j - 1] === " "
+            ? j - 1
+            : j;
+      return pendingSpaceBreak !== -1 ? pendingSpaceBreak : stop;
+    }
     const ch = input[j];
     if (isAsciiControlChar(ch) || WINDOWS_PATH_HARD_STOP_CHARS.has(ch)) {
+      break;
+    }
+    if (ch === "'") {
+      if (isInternalPathApostrophe(input, j, bodyStart)) {
+        j += 1;
+        continue;
+      }
       break;
     }
     if (ch === "(") {
@@ -1252,7 +1393,14 @@ function redactWindowsUserPaths(input: string): string {
   while (match) {
     const start = match.index;
     const bodyStart = start + match[0].length;
-    if (start >= cursor) {
+    const isExtended =
+      match[0].startsWith("\\\\?\\") || match[0].startsWith("\\\\.\\");
+    const validBoundary =
+      isExtended ||
+      start === 0 ||
+      !isAsciiAlnumChar(input[start - 1]) ||
+      hasAnyEscapedWsBefore(input, start);
+    if (start >= cursor && validBoundary) {
       const end = findWindowsUserPathEnd(input, bodyStart);
       out += input.slice(cursor, start);
       out += REDACT_MARKER;
