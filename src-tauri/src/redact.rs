@@ -553,6 +553,38 @@ fn skip_escaped_ws_prefix(slice: &[u8], mut seg_start: usize) -> usize {
     seg_start
 }
 
+fn resolve_escaped_key_segment(key_part: &[u8], raw_start: usize) -> Option<(usize, &str)> {
+    let raw_key = std::str::from_utf8(&key_part[raw_start..]).ok()?;
+    if raw_key.is_empty() {
+        return None;
+    }
+    let skipped = skip_escaped_ws_prefix(key_part, raw_start);
+    let stripped = (skipped > raw_start).then(|| &raw_key[1..]);
+    if is_non_secret_key(raw_key) || stripped.is_some_and(is_non_secret_key) {
+        return None;
+    }
+    if classify_sensitive_key(raw_key) != SensitiveKeyKind::None {
+        return Some((raw_start, raw_key));
+    }
+    let stripped = stripped?;
+    (classify_sensitive_key(stripped) != SensitiveKeyKind::None).then_some((skipped, stripped))
+}
+
+fn resolve_namespace_start(key_part: &[u8], full_start: usize, raw_start: usize) -> usize {
+    let first_end = key_part[full_start..raw_start]
+        .iter()
+        .position(|&b| is_key_boundary(b))
+        .map_or(raw_start, |rel| full_start + rel);
+    let keep_full = std::str::from_utf8(&key_part[full_start..first_end]).is_ok_and(|lead| {
+        is_non_secret_key(lead) || classify_sensitive_key(lead) != SensitiveKeyKind::None
+    });
+    if keep_full {
+        full_start
+    } else {
+        skip_escaped_ws_prefix(key_part, full_start)
+    }
+}
+
 fn sensitive_key_assignment_span(slice: &[u8]) -> Option<(usize, &str)> {
     let trimmed = trim_horiz_bridge_ws_end(slice);
     let (&last, before_delim) = trimmed.split_last()?;
@@ -564,29 +596,7 @@ fn sensitive_key_assignment_span(slice: &[u8]) -> Option<(usize, &str)> {
         .iter()
         .rposition(|&b| is_key_boundary(b))
         .map_or(0, |idx| idx + 1);
-    let raw_key = std::str::from_utf8(&key_part[raw_start..]).ok()?;
-    if raw_key.is_empty() || is_non_secret_key(raw_key) {
-        return None;
-    }
-    let is_escaped_ws_prefixed =
-        raw_start > 0 && has_any_escaped_ws_before(key_part, raw_start + 1);
-    let (seg_start, key) = if is_escaped_ws_prefixed {
-        let stripped = &raw_key[1..];
-        if is_non_secret_key(stripped) {
-            return None;
-        }
-        if !stripped.is_empty() && classify_sensitive_key(stripped) != SensitiveKeyKind::None {
-            (raw_start + 1, stripped)
-        } else if classify_sensitive_key(raw_key) != SensitiveKeyKind::None {
-            (raw_start, raw_key)
-        } else {
-            return None;
-        }
-    } else if classify_sensitive_key(raw_key) != SensitiveKeyKind::None {
-        (raw_start, raw_key)
-    } else {
-        return None;
-    };
+    let (seg_start, key) = resolve_escaped_key_segment(key_part, raw_start)?;
     let mut full_start = raw_start;
     while full_start > 0 && is_key_namespace_byte(key_part[full_start - 1]) {
         full_start -= 1;
@@ -594,7 +604,7 @@ fn sensitive_key_assignment_span(slice: &[u8]) -> Option<(usize, &str)> {
     let full_start = if full_start == raw_start {
         seg_start
     } else {
-        skip_escaped_ws_prefix(key_part, full_start)
+        resolve_namespace_start(key_part, full_start, raw_start)
     };
     Some((full_start, key))
 }
@@ -1096,38 +1106,77 @@ fn resolve_container_span_bridge(
     Some((start, end, next_i))
 }
 
+fn skip_structural_ws(bytes: &[u8], start: usize, allow_newlines: bool) -> usize {
+    let mut cursor = start;
+    while cursor < bytes.len() {
+        if is_structural_ws_byte(bytes[cursor])
+            || (allow_newlines && matches!(bytes[cursor], b'\r' | b'\n'))
+        {
+            cursor += 1;
+        } else if let Some(seq_len) = escaped_ws_seq_len_at(bytes, cursor) {
+            cursor += seq_len;
+        } else {
+            break;
+        }
+    }
+    cursor
+}
+
 fn has_dangling_bridge_continuation(
     bytes: &[u8],
     next_i: usize,
     opener: QuoteOpener,
 ) -> bool {
-    let mut p = next_i;
-    let mut last_comma: Option<usize> = None;
-    while p < bytes.len() {
-        if is_structural_ws_byte(bytes[p]) {
-            if bytes[p] == b',' {
-                last_comma = Some(p);
-            }
-            p += 1;
-        } else if let Some(seq_len) = escaped_ws_seq_len_at(bytes, p) {
-            p += seq_len;
+    let p = skip_structural_ws(bytes, next_i, false);
+    let hit_line_break = p < bytes.len() && matches!(bytes[p], b'\r' | b'\n');
+    if trim_all_bridge_ws_end(&bytes[next_i..p]).ends_with(b",") {
+        let tail_start = if hit_line_break {
+            skip_json_ws(bytes, p)
         } else {
-            break;
-        }
-    }
-    if let Some(comma_pos) = last_comma {
-        let after_comma = skip_json_ws(bytes, comma_pos + 1);
-        if find_json_array_close_after_comma(bytes, after_comma, opener.depth, opener.quote, true)
-            .is_some()
+            p
+        };
+        if find_json_array_close_after_comma(
+            bytes,
+            tail_start,
+            opener.depth,
+            opener.quote,
+            hit_line_break,
+        )
+        .is_some()
         {
             return true;
         }
     }
-    if p >= bytes.len() || matches!(bytes[p], b'\r' | b'\n') {
+    if p >= bytes.len() || hit_line_break {
         return false;
     }
     !detect_quote_opener_at(bytes, p)
         .is_some_and(|(d, q, _)| d == opener.depth && q == opener.quote)
+}
+
+enum BridgeCut {
+    None,
+    Abort,
+    Cut((usize, usize, usize)),
+}
+
+fn try_cut_dangling_bridge(bytes: &[u8], span: QuotedSpan, opener: QuoteOpener) -> BridgeCut {
+    if !has_dangling_bridge_continuation(bytes, span.next_i, opener) {
+        return BridgeCut::None;
+    }
+    let slice = &bytes[span.start..span.end];
+    let Some(bridge_rel) = dangling_secret_bridge_start(slice) else {
+        return BridgeCut::None;
+    };
+    let bridge_prefix = &slice[..bridge_rel];
+    if is_only_ws_or_escaped_ws(bridge_prefix) {
+        return BridgeCut::Abort;
+    }
+    let delim_trimmed = trim_trailing_with_escaped_ws(bridge_prefix, |b| {
+        matches!(b, b' ' | b'\t' | b',' | b';')
+    });
+    let cut = span.start + delim_trimmed.len();
+    BridgeCut::Cut((span.start, cut, cut))
 }
 
 fn resolve_quoted_span_bridge(
@@ -1167,18 +1216,10 @@ fn resolve_quoted_span_bridge(
         && next_i < bytes.len()
         && !is_closed_json_value_tail(bytes, next_i, opener.depth, opener.quote, false)
     {
-        if has_dangling_bridge_continuation(bytes, next_i, opener) {
-            if let Some(bridge_rel) = dangling_secret_bridge_start(slice) {
-                let bridge_prefix = &slice[..bridge_rel];
-                if is_only_ws_or_escaped_ws(bridge_prefix) {
-                    return None;
-                }
-                let delim_trimmed = trim_trailing_with_escaped_ws(bridge_prefix, |b| {
-                    matches!(b, b' ' | b'\t' | b',' | b';')
-                });
-                let cut = start + delim_trimmed.len();
-                return Some((start, cut, cut));
-            }
+        match try_cut_dangling_bridge(bytes, span, opener) {
+            BridgeCut::Abort => return None,
+            BridgeCut::Cut(cut) => return Some(cut),
+            BridgeCut::None => {}
         }
         if ends_with_bridge_delim(bytes, start, end)
             && starts_with_sensitive_quoted_key(bytes, next_i, opener.depth, opener.quote)
@@ -1260,9 +1301,10 @@ fn starts_with_sensitive_quoted_key(
     {
         return false;
     }
-    std::str::from_utf8(&bytes[next_i..k]).is_ok_and(|ns| {
-        ns.split(|c: char| is_key_boundary(c as u8))
-            .any(|seg| !seg.is_empty() && classify_sensitive_key(seg) != SensitiveKeyKind::None)
+    bytes[next_i..k].split(|&b| is_key_boundary(b)).any(|seg| {
+        !seg.is_empty()
+            && std::str::from_utf8(seg)
+                .is_ok_and(|s| classify_sensitive_key(s) != SensitiveKeyKind::None)
     })
 }
 
@@ -1798,18 +1840,7 @@ fn match_structural_quoted_string_at(
     same_in_enclosing: bool,
     allow_newlines: bool,
 ) -> Option<usize> {
-    let mut cursor = p + qlen;
-    while cursor < bytes.len() {
-        if is_structural_ws_byte(bytes[cursor])
-            || (allow_newlines && !same_in_enclosing && matches!(bytes[cursor], b'\r' | b'\n'))
-        {
-            cursor += 1;
-        } else if let Some(seq_len) = escaped_ws_seq_len_at(bytes, cursor) {
-            cursor += seq_len;
-        } else {
-            break;
-        }
-    }
+    let cursor = skip_structural_ws(bytes, p + qlen, allow_newlines && !same_in_enclosing);
     let (cd, cq, cqlen) = detect_quote_opener_at(bytes, cursor)?;
     if cd != opener.depth || cq != opener.quote {
         return None;
@@ -5250,6 +5281,41 @@ mod tests {
                 r#"api_key="token=", "my_secret""#,
                 r#"api_key="[REDACTED]", "my_secret""#,
                 &["token="][..],
+            ),
+            (
+                "api_key=\"token=\", \"sk-secret\"\n]",
+                "api_key=\"[REDACTED]\", \"sk-secret\"\n]",
+                &["token="][..],
+            ),
+            (
+                "api_key=\"token=\", \"my_secret\",\n \"other\"]",
+                "api_key=\"[REDACTED]\", \"my_secret\",\n \"other\"]",
+                &["token="][..],
+            ),
+            (
+                "api_key=\"token=\",\n \"sk-secret\"]",
+                "api_key=\"token=\"[REDACTED]",
+                &["sk-secret"][..],
+            ),
+            (
+                r#"api_key="D:\app\refresh_token="my_secret"""#,
+                r#"api_key="[REDACTED]refresh_token="[REDACTED]"""#,
+                &["my_secret"][..],
+            ),
+            (
+                r#"api_key="SECRET \tempToken="my_secret"""#,
+                r#"api_key="[REDACTED]tempToken="[REDACTED]"""#,
+                &["my_secret"][..],
+            ),
+            (
+                r#"api_key="D:\app\token.secret="my_secret"""#,
+                r#"api_key="[REDACTED]token.secret="[REDACTED]"""#,
+                &["my_secret"][..],
+            ),
+            (
+                r#"api_key="foo\nauth.token="my_secret"""#,
+                r#"api_key="[REDACTED]\nauth.token="[REDACTED]"""#,
+                &["my_secret"][..],
             ),
             (
                 r#"api_key="Bearer " "my_secret""#,

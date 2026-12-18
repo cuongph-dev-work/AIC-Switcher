@@ -633,18 +633,16 @@ function skipJsonInlineWs(input: string, pos: number): number {
   return skipJsonWs(input, pos, false);
 }
 
-function matchStructuralQuotedStringAt(
+function skipStructuralWs(
   input: string,
-  p: number,
-  opener: QuoteOpener,
-  sameInEnclosing: boolean,
-  allowNewlines = false,
-): number | null {
-  let cursor = p + opener.openLen;
+  start: number,
+  allowNewlines: boolean,
+): number {
+  let cursor = start;
   while (cursor < input.length) {
     if (
       STRUCTURAL_WS_CHARS.has(input[cursor]) ||
-      (allowNewlines && !sameInEnclosing && LINE_BREAK_CHARS.has(input[cursor]))
+      (allowNewlines && LINE_BREAK_CHARS.has(input[cursor]))
     ) {
       cursor += 1;
       continue;
@@ -656,6 +654,21 @@ function matchStructuralQuotedStringAt(
     }
     break;
   }
+  return cursor;
+}
+
+function matchStructuralQuotedStringAt(
+  input: string,
+  p: number,
+  opener: QuoteOpener,
+  sameInEnclosing: boolean,
+  allowNewlines = false,
+): number | null {
+  const cursor = skipStructuralWs(
+    input,
+    p + opener.openLen,
+    allowNewlines && !sameInEnclosing,
+  );
   const closeOpener = detectQuoteOpenerAt(input, cursor);
   if (
     !closeOpener ||
@@ -1228,6 +1241,44 @@ function skipEscapedWsPrefix(slice: string, segStart: number): number {
   return segStart;
 }
 
+function resolveEscapedKeySegment(
+  keyPart: string,
+  rawStart: number,
+): { segStart: number; key: string } | null {
+  const rawKey = keyPart.slice(rawStart);
+  if (!rawKey) {
+    return null;
+  }
+  const skipped = skipEscapedWsPrefix(keyPart, rawStart);
+  const stripped = skipped > rawStart ? rawKey.slice(1) : null;
+  if (isNonSecretKey(rawKey) || (stripped !== null && isNonSecretKey(stripped))) {
+    return null;
+  }
+  if (classifySensitiveKey(rawKey) !== "none") {
+    return { segStart: rawStart, key: rawKey };
+  }
+  if (stripped && classifySensitiveKey(stripped) !== "none") {
+    return { segStart: skipped, key: stripped };
+  }
+  return null;
+}
+
+function resolveNamespaceStart(
+  keyPart: string,
+  fullStart: number,
+  rawStart: number,
+): number {
+  let firstEnd = fullStart;
+  while (firstEnd < rawStart && !isKeyBoundaryChar(keyPart[firstEnd])) {
+    firstEnd += 1;
+  }
+  const lead = keyPart.slice(fullStart, firstEnd);
+  if (isNonSecretKey(lead) || classifySensitiveKey(lead) !== "none") {
+    return fullStart;
+  }
+  return skipEscapedWsPrefix(keyPart, fullStart);
+}
+
 function sensitiveKeyAssignmentSpan(
   slice: string,
 ): { start: number; key: string } | null {
@@ -1245,26 +1296,8 @@ function sensitiveKeyAssignmentSpan(
     idx -= 1;
   }
   const rawStart = idx + 1;
-  const rawKey = keyPart.slice(rawStart);
-  if (!rawKey || isNonSecretKey(rawKey)) {
-    return null;
-  }
-  const isEscapedWsPrefixed =
-    rawStart > 0 && hasAnyEscapedWsBefore(keyPart, rawStart + 1);
-  let segStart = rawStart;
-  let key = rawKey;
-  if (isEscapedWsPrefixed) {
-    const stripped = rawKey.slice(1);
-    if (isNonSecretKey(stripped)) {
-      return null;
-    }
-    if (stripped && classifySensitiveKey(stripped) !== "none") {
-      segStart = rawStart + 1;
-      key = stripped;
-    } else if (classifySensitiveKey(rawKey) === "none") {
-      return null;
-    }
-  } else if (classifySensitiveKey(rawKey) === "none") {
+  const resolved = resolveEscapedKeySegment(keyPart, rawStart);
+  if (!resolved) {
     return null;
   }
   let fullStart = rawStart;
@@ -1274,9 +1307,9 @@ function sensitiveKeyAssignmentSpan(
   return {
     start:
       fullStart === rawStart
-        ? segStart
-        : skipEscapedWsPrefix(keyPart, fullStart),
-    key,
+        ? resolved.segStart
+        : resolveNamespaceStart(keyPart, fullStart, rawStart),
+    key: resolved.key,
   };
 }
 
@@ -1725,8 +1758,17 @@ function startsWithSensitiveQuotedKey(
   if (delimPos >= input.length || !KEY_VALUE_SEPARATORS.has(input[delimPos])) {
     return false;
   }
-  for (const seg of input.slice(nextI, k).split(/[^a-zA-Z0-9_-]/)) {
-    if (seg.length > 0 && classifySensitiveKey(seg) !== "none") {
+  let pos = nextI;
+  while (pos < k) {
+    if (isKeyBoundaryChar(input[pos])) {
+      pos += 1;
+      continue;
+    }
+    const segStart = pos;
+    while (pos < k && !isKeyBoundaryChar(input[pos])) {
+      pos += 1;
+    }
+    if (classifySensitiveKey(input.slice(segStart, pos)) !== "none") {
       return true;
     }
   }
@@ -1812,38 +1854,23 @@ function hasDanglingBridgeContinuation(
   nextI: number,
   opener: QuoteOpener,
 ): boolean {
-  let p = nextI;
-  let lastComma: number | null = null;
-  while (p < input.length) {
-    if (STRUCTURAL_WS_CHARS.has(input[p])) {
-      if (input[p] === ",") {
-        lastComma = p;
-      }
-      p += 1;
-      continue;
-    }
-    const seqLen = escapedWsSeqLenAt(input, p, ALL_ESCAPED_WS_LETTERS);
-    if (seqLen > 0) {
-      p += seqLen;
-      continue;
-    }
-    break;
-  }
-  if (lastComma !== null) {
-    const afterComma = skipJsonWs(input, lastComma + 1);
+  const p = skipStructuralWs(input, nextI, false);
+  const hitLineBreak = p < input.length && LINE_BREAK_CHARS.has(input[p]);
+  if (trimAllBridgeWsEnd(input.slice(nextI, p)).endsWith(",")) {
+    const tailStart = hitLineBreak ? skipJsonWs(input, p) : p;
     if (
       findJsonArrayCloseAfterComma(
         input,
-        afterComma,
+        tailStart,
         opener.depth,
         opener.q,
-        true,
+        hitLineBreak,
       ) !== null
     ) {
       return true;
     }
   }
-  if (p >= input.length || LINE_BREAK_CHARS.has(input[p])) {
+  if (p >= input.length || hitLineBreak) {
     return false;
   }
   const nextOpener = detectQuoteOpenerAt(input, p);
@@ -1852,6 +1879,39 @@ function hasDanglingBridgeContinuation(
     nextOpener.depth === opener.depth &&
     nextOpener.q === opener.q
   );
+}
+
+type BridgeCutResult =
+  | { kind: "none" }
+  | { kind: "abort" }
+  | { kind: "cut"; span: ValueSpan };
+
+function tryCutDanglingBridge(
+  input: string,
+  span: ValueSpan,
+  opener: QuoteOpener,
+): BridgeCutResult {
+  if (!hasDanglingBridgeContinuation(input, span.nextI, opener)) {
+    return { kind: "none" };
+  }
+  const slice = input.slice(span.valStart, span.valEnd);
+  const bridgeRel = danglingSecretBridgeStart(slice);
+  if (bridgeRel === null) {
+    return { kind: "none" };
+  }
+  const bridgePrefix = slice.slice(0, bridgeRel);
+  if (isOnlyStructuralWsOrEscapedWs(bridgePrefix)) {
+    return { kind: "abort" };
+  }
+  const delimTrimmed = trimTrailingWithEscapedWs(
+    bridgePrefix,
+    (ch) => HORIZONTAL_WS.has(ch) || ch === "," || ch === ";",
+  );
+  const cut = span.valStart + delimTrimmed.length;
+  return {
+    kind: "cut",
+    span: { valStart: span.valStart, valEnd: cut, nextI: cut },
+  };
 }
 
 function resolveQuotedSpanBridge(
@@ -1909,20 +1969,12 @@ function resolveQuotedSpanBridge(
     span.nextI < input.length &&
     !isClosedJsonValueTail(input, span.nextI, opener.depth, opener.q, false)
   ) {
-    if (hasDanglingBridgeContinuation(input, span.nextI, opener)) {
-      const bridgeRel = danglingSecretBridgeStart(slice);
-      if (bridgeRel !== null) {
-        const bridgePrefix = slice.slice(0, bridgeRel);
-        if (isOnlyStructuralWsOrEscapedWs(bridgePrefix)) {
-          return null;
-        }
-        const delimTrimmed = trimTrailingWithEscapedWs(
-          bridgePrefix,
-          (ch) => HORIZONTAL_WS.has(ch) || ch === "," || ch === ";",
-        );
-        const cut = span.valStart + delimTrimmed.length;
-        return { valStart: span.valStart, valEnd: cut, nextI: cut };
-      }
+    const bridgeCut = tryCutDanglingBridge(input, span, opener);
+    if (bridgeCut.kind === "abort") {
+      return null;
+    }
+    if (bridgeCut.kind === "cut") {
+      return bridgeCut.span;
     }
     if (
       endsWithBridgeDelim(input, span.valStart, span.valEnd) &&

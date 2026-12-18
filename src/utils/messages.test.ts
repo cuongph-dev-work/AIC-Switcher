@@ -1204,6 +1204,31 @@ describe("message catalog, error mapping, and edge helpers", () => {
       ['api_key="token=", "sk-secret"]', 'api_key="token="[REDACTED]'],
       ['api_key="token=", "my_secret"', 'api_key="[REDACTED]", "my_secret"'],
       [
+        'api_key="token=", "sk-secret"\n]',
+        'api_key="[REDACTED]", "sk-secret"\n]',
+      ],
+      [
+        'api_key="token=", "my_secret",\n "other"]',
+        'api_key="[REDACTED]", "my_secret",\n "other"]',
+      ],
+      ['api_key="token=",\n "sk-secret"]', 'api_key="token="[REDACTED]'],
+      [
+        'api_key="D:\\app\\refresh_token="my_secret""',
+        'api_key="[REDACTED]refresh_token="[REDACTED]""',
+      ],
+      [
+        'api_key="SECRET \\tempToken="my_secret""',
+        'api_key="[REDACTED]tempToken="[REDACTED]""',
+      ],
+      [
+        'api_key="D:\\app\\token.secret="my_secret""',
+        'api_key="[REDACTED]token.secret="[REDACTED]""',
+      ],
+      [
+        'api_key="foo\\nauth.token="my_secret""',
+        'api_key="[REDACTED]\\nauth.token="[REDACTED]""',
+      ],
+      [
         'token=abc\\\\t\\\\\\\\\\\\\\\\"api_key\\\\\\\\\\\\\\\\": \\\\\\\\\\\\\\\\"secret\\\\\\\\\\\\\\\\"',
         'token=[REDACTED]\\\\t\\\\\\\\\\\\\\\\"api_key\\\\\\\\\\\\\\\\": \\\\\\\\\\\\\\\\"[REDACTED]"',
       ],
