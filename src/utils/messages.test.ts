@@ -2467,6 +2467,116 @@ describe("message catalog, error mapping, and edge helpers", () => {
         'err="x-api-key=[REDACTED]", safe="ok"',
         [],
       ],
+      [
+        'err="x\\u002dapi\\u002dkey=[1" status=200 msg=done]',
+        'err="x-api-key=[REDACTED]" status=200 msg=done]',
+        [],
+      ],
+      [
+        'bad " near "x\\u002dapi\\u002dkey=[1" status=ok]',
+        'bad " near "x-api-key=[REDACTED]" status=ok]',
+        [],
+      ],
+      [
+        'err="x\\u002dapi\\u002dkey=[1"\n  , "LIVE_SECRET"\n]',
+        'err="x-api-key=[REDACTED]"[REDACTED]',
+        ["LIVE_SECRET"],
+      ],
+      [
+        'err="x\\u002dapi\\u002dkey=[1", "LIVE_SECRET"]" api_key=[1", "OTHER_SECRET"]',
+        'err="x-api-key=[REDACTED]"[REDACTED]" api_key=[REDACTED]',
+        ["LIVE_SECRET", "OTHER_SECRET"],
+      ],
+      [
+        'bad " near "x\\u002dapi\\u002dkey=["1", "LIVE_SECRET"]" api_key=[1", "OTHER_SECRET"]',
+        'bad " near "x-api-key=[REDACTED]" api_key=[REDACTED]',
+        ["LIVE_SECRET", "OTHER_SECRET"],
+      ],
+      [
+        'err="x\\u002dapi\\u002dkey=["1", "LIVE_SECRET"]"token="OTHER_SECRET"',
+        'err="x-api-key=[REDACTED]"token="[REDACTED]"',
+        ["LIVE_SECRET", "OTHER_SECRET"],
+      ],
+      [
+        '[\n  "x\\u002dapi\\u002dkey=[1",\n  "public_metadata"\n]',
+        '[\n  "x-api-key=[REDACTED]",\n  "public_metadata"\n]',
+        [],
+      ],
+      [
+        '[\n  "first",\n  "x\\u002dapi\\u002dkey=[1",\n  "public_metadata"\n]',
+        '[\n  "first",\n  "x-api-key=[REDACTED]",\n  "public_metadata"\n]',
+        [],
+      ],
+      [
+        '{\n  "err":\n  "x\\u002dapi\\u002dkey={1",\n  "public": "ok"\n}',
+        '{\n  "err":\n  "x-api-key=[REDACTED]",\n  "public": "ok"\n}',
+        [],
+      ],
+      [
+        'Bearer "foo \\nmy_token="LIVE""',
+        'Bearer "[REDACTED] \\nmy_token="[REDACTED]""',
+        ["LIVE"],
+      ],
+      [
+        'Bearer "foo \\tmy_token="LIVE""',
+        'Bearer "[REDACTED] \\tmy_token="[REDACTED]""',
+        ["LIVE"],
+      ],
+      [
+        'Bearer "foo \\rmy_token="LIVE""',
+        'Bearer "[REDACTED] \\rmy_token="[REDACTED]""',
+        ["LIVE"],
+      ],
+      [
+        'api_key="foo\\nmy_token.api_key="LIVE""',
+        'api_key="[REDACTED]\\nmy_token.api_key="[REDACTED]""',
+        ["LIVE"],
+      ],
+      [
+        'api_key="foo\\tmy_token.api_key="LIVE""',
+        'api_key="[REDACTED]\\tmy_token.api_key="[REDACTED]""',
+        ["LIVE"],
+      ],
+      [
+        'err="token\\u003dSECRET_1"hello"',
+        'err="token=[REDACTED]"hello"',
+        ["SECRET_1"],
+      ],
+      [
+        'err="Authorization\\u003a Bearer\\u0020SECRET_1"foo"',
+        'err="Authorization: [REDACTED]"foo"',
+        ["SECRET_1"],
+      ],
+      [
+        'bad " near "token\\u003dSECRET_1"hello"',
+        'bad " near "token=[REDACTED]"hello"',
+        ["SECRET_1"],
+      ],
+      [
+        'err="safe\\u002dkey=ok"hello"',
+        'err="safe\\u002dkey=ok"hello"',
+        [],
+      ],
+      [
+        '{"error": "x\\u002dapi\\u002dkey=\\"my_real_secret; token=\\""my_secret_value"}',
+        '{"error": "x-api-key=\\"[REDACTED]; token=\\""[REDACTED]"}',
+        ["my_real_secret", "my_secret_value"],
+      ],
+      [
+        '{"error": "x\\u002dapi\\u002dkey=\\"token=\\""my_secret_value"}',
+        '{"error": "x\\u002dapi\\u002dkey=\\"token=\\""[REDACTED]"}',
+        ["my_secret_value"],
+      ],
+      [
+        '{"error": "Authorization\\u003a Bearer \\"my_real_secret; token=\\""my_secret_value"}',
+        '{"error": "Authorization: [REDACTED]; token=\\""[REDACTED]"}',
+        ["my_real_secret", "my_secret_value"],
+      ],
+      [
+        '{"error": "Authorization: Bearer \\"my_real_secret; token=\\""my_secret_value"}',
+        '{"error": "Authorization: [REDACTED]; token=\\""[REDACTED]"}',
+        ["my_real_secret", "my_secret_value"],
+      ],
     ];
     for (const [input, expected, forbidden] of decodedRegressionCases) {
       const out = redactSensitiveUiText(input);
@@ -2478,16 +2588,51 @@ describe("message catalog, error mapping, and edge helpers", () => {
     }
 
     const exhaustedPrefix = `${"api_key=[\n".repeat(3)}${"pad ".repeat(200)}`;
-    for (const tail of [
-      'err="x\\u002dapi\\u002dkey=[1"]LIVE_SECRET"',
-      'err="x\\u002dapi\\u002dkey={a:1"}LIVE_SECRET"',
-    ]) {
+    for (const [tail, expTail, forbidden] of [
+      [
+        'err="x\\u002dapi\\u002dkey=[1"]LIVE_SECRET"',
+        '[REDACTED]"[REDACTED]"',
+        ["LIVE_SECRET"],
+      ],
+      [
+        'err="x\\u002dapi\\u002dkey={a:1"}LIVE_SECRET"',
+        '[REDACTED]"[REDACTED]"',
+        ["LIVE_SECRET"],
+      ],
+      [
+        'err="x\\u002dapi\\u002dkey=[1"]LIVE_SECRET" api_key=[1", "OTHER_SECRET"]',
+        "api_key=[REDACTED]",
+        ["LIVE_SECRET", "OTHER_SECRET"],
+      ],
+      [
+        'err="x\\u002dapi\\u002dkey=[1" status=200 msg=done]',
+        '" status=200 msg=done]',
+        [],
+      ],
+    ] as const) {
       const input = `${exhaustedPrefix}\n${tail}`;
       const out = redactSensitiveUiText(input);
-      expect(out).not.toContain("LIVE_SECRET");
-      expect(out.endsWith('[REDACTED]"[REDACTED]"')).toBe(true);
+      for (const secret of forbidden) {
+        expect(out).not.toContain(secret);
+      }
+      expect(out.endsWith(expTail)).toBe(true);
       expect(redactSensitiveUiText(out)).toBe(out);
     }
+
+    let nestedContainers = 'err="x\\u002dapi\\u002dkey=[{deep_container_secret}]"';
+    for (let d = 0; d < 10; d += 1) {
+      nestedContainers = `err=${JSON.stringify(`wrap[${nestedContainers}]`)}`;
+    }
+    const nestedContainersStart = performance.now();
+    const nestedContainersOut = redactSensitiveUiText(nestedContainers);
+    expect(performance.now() - nestedContainersStart).toBeLessThan(
+      STRESS_BUDGET_MS,
+    );
+    expect(nestedContainersOut).not.toContain("deep_container_secret");
+    expect(nestedContainersOut).toContain("[REDACTED]");
+    expect(redactSensitiveUiText(nestedContainersOut)).toBe(
+      nestedContainersOut,
+    );
 
     const decodedMismatchStart = performance.now();
     const repeatedMismatchedDecoded = `bad " near "${"tok\\u0065n=[\\n}".repeat(5_000)}"`;

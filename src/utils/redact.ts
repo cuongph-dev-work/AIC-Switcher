@@ -1009,6 +1009,14 @@ function prevHorizNonWsChar(input: string, i: number): string | null {
   return j === 0 ? null : input[j - 1];
 }
 
+function prevAllWsNonWsChar(input: string, i: number): string | null {
+  let j = i;
+  while (j > 0 && ALL_WS_CHARS.has(input[j - 1])) {
+    j -= 1;
+  }
+  return j === 0 ? null : input[j - 1];
+}
+
 function isStrictJsonStringStart(input: string, i: number): boolean {
   const prev = prevHorizNonWsChar(input, i);
   return (
@@ -1225,6 +1233,13 @@ function continueDecodedContainerTail(
     return null;
   }
   const { containerStart, state } = open;
+  if (requireCommaOrClose) {
+    const nextPos = skipJsonWs(input, scanStart, true);
+    const nextCh = nextPos < input.length ? input[nextPos] : "";
+    if (nextCh !== "," && !canCloseTopContainer(state, nextCh)) {
+      return null;
+    }
+  }
   const enclosingLen = outerEnclosingLenForDanglingDoubleQuote(ctx.quoteStack);
   const enclosingQuotes = ctx.quoteStack.slice(0, enclosingLen);
   if (ctx.multilineFailBudget.remaining > 0) {
@@ -1305,18 +1320,20 @@ function buildDecodedContainerTailResult(
   if (!encoded.endsWith('"')) {
     return null;
   }
-  const hadDoubleQuote = hasEnclosingQuote(ctx.quoteStack, '"', 0);
   const enclosingLen = outerEnclosingLenForDanglingDoubleQuote(ctx.quoteStack);
   let nextIndex = tail.tailEnd;
-  let emitted: string;
-  if (tail.scanStart === span.cursor) {
-    emitted = encoded.slice(0, -1);
-    if (!hadDoubleQuote && tail.balanced && input[nextIndex] === '"') {
-      emitted += '"';
-      nextIndex += 1;
-    }
-  } else {
-    emitted = encoded + REDACT_MARKER;
+  let emitted =
+    tail.scanStart === span.cursor
+      ? encoded.slice(0, -1)
+      : encoded + REDACT_MARKER;
+  if (
+    tail.balanced &&
+    nextIndex < input.length &&
+    input[nextIndex] === '"' &&
+    isClosingDoubleQuoteBoundary(input, nextIndex + 1)
+  ) {
+    emitted += '"';
+    nextIndex += 1;
   }
   syncCtxAfterRange(input, tail.scanStart, nextIndex, enclosingLen, false, ctx);
   return {
@@ -1372,22 +1389,123 @@ function buildDecodedDanglingBridgeTail(
   };
 }
 
-function redactNonStrictJsonStringValue(
+function locateQuotedSpanInner(
+  parsed: string,
+  s: RedactSpan,
+): { innerStart: number; innerEnd: number; stripReplTail: number | null } | null {
+  const opener = detectQuoteOpenerAt(parsed, s.start, s.end);
+  if (opener) {
+    const qLen = opener.openLen;
+    if (s.end >= s.start + 2 * qLen && s.replacement.length >= 2 * qLen) {
+      const quoteTok = parsed.slice(s.start, s.start + qLen);
+      if (
+        parsed.slice(s.end - qLen, s.end) === quoteTok &&
+        s.replacement.startsWith(quoteTok) &&
+        s.replacement.endsWith(quoteTok)
+      ) {
+        return {
+          innerStart: s.start + qLen,
+          innerEnd: s.end - qLen,
+          stripReplTail: qLen,
+        };
+      }
+    }
+    return null;
+  }
+  if (s.replacement !== REDACT_MARKER) {
+    return null;
+  }
+  let schemeEnd = s.start;
+  while (schemeEnd < s.end && !HORIZONTAL_WS.has(parsed[schemeEnd])) {
+    schemeEnd += 1;
+  }
+  if (
+    schemeEnd <= s.start ||
+    schemeEnd >= s.end ||
+    !isAuthSchemeWord(parsed.slice(s.start, schemeEnd), true)
+  ) {
+    return null;
+  }
+  const quotePos = skipWsAndEscapedTabs(parsed, schemeEnd, false, false);
+  if (quotePos <= schemeEnd || quotePos >= s.end) {
+    return null;
+  }
+  const valOpener = detectQuoteOpenerAt(parsed, quotePos, s.end);
+  if (!valOpener) {
+    return null;
+  }
+  const qLen = valOpener.openLen;
+  if (
+    s.end < quotePos + 2 * qLen ||
+    parsed.slice(s.end - qLen, s.end) !==
+      parsed.slice(quotePos, quotePos + qLen)
+  ) {
+    return null;
+  }
+  return {
+    innerStart: quotePos + qLen,
+    innerEnd: s.end - qLen,
+    stripReplTail: null,
+  };
+}
+
+function trimCrossingDanglingBridgeSpan(
+  parsed: string,
+  s: RedactSpan,
+  pStart: number,
+): RedactSpan | null {
+  if (!(s.start <= pStart && s.end > pStart)) {
+    return s;
+  }
+  const inner = locateQuotedSpanInner(parsed, s);
+  if (!inner) {
+    return s;
+  }
+  const { innerStart, innerEnd, stripReplTail } = inner;
+  if (pStart < innerStart || pStart >= innerEnd) {
+    return s;
+  }
+  const bridgeRel = danglingSecretBridgeStart(parsed.slice(innerStart, innerEnd));
+  if (bridgeRel === null || innerStart + bridgeRel !== pStart) {
+    return s;
+  }
+  const bridgePrefix = parsed.slice(innerStart, pStart);
+  if (isOnlyStructuralWsOrEscapedWs(bridgePrefix)) {
+    return null;
+  }
+  const delimTrimmed = trimTrailingWithEscapedWs(
+    bridgePrefix,
+    (ch) => HORIZONTAL_WS.has(ch) || ch === "," || ch === ";",
+  );
+  if (
+    delimTrimmed.length === 0 ||
+    isOnlyStructuralWsOrEscapedWs(delimTrimmed)
+  ) {
+    return null;
+  }
+  return {
+    start: s.start,
+    end: innerStart + delimTrimmed.length,
+    replacement:
+      stripReplTail !== null
+        ? s.replacement.slice(0, s.replacement.length - stripReplTail)
+        : s.replacement,
+  };
+}
+
+function redactNonStrictWithSpans(
   input: string,
   span: JsonSpanCandidate,
   parsed: string,
+  jsonSpans: readonly RedactSpan[],
   depth: number,
+  tryTailBridges: boolean,
   ctx: ScanContext,
 ): ScanStepResult | null {
-  const jsonSpans = collectRedactAtDepthSpans(parsed, depth + 1);
   if (jsonSpans.length === 0) {
-    return buildDecodedDanglingBridgeTail(
-      input,
-      span,
-      parsed,
-      ctx,
-      () => parsed,
-    );
+    return tryTailBridges
+      ? buildDecodedDanglingBridgeTail(input, span, parsed, ctx, () => parsed)
+      : null;
   }
   const sim = simulateNonStrictOuterSpans(input, span.start, span.cursor, ctx);
   // Always preserve consumed lookahead budget across retries so unclosed containers stay O(n).
@@ -1403,34 +1521,36 @@ function redactNonStrictJsonStringValue(
   const afterEnd = span.cursor + 1;
   const cr = sim.crossing;
   if (!cr) {
-    const tail = continueDecodedContainerTail(
-      input,
-      parsed,
-      jsonSpans,
-      afterEnd,
-      true,
-      ctx,
-    );
-    if (tail) {
-      return buildDecodedContainerTailResult(
+    if (tryTailBridges) {
+      const tail = continueDecodedContainerTail(
+        input,
+        parsed,
+        jsonSpans,
+        afterEnd,
+        true,
+        ctx,
+      );
+      if (tail) {
+        return buildDecodedContainerTailResult(
+          input,
+          span,
+          parsed,
+          jsonSpans,
+          outerSpans,
+          tail,
+          ctx,
+        );
+      }
+      const bridgeRes = buildDecodedDanglingBridgeTail(
         input,
         span,
         parsed,
-        jsonSpans,
-        outerSpans,
-        tail,
         ctx,
+        () => mergeAndApplySpans(parsed, jsonSpans, outerSpans),
       );
-    }
-    const bridgeRes = buildDecodedDanglingBridgeTail(
-      input,
-      span,
-      parsed,
-      ctx,
-      () => mergeAndApplySpans(parsed, jsonSpans, outerSpans),
-    );
-    if (bridgeRes) {
-      return bridgeRes;
+      if (bridgeRes) {
+        return bridgeRes;
+      }
     }
     if (allSpansCoveredBy(jsonSpans, outerSpans)) {
       return null;
@@ -1455,15 +1575,20 @@ function redactNonStrictJsonStringValue(
     crRel > 0 &&
     crRel < rawInner.length &&
     maps.startMap[crRel] === maps.startMap[crRel - 1];
+  const adjustedJsonSpans: readonly RedactSpan[] = crSplitsEscape
+    ? jsonSpans
+    : jsonSpans
+        .map((s) => trimCrossingDanglingBridgeSpan(parsed, s, pStart))
+        .filter((s): s is RedactSpan => s !== null);
   let mustMergeCrossing =
     crSplitsEscape ||
-    jsonSpans.some((s) => s.start <= pStart && s.end > pStart);
+    adjustedJsonSpans.some((s) => s.start <= pStart && s.end > pStart);
   if (
     !mustMergeCrossing &&
-    jsonSpans.some((s) => s.start > pStart && s.start < pTrim)
+    adjustedJsonSpans.some((s) => s.start > pStart && s.start < pTrim)
   ) {
     const tailSpans = collectRedactAtDepthSpans(parsed.slice(pStart), depth + 1);
-    mustMergeCrossing = jsonSpans.some(
+    mustMergeCrossing = adjustedJsonSpans.some(
       (s) =>
         s.start > pStart &&
         s.start < pTrim &&
@@ -1474,7 +1599,7 @@ function redactNonStrictJsonStringValue(
   }
 
   if (!mustMergeCrossing) {
-    const prefixSpans = jsonSpans.filter((s) => s.end <= pStart);
+    const prefixSpans = adjustedJsonSpans.filter((s) => s.end <= pStart);
     const prefixOuterSpans = outerSpans.filter((s) => s.end <= pStart);
     if (allSpansCoveredBy(prefixSpans, prefixOuterSpans)) {
       return null;
@@ -1500,10 +1625,10 @@ function redactNonStrictJsonStringValue(
           { start: pTrim, end: parsed.length, replacement: REDACT_MARKER },
         ]
       : outerSpans;
-  if (allSpansCoveredBy(jsonSpans, coverSpans)) {
+  if (allSpansCoveredBy(adjustedJsonSpans, coverSpans)) {
     return null;
   }
-  const redacted = mergeAndApplySpans(parsed, jsonSpans, coverSpans);
+  const redacted = mergeAndApplySpans(parsed, adjustedJsonSpans, coverSpans);
   let emitted = JSON.stringify(redacted);
   if (cr.trimStart >= afterEnd) {
     emitted +=
@@ -1531,6 +1656,17 @@ function redactNonStrictJsonStringValue(
     nextIndex: cr.end,
     preserveCtx: true,
   };
+}
+
+function redactNonStrictJsonStringValue(
+  input: string,
+  span: JsonSpanCandidate,
+  parsed: string,
+  depth: number,
+  ctx: ScanContext,
+): ScanStepResult | null {
+  const jsonSpans = collectRedactAtDepthSpans(parsed, depth + 1);
+  return redactNonStrictWithSpans(input, span, parsed, jsonSpans, depth, true, ctx);
 }
 
 function matchDecodedJsonSensitiveKey(
@@ -1583,39 +1719,53 @@ function redactParsedJsonStringStep(
   if (!strictStart) {
     return redactNonStrictJsonStringValue(input, span, parsed, depth, ctx);
   }
-  const redacted = redactAtDepth(parsed, depth + 1);
-  if (redacted !== parsed && (parsed.includes("[") || parsed.includes("{"))) {
-    const prev = prevHorizNonWsChar(input, span.start);
-    const allowStrictContainerTail =
-      prev === "=" ||
-      (ctx.containerStack.length === 0 &&
-        (prev === null || LINE_BREAK_CHARS.has(prev)));
-    if (allowStrictContainerTail) {
-      const jsonSpans = collectRedactAtDepthSpans(parsed, depth + 1);
-      const tail = continueDecodedContainerTail(
+  const prev = prevHorizNonWsChar(input, span.start);
+  const prevAll = prevAllWsNonWsChar(input, span.start);
+  const allowStrictContainerTail =
+    prev === "=" ||
+    ((prev === null || LINE_BREAK_CHARS.has(prev)) &&
+      prevAll !== "[" &&
+      prevAll !== "{" &&
+      prevAll !== "," &&
+      prevAll !== ":");
+  const hasContainerOpener =
+    allowStrictContainerTail && (parsed.includes("[") || parsed.includes("{"));
+  if (hasContainerOpener) {
+    const jsonSpans = collectRedactAtDepthSpans(parsed, depth + 1);
+    if (jsonSpans.length === 0) {
+      if (!emitUnchangedStrict) {
+        return null;
+      }
+      return { emitted: input.slice(span.start, afterEnd), nextIndex: afterEnd };
+    }
+    const tail = continueDecodedContainerTail(
+      input,
+      parsed,
+      jsonSpans,
+      afterEnd,
+      true,
+      ctx,
+    );
+    if (tail && tail.balanced) {
+      const tailRes = buildDecodedContainerTailResult(
         input,
+        span,
         parsed,
         jsonSpans,
-        afterEnd,
-        true,
+        [],
+        tail,
         ctx,
       );
-      if (tail && tail.balanced) {
-        const tailRes = buildDecodedContainerTailResult(
-          input,
-          span,
-          parsed,
-          jsonSpans,
-          [],
-          tail,
-          ctx,
-        );
-        if (tailRes) {
-          return tailRes;
-        }
+      if (tailRes) {
+        return tailRes;
       }
     }
+    return {
+      emitted: JSON.stringify(applySpans(parsed, jsonSpans)),
+      nextIndex: afterEnd,
+    };
   }
+  const redacted = redactAtDepth(parsed, depth + 1);
   if (redacted === parsed) {
     if (!emitUnchangedStrict) {
       return null;
@@ -1733,13 +1883,28 @@ function tryRedactDoubleQuotedStringValue(
         ctx,
       );
     }
-    return buildDecodedDanglingBridgeTail(
+    const bridgeRes = buildDecodedDanglingBridgeTail(
       input,
       spanCandidate,
       parsed,
       ctx,
       () => applySpans(parsed, jsonSpans),
     );
+    if (bridgeRes) {
+      return bridgeRes;
+    }
+    if (jsonSpans.length > 0) {
+      return redactNonStrictWithSpans(
+        input,
+        spanCandidate,
+        parsed,
+        jsonSpans,
+        depth,
+        false,
+        ctx,
+      );
+    }
+    return null;
   }
 
   if (rawSlice === '""') {
@@ -1818,8 +1983,13 @@ function isEscapedWsNonSecretKey(
   );
 }
 
+function isExactSensitiveKey(fullKey: string): boolean {
+  const lower = fullKey.toLowerCase();
+  return lower === "key" || SECRET_EXACT_COMPACT.has(compactLowerKey(lower));
+}
+
 function classifySensitiveKey(fullKey: string): SensitiveKeyKind {
-  if (!fullKey) {
+  if (fullKey.length < 3) {
     return "none";
   }
   const lower = fullKey.toLowerCase();
@@ -2021,6 +2191,25 @@ function skipEscapedWsPrefix(slice: string, segStart: number): number {
   return segStart;
 }
 
+function preferStrippedEscapedKey(
+  keyPart: string,
+  start: number,
+  skipped: number,
+  raw: string,
+  stripped: string,
+): boolean {
+  if (classifySensitiveKey(stripped) === "none") {
+    return false;
+  }
+  if (isOnlyStructuralWsOrEscapedWs(keyPart.slice(0, skipped))) {
+    return true;
+  }
+  if (isExactSensitiveKey(raw)) {
+    return false;
+  }
+  return keyPart[start] === "n" || stripped.includes("_") || stripped.includes("-");
+}
+
 function resolveEscapedKeySegment(
   keyPart: string,
   rawStart: number,
@@ -2036,8 +2225,7 @@ function resolveEscapedKeySegment(
   }
   if (
     stripped !== null &&
-    isOnlyStructuralWsOrEscapedWs(keyPart.slice(0, skipped)) &&
-    classifySensitiveKey(stripped) !== "none"
+    preferStrippedEscapedKey(keyPart, rawStart, skipped, rawKey, stripped)
   ) {
     return { segStart: skipped, key: stripped };
   }
@@ -2056,17 +2244,22 @@ function resolveNamespaceStart(
   rawStart: number,
 ): number {
   const skipped = skipEscapedWsPrefix(keyPart, fullStart);
-  if (
-    skipped > fullStart &&
-    isOnlyStructuralWsOrEscapedWs(keyPart.slice(0, skipped))
-  ) {
-    return skipped;
-  }
   let firstEnd = fullStart;
   while (firstEnd < rawStart && !isKeyBoundaryChar(keyPart[firstEnd])) {
     firstEnd += 1;
   }
   const lead = keyPart.slice(fullStart, firstEnd);
+  if (skipped > fullStart) {
+    if (isOnlyStructuralWsOrEscapedWs(keyPart.slice(0, skipped))) {
+      return skipped;
+    }
+    if (
+      !isNonSecretKey(lead) &&
+      preferStrippedEscapedKey(keyPart, fullStart, skipped, lead, lead.slice(1))
+    ) {
+      return skipped;
+    }
+  }
   if (isNonSecretKey(lead) || classifySensitiveKey(lead) !== "none") {
     return fullStart;
   }
