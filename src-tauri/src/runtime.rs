@@ -629,6 +629,7 @@ pub fn build_app_snapshot(
     let proxy_status = ProxyStatus {
         state: proxy_state,
         base_url: format!("http://{DEFAULT_PROXY_BIND_HOST}:{port}/v1"),
+        lan_base_urls: Vec::new(),
         serving_account_id: if proxy_running { serving_id } else { None },
         serving_account_name: if proxy_running {
             serving_account_name

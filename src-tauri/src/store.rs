@@ -1,9 +1,8 @@
 use crate::models::{
-    compute_initials, normalize_failover_pct, normalize_max_body_bytes, normalize_proxy_port,
-    validate_account_id, AccountState, AntigravityAccount, ApiUsageReport, ApiUsageRow,
-    ApiUsageTokens, AppSettings, ErrorCode, ErrorPayload, ModelRegistryEntry, ProxyConfig,
-    StoredCodexAccount, ToolId, ToolSetupsSnapshot, AUTO_PRIME_LOG_ROTATE_BYTES,
-    DEFAULT_KEY_PREFIX, DEFAULT_PROXY_BIND_HOST, MAX_API_USAGE_ROWS, MSG22_CORRUPT_STATE,
+    compute_initials, normalize_proxy_config, validate_account_id, AccountState,
+    AntigravityAccount, ApiUsageReport, ApiUsageRow, ApiUsageTokens, AppSettings, ErrorCode,
+    ErrorPayload, ModelRegistryEntry, ProxyConfig, StoredCodexAccount, ToolId,
+    ToolSetupsSnapshot, AUTO_PRIME_LOG_ROTATE_BYTES, MAX_API_USAGE_ROWS, MSG22_CORRUPT_STATE,
 };
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
@@ -14,13 +13,14 @@ use std::collections::HashSet;
 use std::fs::{self, OpenOptions};
 use std::io::{ErrorKind, Write};
 use std::os::windows::ffi::OsStrExt;
+use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::Duration;
 use uuid::Uuid;
 use windows_sys::Win32::Foundation::{GetLastError, ERROR_SHARING_VIOLATION};
 use windows_sys::Win32::Storage::FileSystem::{
-    MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
+    MoveFileExW, FILE_ATTRIBUTE_REPARSE_POINT, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
 };
 
 pub static STATE_IO_LOCK: Mutex<()> = Mutex::new(());
@@ -107,6 +107,10 @@ impl Store {
 
     pub fn proxy_key_path(&self) -> PathBuf {
         self.root.join("proxy-key.dpapi")
+    }
+
+    pub fn proxy_keys_path(&self) -> PathBuf {
+        self.root.join("proxy-keys.dpapi")
     }
 
     pub fn api_usage_path(&self) -> PathBuf {
@@ -452,16 +456,73 @@ pub fn atomic_write_bytes(path: &Path, bytes: &[u8]) -> Result<()> {
     write_result
 }
 
+/// Atomically writes secret bytes via a private-ACL temp file (`prepare_private_file`)
+/// created before any secret bytes touch disk, guarding both temp and destination against
+/// NTFS reparse points / non-regular targets.
+pub fn atomic_write_private_bytes(path: &Path, bytes: &[u8]) -> Result<()> {
+    let parent = path
+        .parent()
+        .context("Target path has no parent directory")?;
+    fs::create_dir_all(parent)?;
+
+    let parent_meta = fs::symlink_metadata(parent)?;
+    if !parent_meta.file_type().is_dir()
+        || (parent_meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+    {
+        anyhow::bail!("Refusing private write under non-directory or reparse-point parent");
+    }
+
+    match fs::symlink_metadata(path) {
+        Ok(dest_meta) => {
+            if !dest_meta.file_type().is_file()
+                || (dest_meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+            {
+                anyhow::bail!("Refusing to overwrite non-file or reparse-point destination");
+            }
+        }
+        Err(err) if err.kind() == ErrorKind::NotFound => {}
+        Err(err) => return Err(err.into()),
+    }
+
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("private");
+    let tmp_path = parent.join(format!("{file_name}.{}.tmp", Uuid::new_v4()));
+
+    match fs::symlink_metadata(&tmp_path) {
+        Err(err) if err.kind() == ErrorKind::NotFound => {}
+        Ok(_) => anyhow::bail!("Temporary private file unexpectedly already exists"),
+        Err(err) => return Err(err.into()),
+    }
+
+    let write_result = (|| -> Result<()> {
+        crate::ops_store::privacy::prepare_private_file(&tmp_path)
+            .context("Failed to prepare private-ACL temporary file")?;
+        let tmp_meta = fs::symlink_metadata(&tmp_path)?;
+        if !tmp_meta.file_type().is_file()
+            || (tmp_meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+        {
+            anyhow::bail!("Temporary private file became unsafe before write");
+        }
+
+        let mut file = OpenOptions::new().write(true).truncate(true).open(&tmp_path)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        drop(file);
+        atomic_move_file(&tmp_path, path)?;
+        Ok(())
+    })();
+
+    if write_result.is_err() {
+        let _ = fs::remove_file(&tmp_path);
+    }
+    write_result
+}
+
 pub fn normalize_stored_state(state: &mut StoredState) {
     state.version = 1;
-    state.proxy_config.bind_host = DEFAULT_PROXY_BIND_HOST.to_string();
-    state.proxy_config.port = normalize_proxy_port(state.proxy_config.port);
-    state.proxy_config.max_body_bytes = normalize_max_body_bytes(state.proxy_config.max_body_bytes);
-    state.proxy_config.failover_remaining_pct =
-        normalize_failover_pct(state.proxy_config.failover_remaining_pct);
-    if state.proxy_config.key_prefix.trim().is_empty() {
-        state.proxy_config.key_prefix = DEFAULT_KEY_PREFIX.to_string();
-    }
+    normalize_proxy_config(&mut state.proxy_config);
 
     let mut seen_codex_ids = HashSet::new();
     state.codex_accounts.retain(|acc| {
@@ -1144,6 +1205,65 @@ mod tests {
         assert!(lines[1].contains("Bearer [REDACTED]"));
         assert!(lines[2].contains("api_key="));
         assert!(lines[2].contains("[REDACTED]"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_state_resilient_keeps_tolerant_proxy_config_without_msg22_and_writes_private_dpapi() {
+        let (dir, store) = temp_store("proxy-config-tolerant");
+        let malformed_proxy_fields = serde_json::json!({
+            "version": 1,
+            "proxyConfig": {
+                "allowLan": "yes",
+                "bindHost": "0.0.0.0",
+                "port": 70000,
+                "maxBodyBytes": "bad",
+                "extraKeys": [
+                    {
+                        "id": "pkey_a1b2c3d4",
+                        "name": "  Office PC  ",
+                        "keyLast4": "99Zz",
+                        "enabled": "not-a-bool",
+                        "createdAt": "bad-date"
+                    },
+                    {
+                        "id": "invalid_id",
+                        "name": "Dropped",
+                        "keyLast4": "1111",
+                        "enabled": true
+                    }
+                ]
+            }
+        });
+        atomic_write_bytes(
+            &store.state_path(),
+            serde_json::to_string_pretty(&malformed_proxy_fields)
+                .unwrap()
+                .as_bytes(),
+        )
+        .unwrap();
+
+        let outcome = store.load_state_resilient().unwrap();
+        assert!(!outcome.was_corrupt);
+        assert!(outcome.warnings.is_empty());
+        assert!(!outcome.state.proxy_config.allow_lan);
+        assert_eq!(outcome.state.proxy_config.bind_host, "127.0.0.1");
+        assert_eq!(outcome.state.proxy_config.extra_keys.len(), 1);
+        assert_eq!(outcome.state.proxy_config.extra_keys[0].name, "Office PC");
+        assert!(!outcome.state.proxy_config.extra_keys[0].enabled);
+        assert_eq!(outcome.state.proxy_config.extra_keys[0].created_at, "");
+
+        let target = store.proxy_keys_path();
+        atomic_write_private_bytes(&target, b"cipher-v1").unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"cipher-v1");
+        atomic_write_private_bytes(&target, b"cipher-v2").unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"cipher-v2");
+
+        // Directory destination must be rejected safely.
+        let dir_target = dir.join("subdir");
+        fs::create_dir_all(&dir_target).unwrap();
+        assert!(atomic_write_private_bytes(&dir_target, b"nope").is_err());
 
         let _ = fs::remove_dir_all(&dir);
     }

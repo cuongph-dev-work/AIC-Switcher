@@ -19,6 +19,8 @@ pub const MAX_MAX_BODY_MB: u32 = 256;
 pub const DEFAULT_FAILOVER_PCT: u8 = 5;
 pub const DEFAULT_WEEKLY_THRESHOLD: u8 = 20;
 pub const DEFAULT_KEY_PREFIX: &str = "aisw_";
+pub const LAN_PROXY_BIND_HOST: &str = "0.0.0.0";
+pub const MAX_PROXY_EXTRA_KEYS: usize = 20;
 pub const MAX_API_USAGE_ROWS: usize = 500;
 pub const AUTO_PRIME_LOG_ROTATE_BYTES: u64 = 65_536;
 
@@ -40,6 +42,28 @@ pub const MSG29_INVALID_MAX_BODY_MB: &str =
     "Giới hạn kích thước request body phải là số nguyên từ 2 MB đến 256 MB.";
 pub const MSG30_CLI_UPDATE_BUSY: &str =
     "Đang có tác vụ cập nhật CLI khác cho công cụ này, vui lòng đợi hoàn tất.";
+pub const MSG33_INVALID_PROXY_KEY_NAME: &str =
+    "Tên API key phải từ 1 đến 64 ký tự và không được để trống.";
+pub const MSG34_MAX_PROXY_EXTRA_KEYS: &str =
+    "Đã đạt giới hạn tối đa 20 API key phụ. Hãy xóa bớt key cũ trước khi tạo thêm.";
+pub const MSG35_EXTRA_KEY_STORE: &str =
+    "Không thể đọc kho khóa phụ (proxy-keys.dpapi). Key chính vẫn hoạt động; hãy kiểm tra quyền phiên Windows, xóa mục key thiếu trong hộp thoại Keys nếu có, hoặc sao lưu/xóa tệp kho phụ rồi khởi động lại ứng dụng.";
+pub const MSG36_PROXY_KEY_CREATED_TEMPLATE: &str = "Đã tạo API key mới ({keyName}).";
+pub const MSG37_PROXY_KEY_RENAMED_TEMPLATE: &str = "Đã đổi tên API key thành {keyName}.";
+pub const MSG38_PROXY_KEY_DELETED_TEMPLATE: &str = "Đã xóa API key ({keyName}).";
+pub const MSG39_LAN_ENDPOINT_COPIED: &str = "Đã sao chép LAN Endpoint vào clipboard.";
+
+pub fn format_msg40(raw_detail: &str) -> String {
+    let detail = crate::redact::sanitize_config_error_detail(raw_detail);
+    format!("Không thể lưu cấu hình cục bộ ({detail}). Mọi thay đổi chưa lưu đã được hoàn tác.")
+}
+
+pub fn format_msg41(raw_detail: &str) -> String {
+    let detail = crate::redact::sanitize_config_error_detail(raw_detail);
+    format!(
+        "Không thể lưu cấu hình cục bộ và hoàn tác hoàn toàn thay đổi ({detail}). Vui lòng kiểm tra lại trạng thái Proxy và Settings."
+    )
+}
 
 fn default_true() -> bool {
     true
@@ -51,18 +75,6 @@ fn default_schema_version() -> u32 {
 
 fn default_bind_host() -> String {
     DEFAULT_PROXY_BIND_HOST.to_string()
-}
-
-fn default_proxy_port() -> u16 {
-    DEFAULT_PROXY_PORT
-}
-
-fn default_max_body_bytes() -> u64 {
-    DEFAULT_MAX_BODY_BYTES
-}
-
-fn default_failover_pct() -> u8 {
-    DEFAULT_FAILOVER_PCT
 }
 
 fn default_key_prefix() -> String {
@@ -477,42 +489,192 @@ pub struct AntigravityAccount {
     pub last_used_at: Option<String>,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[derive(Clone, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
-pub struct ProxyConfig {
-    #[serde(default = "default_bind_host")]
-    pub bind_host: String,
-    #[serde(default = "default_proxy_port")]
-    pub port: u16,
-    #[serde(default = "default_max_body_bytes")]
-    pub max_body_bytes: u64,
-    #[serde(default = "default_failover_pct")]
-    pub failover_remaining_pct: u8,
+pub struct ProxyApiKeyMeta {
+    pub id: String,
+    pub name: String,
     #[serde(default = "default_key_prefix")]
     pub key_prefix: String,
-    #[serde(default)]
     pub key_last4: String,
+    pub enabled: bool,
+    #[serde(default)]
+    pub created_at: String,
+    #[serde(default)]
+    pub last_used_at: Option<String>,
+}
+
+impl fmt::Debug for ProxyApiKeyMeta {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ProxyApiKeyMeta")
+            .field("id", &self.id)
+            .field("name", &"[REDACTED]")
+            .field("key_prefix", &self.key_prefix)
+            .field("key_last4", &"[REDACTED]")
+            .field("enabled", &self.enabled)
+            .field("created_at", &self.created_at)
+            .field("last_used_at", &self.last_used_at)
+            .finish()
+    }
+}
+
+#[derive(Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ProxyConfig {
+    pub bind_host: String,
+    pub allow_lan: bool,
+    pub port: u16,
+    pub max_body_bytes: u64,
+    pub failover_remaining_pct: u8,
+    pub key_prefix: String,
+    pub key_last4: String,
+    pub extra_keys: Vec<ProxyApiKeyMeta>,
+}
+
+impl fmt::Debug for ProxyConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ProxyConfig")
+            .field("bind_host", &self.bind_host)
+            .field("allow_lan", &self.allow_lan)
+            .field("port", &self.port)
+            .field("max_body_bytes", &self.max_body_bytes)
+            .field("failover_remaining_pct", &self.failover_remaining_pct)
+            .field("key_prefix", &self.key_prefix)
+            .field("key_last4", &"[REDACTED]")
+            .field("extra_keys", &self.extra_keys)
+            .finish()
+    }
 }
 
 impl Default for ProxyConfig {
     fn default() -> Self {
         Self {
             bind_host: default_bind_host(),
+            allow_lan: false,
             port: DEFAULT_PROXY_PORT,
             max_body_bytes: DEFAULT_MAX_BODY_BYTES,
             failover_remaining_pct: DEFAULT_FAILOVER_PCT,
             key_prefix: default_key_prefix(),
             key_last4: String::new(),
+            extra_keys: Vec::new(),
         }
     }
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+impl<'de> Deserialize<'de> for ProxyConfig {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        // Tolerant deserialization: missing, null, or mistyped subfields never trigger MSG22 reset,
+        // and security-sensitive booleans (`allowLan`, `extraKeys[].enabled`) always fail closed.
+        let value = Value::deserialize(deserializer)?;
+        let Some(obj) = value.as_object() else {
+            return Ok(Self::default());
+        };
+
+        let allow_lan = obj
+            .get("allowLan")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let bind_host = obj
+            .get("bindHost")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let port = obj
+            .get("port")
+            .and_then(Value::as_u64)
+            .and_then(|v| u16::try_from(v).ok())
+            .unwrap_or(DEFAULT_PROXY_PORT);
+        let max_body_bytes = obj
+            .get("maxBodyBytes")
+            .and_then(Value::as_u64)
+            .unwrap_or(DEFAULT_MAX_BODY_BYTES);
+        let failover_remaining_pct = obj
+            .get("failoverRemainingPct")
+            .and_then(Value::as_u64)
+            .and_then(|v| u8::try_from(v).ok())
+            .unwrap_or(DEFAULT_FAILOVER_PCT);
+        let key_prefix = obj
+            .get("keyPrefix")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .unwrap_or_else(default_key_prefix);
+        let key_last4 = obj
+            .get("keyLast4")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .unwrap_or_default();
+
+        let extra_keys = obj
+            .get("extraKeys")
+            .and_then(Value::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(|item| {
+                        let m = item.as_object()?;
+                        let id = m.get("id").and_then(Value::as_str)?;
+                        let name = m.get("name").and_then(Value::as_str)?;
+                        let key_last4 = m.get("keyLast4").and_then(Value::as_str)?;
+                        validate_proxy_key_id(id).ok()?;
+                        let clean_name = validate_proxy_key_name(name).ok()?;
+                        if !is_valid_key_last4(key_last4) {
+                            return None;
+                        }
+                        let enabled = m.get("enabled").and_then(Value::as_bool).unwrap_or(false);
+                        let key_prefix = m
+                            .get("keyPrefix")
+                            .and_then(Value::as_str)
+                            .unwrap_or(DEFAULT_KEY_PREFIX)
+                            .to_string();
+                        let created_at = m
+                            .get("createdAt")
+                            .and_then(Value::as_str)
+                            .and_then(|s| normalize_rfc3339_utc(Some(s)))
+                            .unwrap_or_default();
+                        let last_used_at = m
+                            .get("lastUsedAt")
+                            .and_then(Value::as_str)
+                            .and_then(|s| normalize_rfc3339_utc(Some(s)));
+                        Some(ProxyApiKeyMeta {
+                            id: id.to_string(),
+                            name: clean_name,
+                            key_prefix,
+                            key_last4: key_last4.to_string(),
+                            enabled,
+                            created_at,
+                            last_used_at,
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let mut cfg = Self {
+            bind_host,
+            allow_lan,
+            port,
+            max_body_bytes,
+            failover_remaining_pct,
+            key_prefix,
+            key_last4,
+            extra_keys,
+        };
+        normalize_proxy_config(&mut cfg);
+        Ok(cfg)
+    }
+}
+
+#[derive(Clone, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct ProxyStatus {
     #[serde(default)]
     pub state: ProxyServerState,
     pub base_url: String,
+    #[serde(default)]
+    pub lan_base_urls: Vec<String>,
     #[serde(default)]
     pub serving_account_id: Option<String>,
     #[serde(default)]
@@ -521,11 +683,25 @@ pub struct ProxyStatus {
     pub error: Option<String>,
 }
 
+impl fmt::Debug for ProxyStatus {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ProxyStatus")
+            .field("state", &self.state)
+            .field("base_url", &self.base_url)
+            .field("lan_base_urls", &"[REDACTED]")
+            .field("serving_account_id", &self.serving_account_id)
+            .field("serving_account_name", &self.serving_account_name)
+            .field("error", &self.error)
+            .finish()
+    }
+}
+
 impl Default for ProxyStatus {
     fn default() -> Self {
         Self {
             state: ProxyServerState::Stopped,
             base_url: format!("http://{DEFAULT_PROXY_BIND_HOST}:{DEFAULT_PROXY_PORT}/v1"),
+            lan_base_urls: Vec::new(),
             serving_account_id: None,
             serving_account_name: None,
             error: None,
@@ -986,6 +1162,18 @@ pub struct RevealProxyKeyResponse {
     pub secret: String,
 }
 
+impl RevealProxyKeyResponse {
+    pub fn into_secret(mut self) -> String {
+        std::mem::take(&mut self.secret)
+    }
+}
+
+impl Drop for RevealProxyKeyResponse {
+    fn drop(&mut self) {
+        crate::win_vault::zeroize_string(&mut self.secret);
+    }
+}
+
 impl fmt::Debug for RevealProxyKeyResponse {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("RevealProxyKeyResponse")
@@ -1001,6 +1189,12 @@ pub struct RotateProxyKeyResponse {
     pub snapshot: AppSnapshot,
 }
 
+impl Drop for RotateProxyKeyResponse {
+    fn drop(&mut self) {
+        crate::win_vault::zeroize_string(&mut self.secret);
+    }
+}
+
 impl fmt::Debug for RotateProxyKeyResponse {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("RotateProxyKeyResponse")
@@ -1008,6 +1202,56 @@ impl fmt::Debug for RotateProxyKeyResponse {
             .field("snapshot", &self.snapshot)
             .finish()
     }
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct CreateProxyKeyRequest {
+    pub name: String,
+}
+
+#[derive(Clone, Deserialize, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct CreateProxyKeyResponse {
+    pub key: ProxyApiKeyMeta,
+    pub secret: String,
+    pub snapshot: AppSnapshot,
+}
+
+impl Drop for CreateProxyKeyResponse {
+    fn drop(&mut self) {
+        crate::win_vault::zeroize_string(&mut self.secret);
+    }
+}
+
+impl fmt::Debug for CreateProxyKeyResponse {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CreateProxyKeyResponse")
+            .field("key", &self.key)
+            .field("secret", &"[REDACTED]")
+            .field("snapshot", &self.snapshot)
+            .finish()
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ProxyKeyIdRequest {
+    pub key_id: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SetProxyKeyEnabledRequest {
+    pub key_id: String,
+    pub enabled: bool,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct RenameProxyKeyRequest {
+    pub key_id: String,
+    pub name: String,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -1042,6 +1286,8 @@ pub struct UpdateSettingsRequest {
     pub proxy_port: Option<u16>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub proxy_max_body_mb: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allow_lan: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auto_start_proxy: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1162,6 +1408,108 @@ pub fn validate_proxy_port(port: u16) -> Result<u16, ErrorPayload> {
             MSG14_INVALID_PORT,
         ))
     }
+}
+
+pub fn validate_proxy_key_name(name: &str) -> Result<String, ErrorPayload> {
+    if name.chars().any(char::is_control) {
+        return Err(ErrorPayload::new(
+            ErrorCode::ErrValidation,
+            MSG33_INVALID_PROXY_KEY_NAME,
+        ));
+    }
+    let trimmed = name.trim();
+    let len = trimmed.chars().count();
+    if !(1..=64).contains(&len) {
+        return Err(ErrorPayload::new(
+            ErrorCode::ErrValidation,
+            MSG33_INVALID_PROXY_KEY_NAME,
+        ));
+    }
+    Ok(trimmed.to_string())
+}
+
+pub fn validate_proxy_key_id(id: &str) -> Result<&str, ErrorPayload> {
+    if id.len() == 13
+        && id.starts_with("pkey_")
+        && id.as_bytes()[5..]
+            .iter()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    {
+        Ok(id)
+    } else {
+        Err(ErrorPayload::new(
+            ErrorCode::ErrValidation,
+            MSG20_NOT_FOUND,
+        ))
+    }
+}
+
+pub fn is_valid_strict_proxy_secret(secret: &str) -> bool {
+    secret.len() == DEFAULT_KEY_PREFIX.len() + 32
+        && secret.starts_with(DEFAULT_KEY_PREFIX)
+        && secret.as_bytes()[DEFAULT_KEY_PREFIX.len()..]
+            .iter()
+            .all(u8::is_ascii_alphanumeric)
+}
+
+pub fn is_valid_key_last4(last4: &str) -> bool {
+    last4.len() == 4 && last4.as_bytes().iter().all(u8::is_ascii_alphanumeric)
+}
+
+pub fn normalize_rfc3339_utc(raw: Option<&str>) -> Option<String> {
+    let trimmed = raw?.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    DateTime::parse_from_rfc3339(trimmed)
+        .ok()
+        .map(|dt| dt.with_timezone(&Utc).to_rfc3339())
+}
+
+pub fn normalize_proxy_config(config: &mut ProxyConfig) {
+    let bind_trimmed = config.bind_host.trim();
+    if !matches!(
+        bind_trimmed,
+        "" | DEFAULT_PROXY_BIND_HOST | LAN_PROXY_BIND_HOST
+    ) {
+        config.allow_lan = false;
+    }
+    config.bind_host = if config.allow_lan {
+        LAN_PROXY_BIND_HOST.to_string()
+    } else {
+        DEFAULT_PROXY_BIND_HOST.to_string()
+    };
+    config.port = normalize_proxy_port(config.port);
+    config.max_body_bytes = normalize_max_body_bytes(config.max_body_bytes);
+    config.failover_remaining_pct = normalize_failover_pct(config.failover_remaining_pct);
+    if config.key_prefix.trim().is_empty() {
+        config.key_prefix = DEFAULT_KEY_PREFIX.to_string();
+    }
+
+    let mut seen_ids = std::collections::HashSet::new();
+    let mut normalized_keys = Vec::with_capacity(config.extra_keys.len().min(MAX_PROXY_EXTRA_KEYS));
+    for mut key in std::mem::take(&mut config.extra_keys) {
+        if validate_proxy_key_id(&key.id).is_err() || !is_valid_key_last4(&key.key_last4) {
+            continue;
+        }
+        let Ok(clean_name) = validate_proxy_key_name(&key.name) else {
+            continue;
+        };
+        if !seen_ids.insert(key.id.clone()) {
+            continue;
+        }
+        key.name = clean_name;
+        if key.key_prefix != DEFAULT_KEY_PREFIX {
+            key.key_prefix = DEFAULT_KEY_PREFIX.to_string();
+        }
+        key.created_at = normalize_rfc3339_utc(Some(&key.created_at)).unwrap_or_default();
+        key.last_used_at = normalize_rfc3339_utc(key.last_used_at.as_deref());
+        normalized_keys.push(key);
+        if normalized_keys.len() >= MAX_PROXY_EXTRA_KEYS {
+            break;
+        }
+    }
+    config.extra_keys = normalized_keys;
 }
 
 pub fn validate_max_body_mb(mb: u32) -> Result<u64, ErrorPayload> {
@@ -2231,5 +2579,204 @@ mod tests {
         let codex_dbg = format!("{codex_with_email:?}");
         assert!(!codex_dbg.contains("secret.mail@company.vn"));
         assert!(codex_dbg.contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn proxy_config_tolerant_deserialize_and_normalization_enforces_invariants() {
+        // Legacy state without allowLan/extraKeys defaults safely.
+        let legacy: ProxyConfig = serde_json::from_str(
+            r#"{"bindHost":"127.0.0.1","port":8783,"keyPrefix":"aisw_","keyLast4":"ab12"}"#,
+        )
+        .unwrap();
+        assert!(!legacy.allow_lan);
+        assert_eq!(legacy.bind_host, "127.0.0.1");
+        assert!(legacy.extra_keys.is_empty());
+
+        // Mistyped/null/unknown subfields must never fail deserialization and must fail closed.
+        let mut raw = serde_json::json!({
+            "allowLan": "true",
+            "bindHost": "0.0.0.0",
+            "port": "bad-port",
+            "maxBodyBytes": null,
+            "failoverRemainingPct": 99,
+            "keyPrefix": 123,
+            "keyLast4": null,
+            "extraKeys": [
+                {
+                    "id": "pkey_a1b2c3d4",
+                    "name": "  MacBook LAN  ",
+                    "keyPrefix": "evil_",
+                    "keyLast4": "9zXy",
+                    "enabled": "yes-truthy",
+                    "createdAt": "2026-12-18T00:00:00+07:00",
+                    "lastUsedAt": "not-a-timestamp"
+                },
+                {
+                    "id": "pkey_a1b2c3d4",
+                    "name": "Duplicate ID Dropped",
+                    "keyLast4": "1111",
+                    "enabled": true
+                },
+                {
+                    "id": "pkey_deadbeef",
+                    "name": "Line\nBreak",
+                    "keyLast4": "2222",
+                    "enabled": true
+                },
+                {
+                    "id": "bad_id",
+                    "name": "Bad ID",
+                    "keyLast4": "3333",
+                    "enabled": true
+                },
+                {
+                    "id": "pkey_12345678",
+                    "name": "Bad Last4",
+                    "keyLast4": "123!",
+                    "enabled": true
+                },
+                {
+                    "id": "pkey_00112233",
+                    "name": "Valid Enabled",
+                    "keyLast4": "Ab12",
+                    "enabled": true,
+                    "createdAt": "2026-12-18T01:02:03Z",
+                    "lastUsedAt": "2026-12-18T02:03:04Z"
+                }
+            ]
+        });
+        let cfg: ProxyConfig = serde_json::from_value(raw.clone()).unwrap();
+        assert!(!cfg.allow_lan);
+        assert_eq!(cfg.bind_host, "127.0.0.1");
+        assert_eq!(cfg.port, DEFAULT_PROXY_PORT);
+        assert_eq!(cfg.max_body_bytes, DEFAULT_MAX_BODY_BYTES);
+        assert_eq!(cfg.failover_remaining_pct, DEFAULT_FAILOVER_PCT);
+        assert_eq!(cfg.key_prefix, "aisw_");
+        assert_eq!(cfg.key_last4, "");
+        assert_eq!(cfg.extra_keys.len(), 2);
+
+        assert_eq!(cfg.extra_keys[0].id, "pkey_a1b2c3d4");
+        assert_eq!(cfg.extra_keys[0].name, "MacBook LAN");
+        assert_eq!(cfg.extra_keys[0].key_prefix, "aisw_");
+        // Mistyped enabled must fail closed to false.
+        assert!(!cfg.extra_keys[0].enabled);
+        assert_eq!(cfg.extra_keys[0].created_at, "2026-12-17T17:00:00+00:00");
+        assert_eq!(cfg.extra_keys[0].last_used_at, None);
+
+        assert_eq!(cfg.extra_keys[1].id, "pkey_00112233");
+        assert!(cfg.extra_keys[1].enabled);
+
+        // Strange bindHost forces allowLan = false even when allowLan == true.
+        raw["allowLan"] = Value::Bool(true);
+        raw["bindHost"] = Value::String("198.51.100.1".into());
+        let strange_bind: ProxyConfig = serde_json::from_value(raw).unwrap();
+        assert!(!strange_bind.allow_lan);
+        assert_eq!(strange_bind.bind_host, "127.0.0.1");
+
+        // Explicit allowLan == true with valid/missing bindHost syncs bindHost -> 0.0.0.0.
+        let lan_on: ProxyConfig = serde_json::from_str(r#"{"allowLan":true}"#).unwrap();
+        assert!(lan_on.allow_lan);
+        assert_eq!(lan_on.bind_host, "0.0.0.0");
+
+        // Cap extraKeys to 20.
+        let mut many = Vec::new();
+        for i in 0..25u32 {
+            many.push(serde_json::json!({
+                "id": format!("pkey_{i:08x}"),
+                "name": format!("Key {i}"),
+                "keyLast4": "abcd",
+                "enabled": true,
+            }));
+        }
+        let capped: ProxyConfig =
+            serde_json::from_value(serde_json::json!({ "extraKeys": many })).unwrap();
+        assert_eq!(capped.extra_keys.len(), 20);
+        assert_eq!(capped.extra_keys[19].id, "pkey_00000013");
+    }
+
+    #[test]
+    fn proxy_validators_and_debug_redaction_and_strict_dtos() {
+        assert_eq!(validate_proxy_key_name("  Team  ").unwrap(), "Team");
+        let exactly_64 = "a".repeat(64);
+        assert_eq!(validate_proxy_key_name(&exactly_64).unwrap().len(), 64);
+        let unicode_64 = "ế".repeat(64);
+        assert_eq!(validate_proxy_key_name(&unicode_64).unwrap().chars().count(), 64);
+
+        for bad_name in ["", "   ", "a\nb", "a\rb", "a\0b", &"a".repeat(65)] {
+            let err = validate_proxy_key_name(bad_name).unwrap_err();
+            assert_eq!(err.code, ErrorCode::ErrValidation);
+            assert_eq!(err.message, MSG33_INVALID_PROXY_KEY_NAME);
+        }
+
+        assert_eq!(validate_proxy_key_id("pkey_0123abcd").unwrap(), "pkey_0123abcd");
+        for bad_id in ["pkey_0123abc", "pkey_0123ABCd", "pkey_0123abcde", "acc_0123abcd"] {
+            assert_eq!(
+                validate_proxy_key_id(bad_id).unwrap_err().code,
+                ErrorCode::ErrValidation
+            );
+        }
+
+        let valid_secret = format!("aisw_{}", "Ab12Cd34Ef56Gh78Ij90Kl12Mn34Op56");
+        assert!(is_valid_strict_proxy_secret(&valid_secret));
+        assert!(!is_valid_strict_proxy_secret("aisw_short"));
+        assert!(!is_valid_strict_proxy_secret(&format!(
+            "aisw_{}_",
+            "A".repeat(31)
+        )));
+
+        // Strict deny_unknown_fields on new requests.
+        assert!(serde_json::from_str::<CreateProxyKeyRequest>(
+            r#"{"name":"Mac","extra":1}"#
+        )
+        .is_err());
+        assert!(serde_json::from_str::<ProxyKeyIdRequest>(
+            r#"{"keyId":"pkey_0123abcd","extra":1}"#
+        )
+        .is_err());
+        assert!(serde_json::from_str::<SetProxyKeyEnabledRequest>(
+            r#"{"keyId":"pkey_0123abcd","enabled":true,"extra":1}"#
+        )
+        .is_err());
+        assert!(serde_json::from_str::<RenameProxyKeyRequest>(
+            r#"{"keyId":"pkey_0123abcd","name":"New","extra":1}"#
+        )
+        .is_err());
+
+        let meta = ProxyApiKeyMeta {
+            id: "pkey_0123abcd".into(),
+            name: "Sensitive Label".into(),
+            key_prefix: "aisw_".into(),
+            key_last4: "Z9x8".into(),
+            enabled: true,
+            created_at: "2026-12-18T00:00:00+00:00".into(),
+            last_used_at: None,
+        };
+        let meta_dbg = format!("{meta:?}");
+        assert!(!meta_dbg.contains("Sensitive Label"));
+        assert!(!meta_dbg.contains("Z9x8"));
+        assert!(meta_dbg.contains("[REDACTED]"));
+
+        let cfg = ProxyConfig {
+            key_last4: "Q7w8".into(),
+            extra_keys: vec![meta.clone()],
+            ..Default::default()
+        };
+        let cfg_dbg = format!("{cfg:?}");
+        assert!(!cfg_dbg.contains("Q7w8"));
+        assert!(!cfg_dbg.contains("Sensitive Label"));
+
+        let status = ProxyStatus {
+            lan_base_urls: vec!["http://192.168.1.99:8783/v1".into()],
+            ..Default::default()
+        };
+        let status_dbg = format!("{status:?}");
+        assert!(!status_dbg.contains("192.168.1.99"));
+        assert!(status_dbg.contains("[REDACTED]"));
+
+        let msg40 = format_msg40(r"C:\Users\John Doe\state.json: Access denied aisw_Secret123456");
+        assert!(!msg40.contains("John Doe"));
+        assert!(!msg40.contains("Secret123456"));
+        assert!(msg40.contains("Không thể lưu cấu hình cục bộ"));
+        assert!(msg40.contains("hoàn tác"));
     }
 }

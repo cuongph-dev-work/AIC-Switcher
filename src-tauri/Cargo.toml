@@ -39,6 +39,7 @@ uuid = { version = "1.11", features = ["v4", "serde"] }
 windows-sys = { version = "0.59", features = [
   "Win32_Foundation",
   "Win32_NetworkManagement_IpHelper",
+  "Win32_NetworkManagement_Ndis",
   "Win32_Networking_WinSock",
   "Win32_Security_Cryptography",
   "Win32_Security_Credentials",

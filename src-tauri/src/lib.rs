@@ -20,6 +20,7 @@ pub mod tray;
 pub mod usage;
 pub mod win_cli;
 pub mod win_junction;
+pub mod win_lan;
 pub mod win_registry;
 pub mod win_vault;
 

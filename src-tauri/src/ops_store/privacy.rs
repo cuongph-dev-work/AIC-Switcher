@@ -38,7 +38,7 @@ impl Drop for FileHandle {
 }
 
 /// Keep journals private before SQLite can put telemetry in them.
-pub(super) fn prepare_private_file(path: &Path) -> io::Result<()> {
+pub(crate) fn prepare_private_file(path: &Path) -> io::Result<()> {
     match crate::win_junction::is_reparse_point(path) {
         Ok(false) => {}
         Err(e) if e.kind() == io::ErrorKind::NotFound => {}

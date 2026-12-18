@@ -2264,6 +2264,180 @@ pub fn redact_and_truncate(text: &str, max_chars: usize) -> String {
     out
 }
 
+fn has_path_separator_before_delim(bytes: &[u8]) -> bool {
+    for &b in bytes {
+        if b == b'\\' || b == b'/' {
+            return true;
+        }
+        if b.is_ascii_control()
+            || matches!(
+                b,
+                b'"' | b'\'' | b'`' | b';' | b'<' | b'>' | b'|' | b'?' | b'*' | b':' | b'[' | b']'
+            )
+        {
+            return false;
+        }
+    }
+    false
+}
+
+fn find_windows_path_end(bytes: &[u8], body_start: usize) -> usize {
+    let mut j = body_start;
+    let mut last_sep_pos = body_start.saturating_sub(1);
+    while j < bytes.len() {
+        let b = bytes[j];
+        if b.is_ascii_control()
+            || matches!(
+                b,
+                b'"' | b'\''
+                    | b'`'
+                    | b';'
+                    | b'<'
+                    | b'>'
+                    | b'|'
+                    | b'?'
+                    | b'*'
+                    | b':'
+                    | b'['
+                    | b']'
+                    | b'{'
+                    | b'}'
+            )
+        {
+            break;
+        }
+        if b == b',' && (j + 1 >= bytes.len() || bytes[j + 1].is_ascii_whitespace()) {
+            break;
+        }
+        if bytes[j..].starts_with(b" -> ")
+            || bytes[j..].starts_with(b" => ")
+            || bytes[j..].starts_with(b" - ")
+        {
+            break;
+        }
+        if b == b'\\' || b == b'/' {
+            last_sep_pos = j;
+            j += 1;
+            continue;
+        }
+        if b == b' ' {
+            let rest = &bytes[j + 1..];
+            if !has_path_separator_before_delim(rest) {
+                let tail_segment = &bytes[last_sep_pos + 1..j];
+                let starts_paren = rest.starts_with(b"(");
+                let has_ext_dot = tail_segment.contains(&b'.');
+                if starts_paren || has_ext_dot {
+                    break;
+                }
+            }
+        }
+        j += 1;
+    }
+    j
+}
+
+fn match_windows_path_prefix(bytes: &[u8], i: usize) -> Option<usize> {
+    let prev_is_alnum = i > 0 && bytes[i - 1].is_ascii_alphanumeric();
+    if bytes[i..].starts_with(b"\\\\?\\") || bytes[i..].starts_with(b"\\\\.\\") {
+        let mut cur = i + 4;
+        if bytes.len() >= cur + 4
+            && bytes[cur..cur + 3].eq_ignore_ascii_case(b"UNC")
+            && matches!(bytes[cur + 3], b'\\' | b'/')
+        {
+            cur += 4;
+        } else if bytes.len() >= cur + 3
+            && bytes[cur].is_ascii_alphabetic()
+            && bytes[cur + 1] == b':'
+            && matches!(bytes[cur + 2], b'\\' | b'/')
+        {
+            cur += 3;
+        }
+        return Some(cur);
+    }
+    if bytes[i..].starts_with(b"\\\\")
+        && !prev_is_alnum
+        && bytes
+            .get(i + 2)
+            .is_some_and(|&c| !c.is_ascii_whitespace() && c != b'\\')
+    {
+        return Some(i + 2);
+    }
+    if !prev_is_alnum
+        && bytes.len() >= i + 3
+        && bytes[i].is_ascii_alphabetic()
+        && bytes[i + 1] == b':'
+        && matches!(bytes[i + 2], b'\\' | b'/')
+    {
+        return Some(i + 3);
+    }
+    if !prev_is_alnum
+        && bytes.len() >= i + 6
+        && bytes[i..i + 5].eq_ignore_ascii_case(b"users")
+        && matches!(bytes[i + 5], b'\\' | b'/')
+    {
+        return Some(i + 6);
+    }
+    None
+}
+
+fn strip_windows_paths(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = String::with_capacity(s.len());
+    let mut i = 0usize;
+    let mut copied = 0usize;
+
+    while i < bytes.len() {
+        if let Some(body_start) = match_windows_path_prefix(bytes, i) {
+            let end = find_windows_path_end(bytes, body_start);
+            if copied < i {
+                out.push_str(&s[copied..i]);
+            }
+            i = end;
+            copied = end;
+            continue;
+        }
+        // Step by UTF-8 character so slicing offsets stay on valid char boundaries.
+        let ch_len = s[i..].chars().next().map_or(1, char::len_utf8);
+        i += ch_len;
+    }
+    if copied < bytes.len() {
+        out.push_str(&s[copied..]);
+    }
+    out
+}
+
+/// Sanitizes local config/registry error details before placing them in `MSG40`/`MSG41`:
+/// removes control chars, runs token/header redaction, strips Windows user/absolute/UNC paths,
+/// collapses excess whitespace, and caps output at 160 Unicode scalar chars.
+pub fn sanitize_config_error_detail(raw: &str) -> String {
+    let replaced_ctrl: String = raw
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    let redacted = redact_sensitive_text(&replaced_ctrl);
+    let stripped = strip_windows_paths(&redacted);
+    let collapsed = stripped
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let trimmed = collapsed
+        .trim_matches(|c: char| c.is_whitespace() || matches!(c, ':' | ';' | ',' | '-'))
+        .trim();
+
+    if trimmed.is_empty() {
+        return "disk I/O error".to_string();
+    }
+
+    let char_count = trimmed.chars().count();
+    if char_count <= 160 {
+        trimmed.to_string()
+    } else {
+        let mut out: String = trimmed.chars().take(157).collect();
+        out.push_str("...");
+        out
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4039,5 +4213,42 @@ mod tests {
             redact_and_truncate("abcdefghijklmnopqrstuvwxyz", 5),
             "abcde..."
         );
+    }
+
+    #[test]
+    fn sanitize_config_error_detail_strips_paths_secrets_and_control_chars() {
+        let detail = r#"Access denied while moving \\?\C:\Users\John Doe\AppData\Local\AI Account Switcher\state.json (os error 5) with Bearer secret_jwt aisw_AbCdEf123456"#;
+        let clean = sanitize_config_error_detail(detail);
+        assert!(!clean.contains("John Doe"));
+        assert!(!clean.contains("Users"));
+        assert!(!clean.contains("state.json"));
+        assert!(!clean.contains("secret_jwt"));
+        assert!(!clean.contains("AbCdEf123456"));
+        assert!(clean.contains("os error 5"));
+        assert!(clean.contains("[REDACTED]"));
+
+        assert_eq!(
+            sanitize_config_error_detail(
+                "c:/users/Alice/AppData/Local/state.json\r\n\t\\\\server\\share\\vault.dpapi"
+            ),
+            "disk I/O error"
+        );
+        assert_eq!(sanitize_config_error_detail(" \r\n\0 "), "disk I/O error");
+
+        let with_leading_colon =
+            sanitize_config_error_detail(r"D:\Projects\custom dir\proxy-keys.dpapi: Permission denied");
+        assert!(!with_leading_colon.contains("custom dir"));
+        assert!(!with_leading_colon.contains("proxy-keys.dpapi"));
+        assert_eq!(with_leading_colon, "Permission denied");
+
+        let unc = sanitize_config_error_detail(r"UNC failure on \\fileserver\team\keys.dpapi (os error 53)");
+        assert!(!unc.contains("fileserver"));
+        assert!(!unc.contains("keys.dpapi"));
+        assert!(unc.contains("os error 53"));
+
+        let long_msg = "x".repeat(220);
+        let bounded = sanitize_config_error_detail(&long_msg);
+        assert_eq!(bounded.chars().count(), 160);
+        assert!(bounded.ends_with("..."));
     }
 }
