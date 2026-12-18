@@ -2097,6 +2097,54 @@ describe("message catalog, error mapping, and edge helpers", () => {
         'bad " near "token\\u003dSECRET_1 \\u0041_api_key=[1".", "2"]',
         'bad " near "token=[REDACTED] A_api_key=[REDACTED]"[REDACTED]',
       ],
+      [
+        'bad " near "x\\u002dapi\\u002dkey=[1", "my_secret_value"]',
+        'bad " near "x-api-key=[REDACTED]"[REDACTED]',
+      ],
+      [
+        '{"x\\u002dapi\\u002dkey=[1", "my_secret_value"]}',
+        '{"x-api-key=[REDACTED]"[REDACTED]}',
+      ],
+      [
+        'bad " near "api_key\\u003d[1", "my_secret_value"]',
+        'bad " near "api_key=[REDACTED]"[REDACTED]',
+      ],
+      [
+        'bad " near "\\u0074oken=[1", "my_secret_value"]',
+        'bad " near "token=[REDACTED]"[REDACTED]',
+      ],
+      [
+        'bad " near "x\\u002dapi\\u002dkey=[1", "my_secret_value"',
+        'bad " near "x-api-key=[REDACTED]"[REDACTED]',
+      ],
+      [
+        'bad " near "Authorization\\u003a DPoP "my_secret_value"',
+        'bad " near "Authorization: [REDACTED] "[REDACTED]"',
+      ],
+      [
+        'bad " near "Authorization\\u003a DPoP " my_secret_value"',
+        'bad " near "Authorization: [REDACTED] "[REDACTED]"',
+      ],
+      [
+        'bad " near "x\\u002dapi\\u002dkey="my_secret_value"',
+        'bad " near "x-api-key="[REDACTED]"',
+      ],
+      [
+        'bad " near "api_key\\u003d", live_secret_value"',
+        'bad " near "api_key="[REDACTED]"',
+      ],
+      [
+        'bad " near "Bearer\\u0020"my_secret_value"',
+        'bad " near "Bearer "[REDACTED]"',
+      ],
+      [
+        '{"x\\u002dapi\\u002dkey=[1": "ok"}',
+        '{"x-api-key=[REDACTED]": "ok"}',
+      ],
+      [
+        'bad " near "token\\u003d123" normal_text',
+        'bad " near "token=[REDACTED]" normal_text',
+      ],
     ] as const;
 
     for (const [input, expected] of [

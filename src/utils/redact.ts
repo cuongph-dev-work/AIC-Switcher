@@ -40,6 +40,16 @@ const PRESERVED_MARKER_SET: ReadonlySet<string> = new Set([
 ]);
 
 const STANDALONE_AUTH_SCHEMES = ["bearer", "basic"] as const;
+const ASCII_UPPER_A = "A".charCodeAt(0);
+const ASCII_UPPER_Z = "Z".charCodeAt(0);
+const ASCII_CASE_OFFSET = "a".charCodeAt(0) - ASCII_UPPER_A;
+const STANDALONE_AUTH_FIRST_CHARS = new Set(
+  STANDALONE_AUTH_SCHEMES.flatMap((scheme) => [
+    scheme[0],
+    scheme[0].toUpperCase(),
+  ]),
+);
+const DECODED_JSON_KEY_NAMESPACE_REGEX = /^[A-Za-z0-9_./:-]+$/;
 const KEY_VALUE_SEPARATORS = new Set(["=", ":"]);
 const HORIZONTAL_WS = new Set([" ", "\t"]);
 const INLINE_WS_CHARS = new Set([" ", "\t", "\v", "\f"]);
@@ -808,47 +818,42 @@ function stepContainerQuoteOrBs(
   return null;
 }
 
-function closeContainerBracket(
-  stack: string[],
-  overflowDepth: number,
-  closing: string,
-): { overflowDepth: number; done: boolean; balanced: boolean } {
-  if (overflowDepth > 0) {
-    return { overflowDepth: overflowDepth - 1, done: false, balanced: false };
-  }
-  if (stack.length === 0) {
-    return { overflowDepth: 0, done: true, balanced: false };
-  }
-  const openCh = closing === "]" ? "[" : "{";
-  if (stack[stack.length - 1] === openCh) {
-    stack.pop();
-    if (stack.length === 0) {
-      return { overflowDepth: 0, done: true, balanced: true };
-    }
-  }
-  return { overflowDepth: 0, done: false, balanced: false };
+interface ContainerScanState {
+  stack: string[];
+  overflowDepth: number;
 }
 
-function scanContainerEnd(
+function closeContainerBracket(
+  state: ContainerScanState,
+  closing: string,
+): { done: boolean; balanced: boolean } {
+  if (state.overflowDepth > 0) {
+    state.overflowDepth -= 1;
+    return { done: false, balanced: false };
+  }
+  if (state.stack.length === 0) {
+    return { done: true, balanced: false };
+  }
+  const openCh = closing === "]" ? "[" : "{";
+  if (state.stack[state.stack.length - 1] === openCh) {
+    state.stack.pop();
+    if (state.stack.length === 0) {
+      return { done: true, balanced: true };
+    }
+  }
+  return { done: false, balanced: false };
+}
+
+function continueContainerScan(
   input: string,
   startPos: number,
   enclosingQuotes: readonly EnclosingQuote[],
-  allowNewlines = false,
-  limit = input.length,
+  allowNewlines: boolean,
+  limit: number,
+  state: ContainerScanState,
 ): { end: number; balanced: boolean } {
   const endLimit = Math.min(input.length, limit);
-  if (
-    startPos >= endLimit ||
-    (input[startPos] !== "[" && input[startPos] !== "{") ||
-    matchPreservedMarker(input, startPos)
-  ) {
-    return { end: startPos, balanced: false };
-  }
-
-  // Slice once up front so every downstream helper shares the exact hard upper bound.
   const bounded = endLimit < input.length ? input.slice(0, endLimit) : input;
-  const stack: string[] = [];
-  let overflowDepth = 0;
   let cursor = startPos;
   while (
     cursor < bounded.length &&
@@ -869,22 +874,53 @@ function scanContainerEnd(
     }
     const ch = bounded[cursor];
     if (ch === "[" || ch === "{") {
-      if (stack.length < MAX_CONTAINER_STACK_DEPTH) {
-        stack.push(ch);
+      if (state.stack.length < MAX_CONTAINER_STACK_DEPTH) {
+        state.stack.push(ch);
       } else {
-        overflowDepth += 1;
+        state.overflowDepth += 1;
       }
     } else if (ch === "]" || ch === "}") {
-      const closed = closeContainerBracket(stack, overflowDepth, ch);
-      overflowDepth = closed.overflowDepth;
+      const closed = closeContainerBracket(state, ch);
       if (closed.done) {
-        return { end: closed.balanced ? cursor + 1 : cursor, balanced: closed.balanced };
+        return {
+          end: closed.balanced ? cursor + 1 : cursor,
+          balanced: closed.balanced,
+        };
       }
     }
     cursor += 1;
   }
 
-  return { end: cursor, balanced: stack.length === 0 && overflowDepth === 0 };
+  return {
+    end: cursor,
+    balanced: state.stack.length === 0 && state.overflowDepth === 0,
+  };
+}
+
+function scanContainerEnd(
+  input: string,
+  startPos: number,
+  enclosingQuotes: readonly EnclosingQuote[],
+  allowNewlines = false,
+  limit = input.length,
+): { end: number; balanced: boolean } {
+  const endLimit = Math.min(input.length, limit);
+  if (
+    startPos >= endLimit ||
+    (input[startPos] !== "[" && input[startPos] !== "{") ||
+    matchPreservedMarker(input, startPos)
+  ) {
+    return { end: startPos, balanced: false };
+  }
+
+  return continueContainerScan(
+    input,
+    startPos,
+    enclosingQuotes,
+    allowNewlines,
+    endLimit,
+    { stack: [], overflowDepth: 0 },
+  );
 }
 
 function scanStructuredContainerEnd(
@@ -1061,6 +1097,102 @@ function copyScanContext(dst: ScanContext, src: ScanContext): void {
   dst.multilineFailBudget.remaining = src.multilineFailBudget.remaining;
 }
 
+function continueDecodedContainerTail(
+  input: string,
+  span: JsonSpanCandidate,
+  parsed: string,
+  lastSpan: RedactSpan,
+  ctx: ScanContext,
+): number | null {
+  if (
+    lastSpan.end !== parsed.length ||
+    (parsed[lastSpan.start] !== "[" && parsed[lastSpan.start] !== "{")
+  ) {
+    return null;
+  }
+  const state: ContainerScanState = { stack: [], overflowDepth: 0 };
+  const initial = continueContainerScan(
+    parsed,
+    lastSpan.start,
+    [],
+    true,
+    parsed.length,
+    state,
+  );
+  if (initial.balanced) {
+    return null;
+  }
+  const afterEnd = span.cursor + 1;
+  if (ctx.multilineFailBudget.remaining > 0) {
+    const mlState: ContainerScanState = {
+      stack: [...state.stack],
+      overflowDepth: state.overflowDepth,
+    };
+    const limit = afterEnd + ctx.multilineFailBudget.remaining;
+    const ml = continueContainerScan(input, afterEnd, [], true, limit, mlState);
+    if (ml.balanced) {
+      return ml.end > afterEnd ? ml.end : null;
+    }
+    ctx.multilineFailBudget.remaining = Math.max(
+      0,
+      ctx.multilineFailBudget.remaining - Math.max(0, ml.end - afterEnd),
+    );
+  }
+  const nextCommaPos = skipJsonInlineWs(input, afterEnd);
+  if (input[nextCommaPos] !== ",") {
+    return null;
+  }
+  const singleLine = continueContainerScan(
+    input,
+    afterEnd,
+    [],
+    false,
+    input.length,
+    state,
+  );
+  return singleLine.end > afterEnd ? singleLine.end : null;
+}
+
+function buildDecodedDanglingBridgeTail(
+  input: string,
+  span: JsonSpanCandidate,
+  parsed: string,
+  depth: number,
+  ctx: ScanContext,
+): ScanStepResult | null {
+  if (danglingSecretBridgeStart(parsed) === null) {
+    return null;
+  }
+  const quoted = parseQuotedOrEscapedOuterSpan(
+    input,
+    span.cursor,
+    [],
+    ctx.containerStack,
+  );
+  if (!quoted) {
+    return null;
+  }
+  const slice = input.slice(quoted.valStart, quoted.valEnd);
+  if (isOnlyStructuralWsOrEscapedWs(slice)) {
+    return null;
+  }
+  const redactedParsed = redactAtDepth(parsed, depth + 1);
+  const encoded = JSON.stringify(redactedParsed);
+  if (!encoded.endsWith('"')) {
+    return null;
+  }
+  const prefix = encoded.slice(0, -1);
+  return {
+    emitted:
+      prefix +
+      input.slice(span.cursor, quoted.valStart) +
+      replacementForText(slice) +
+      input.slice(quoted.valEnd, quoted.nextI),
+    nextIndex: quoted.nextI,
+    preserveCtx: false,
+  };
+}
+
 function redactNonStrictJsonStringValue(
   input: string,
   span: JsonSpanCandidate,
@@ -1070,7 +1202,7 @@ function redactNonStrictJsonStringValue(
 ): ScanStepResult | null {
   const jsonSpans = collectRedactAtDepthSpans(parsed, depth + 1);
   if (jsonSpans.length === 0) {
-    return null;
+    return buildDecodedDanglingBridgeTail(input, span, parsed, depth, ctx);
   }
   const sim = simulateNonStrictOuterSpans(input, span.start, span.cursor, ctx);
   // Always preserve consumed lookahead budget across retries so unclosed containers stay O(n).
@@ -1086,6 +1218,32 @@ function redactNonStrictJsonStringValue(
   const afterEnd = span.cursor + 1;
   const cr = sim.crossing;
   if (!cr) {
+    const lastSpan = jsonSpans[jsonSpans.length - 1];
+    const tailEnd = continueDecodedContainerTail(
+      input,
+      span,
+      parsed,
+      lastSpan,
+      ctx,
+    );
+    if (tailEnd !== null) {
+      const redacted = mergeAndApplySpans(parsed, jsonSpans, outerSpans);
+      return {
+        emitted: JSON.stringify(redacted) + REDACT_MARKER,
+        nextIndex: tailEnd,
+        preserveCtx: false,
+      };
+    }
+    const bridgeRes = buildDecodedDanglingBridgeTail(
+      input,
+      span,
+      parsed,
+      depth,
+      ctx,
+    );
+    if (bridgeRes) {
+      return bridgeRes;
+    }
     if (allSpansCoveredBy(jsonSpans, outerSpans)) {
       return null;
     }
@@ -1185,8 +1343,6 @@ function redactNonStrictJsonStringValue(
   };
 }
 
-const DECODED_JSON_KEY_NAMESPACE_REGEX = /^[A-Za-z0-9_./:-]+$/;
-
 function matchDecodedJsonSensitiveKey(
   parsed: string,
 ): { key: string; kind: SensitiveKeyKind } | null {
@@ -1270,6 +1426,7 @@ function tryRedactEscapedJsonKeyBeforeColon(
   }
   const matched = matchDecodedJsonSensitiveKey(parsed);
   if (matched) {
+    const allowDoubleTab = ctx.quoteStack.some((item) => item.depth > 0);
     const kvStep = tryRedactKeyValueBody(
       input,
       span.start,
@@ -1278,7 +1435,7 @@ function tryRedactEscapedJsonKeyBeforeColon(
         fullKey: matched.key,
         keyKind: matched.kind,
         keyWasQuoted: true,
-        allowDoubleTab: false,
+        allowDoubleTab,
       },
       ctx.quoteStack,
       ctx.containerStack,
@@ -1330,11 +1487,29 @@ function tryRedactDoubleQuotedStringValue(
       ctx,
     );
   }
+  const rawSlice = input.slice(i, afterEnd);
   if (!isClosingDoubleQuoteBoundary(input, afterEnd)) {
-    return null;
+    if (!needsJsonIsolation) {
+      return null;
+    }
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(rawSlice);
+    } catch {
+      return null;
+    }
+    if (typeof parsed !== "string") {
+      return null;
+    }
+    return buildDecodedDanglingBridgeTail(
+      input,
+      spanCandidate,
+      parsed,
+      depth,
+      ctx,
+    );
   }
 
-  const rawSlice = input.slice(i, afterEnd);
   if (rawSlice === '""') {
     return { emitted: rawSlice, nextIndex: afterEnd };
   }
@@ -3292,16 +3467,6 @@ function tryRedactBareToken(input: string, i: number): ScanStepResult | null {
   const end = bareTokenEndAt(input, i);
   return end === null ? null : { emitted: REDACT_MARKER, nextIndex: end };
 }
-
-const ASCII_UPPER_A = "A".charCodeAt(0);
-const ASCII_UPPER_Z = "Z".charCodeAt(0);
-const ASCII_CASE_OFFSET = "a".charCodeAt(0) - ASCII_UPPER_A;
-const STANDALONE_AUTH_FIRST_CHARS = new Set(
-  STANDALONE_AUTH_SCHEMES.flatMap((scheme) => [
-    scheme[0],
-    scheme[0].toUpperCase(),
-  ]),
-);
 
 function startsWithAsciiIgnoreCase(
   input: string,
