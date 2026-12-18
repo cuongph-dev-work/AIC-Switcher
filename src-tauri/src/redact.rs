@@ -1003,7 +1003,7 @@ fn is_in_open_array(
         .is_some_and(|parent_depth| {
             container_stack
                 .iter()
-                .rfind(|&&(_, d)| d <= parent_depth)
+                .rfind(|&&(c, d)| d <= parent_depth && c != b'(')
                 == Some(&(b'[', parent_depth))
         })
 }
@@ -1019,8 +1019,23 @@ fn update_container_stack(
     quote_depth: usize,
     container_stack: &mut Vec<(u8, usize)>,
 ) {
-    if matches!(ch, '[' | '{') && container_stack.len() < MAX_CONTAINER_STACK_DEPTH {
-        container_stack.push((ch as u8, quote_depth));
+    if matches!(ch, '[' | '{') {
+        if container_stack.len() == MAX_CONTAINER_STACK_DEPTH {
+            if let Some(pos) = container_stack.iter().position(|&(c, _)| c == b'(') {
+                container_stack.remove(pos);
+            }
+        }
+        if container_stack.len() < MAX_CONTAINER_STACK_DEPTH {
+            container_stack.push((ch as u8, quote_depth));
+        }
+    } else if ch == '(' {
+        if container_stack.len() < MAX_CONTAINER_STACK_DEPTH {
+            container_stack.push((b'(', quote_depth));
+        }
+    } else if ch == ')' {
+        if container_stack.last() == Some(&(b'(', quote_depth)) {
+            container_stack.pop();
+        }
     } else if matches!(ch, ']' | '}') {
         let open_ch = if ch == ']' { b'[' } else { b'{' };
         if let Some(idx) = container_stack
@@ -2014,6 +2029,7 @@ struct ContainerScanState {
     stack: [u8; MAX_CONTAINER_STACK_DEPTH],
     top: usize,
     overflow_depth: usize,
+    track_parens: bool,
 }
 
 impl ContainerScanState {
@@ -2022,7 +2038,28 @@ impl ContainerScanState {
             stack: [0u8; MAX_CONTAINER_STACK_DEPTH],
             top: 0,
             overflow_depth: 0,
+            track_parens: false,
         }
+    }
+
+    fn with_parens() -> Self {
+        Self {
+            track_parens: true,
+            ..Self::new()
+        }
+    }
+
+    fn push_opener(&mut self, opener: u8) {
+        if self.top < MAX_CONTAINER_STACK_DEPTH {
+            self.stack[self.top] = opener;
+            self.top += 1;
+        } else {
+            self.overflow_depth += 1;
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.top == 0 && self.overflow_depth == 0
     }
 }
 
@@ -2037,7 +2074,12 @@ fn close_container_bracket(
     if state.top == 0 {
         return Some(false);
     }
-    let expected = if closing == b']' { b'[' } else { b'{' };
+    let expected = match closing {
+        b']' => b'[',
+        b'}' => b'{',
+        b')' => b'(',
+        _ => return None,
+    };
     if state.stack[state.top - 1] == expected {
         state.top -= 1;
         if state.top == 0 {
@@ -2069,14 +2111,9 @@ fn continue_container_scan(
                 ContainerStep::Cut(cut) => return (cut, false),
             }
         }
-        if matches!(bounded[p], b'{' | b'[') {
-            if state.top < MAX_CONTAINER_STACK_DEPTH {
-                state.stack[state.top] = bounded[p];
-                state.top += 1;
-            } else {
-                state.overflow_depth += 1;
-            }
-        } else if matches!(bounded[p], b'}' | b']') {
+        if matches!(bounded[p], b'{' | b'[') || (state.track_parens && bounded[p] == b'(') {
+            state.push_opener(bounded[p]);
+        } else if matches!(bounded[p], b'}' | b']') || (state.track_parens && bounded[p] == b')') {
             if let Some(balanced) = close_container_bracket(state, bounded[p]) {
                 return (if balanced { p + 1 } else { p }, balanced);
             }
@@ -2084,7 +2121,7 @@ fn continue_container_scan(
         p += 1;
     }
 
-    (p, state.top == 0 && state.overflow_depth == 0)
+    (p, state.is_empty())
 }
 
 fn scan_container_end(
@@ -2741,7 +2778,7 @@ fn scan_cookie_single_line_end(
 
 /// Scans an unquoted `Cookie` / `Set-Cookie` header value across single lines and HTTP `obs-fold`
 /// continuations while stopping before escaped `\n`/`\r`, stopping the first line at enclosing
-/// quotes (continuation lines reset enclosing quotes), and trimming trailing spaces.
+/// quotes (continuation lines reset enclosing quotes), and trimming trailing inline ASCII whitespace.
 fn scan_cookie_header_end(
     bytes: &[u8],
     start: usize,
@@ -2933,9 +2970,9 @@ fn try_redact_cookie_header(
         let (qs, qe, q_next) =
             parse_quoted_or_escaped_outer_span(bytes, vs, val_enclosing, container_stack)?;
         let after_q = skip_inline_ascii_ws(bytes, q_next);
-        let at_line_end = after_q >= bytes.len() || matches!(bytes[after_q], b'\r' | b'\n');
-        let has_continuation = after_q < bytes.len()
-            && matches!(bytes[after_q], b'\r' | b'\n')
+        let at_line_break = after_q < bytes.len() && matches!(bytes[after_q], b'\r' | b'\n');
+        let at_line_end = after_q >= bytes.len() || at_line_break;
+        let has_continuation = at_line_break
             && is_cookie_continuation_line(
                 bytes,
                 advance_single_line_break(bytes, after_q),
@@ -3831,12 +3868,34 @@ fn outer_enclosing_len_for_dangling_double_quote(quote_stack: &[(u8, usize)]) ->
         .unwrap_or(quote_stack.len())
 }
 
+fn advance_closing_wrappers(bytes: &[u8], start: usize, skip_ws_without_closer: bool) -> usize {
+    let mut pos = start;
+    let mut saw_closer = false;
+    loop {
+        let ws_end = skip_inline_ascii_ws(bytes, pos);
+        if ws_end < bytes.len() && matches!(bytes[ws_end], b'}' | b']' | b')') {
+            saw_closer = true;
+            pos = ws_end + 1;
+        } else {
+            break;
+        }
+    }
+    if saw_closer || skip_ws_without_closer {
+        skip_inline_ascii_ws(bytes, pos)
+    } else {
+        start
+    }
+}
+
 fn find_multiline_closing_quote_len(
     bytes: &[u8],
     next_idx: usize,
     base_len: usize,
-    ctx: &ScanContext,
+    ctx: &mut ScanContext,
 ) -> Option<usize> {
+    if base_len == 0 {
+        return None;
+    }
     let enclosing = &ctx.quote_stack[..base_len];
     let match_enclosing_quote = |pos: usize| {
         detect_quote_opener_at(bytes, pos).and_then(|(d, q, _)| {
@@ -3846,41 +3905,60 @@ fn find_multiline_closing_quote_len(
                 .map(|idx| idx + 1)
         })
     };
-    let mut close_pos = next_idx;
-    while close_pos < bytes.len() && matches!(bytes[close_pos], b'}' | b']' | b')') {
-        close_pos += 1;
-    }
-    let direct_pos = if close_pos > next_idx {
-        skip_inline_ascii_ws(bytes, close_pos)
-    } else {
-        close_pos
-    };
+    let direct_pos = advance_closing_wrappers(bytes, next_idx, false);
     if let Some(len) = match_enclosing_quote(direct_pos) {
         return Some(len);
     }
-    if base_len == 0 {
-        return None;
-    }
-    let mut state = ContainerScanState::new();
+    let mut bracket_seed = ContainerScanState::new();
+    let mut all_seed = ContainerScanState::with_parens();
+    let mut has_paren = false;
     for &(ch, qd) in &ctx.container_stack {
-        if qd == base_len && matches!(ch, b'{' | b'[') {
-            if state.top < MAX_CONTAINER_STACK_DEPTH {
-                state.stack[state.top] = ch;
-                state.top += 1;
+        if qd == base_len {
+            all_seed.push_opener(ch);
+            if ch == b'(' {
+                has_paren = true;
             } else {
-                state.overflow_depth += 1;
+                bracket_seed.push_opener(ch);
             }
         }
     }
-    if state.top == 0 && state.overflow_depth == 0 {
-        return None;
-    }
-    let (end, balanced) =
-        continue_container_scan(bytes, next_idx, enclosing, false, bytes.len(), &mut state);
-    if !balanced {
-        return None;
-    }
-    match_enclosing_quote(skip_inline_ascii_ws(bytes, end))
+    let scan_seed = |seed: ContainerScanState, budget: &mut usize| -> Option<usize> {
+        if seed.is_empty() {
+            return None;
+        }
+        let mut single_state = seed;
+        let (end, balanced) = continue_container_scan(
+            bytes,
+            next_idx,
+            enclosing,
+            false,
+            bytes.len(),
+            &mut single_state,
+        );
+        if balanced {
+            if let Some(len) = match_enclosing_quote(advance_closing_wrappers(bytes, end, true)) {
+                return Some(len);
+            }
+        }
+        if *budget == 0 {
+            return None;
+        }
+        let mut ml_state = seed;
+        let limit = next_idx.saturating_add(*budget);
+        let (ml_end, ml_balanced) =
+            continue_container_scan(bytes, next_idx, enclosing, true, limit, &mut ml_state);
+        *budget = budget.saturating_sub(ml_end.saturating_sub(next_idx));
+        if ml_balanced {
+            match_enclosing_quote(advance_closing_wrappers(bytes, ml_end, true))
+        } else {
+            None
+        }
+    };
+    scan_seed(bracket_seed, &mut ctx.multiline_fail_budget).or_else(|| {
+        has_paren
+            .then(|| scan_seed(all_seed, &mut ctx.multiline_fail_budget))
+            .flatten()
+    })
 }
 
 fn sync_ctx_after_range(
@@ -8624,6 +8702,81 @@ mod tests {
                 "cookie: sid=1\n  token:\x0b",
                 "cookie: [REDACTED]\n  token:\x0b",
                 &["sid=1"][..],
+            ),
+            (
+                "cookie: sid=1\x0b",
+                "cookie: [REDACTED]\x0b",
+                &["sid=1"][..],
+            ),
+            (
+                "cookie: sid=1\x0c\nnext",
+                "cookie: [REDACTED]\x0c\nnext",
+                &["sid=1"][..],
+            ),
+            (
+                "prefix \" cookie: \"[REDACTED_KEY]",
+                "prefix \" cookie: [REDACTED_KEY]",
+                &[][..],
+            ),
+            (
+                "a='[\"api_key: [\n  \\\"s1\\\"\n]\", \"m\"]' cookie: 's2' safe=ok",
+                "a='[\"api_key: [REDACTED]\", \"m\"]' cookie: [REDACTED]",
+                &["s1", "s2"][..],
+            ),
+            (
+                "a='(\"api_key: [\n  \\\"s1\\\"\n]\" )' cookie: 's2' s3",
+                "a='(\"api_key: [REDACTED]\" )' cookie: [REDACTED]",
+                &["s1", "s2", "s3"][..],
+            ),
+            (
+                "a='([\"api_key: [\n  \\\"s1\\\"\n]\", \"v\"])' cookie: 's2' s3",
+                "a='([\"api_key: [REDACTED]\", \"v\"])' cookie: [REDACTED]",
+                &["s1", "s2", "s3"][..],
+            ),
+            (
+                "a='({\"k\": \"api_key: [\n  \\\"s1\\\"\n]\", \"m\": \"v\"})' cookie: 's2' s3",
+                "a='({\"k\": \"api_key: [REDACTED]\", \"m\": \"v\"})' cookie: [REDACTED]",
+                &["s1", "s2", "s3"][..],
+            ),
+            (
+                "a='({\"k\": \"api_key: [\n  \\\"s1\\\"\n]\", \"m\": \"v\"} ) ' cookie: 's2' s3",
+                "a='({\"k\": \"api_key: [REDACTED]\", \"m\": \"v\"} ) ' cookie: [REDACTED]",
+                &["s1", "s2", "s3"][..],
+            ),
+            (
+                "a='(\"api_key: [\n  \\\"s1\\\"\n]\", \"v\")' cookie: 's2' s3",
+                "a='(\"api_key: [REDACTED]\", \"v\")' cookie: [REDACTED]",
+                &["s1", "s2", "s3"][..],
+            ),
+            (
+                "a='([\"api_key: [\n  \\\"s1\\\"\n]\", \"v\"], \"w\")' cookie: 's2' s3",
+                "a='([\"api_key: [REDACTED]\", \"v\"], \"w\")' cookie: [REDACTED]",
+                &["s1", "s2", "s3"][..],
+            ),
+            (
+                "a='{\"k\": \"api_key: [\n  \\\"s1\\\"\n]\", \"m\": \"api_key: [\n  \\\"s2\\\"\n]\"}' cookie: 's3' s4",
+                "a='{\"k\": \"api_key: [REDACTED]\", \"m\": \"api_key: [REDACTED]\"}' cookie: [REDACTED]",
+                &["s1", "s2", "s3", "s4"][..],
+            ),
+            (
+                "a='{\"k\": \"api_key: [\n  \\\"s1\\\"\n]\", \"m\": \"x} api_key: [\n  \\\"s2\\\"\n]\"}' cookie: 's3' s4",
+                "a='{\"k\": \"api_key: [REDACTED]\", \"m\": \"x} api_key: [REDACTED]\"}' cookie: [REDACTED]",
+                &["s1", "s2", "s3", "s4"][..],
+            ),
+            (
+                "a='err :( {\"k\": \"api_key: [\n  \\\"s1\\\"\n]\", \"m\": \"v\"}' cookie: 's2' s3",
+                "a='err :( {\"k\": \"api_key: [REDACTED]\", \"m\": \"v\"}' cookie: [REDACTED]",
+                &["s1", "s2", "s3"][..],
+            ),
+            (
+                "(((((((((((((((([\"missing cookie: \", \"hello\"]",
+                "(((((((((((((((([\"missing cookie: \", \"hello\"]",
+                &[][..],
+            ),
+            (
+                "[(unclosed, \"missing cookie: \", \"hello\"]",
+                "[(unclosed, \"missing cookie: \", \"hello\"]",
+                &[][..],
             ),
         ];
         for (input, expected, forbidden) in secret_cases {

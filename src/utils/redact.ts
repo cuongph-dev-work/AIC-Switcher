@@ -53,9 +53,6 @@ const DECODED_JSON_KEY_NAMESPACE_REGEX = /^[A-Za-z0-9_./:-]+$/;
 const KEY_VALUE_SEPARATORS = new Set(["=", ":"]);
 const HORIZONTAL_WS = new Set([" ", "\t"]);
 const INLINE_WS_CHARS = new Set([" ", "\t", "\v", "\f"]);
-function isInlineWsChar(ch: string): boolean {
-  return INLINE_WS_CHARS.has(ch);
-}
 const LINE_BREAK_CHARS = new Set(["\n", "\r"]);
 const ALL_WS_CHARS = new Set([" ", "\t", "\n", "\r", "\v", "\f"]);
 const PLAIN_QUOTE_CHARS = new Set(['"', "'", "`"]);
@@ -369,9 +366,13 @@ function skipHorizontalWs(input: string, pos: number): number {
   return cursor;
 }
 
+function isInlineWsChar(ch: string): boolean {
+  return INLINE_WS_CHARS.has(ch);
+}
+
 function skipInlineWs(input: string, pos: number): number {
   let cursor = pos;
-  while (cursor < input.length && INLINE_WS_CHARS.has(input[cursor])) {
+  while (cursor < input.length && isInlineWsChar(input[cursor])) {
     cursor += 1;
   }
   return cursor;
@@ -424,7 +425,7 @@ function skipWsAndEscapedTabs(
   let steps = 0;
   while (cursor < input.length && steps < maxSteps) {
     const ch = input[cursor];
-    if (allowNewlines ? ALL_WS_CHARS.has(ch) : INLINE_WS_CHARS.has(ch)) {
+    if (allowNewlines ? ALL_WS_CHARS.has(ch) : isInlineWsChar(ch)) {
       cursor += 1;
       steps += 1;
       continue;
@@ -866,6 +867,19 @@ function stepContainerQuoteOrBs(
 interface ContainerScanState {
   stack: string[];
   overflowDepth: number;
+  trackParens?: boolean;
+}
+
+function pushContainerOpener(state: ContainerScanState, opener: string): void {
+  if (state.stack.length < MAX_CONTAINER_STACK_DEPTH) {
+    state.stack.push(opener);
+  } else {
+    state.overflowDepth += 1;
+  }
+}
+
+function isContainerScanEmpty(state: ContainerScanState): boolean {
+  return state.stack.length === 0 && state.overflowDepth === 0;
 }
 
 function closeContainerBracket(
@@ -879,7 +893,16 @@ function closeContainerBracket(
   if (state.stack.length === 0) {
     return { done: true, balanced: false };
   }
-  const openCh = closing === "]" ? "[" : "{";
+  let openCh: string;
+  if (closing === "]") {
+    openCh = "[";
+  } else if (closing === "}") {
+    openCh = "{";
+  } else if (closing === ")") {
+    openCh = "(";
+  } else {
+    return { done: false, balanced: false };
+  }
   if (state.stack[state.stack.length - 1] === openCh) {
     state.stack.pop();
     if (state.stack.length === 0) {
@@ -918,13 +941,17 @@ function continueContainerScan(
       continue;
     }
     const ch = bounded[cursor];
-    if (ch === "[" || ch === "{") {
-      if (state.stack.length < MAX_CONTAINER_STACK_DEPTH) {
-        state.stack.push(ch);
-      } else {
-        state.overflowDepth += 1;
-      }
-    } else if (ch === "]" || ch === "}") {
+    if (
+      ch === "[" ||
+      ch === "{" ||
+      (state.trackParens === true && ch === "(")
+    ) {
+      pushContainerOpener(state, ch);
+    } else if (
+      ch === "]" ||
+      ch === "}" ||
+      (state.trackParens === true && ch === ")")
+    ) {
       const closed = closeContainerBracket(state, ch);
       if (closed.done) {
         return {
@@ -938,7 +965,7 @@ function continueContainerScan(
 
   return {
     end: cursor,
-    balanced: state.stack.length === 0 && state.overflowDepth === 0,
+    balanced: isContainerScanEmpty(state),
   };
 }
 
@@ -1197,63 +1224,118 @@ function outerEnclosingLenForDanglingDoubleQuote(
   return quoteStack.length;
 }
 
+function advanceClosingWrappers(
+  input: string,
+  start: number,
+  skipWsWithoutCloser: boolean,
+): number {
+  let pos = start;
+  let sawCloser = false;
+  while (true) {
+    const wsEnd = skipInlineWs(input, pos);
+    if (
+      wsEnd < input.length &&
+      (input[wsEnd] === "}" || input[wsEnd] === "]" || input[wsEnd] === ")")
+    ) {
+      sawCloser = true;
+      pos = wsEnd + 1;
+    } else {
+      break;
+    }
+  }
+  return sawCloser || skipWsWithoutCloser ? skipInlineWs(input, pos) : start;
+}
+
 function findMultilineClosingQuoteLen(
   input: string,
   nextIndex: number,
   baseLen: number,
   ctx: ScanContext,
 ): number {
-  const enclosing = ctx.quoteStack.slice(0, baseLen);
+  if (baseLen === 0) return 0;
   const matchEnclosingQuote = (pos: number): number => {
     const opener = detectQuoteOpenerAt(input, pos);
     if (!opener) return 0;
-    for (let idx = enclosing.length - 1; idx >= 0; idx -= 1) {
-      const entry = enclosing[idx];
+    for (let idx = baseLen - 1; idx >= 0; idx -= 1) {
+      const entry = ctx.quoteStack[idx];
       if (entry.q === opener.q && entry.depth === opener.depth) {
         return idx + 1;
       }
     }
     return 0;
   };
-  let closePos = nextIndex;
-  while (
-    closePos < input.length &&
-    (input[closePos] === "}" ||
-      input[closePos] === "]" ||
-      input[closePos] === ")")
-  ) {
-    closePos += 1;
-  }
-  const directPos =
-    closePos > nextIndex ? skipInlineWs(input, closePos) : closePos;
-  const directKeep = matchEnclosingQuote(directPos);
+  const directKeep = matchEnclosingQuote(
+    advanceClosingWrappers(input, nextIndex, false),
+  );
   if (directKeep > 0) return directKeep;
-  if (baseLen === 0) return 0;
 
-  const state: ContainerScanState = { stack: [], overflowDepth: 0 };
+  const bracketSeed: ContainerScanState = { stack: [], overflowDepth: 0 };
+  const allSeed: ContainerScanState = {
+    stack: [],
+    overflowDepth: 0,
+    trackParens: true,
+  };
+  let hasParen = false;
   for (const frame of ctx.containerStack) {
-    if (
-      frame.quoteDepth === baseLen &&
-      (frame.ch === "{" || frame.ch === "[")
-    ) {
-      if (state.stack.length < MAX_CONTAINER_STACK_DEPTH) {
-        state.stack.push(frame.ch);
+    if (frame.quoteDepth === baseLen) {
+      pushContainerOpener(allSeed, frame.ch);
+      if (frame.ch === "(") {
+        hasParen = true;
       } else {
-        state.overflowDepth += 1;
+        pushContainerOpener(bracketSeed, frame.ch);
       }
     }
   }
-  if (state.stack.length === 0 && state.overflowDepth === 0) return 0;
-  const scan = continueContainerScan(
-    input,
-    nextIndex,
-    enclosing,
-    false,
-    input.length,
-    state,
-  );
-  if (!scan.balanced) return 0;
-  return matchEnclosingQuote(skipInlineWs(input, scan.end));
+  const enclosing =
+    baseLen < ctx.quoteStack.length
+      ? ctx.quoteStack.slice(0, baseLen)
+      : ctx.quoteStack;
+  const scanSeed = (seed: ContainerScanState): number => {
+    if (isContainerScanEmpty(seed)) return 0;
+    const singleState: ContainerScanState = {
+      stack: seed.stack.slice(),
+      overflowDepth: seed.overflowDepth,
+      trackParens: seed.trackParens,
+    };
+    const single = continueContainerScan(
+      input,
+      nextIndex,
+      enclosing,
+      false,
+      input.length,
+      singleState,
+    );
+    if (single.balanced) {
+      const keep = matchEnclosingQuote(
+        advanceClosingWrappers(input, single.end, true),
+      );
+      if (keep > 0) return keep;
+    }
+    if (ctx.multilineFailBudget.remaining <= 0) return 0;
+    const mlState: ContainerScanState = {
+      stack: seed.stack.slice(),
+      overflowDepth: seed.overflowDepth,
+      trackParens: seed.trackParens,
+    };
+    const limit = nextIndex + ctx.multilineFailBudget.remaining;
+    const ml = continueContainerScan(
+      input,
+      nextIndex,
+      enclosing,
+      true,
+      limit,
+      mlState,
+    );
+    ctx.multilineFailBudget.remaining = Math.max(
+      0,
+      ctx.multilineFailBudget.remaining - Math.max(0, ml.end - nextIndex),
+    );
+    if (!ml.balanced) return 0;
+    return matchEnclosingQuote(advanceClosingWrappers(input, ml.end, true));
+  };
+  const bracketKeep = scanSeed(bracketSeed);
+  if (bracketKeep > 0) return bracketKeep;
+  return hasParen ? scanSeed(allSeed) : 0;
 }
 
 function syncCtxAfterRange(
@@ -2503,7 +2585,7 @@ function danglingSecretBridgeCoreStart(slice: string): number | null {
   let idx = trimmed.length - 1;
   while (
     idx >= 0 &&
-    !INLINE_WS_CHARS.has(trimmed[idx]) &&
+    !isInlineWsChar(trimmed[idx]) &&
     trimmed[idx] !== "=" &&
     trimmed[idx] !== ":" &&
     trimmed[idx] !== BACKSLASH_CHAR
@@ -2960,7 +3042,10 @@ function isInOpenArray(
     return false;
   }
   for (let idx = containerStack.length - 1; idx >= 0; idx -= 1) {
-    if (containerStack[idx].quoteDepth <= parentDepth) {
+    if (
+      containerStack[idx].quoteDepth <= parentDepth &&
+      containerStack[idx].ch !== "("
+    ) {
       return (
         containerStack[idx].ch === "[" &&
         containerStack[idx].quoteDepth === parentDepth
@@ -4109,7 +4194,7 @@ function findStandaloneAuthTokStart(input: string, i: number): number {
       continue;
     }
     const hasWsOrTab =
-      INLINE_WS_CHARS.has(input[after]) || escapedTabLenAt(input, after) > 0;
+      isInlineWsChar(input[after]) || escapedTabLenAt(input, after) > 0;
     if (!hasWsOrTab && input[after] !== ":") {
       continue;
     }
@@ -4497,11 +4582,11 @@ function tryRedactCookieHeader(
       return null;
     }
     const afterQ = skipInlineWs(input, quotedSpan.nextI);
-    const atLineEnd =
-      afterQ >= input.length || LINE_BREAK_CHARS.has(input[afterQ]);
+    const atLineBreak =
+      afterQ < input.length && LINE_BREAK_CHARS.has(input[afterQ]);
+    const atLineEnd = afterQ >= input.length || atLineBreak;
     const hasContinuation =
-      afterQ < input.length &&
-      LINE_BREAK_CHARS.has(input[afterQ]) &&
+      atLineBreak &&
       isCookieContinuationLine(
         input,
         advanceSingleLineBreak(input, afterQ),
@@ -4756,11 +4841,29 @@ function updateContainerStack(
   quoteDepth: number,
   containerStack: ContainerFrame[],
 ): void {
-  if (
-    (ch === "[" || ch === "{") &&
-    containerStack.length < MAX_CONTAINER_STACK_DEPTH
-  ) {
-    containerStack.push({ ch, quoteDepth });
+  if (ch === "[" || ch === "{") {
+    if (containerStack.length === MAX_CONTAINER_STACK_DEPTH) {
+      const parenIdx = containerStack.findIndex((frame) => frame.ch === "(");
+      if (parenIdx >= 0) {
+        containerStack.splice(parenIdx, 1);
+      }
+    }
+    if (containerStack.length < MAX_CONTAINER_STACK_DEPTH) {
+      containerStack.push({ ch, quoteDepth });
+    }
+    return;
+  }
+  if (ch === "(") {
+    if (containerStack.length < MAX_CONTAINER_STACK_DEPTH) {
+      containerStack.push({ ch, quoteDepth });
+    }
+    return;
+  }
+  if (ch === ")") {
+    const top = containerStack[containerStack.length - 1];
+    if (top && top.ch === "(" && top.quoteDepth === quoteDepth) {
+      containerStack.pop();
+    }
     return;
   }
   if (ch !== "]" && ch !== "}") {
