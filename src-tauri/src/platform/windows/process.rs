@@ -1,11 +1,9 @@
 use crate::models::{ErrorCode, ErrorPayload};
-use crate::platform::types::{
-    read_pipe_bounded, CLI_FAST_TIMEOUT, CLI_SLOW_TIMEOUT, CLI_UPDATE_TIMEOUT, MAX_CLI_OUTPUT_BYTES,
-};
+use crate::platform::types::{read_pipe_bounded, MAX_CLI_OUTPUT_BYTES};
 use std::env;
 use std::os::windows::io::AsRawHandle;
 use std::os::windows::process::CommandExt;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::{Child, Command, Output, Stdio};
 use std::ptr;
 use std::sync::mpsc;
@@ -265,8 +263,4 @@ pub fn run_command_with_timeout(mut cmd: Command, timeout: Duration) -> Result<O
         stdout,
         stderr,
     })
-}
-
-pub fn constants_check() -> (Duration, Duration, Duration) {
-    (CLI_FAST_TIMEOUT, CLI_SLOW_TIMEOUT, CLI_UPDATE_TIMEOUT)
 }

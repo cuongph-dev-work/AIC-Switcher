@@ -24,8 +24,8 @@
 - **Codex CLI & Proxy (`platform/macos/{cli,process}.rs`, `quota.rs`, `login_watch.rs`, `proxy.rs`):**
   - Tìm CLI ở Volta, Homebrew, `.local/bin`, npm, đường dẫn chứa khoảng trắng & Unicode, chuẩn bị `cli_auth_credentials_store = "file"`, test giả lập `app-server` trên Unix (`discover_codex_models_sync`) cô lập `CODEX_HOME` và xóa sạch khi `Drop`, kết thúc process group leo thang `SIGTERM → SIGKILL` + `wait`.
   - Failover proxy, streaming SSE, sticky session, Weekly Lock, token refresh & lock tài khoản.
-- **macOS Desktop, LaunchAgent & Antigravity Manual (`tray.rs`, `platform/macos/startup.rs`, `tests/antigravity_manual_mock.rs`, `src/screens/MacosCapabilities.test.tsx`):**
-  - Tính vị trí popover Retina 2x và multi-monitor 1x/2x (`compute_popover_coords`), render template `.plist` LaunchAgent `--minimized` & rollback nếu ghi `state.json` lỗi, giao diện UI macOS capability-driven (ẩn nút Windows, manual mode `agy`, ẩn update không hợp lệ).
+- **macOS Desktop, LaunchAgent & Antigravity Manual (`tray.rs`, `app_state.rs`, `tests/antigravity_manual_mock.rs`, `src/screens/MacosCapabilities.test.tsx`):**
+  - Tính vị trí popover Retina 2x và multi-monitor 1x/2x (`compute_popover_coords`), đồng bộ LaunchAgent `--minimized` qua `tauri-plugin-autostart` (`TauriAutostartBackend`) & rollback nếu ghi `state.json` lỗi, giao diện UI macOS capability-driven (ẩn nút Windows, manual mode `agy`, ẩn update không hợp lệ).
 
 ## 4. CI Matrix & Kiểm thử thủ công trên máy cá nhân
 

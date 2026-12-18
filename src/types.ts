@@ -220,7 +220,7 @@ export interface AppSnapshot {
   toolSetups: ToolSetupsSnapshot;
   orphanSummary: OrphanSummary;
   warnings: string[];
-  platformCapabilities?: PlatformCapabilities;
+  platformCapabilities: PlatformCapabilities;
 }
 
 export interface FailoverEvent {

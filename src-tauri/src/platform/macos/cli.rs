@@ -220,18 +220,29 @@ pub fn spawn_agy_login(binary_path: &Path) -> Result<ManagedProcess, ErrorPayloa
     Ok(ManagedProcess::with_stderr_capture(child, job))
 }
 
-pub fn detect_codex_install_source(binary_path: Option<&Path>) -> CodexInstallSource {
-    let Some(path) = binary_path else {
-        return CodexInstallSource::Unknown;
-    };
-    let raw_str = path.to_string_lossy();
-    let canonical = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    let canon_str = canonical.to_string_lossy();
-
+fn classify_codex_install_path(
+    raw_str: &str,
+    canon_str: &str,
+    has_npm: bool,
+) -> CodexInstallSource {
     if raw_str.contains("/.volta/") || canon_str.contains("/.volta/") {
         return CodexInstallSource::Volta;
     }
-    if raw_str.starts_with("/opt/homebrew/")
+    // Check npm global layout before Homebrew prefixes so `npm -g @openai/codex` under
+    // Homebrew Node (`/opt/homebrew/lib/node_modules/@openai/codex/...`) stays `Npm` (or
+    // `Unknown` if `npm` is missing) instead of being mislabeled as Homebrew.
+    if canon_str.contains("/node_modules/@openai/codex/") || raw_str.contains("/node_modules/") {
+        return if has_npm {
+            CodexInstallSource::Npm
+        } else {
+            CodexInstallSource::Unknown
+        };
+    }
+    if raw_str.starts_with("/opt/homebrew/Cellar/")
+        || canon_str.starts_with("/opt/homebrew/Cellar/")
+        || raw_str.starts_with("/opt/homebrew/Caskroom/")
+        || canon_str.starts_with("/opt/homebrew/Caskroom/")
+        || raw_str.starts_with("/opt/homebrew/")
         || canon_str.starts_with("/opt/homebrew/")
         || raw_str.starts_with("/usr/local/Cellar/")
         || canon_str.starts_with("/usr/local/Cellar/")
@@ -240,10 +251,20 @@ pub fn detect_codex_install_source(binary_path: Option<&Path>) -> CodexInstallSo
     {
         return CodexInstallSource::Homebrew;
     }
-    if canon_str.contains("/node_modules/@openai/codex/") && find_npm_cli(Some(path)).is_some() {
-        return CodexInstallSource::Npm;
-    }
     CodexInstallSource::Unknown
+}
+
+pub fn detect_codex_install_source(binary_path: Option<&Path>) -> CodexInstallSource {
+    let Some(path) = binary_path else {
+        return CodexInstallSource::Unknown;
+    };
+    let raw_str = path.to_string_lossy();
+    let canonical = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let canon_str = canonical.to_string_lossy();
+    let has_npm = canon_str.contains("/node_modules/@openai/codex/")
+        && find_npm_cli(Some(path)).is_some();
+
+    classify_codex_install_path(&raw_str, &canon_str, has_npm)
 }
 
 pub fn find_npm_cli(codex_binary_path: Option<&Path>) -> Option<PathBuf> {
@@ -658,6 +679,31 @@ mod tests {
         assert_eq!(
             detect_codex_install_source(Some(&codex_link)),
             CodexInstallSource::Npm
+        );
+
+        assert_eq!(
+            classify_codex_install_path(
+                "/opt/homebrew/bin/codex",
+                "/opt/homebrew/lib/node_modules/@openai/codex/bin/codex.js",
+                true,
+            ),
+            CodexInstallSource::Npm
+        );
+        assert_eq!(
+            classify_codex_install_path(
+                "/opt/homebrew/bin/codex",
+                "/opt/homebrew/Cellar/codex/0.154.0/bin/codex",
+                false,
+            ),
+            CodexInstallSource::Homebrew
+        );
+        assert_eq!(
+            classify_codex_install_path(
+                "/opt/homebrew/bin/codex",
+                "/opt/homebrew/lib/node_modules/@openai/codex/bin/codex.js",
+                false,
+            ),
+            CodexInstallSource::Unknown
         );
 
         let _ = fs::remove_dir_all(&root);

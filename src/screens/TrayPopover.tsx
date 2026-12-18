@@ -265,6 +265,7 @@ export function TrayPopover({
         setAlertText(
           mapErrorToMessage("proxy_toggle", extractErrorPayload(err), {
             port,
+            platformOs: snapshot?.platformCapabilities.os,
           }),
         );
         void refreshFromBackend();

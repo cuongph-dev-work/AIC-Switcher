@@ -51,14 +51,6 @@ pub struct ManagedProcess {
 }
 
 impl ManagedProcess {
-    pub fn new(child: Child, job: Option<ProcessHandle>) -> Self {
-        Self {
-            child,
-            job,
-            stderr_tail: None,
-        }
-    }
-
     pub fn with_stderr_capture(mut child: Child, job: Option<ProcessHandle>) -> Self {
         let tail = Arc::new(Mutex::new(String::new()));
         if let Some(stderr) = child.stderr.take() {
@@ -131,10 +123,9 @@ pub fn kill_process_tree(child: &mut Child, handle: Option<&ProcessHandle>) {
             })
         });
 
-    if let Some(g) = pgid {
-        unsafe {
-            libc::kill(-g, libc::SIGTERM);
-        }
+    let handle_opt = pgid.map(|pgid| ProcessHandle { pgid });
+    if let Some(ref handle) = handle_opt {
+        handle.terminate_gracefully();
     } else if let Some(p) = pid {
         unsafe {
             libc::kill(p, libc::SIGTERM);
@@ -145,10 +136,8 @@ pub fn kill_process_tree(child: &mut Child, handle: Option<&ProcessHandle>) {
         return;
     }
 
-    if let Some(g) = pgid {
-        unsafe {
-            libc::kill(-g, libc::SIGKILL);
-        }
+    if let Some(ref handle) = handle_opt {
+        handle.force_kill();
     }
     let _ = child.kill();
     let _ = wait_child_briefly(child, Duration::from_millis(500));

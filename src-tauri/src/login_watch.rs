@@ -328,6 +328,55 @@ pub async fn run_agy_login_watcher(
 }
 
 #[cfg(target_os = "macos")]
+async fn abort_and_emit_agy_cancelled_macos(
+    child: Option<Box<dyn ManagedChild>>,
+    sink: &dyn AppEventSink,
+    job: &AgyLoginWatchJob,
+) {
+    if let Some(mut c) = child {
+        let _ = tokio::task::spawn_blocking(move || {
+            c.kill_and_wait();
+        })
+        .await;
+    }
+    sink.emit_agy_login_done(&LoginDoneEvent {
+        pending_id: job.pending_id.clone(),
+        tool_id: ToolId::Antigravity,
+        status: LoginStatus::Cancelled,
+        account_id: None,
+        previous_account_id: job.previous_account_id.clone(),
+        error_code: None,
+        message: "Login cancelled".to_string(),
+    });
+}
+
+#[cfg(target_os = "macos")]
+async fn poll_agy_email_cancellable_macos(
+    cancel_rx: &mut watch::Receiver<bool>,
+    agy_backend: &Arc<dyn AgyCliBackend>,
+    binary_path: &Path,
+) -> Result<Option<String>, ()> {
+    if *cancel_rx.borrow_and_update() {
+        return Err(());
+    }
+    let bin = binary_path.to_path_buf();
+    let backend = Arc::clone(agy_backend);
+    let mut poll_task = tokio::task::spawn_blocking(move || backend.login_status(&bin));
+    let raw = tokio::select! {
+        biased;
+        changed = cancel_rx.changed() => {
+            if changed.is_ok() && *cancel_rx.borrow_and_update() {
+                poll_task.abort();
+                return Err(());
+            }
+            (&mut poll_task).await.ok().and_then(Result::ok).flatten()
+        }
+        res = &mut poll_task => res.ok().and_then(Result::ok).flatten(),
+    };
+    Ok(raw.map(|s| s.trim().to_ascii_lowercase()))
+}
+
+#[cfg(target_os = "macos")]
 async fn run_agy_login_watcher_macos(
     cancel_rx: &mut watch::Receiver<bool>,
     deps: &LoginWatchDeps,
@@ -337,27 +386,12 @@ async fn run_agy_login_watcher_macos(
     let agy_backend = &deps.agy_backend;
     let proc_backend = &deps.proc_backend;
 
-    if *cancel_rx.borrow_and_update() {
-        sink.emit_agy_login_done(&LoginDoneEvent {
-            pending_id: job.pending_id.clone(),
-            tool_id: ToolId::Antigravity,
-            status: LoginStatus::Cancelled,
-            account_id: None,
-            previous_account_id: job.previous_account_id.clone(),
-            error_code: None,
-            message: "Login cancelled".to_string(),
-        });
+    let Ok(pre_email) =
+        poll_agy_email_cancellable_macos(cancel_rx, agy_backend, &job.binary_path).await
+    else {
+        abort_and_emit_agy_cancelled_macos(None, sink, job).await;
         return;
-    }
-
-    let bin = job.binary_path.clone();
-    let backend = Arc::clone(agy_backend);
-    let pre_email = tokio::task::spawn_blocking(move || backend.login_status(&bin))
-        .await
-        .ok()
-        .and_then(Result::ok)
-        .flatten()
-        .map(|s| s.trim().to_ascii_lowercase());
+    };
 
     let proc_clone = Arc::clone(proc_backend);
     let spawn_bin = job.binary_path.clone();
@@ -394,33 +428,23 @@ async fn run_agy_login_watcher_macos(
     let started = Instant::now();
     loop {
         if *cancel_rx.borrow_and_update() {
-            let _ = tokio::task::spawn_blocking(move || {
-                child.kill_and_wait();
-            })
-            .await;
-            sink.emit_agy_login_done(&LoginDoneEvent {
-                pending_id: job.pending_id.clone(),
-                tool_id: ToolId::Antigravity,
-                status: LoginStatus::Cancelled,
-                account_id: None,
-                previous_account_id: job.previous_account_id.clone(),
-                error_code: None,
-                message: "Login cancelled".to_string(),
-            });
+            abort_and_emit_agy_cancelled_macos(Some(child), sink, job).await;
             return;
         }
 
         if let Ok(Some(exited_ok)) = child.try_wait_exited() {
             let stderr_tail = child.take_stderr_tail();
-            let bin_chk = job.binary_path.clone();
-            let backend_chk = Arc::clone(agy_backend);
-            let post_email = tokio::task::spawn_blocking(move || backend_chk.login_status(&bin_chk))
-                .await
-                .ok()
-                .and_then(Result::ok)
-                .flatten();
+            let Ok(post_email) =
+                poll_agy_email_cancellable_macos(cancel_rx, agy_backend, &job.binary_path).await
+            else {
+                abort_and_emit_agy_cancelled_macos(None, sink, job).await;
+                return;
+            };
 
-            if exited_ok || post_email.is_some() {
+            let changed_or_newly_logged_in = post_email
+                .as_deref()
+                .is_some_and(|cur| pre_email.as_deref() != Some(cur));
+            if exited_ok || changed_or_newly_logged_in {
                 let message = match post_email {
                     Some(_) => "Đăng nhập Antigravity thành công.".to_string(),
                     None => "Tiến trình agy login đã hoàn tất. Nhấn Refresh status để kiểm tra trạng thái.".to_string(),
@@ -471,14 +495,12 @@ async fn run_agy_login_watcher_macos(
             return;
         }
 
-        let bin_poll = job.binary_path.clone();
-        let backend_poll = Arc::clone(agy_backend);
-        let polled = tokio::task::spawn_blocking(move || backend_poll.login_status(&bin_poll))
-            .await
-            .ok()
-            .and_then(Result::ok)
-            .flatten()
-            .map(|s| s.trim().to_ascii_lowercase());
+        let Ok(polled) =
+            poll_agy_email_cancellable_macos(cancel_rx, agy_backend, &job.binary_path).await
+        else {
+            abort_and_emit_agy_cancelled_macos(Some(child), sink, job).await;
+            return;
+        };
 
         if let Some(ref cur_email) = polled {
             let changed_or_newly_logged_in = pre_email.as_deref() != Some(cur_email.as_str());
@@ -1893,6 +1915,235 @@ mod tests {
         assert!(after.antigravity_accounts.is_empty());
         assert_eq!(after.active_antigravity_account_id, None);
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn agy_manual_login_watcher_emits_error_when_cli_fails_with_unchanged_preexisting_session()
+    {
+        struct PreExistingAgy;
+        impl AgyCliBackend for PreExistingAgy {
+            fn login_status(&self, _binary_path: &Path) -> Result<Option<String>, ErrorPayload> {
+                Ok(Some("Existing@example.com".into()))
+            }
+            fn usage_json(&self, _binary_path: &Path) -> Result<Value, ErrorPayload> {
+                Ok(serde_json::json!({}))
+            }
+            fn logout(&self, _binary_path: &Path) -> Result<(), ErrorPayload> {
+                Ok(())
+            }
+            fn cred_read(&self) -> Result<Option<WinCredentialRecord>, ErrorPayload> {
+                Ok(None)
+            }
+            fn cred_write(&self, _record: &WinCredentialRecord) -> Result<(), ErrorPayload> {
+                Ok(())
+            }
+            fn cred_delete(&self) -> Result<(), ErrorPayload> {
+                Ok(())
+            }
+        }
+
+        struct FailedChild;
+        impl ManagedChild for FailedChild {
+            fn try_wait_exited(&mut self) -> Result<Option<bool>, std::io::Error> {
+                Ok(Some(false))
+            }
+            fn kill_and_wait(&mut self) {}
+            fn take_stderr_tail(&mut self) -> Option<String> {
+                Some("oauth login rejected".to_string())
+            }
+        }
+
+        struct FailedProc;
+        impl LoginProcessBackend for FailedProc {
+            fn spawn_codex_login(
+                &self,
+                _binary_path: &Path,
+                _codex_home: &Path,
+            ) -> Result<Box<dyn ManagedChild>, ErrorPayload> {
+                unreachable!()
+            }
+            fn spawn_agy_login(
+                &self,
+                _binary_path: &Path,
+            ) -> Result<Box<dyn ManagedChild>, ErrorPayload> {
+                Ok(Box::new(FailedChild))
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!("aisw-mac-agy-fail-{}", Uuid::new_v4()));
+        let store = Store::for_test(dir.clone()).unwrap();
+        let state = StoredState::default();
+        store.save_state(&state).unwrap();
+        let runtime = Arc::new(ProxyRuntimeState::from_stored(&state, "aisw_test123456".into()));
+        let locks = Arc::new(AppLocks::default());
+        let sink = Arc::new(TestSink::default());
+
+        let (guard, cancel_rx) = AgyAuthLockGuard::try_acquire_login(
+            Arc::clone(&locks),
+            "pend_mac_fail".into(),
+            None,
+            None,
+        )
+        .unwrap();
+
+        run_agy_login_watcher(
+            guard,
+            cancel_rx,
+            LoginWatchDeps {
+                store: store.clone(),
+                runtime,
+                locks,
+                sink: sink.clone(),
+                agy_backend: Arc::new(PreExistingAgy),
+                proc_backend: Arc::new(FailedProc),
+            },
+            AgyLoginWatchJob {
+                pending_id: "pend_mac_fail".into(),
+                mode: StartAgyLoginMode::AddNew,
+                target_account_id: None,
+                previous_account_id: None,
+                binary_path: PathBuf::from("/usr/local/bin/agy"),
+                timeout: Duration::from_secs(5),
+                poll_interval: Duration::from_millis(10),
+            },
+        )
+        .await;
+
+        let events = sink.agy_done.lock().unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].status, LoginStatus::Error);
+        assert!(events[0].message.contains("oauth login rejected"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn agy_manual_login_watcher_cancel_interrupts_slow_poll_and_kills_child() {
+        use std::sync::atomic::{AtomicBool, AtomicU32, Ordering as AtomicOrdering};
+
+        struct SlowPollAgy {
+            calls: AtomicU32,
+            poll_entered: Arc<tokio::sync::Notify>,
+        }
+        impl AgyCliBackend for SlowPollAgy {
+            fn login_status(&self, _binary_path: &Path) -> Result<Option<String>, ErrorPayload> {
+                let n = self.calls.fetch_add(1, AtomicOrdering::SeqCst);
+                if n == 0 {
+                    return Ok(None);
+                }
+                self.poll_entered.notify_waiters();
+                std::thread::sleep(Duration::from_secs(3));
+                Ok(None)
+            }
+            fn usage_json(&self, _binary_path: &Path) -> Result<Value, ErrorPayload> {
+                Ok(serde_json::json!({}))
+            }
+            fn logout(&self, _binary_path: &Path) -> Result<(), ErrorPayload> {
+                Ok(())
+            }
+            fn cred_read(&self) -> Result<Option<WinCredentialRecord>, ErrorPayload> {
+                Ok(None)
+            }
+            fn cred_write(&self, _record: &WinCredentialRecord) -> Result<(), ErrorPayload> {
+                Ok(())
+            }
+            fn cred_delete(&self) -> Result<(), ErrorPayload> {
+                Ok(())
+            }
+        }
+
+        struct KillTrackChild(Arc<AtomicBool>);
+        impl ManagedChild for KillTrackChild {
+            fn try_wait_exited(&mut self) -> Result<Option<bool>, std::io::Error> {
+                Ok(None)
+            }
+            fn kill_and_wait(&mut self) {
+                self.0.store(true, AtomicOrdering::SeqCst);
+            }
+        }
+
+        struct KillTrackProc(Arc<AtomicBool>);
+        impl LoginProcessBackend for KillTrackProc {
+            fn spawn_codex_login(
+                &self,
+                _binary_path: &Path,
+                _codex_home: &Path,
+            ) -> Result<Box<dyn ManagedChild>, ErrorPayload> {
+                unreachable!()
+            }
+            fn spawn_agy_login(
+                &self,
+                _binary_path: &Path,
+            ) -> Result<Box<dyn ManagedChild>, ErrorPayload> {
+                Ok(Box::new(KillTrackChild(Arc::clone(&self.0))))
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!("aisw-mac-agy-slowc-{}", Uuid::new_v4()));
+        let store = Store::for_test(dir.clone()).unwrap();
+        let state = StoredState::default();
+        store.save_state(&state).unwrap();
+        let runtime = Arc::new(ProxyRuntimeState::from_stored(&state, "aisw_test123456".into()));
+        let locks = Arc::new(AppLocks::default());
+        let sink = Arc::new(TestSink::default());
+        let poll_entered = Arc::new(tokio::sync::Notify::new());
+        let killed = Arc::new(AtomicBool::new(false));
+
+        let (guard, cancel_rx) = AgyAuthLockGuard::try_acquire_login(
+            Arc::clone(&locks),
+            "pend_mac_slow_cancel".into(),
+            None,
+            None,
+        )
+        .unwrap();
+
+        let locks_cancel = Arc::clone(&locks);
+        let entered_wait = Arc::clone(&poll_entered);
+        tokio::spawn(async move {
+            entered_wait.notified().await;
+            let guard = locks_cancel.agy_auth_lock.lock().unwrap();
+            if let Some(ActiveAgyAuth {
+                kind: AgyAuthKind::Login { cancel_tx, .. },
+            }) = guard.as_ref()
+            {
+                let _ = cancel_tx.send(true);
+            }
+        });
+
+        let t0 = Instant::now();
+        run_agy_login_watcher(
+            guard,
+            cancel_rx,
+            LoginWatchDeps {
+                store,
+                runtime,
+                locks,
+                sink: sink.clone(),
+                agy_backend: Arc::new(SlowPollAgy {
+                    calls: AtomicU32::new(0),
+                    poll_entered,
+                }),
+                proc_backend: Arc::new(KillTrackProc(Arc::clone(&killed))),
+            },
+            AgyLoginWatchJob {
+                pending_id: "pend_mac_slow_cancel".into(),
+                mode: StartAgyLoginMode::AddNew,
+                target_account_id: None,
+                previous_account_id: None,
+                binary_path: PathBuf::from("/usr/local/bin/agy"),
+                timeout: Duration::from_secs(10),
+                poll_interval: Duration::from_millis(10),
+            },
+        )
+        .await;
+
+        assert!(t0.elapsed() < Duration::from_secs(1));
+        assert!(killed.load(AtomicOrdering::SeqCst));
+        let events = sink.agy_done.lock().unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].status, LoginStatus::Cancelled);
         let _ = fs::remove_dir_all(&dir);
     }
 }

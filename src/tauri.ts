@@ -1877,7 +1877,7 @@ function getClient(): ApiClient {
 }
 
 // ---------------------------------------------------------------------------
-// Unified IPC API (36 Commands + 8 Event Channels)
+// Unified IPC API (37 Commands + 8 Event Channels)
 // ---------------------------------------------------------------------------
 
 export const api: ApiClient = {

@@ -31,7 +31,7 @@
   - Hỗ trợ `codex app-server --listen stdio://` qua capability probe cached theo canonical path (`app-server --help`), fallback `--stdio` với CLI cũ. `discover_codex_models_sync` luôn dùng `CODEX_HOME` tạm thời (`aisw-codex-disc-*`) được xóa ngay trên `Drop`, tránh tạo file SQLite hoặc động chạm `~/.codex`.
   - Nếu `codex login` thoát sớm vì chính sách không cho phép lưu credential file, bộ thu `stderr_tail` trong [platform/macos/process.rs](file:///Users/cuongph/Workspace/AIC-Switcher/src-tauri/src/platform/macos/process.rs) trả thông báo tương thích và không tự ý đổi cấu hình/chính sách hệ thống.
 - **Process group:** Mỗi CLI con chạy trong process group riêng (`.process_group(0)`). Khi hủy hoặc timeout, gửi `SIGTERM` tới `-pgid`, đợi tối đa 3 giây rồi gửi `SIGKILL` và gọi `wait()` thu hồi process con.
-- **Cập nhật CLI (`detect_codex_install_source`):** Nhận diện `Volta`, `Homebrew` (`/opt/homebrew/...`, `/usr/local/Cellar/...`), `Npm` (`node_modules/@openai/codex` kèm `npm` hợp lệ), hoặc `Unknown`. Chỉ `Npm` bật nút Update tự động; nguồn khác hiển thị hướng dẫn dòng lệnh thủ công.
+- **Cập nhật CLI (`detect_codex_install_source`):** Nhận diện theo thứ tự ưu tiên: `Volta` (`/.volta/`), `Npm` (`node_modules/@openai/codex` kèm `npm` hợp lệ — kiểm tra trước `/opt/homebrew/` để `npm -g @openai/codex` cài dưới Node Homebrew trên Apple Silicon không bị nhận nhầm thành Homebrew), `Homebrew` (`/opt/homebrew/Cellar/...`, `/opt/homebrew/Caskroom/...`, `/opt/homebrew/...` ngoài `node_modules/`, `/usr/local/Cellar/...`), hoặc `Unknown`. Chỉ `Npm` bật nút Update tự động; nguồn khác hiển thị hướng dẫn dòng lệnh thủ công.
 
 ## 5. Sleep/Wake Recovery, Network Monitor, Notification & LaunchAgent
 

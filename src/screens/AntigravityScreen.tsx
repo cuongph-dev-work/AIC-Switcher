@@ -1,4 +1,5 @@
 import {
+  useCallback,
   useEffect,
   useMemo,
   useRef,
@@ -30,6 +31,7 @@ import type {
   AppSnapshot,
 } from "../types";
 import { mapErrorToMessage, redactSensitiveUiText } from "../utils/messages";
+import { mapOpsErrorToMessage } from "../utils/opsFormat";
 import {
   agyFiveHourTone,
   agyWeeklyTone,
@@ -48,8 +50,45 @@ interface AntigravityScreenProps {
   onClearFocusAccount: () => void;
   loginWatch: AgyLoginWatchState | null;
   setLoginWatch: Dispatch<SetStateAction<AgyLoginWatchState | null>>;
+  manualStatusRefreshSeq?: number;
+  opsUnauthorized?: boolean;
+  onOpsUnauthorized?: () => void;
   onCommitSnapshot: (snapshot: AppSnapshot) => void;
   onShowAlert: (message: string, kind: AlertBannerKind, persistent?: boolean) => void;
+}
+
+export function getNextAgyManualRefreshSeq(
+  currentSeq: number,
+  matchesPending: boolean,
+  status: "success" | "cancelled" | "error",
+): number {
+  return matchesPending && status === "success" ? currentSeq + 1 : currentSeq;
+}
+
+export function shouldTriggerManualStatusRefresh(
+  supportsAgySwitch: boolean,
+  manualStatusRefreshSeq: number,
+  opsUnauthorized: boolean,
+): boolean {
+  return !supportsAgySwitch && !opsUnauthorized && manualStatusRefreshSeq > 0;
+}
+
+function getManualHeadline(
+  cliInstalled: boolean,
+  manualStatus: AntigravityManualStatus | null,
+): string {
+  if (!cliInstalled) return "agy CLI not detected";
+  if (manualStatus?.loggedIn && manualStatus.email) return manualStatus.email;
+  return "Official agy CLI";
+}
+
+function getManualVersionBadge(
+  cliInstalled: boolean,
+  cliVersion: string | null,
+): string {
+  if (!cliInstalled) return "Not found";
+  if (cliVersion) return `v${cliVersion.replace(/^v/i, "")}`;
+  return "Installed";
 }
 
 type ActiveModal =
@@ -110,6 +149,9 @@ export function AntigravityScreen({
   onClearFocusAccount,
   loginWatch,
   setLoginWatch,
+  manualStatusRefreshSeq = 0,
+  opsUnauthorized = false,
+  onOpsUnauthorized,
   onCommitSnapshot,
   onShowAlert,
 }: AntigravityScreenProps) {
@@ -120,8 +162,8 @@ export function AntigravityScreen({
   const [manualStatus, setManualStatus] = useState<AntigravityManualStatus | null>(null);
   const [checkingManualStatus, setCheckingManualStatus] = useState(false);
 
-  const supportsAgySwitch = snapshot.platformCapabilities?.supportsAgySwitch ?? true;
-  const platformOs = snapshot.platformCapabilities?.os ?? "windows";
+  const supportsAgySwitch = snapshot.platformCapabilities.supportsAgySwitch;
+  const platformOs = snapshot.platformCapabilities.os;
 
   const [activeModal, setActiveModal] = useState<ActiveModal>(null);
   const [modalBusy, setModalBusy] = useState(false);
@@ -134,7 +176,6 @@ export function AntigravityScreen({
   const swappingInFlightRef = useRef(false);
   const startingLoginInFlightRef = useRef(false);
   const checkingManualRef = useRef(false);
-  const prevLoginWatchRef = useRef<AgyLoginWatchState | null>(null);
   const modalBusyRef = useRef(false);
   const modalSeqRef = useRef(0);
   const loginWatchBusyRef = useRef(false);
@@ -183,8 +224,8 @@ export function AntigravityScreen({
     return () => window.clearTimeout(timer);
   }, [focusedAccountId, onClearFocusAccount]);
 
-  const handleRefreshManualStatus = async () => {
-    if (checkingManualRef.current) return;
+  const handleRefreshManualStatus = useCallback(async () => {
+    if (opsUnauthorized || checkingManualRef.current) return;
     checkingManualRef.current = true;
     setCheckingManualStatus(true);
     try {
@@ -193,8 +234,14 @@ export function AntigravityScreen({
         setManualStatus(status);
       }
     } catch (err: unknown) {
+      const payload = extractErrorPayload(err);
+      if (payload.code === "ERR_UNAUTHORIZED") {
+        onOpsUnauthorized?.();
+        onShowAlert(mapOpsErrorToMessage(payload), "error", true);
+        return;
+      }
       onShowAlert(
-        mapErrorToMessage("agy_login", extractErrorPayload(err), { platformOs }),
+        mapErrorToMessage("agy_login", payload, { platformOs }),
         "error",
         true,
       );
@@ -204,16 +251,24 @@ export function AntigravityScreen({
         setCheckingManualStatus(false);
       }
     }
-  };
+  }, [opsUnauthorized, onOpsUnauthorized, onShowAlert, platformOs]);
 
   useEffect(() => {
-    const wasPending = prevLoginWatchRef.current?.status === "pending";
-    prevLoginWatchRef.current = loginWatch;
-    if (!supportsAgySwitch && wasPending && loginWatch === null) {
+    if (
+      shouldTriggerManualStatusRefresh(
+        supportsAgySwitch,
+        manualStatusRefreshSeq,
+        opsUnauthorized,
+      )
+    ) {
       void handleRefreshManualStatus();
     }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [loginWatch, supportsAgySwitch]);
+  }, [
+    supportsAgySwitch,
+    manualStatusRefreshSeq,
+    opsUnauthorized,
+    handleRefreshManualStatus,
+  ]);
 
   const handleRefreshAll = async () => {
     if (refreshAllInFlightRef.current) return;
@@ -356,7 +411,7 @@ export function AntigravityScreen({
               type="button"
               className="btn"
               data-testid="agy-manual-refresh-btn"
-              disabled={checkingManualStatus || isLoading}
+              disabled={opsUnauthorized || checkingManualStatus || isLoading}
               onClick={() => void handleRefreshManualStatus()}
             >
               <RefreshCw
@@ -391,18 +446,10 @@ export function AntigravityScreen({
               <div className="agy-identity-meta">
                 <div className="agy-title-row">
                   <span className="agy-name">
-                    {cliInstalled
-                      ? manualStatus?.loggedIn && manualStatus.email
-                        ? manualStatus.email
-                        : "Official agy CLI"
-                      : "agy CLI not detected"}
+                    {getManualHeadline(cliInstalled, manualStatus)}
                   </span>
                   <span className="plan-pill">
-                    {cliInstalled
-                      ? cliVersion
-                        ? `v${cliVersion.replace(/^v/i, "")}`
-                        : "Installed"
-                      : "Not found"}
+                    {getManualVersionBadge(cliInstalled, cliVersion)}
                   </span>
                   {manualStatus ? (
                     <span

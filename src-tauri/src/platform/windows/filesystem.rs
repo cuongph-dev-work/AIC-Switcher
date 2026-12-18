@@ -184,6 +184,12 @@ pub fn paths_refer_to_same_dir(a: &Path, b: &Path) -> bool {
     }
 }
 
+pub fn canonical_path_starts_with(path: &Path, prefix: &Path) -> bool {
+    let p_norm = path.to_string_lossy().to_ascii_lowercase();
+    let prefix_norm = prefix.to_string_lossy().to_ascii_lowercase();
+    Path::new(&p_norm).starts_with(Path::new(&prefix_norm))
+}
+
 struct HandleGuard(HANDLE);
 
 impl Drop for HandleGuard {

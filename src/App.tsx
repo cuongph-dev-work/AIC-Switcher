@@ -3,14 +3,22 @@ import { AppShell, type AlertBannerKind, type AlertBannerState } from "./compone
 import type { AgyLoginWatchState } from "./components/AgyModals";
 import type { CodexLoginWatchState } from "./components/CodexModals";
 import { SwitchDetailModal } from "./components/SwitchDetailModal";
-import { AntigravityScreen } from "./screens/AntigravityScreen";
+import {
+  AntigravityScreen,
+  getNextAgyManualRefreshSeq,
+} from "./screens/AntigravityScreen";
 import { CodexScreen } from "./screens/CodexScreen";
 import { DiagnosticsScreen } from "./screens/DiagnosticsScreen";
 import { SettingsScreen } from "./screens/SettingsScreen";
 import { TodayScreen } from "./screens/TodayScreen";
 import { UsageScreen } from "./screens/UsageScreen";
 import { api, extractErrorPayload, listenEvent } from "./tauri";
-import type { AppSnapshot, AppTab, WindowControlAction } from "./types";
+import type {
+  AppSnapshot,
+  AppTab,
+  PlatformCapabilities,
+  WindowControlAction,
+} from "./types";
 import {
   filterVisibleWarnings,
   formatFailoverToast,
@@ -24,6 +32,38 @@ import {
   sendDesktopNotificationIfGranted,
 } from "./utils/notifications";
 import { mapOpsErrorToMessage } from "./utils/opsFormat";
+
+function detectInitialPlatformCapabilities(): PlatformCapabilities {
+  const platformSource =
+    typeof navigator !== "undefined"
+      ? `${navigator.platform ?? ""} ${navigator.userAgent ?? ""}`
+      : "";
+  const isMac = /\bMac/i.test(platformSource);
+  if (isMac) {
+    return {
+      os: "macos",
+      arch: "arm64",
+      supportsCodex: true,
+      supportsAgyLogin: true,
+      supportsAgySwitch: false,
+      supportsLaunchAtLogin: true,
+      supportsNotifications: true,
+      supportsCliUpdate: { codex: false, agy: false },
+      usesNativeWindowControls: true,
+    };
+  }
+  return {
+    os: "windows",
+    arch: /\b(arm64|aarch64)\b/i.test(platformSource) ? "arm64" : "x64",
+    supportsCodex: true,
+    supportsAgyLogin: true,
+    supportsAgySwitch: true,
+    supportsLaunchAtLogin: true,
+    supportsNotifications: true,
+    supportsCliUpdate: { codex: true, agy: true },
+    usesNativeWindowControls: false,
+  };
+}
 
 const EMPTY_SNAPSHOT: AppSnapshot = {
   codexAccounts: [],
@@ -82,6 +122,7 @@ const EMPTY_SNAPSHOT: AppSnapshot = {
     totalSizeLabel: "0 B",
   },
   warnings: [],
+  platformCapabilities: detectInitialPlatformCapabilities(),
 };
 
 export function App() {
@@ -106,6 +147,7 @@ export function App() {
   const [focusedOpsAlertId, setFocusedOpsAlertId] = useState<string | null>(null);
   const [todayRefreshTick, setTodayRefreshTick] = useState(0);
   const [usageRefreshTick, setUsageRefreshTick] = useState(0);
+  const [agyManualRefreshSeq, setAgyManualRefreshSeq] = useState(0);
   const [opsUnauthorized, setOpsUnauthorized] = useState(false);
   const [pendingScheduleAccountId, setPendingScheduleAccountId] = useState<string | null>(
     null,
@@ -128,6 +170,10 @@ export function App() {
   const initialFocusDoneRef = useRef(false);
   const activeTabRef = useRef<AppTab>(activeTab);
   activeTabRef.current = activeTab;
+  const platformOsRef = useRef(snapshot.platformCapabilities.os);
+  platformOsRef.current = snapshot.platformCapabilities.os;
+  const agyPendingIdRef = useRef<string | null>(null);
+  agyPendingIdRef.current = agyLoginWatch?.pendingId ?? null;
 
   const clearAlertTimer = useCallback(() => {
     if (alertTimerRef.current !== null) {
@@ -273,15 +319,23 @@ export function App() {
             return {
               ...prev,
               status: "error",
-              errorMessage: mapErrorToMessage("codex_login_done", {
-                code: event.errorCode ?? "ERR_UPSTREAM",
-                message: event.message,
-              }),
+              errorMessage: mapErrorToMessage(
+                "codex_login_done",
+                {
+                  code: event.errorCode ?? "ERR_UPSTREAM",
+                  message: event.message,
+                },
+                { platformOs: platformOsRef.current },
+              ),
             };
           });
         }),
         listenEvent("agy-login-done", (event) => {
           if (!mounted) return;
+          const matchesPending = agyPendingIdRef.current === event.pendingId;
+          setAgyManualRefreshSeq((seq) =>
+            getNextAgyManualRefreshSeq(seq, matchesPending, event.status),
+          );
           setAgyLoginWatch((prev) => {
             if (!prev || prev.pendingId !== event.pendingId) {
               return prev;
@@ -294,10 +348,14 @@ export function App() {
               status: "error",
               previousAccountId:
                 event.previousAccountId ?? prev.previousAccountId,
-              errorMessage: mapErrorToMessage("agy_login_done", {
-                code: event.errorCode ?? "ERR_UPSTREAM",
-                message: event.message,
-              }),
+              errorMessage: mapErrorToMessage(
+                "agy_login_done",
+                {
+                  code: event.errorCode ?? "ERR_UPSTREAM",
+                  message: event.message,
+                },
+                { platformOs: platformOsRef.current },
+              ),
             };
           });
         }),
@@ -586,6 +644,9 @@ export function App() {
           onClearFocusAccount={handleClearFocusAccount}
           loginWatch={agyLoginWatch}
           setLoginWatch={setAgyLoginWatch}
+          manualStatusRefreshSeq={agyManualRefreshSeq}
+          opsUnauthorized={opsUnauthorized}
+          onOpsUnauthorized={handleOpsUnauthorized}
           onCommitSnapshot={commitSnapshot}
           onShowAlert={showAlert}
         />

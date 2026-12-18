@@ -850,4 +850,85 @@ mod tests {
             .text
             .contains("No fresh"));
     }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn diagnostics_models_step_reports_unauthorized_when_keychain_locked() {
+        use crate::app_state::ProxyKeyVaultBackend;
+        use crate::models::{ErrorCode, ErrorPayload};
+        use crate::platform::vault::{ProxyKeyLoaded, RotatedProxyKey};
+        use crate::store::Store;
+
+        struct LockedVault;
+        impl ProxyKeyVaultBackend for LockedVault {
+            fn load_or_init(&self, _store: &Store) -> Result<ProxyKeyLoaded, ErrorPayload> {
+                Err(ErrorPayload::new(
+                    ErrorCode::ErrCredentialStore,
+                    "Apple Keychain is locked",
+                ))
+            }
+            fn read(&self, _store: &Store) -> Result<String, ErrorPayload> {
+                Err(ErrorPayload::new(
+                    ErrorCode::ErrCredentialStore,
+                    "Apple Keychain is locked",
+                ))
+            }
+            fn rotate(&self, _store: &Store) -> Result<RotatedProxyKey, ErrorPayload> {
+                Err(ErrorPayload::new(
+                    ErrorCode::ErrCredentialStore,
+                    "Apple Keychain is locked",
+                ))
+            }
+            fn restore(&self, _store: &Store, _prev: Option<&[u8]>) -> Result<(), ErrorPayload> {
+                Ok(())
+            }
+        }
+
+        let diagnostics = Diagnostics::default();
+        let unit_report = diagnostics
+            .run(
+                DiagnosticContext {
+                    account_id: None,
+                    setup: CliSetupInfo::empty(ToolId::Codex),
+                    profile: None,
+                    port: 8783,
+                    owned: false,
+                    secret: String::new(),
+                    keychain_unauthorized: true,
+                },
+                Arc::new(FakeBackend),
+            )
+            .await
+            .unwrap();
+        let unit_models = unit_report
+            .steps
+            .iter()
+            .find(|s| s.key == DiagnosticKey::Models)
+            .unwrap();
+        assert_eq!(unit_models.status, DiagnosticStatus::Fail);
+        assert_eq!(unit_models.code, Some(DiagnosticCode::Unauthorized));
+
+        let root = std::env::temp_dir().join(format!(
+            "aisw-diag-kc-unauth-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let store = Store::for_test(root.clone()).unwrap();
+        let mut controller = AppController::new(store, Arc::new(crate::models::NoopEventSink));
+        controller.vault_backend = Arc::new(LockedVault);
+        controller.diagnostic_backend = Some(Arc::new(FakeBackend));
+        let report = controller
+            .run_diagnostics(DiagnosticQuery { account_id: None })
+            .await
+            .unwrap();
+        let models_step = report
+            .steps
+            .iter()
+            .find(|s| s.key == DiagnosticKey::Models)
+            .unwrap();
+        assert_eq!(models_step.status, DiagnosticStatus::Fail);
+        assert_eq!(models_step.code, Some(DiagnosticCode::Unauthorized));
+        assert!(!serde_json::to_string(&report).unwrap().contains("aisw_"));
+        drop(controller);
+        let _ = std::fs::remove_dir_all(root);
+    }
 }

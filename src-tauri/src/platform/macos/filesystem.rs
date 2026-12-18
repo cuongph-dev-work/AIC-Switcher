@@ -328,6 +328,10 @@ pub fn paths_refer_to_same_dir(a: &Path, b: &Path) -> bool {
     }
 }
 
+pub fn canonical_path_starts_with(path: &Path, prefix: &Path) -> bool {
+    path.starts_with(prefix)
+}
+
 pub fn is_reparse_point(path: &Path) -> io::Result<bool> {
     Ok(fs::symlink_metadata(path)?.file_type().is_symlink())
 }

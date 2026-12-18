@@ -9,7 +9,7 @@ Phiên bản `0.15.0` mở rộng **AIC-Switcher** hỗ trợ native **macOS App
   - `src-tauri/src/platform/types.rs` — Các kiểu và helper dùng chung (`PlatformCapabilities`, `AntigravityManualStatus`, `CodexInstallSource`, `CodexAction`, `AgyAction`, `ProxyKeyLoaded`, `RotatedProxyKey`, `WinCredentialRecord`, zeroize helpers).
   - `src-tauri/src/platform/windows/` — Triển khai Win32 (`cli.rs`, `vault.rs`, `filesystem.rs`, `startup.rs`, `process.rs`, `system.rs`, `mod.rs`).
   - `src-tauri/src/platform/macos/` — Triển khai POSIX / Cocoa / Security (`cli.rs`, `vault.rs`, `filesystem.rs`, `startup.rs`, `process.rs`, `system.rs`, `mod.rs`).
-- **Module nghiệp vụ dùng chung:** `app_state.rs`, `proxy.rs`, `quota.rs`, `refresh.rs`, `login_watch.rs`, `scheduler.rs`, `recovery.rs`, `diagnostics.rs`, `store.rs`, `ops_store/privacy.rs`, `tray.rs`, `lib.rs` chỉ gọi qua `crate::platform::*`.
+- **Module nghiệp vụ dùng chung & Tauri Shell Glue:** `app_state.rs`, `proxy.rs`, `quota.rs`, `refresh.rs`, `login_watch.rs`, `scheduler.rs`, `recovery.rs`, `diagnostics.rs`, `store.rs`, `ops_store/privacy.rs` chỉ gọi qua `crate::platform::*`. Các module gắn trực tiếp vòng đời `AppHandle` của Tauri (`lib.rs` menu native & Dock Reopen, `tray.rs` tray popover & notification dispatch qua `tauri-plugin-notification` / `tauri-winrt-notification`) giữ shell wiring tại chỗ.
 
 ## 2. Cấu hình build & Tauri
 

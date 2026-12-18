@@ -16,14 +16,15 @@ use crate::models::{
     StartAgyLoginMode, StartAgyLoginRequest, StartCodexLoginMode, StartCodexLoginRequest,
     StoredCodexAccount, SwapAntigravityRequest, SwapAntigravityResponse, ToolId,
     ToolSetupsSnapshot, UpdateCliRequest, UpdateCliResponse, UpdateSettingsRequest, WeeklyLock,
-    WindowControlAction, WindowControlRequest, MSG17_CREDENTIAL_STORE, MSG20_NOT_FOUND,
-    MSG30_CLI_UPDATE_BUSY,
+    WindowControlAction, WindowControlRequest, MSG20_NOT_FOUND, MSG30_CLI_UPDATE_BUSY,
 };
+#[cfg(any(windows, test))]
+use crate::models::MSG17_CREDENTIAL_STORE;
 use crate::platform::{
     cli,
     filesystem::{
-        create_directory_junction, ensure_private_dir, is_reparse_point, safe_remove_dir_tree,
-        scan_dir_stats_no_follow,
+        canonical_path_starts_with, create_directory_junction, ensure_private_dir, is_reparse_point,
+        safe_remove_dir_tree, scan_dir_stats_no_follow,
     },
     startup,
     vault::{load_or_init_proxy_key, read_proxy_key, restore_proxy_key_bytes, rotate_proxy_key},
@@ -197,24 +198,9 @@ fn is_safe_codex_junction_source(
     let canon_src = fs::canonicalize(src_sub)?;
     let canon_prep = fs::canonicalize(prep_dir)?;
     let canon_accounts = fs::canonicalize(accounts_root)?;
-    #[cfg(windows)]
-    {
-        let src_s = canon_src.to_string_lossy().to_ascii_lowercase();
-        let prep_s = canon_prep.to_string_lossy().to_ascii_lowercase();
-        let acc_s = canon_accounts.to_string_lossy().to_ascii_lowercase();
-        let p_src = Path::new(&src_s);
-        let p_prep = Path::new(&prep_s);
-        let p_accounts = Path::new(&acc_s);
-        Ok(!(p_src.starts_with(p_accounts)
-            || p_prep.starts_with(p_src)
-            || p_src.starts_with(p_prep)))
-    }
-    #[cfg(not(windows))]
-    {
-        Ok(!(canon_src.starts_with(&canon_accounts)
-            || canon_prep.starts_with(&canon_src)
-            || canon_src.starts_with(&canon_prep)))
-    }
+    Ok(!(canonical_path_starts_with(&canon_src, &canon_accounts)
+        || canonical_path_starts_with(&canon_prep, &canon_src)
+        || canonical_path_starts_with(&canon_src, &canon_prep)))
 }
 
 fn sync_runtime_config_from_state(
@@ -428,7 +414,7 @@ impl AppController {
                     }
                     Err(err) => {
                         let msg = if err.message.trim().is_empty() {
-                            MSG17_CREDENTIAL_STORE.to_string()
+                            crate::platform::credential_store_error_message().to_string()
                         } else {
                             err.message
                         };
@@ -966,7 +952,7 @@ impl AppController {
             Arc::clone(&active.done_notify)
         };
 
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
         wait_for_lock_release(&done_notify, deadline, || {
             self.locks
                 .codex_login_lock
@@ -1990,7 +1976,7 @@ impl AppController {
             Arc::clone(done_notify)
         };
 
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
         wait_for_lock_release(&done_notify, deadline, || {
             self.locks
                 .agy_auth_lock
@@ -2384,7 +2370,7 @@ impl AppController {
             }
         }
 
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
         if let Some(notify) = codex_notify {
             wait_for_lock_release(&notify, deadline, || {
                 self.locks

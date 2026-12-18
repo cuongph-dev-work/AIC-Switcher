@@ -205,7 +205,11 @@ export function mapErrorToMessage(
 
     case "import_default":
       if (err.code === "ERR_VALIDATION") return MESSAGES.MSG01;
-      if (err.code === "ERR_NOT_FOUND") return MESSAGES.MSG24;
+      if (err.code === "ERR_NOT_FOUND") {
+        return params?.platformOs === "macos" && safeMessage
+          ? safeMessage
+          : MESSAGES.MSG24;
+      }
       if (err.code === "ERR_CONFLICT") return MESSAGES.MSG25;
       break;
 

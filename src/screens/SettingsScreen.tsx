@@ -36,6 +36,30 @@ type BooleanSettingKey =
   | "launchOnStartup"
   | "minimizeToTrayOnClose";
 
+function getMacosManualUpdateHint(
+  toolId: "codex" | "antigravity",
+  binaryPath: string | null,
+): string {
+  if (toolId !== "codex") {
+    return "Update agy CLI manually via the official Antigravity installer.";
+  }
+  const pathLower = (binaryPath ?? "").toLowerCase();
+  if (pathLower.includes("/.volta/")) {
+    return "Update manually: volta install @openai/codex@latest";
+  }
+  if (pathLower.includes("/node_modules/")) {
+    return "Update Codex using your npm global installation or reinstall npm.";
+  }
+  if (
+    pathLower.includes("/opt/homebrew/") ||
+    pathLower.includes("/cellar/") ||
+    pathLower.includes("/usr/local/homebrew/")
+  ) {
+    return "Update manually: brew upgrade codex";
+  }
+  return "Update Codex using your original installer (Homebrew/Volta/npm).";
+}
+
 export function SettingsScreen({
   snapshot,
   opsUnauthorized = false,
@@ -496,16 +520,7 @@ export function SettingsScreen({
     const rowBusy = busyCliTools.has(toolId) || isUpdating || redetecting;
     const canInAppUpdate =
       toolId === "codex" ? supportsCliUpdate.codex : supportsCliUpdate.agy;
-    const pathLower = (setup.binaryPath ?? "").toLowerCase();
-    const manualHint = isMac
-      ? toolId === "codex"
-        ? pathLower.includes("/.volta/")
-          ? "Update manually: volta install @openai/codex@latest"
-          : pathLower.includes("/opt/homebrew/") || pathLower.includes("/cellar/")
-            ? "Update manually: brew upgrade codex"
-            : "Update Codex using your original installer (Homebrew/Volta/npm)."
-        : "Update agy CLI manually via the official Antigravity installer."
-      : null;
+    const manualHint = isMac ? getMacosManualUpdateHint(toolId, setup.binaryPath) : null;
 
     return (
       <div className="settings-row">

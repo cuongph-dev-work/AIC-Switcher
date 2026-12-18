@@ -6,7 +6,11 @@ import { api } from "../tauri";
 import type { AppSnapshot, PlatformCapabilities } from "../types";
 import { mapErrorToMessage } from "../utils/messages";
 import { formatDiagnosticCodeGuidance } from "../utils/opsFormat";
-import { AntigravityScreen } from "./AntigravityScreen";
+import {
+  AntigravityScreen,
+  getNextAgyManualRefreshSeq,
+  shouldTriggerManualStatusRefresh,
+} from "./AntigravityScreen";
 import { SettingsScreen } from "./SettingsScreen";
 import { TrayPopover } from "./TrayPopover";
 
@@ -295,7 +299,74 @@ describe("macOS platform capabilities UI & IPC contract", () => {
     const spy = vi.spyOn(api, "getAntigravityLoginStatus");
     const status = await api.getAntigravityLoginStatus();
     expect(spy).toHaveBeenCalledTimes(1);
-    expect(typeof status.installed).toBe("boolean");
+    expect(status).toEqual({
+      installed: true,
+      version: expect.any(String),
+      loggedIn: true,
+      email: expect.any(String),
+      message: null,
+    });
     spy.mockRestore();
+  });
+
+  it("hides AppShell settings update dot when macOS disables in-app updates, ignores cancelled agy login auto-refresh, and avoids Homebrew hint for node_modules path", () => {
+    const macUpdateAvailSnap = makeMacSnapshot({ supportsCliUpdate: { codex: false, agy: false } });
+    macUpdateAvailSnap.toolSetups.codex.updateAvailable = true;
+    macUpdateAvailSnap.toolSetups.codex.latestVersion = "0.199.0";
+    const shellHtml = renderToStaticMarkup(
+      <AppShell
+        snapshot={macUpdateAvailSnap}
+        activeTab="codex"
+        onSelectTab={noop}
+        onWindowControl={noop}
+        activeAlert={null}
+        onDismissActiveAlert={noop}
+        visibleWarnings={[]}
+        onDismissWarning={noop}
+      >
+        <div />
+      </AppShell>,
+    );
+    expect(shellHtml).not.toContain('data-testid="nav-settings-update-dot"');
+
+    // Only successful matching login increments the manual refresh trigger.
+    expect(getNextAgyManualRefreshSeq(0, true, "cancelled")).toBe(0);
+    expect(getNextAgyManualRefreshSeq(0, true, "error")).toBe(0);
+    expect(getNextAgyManualRefreshSeq(0, false, "success")).toBe(0);
+    expect(getNextAgyManualRefreshSeq(0, true, "success")).toBe(1);
+    expect(shouldTriggerManualStatusRefresh(false, 0, false)).toBe(false);
+    expect(shouldTriggerManualStatusRefresh(false, 1, true)).toBe(false);
+    expect(shouldTriggerManualStatusRefresh(false, 1, false)).toBe(true);
+
+    // Unauthorized main-window state disables manual refresh button in AntigravityScreen.
+    const lockedAgyHtml = renderToStaticMarkup(
+      <AntigravityScreen
+        snapshot={makeMacSnapshot()}
+        isLoading={false}
+        focusedAccountId={null}
+        onClearFocusAccount={noop}
+        loginWatch={null}
+        setLoginWatch={noop}
+        opsUnauthorized={true}
+        onCommitSnapshot={noop}
+        onShowAlert={noop}
+      />,
+    );
+    expect(lockedAgyHtml).toContain('data-testid="agy-manual-refresh-btn" disabled=""');
+
+    // node_modules under /opt/homebrew without npm binary must not show brew upgrade codex hint.
+    const nodeModSnap = makeMacSnapshot({ supportsCliUpdate: { codex: false, agy: false } });
+    nodeModSnap.toolSetups.codex.binaryPath =
+      "/opt/homebrew/lib/node_modules/@openai/codex/bin/codex.js";
+    const settingsHtml = renderToStaticMarkup(
+      <SettingsScreen
+        snapshot={nodeModSnap}
+        onCommitSnapshot={noop}
+        onPatchSnapshot={noop}
+        onShowAlert={noop}
+        onOpenDiagnostics={noop}
+      />,
+    );
+    expect(settingsHtml).not.toContain("brew upgrade codex");
   });
 });

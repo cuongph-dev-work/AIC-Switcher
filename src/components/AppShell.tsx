@@ -75,9 +75,10 @@ export function AppShell({
   const proxyMeta = getProxyStatusMeta(proxyStatus, proxyConfig.port);
   const proxyStateLabel = proxyMeta.label;
   const proxySubline = proxyMeta.shellSubline;
+  const { supportsCliUpdate } = snapshot.platformCapabilities;
   const hasCliUpdate =
-    snapshot.toolSetups.codex.updateAvailable ||
-    snapshot.toolSetups.antigravity.updateAvailable;
+    (supportsCliUpdate.codex && snapshot.toolSetups.codex.updateAvailable) ||
+    (supportsCliUpdate.agy && snapshot.toolSetups.antigravity.updateAvailable);
 
   const primaryWarning = !activeAlert && visibleWarnings.length > 0 ? visibleWarnings[0] : null;
   const secondaryWarnings = activeAlert

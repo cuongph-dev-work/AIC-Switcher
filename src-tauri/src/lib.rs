@@ -399,30 +399,6 @@ async fn window_control(
     Ok(EmptyResponse {})
 }
 
-#[cfg(target_os = "macos")]
-struct TauriAutostartBackend {
-    app: AppHandle,
-}
-
-#[cfg(target_os = "macos")]
-impl app_state::StartupRegistryBackend for TauriAutostartBackend {
-    fn set_launch_on_startup(&self, enabled: bool) -> Result<(), ErrorPayload> {
-        use tauri_plugin_autostart::ManagerExt;
-        let manager = self.app.autolaunch();
-        let res = if enabled {
-            manager.enable()
-        } else {
-            manager.disable()
-        };
-        res.map_err(|e| {
-            ErrorPayload::new(
-                ErrorCode::ErrInvalidState,
-                format!("Không thể cập nhật LaunchAgent tự khởi động trên macOS: {e}"),
-            )
-        })
-    }
-}
-
 pub fn run() {
     let builder = tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
@@ -466,11 +442,11 @@ pub fn run() {
                     let store = Store::new()?;
                     let sink: Arc<dyn AppEventSink> = Arc::new(TauriEventSink { app: app.clone() });
                     #[cfg(target_os = "macos")]
-                    let controller = Arc::new(
-                        AppController::new(store, sink).with_startup_backend(Arc::new(
-                            TauriAutostartBackend { app: app.clone() },
+                    let controller = Arc::new(AppController::new(store, sink).with_startup_backend(
+                        Arc::new(crate::platform::startup::TauriAutostartBackend::new(
+                            app.clone(),
                         )),
-                    );
+                    ));
                     #[cfg(not(target_os = "macos"))]
                     let controller = Arc::new(AppController::new(store, sink));
                     app.manage(controller);

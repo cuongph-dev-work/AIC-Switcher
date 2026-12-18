@@ -558,8 +558,7 @@ export function CodexDeleteModal({
             disabled={submitting}
           />
           <span>
-            Also delete isolated profile directory (safe{" "}
-            {account.isDefault ? "" : "link / "}directory removal)
+            Also delete isolated profile directory (safe link / directory removal)
           </span>
         </label>
       ) : null}
