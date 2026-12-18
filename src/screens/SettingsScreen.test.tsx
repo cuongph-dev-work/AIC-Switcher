@@ -1,10 +1,16 @@
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
 import { AppShell } from "../components/AppShell";
-import type { AppSnapshot } from "../types";
+import type { AppSnapshot, ProxyConfig, ProxyStatus } from "../types";
 import { SettingsScreen } from "./SettingsScreen";
 
-function makeSnapshot(overrides?: Partial<AppSnapshot["toolSetups"]>): AppSnapshot {
+function makeSnapshot(
+  overrides?: Partial<AppSnapshot["toolSetups"]>,
+  proxyOverrides?: {
+    proxyConfig?: Partial<ProxyConfig>;
+    proxyStatus?: Partial<ProxyStatus>;
+  },
+): AppSnapshot {
   return {
     codexAccounts: [],
     antigravityAccounts: [],
@@ -12,19 +18,24 @@ function makeSnapshot(overrides?: Partial<AppSnapshot["toolSetups"]>): AppSnapsh
     enabledPoolCount: 0,
     totalCodexCount: 0,
     proxyConfig: {
-      bindHost: "127.0.0.1",
+      bindHost: proxyOverrides?.proxyConfig?.allowLan ? "0.0.0.0" : "127.0.0.1",
+      allowLan: false,
       port: 8783,
       maxBodyBytes: 67_108_864,
       failoverRemainingPct: 5,
       keyPrefix: "aisw_",
       keyLast4: "abcd",
+      extraKeys: [],
+      ...proxyOverrides?.proxyConfig,
     },
     proxyStatus: {
       state: "stopped",
       baseUrl: "http://127.0.0.1:8783/v1",
+      lanBaseUrls: [],
       servingAccountId: null,
       servingAccountName: null,
       error: null,
+      ...proxyOverrides?.proxyStatus,
     },
     settings: {
       autoStartProxy: true,
@@ -272,5 +283,98 @@ describe("CLI outdated detection & update UI", () => {
     );
     expect(codexMissingUpToDateHtml).not.toContain('data-testid="settings-codex-outdated-badge"');
     expect(codexMissingUpToDateHtml).not.toContain('data-testid="settings-update-codex-btn"');
+  });
+
+  it("renders Allow LAN toggle, warning banner, and LAN URL copy controls cleanly", () => {
+    const offHtml = renderToStaticMarkup(
+      <SettingsScreen
+        snapshot={makeSnapshot()}
+        onCommitSnapshot={noop}
+        onPatchSnapshot={noop}
+        onShowAlert={noop}
+      />,
+    );
+    const offSwitch = extractButtonTag(offHtml, "settings-allow-lan-toggle");
+    expect(offSwitch).toContain('role="switch"');
+    expect(offSwitch).toContain('aria-checked="false"');
+    expect(offHtml).not.toContain('data-testid="settings-lan-warning-banner"');
+    expect(offHtml).not.toContain('data-testid="settings-lan-urls"');
+    expect(offHtml).not.toContain('data-testid="settings-lan-urls-empty"');
+
+    const onWithUrlsHtml = renderToStaticMarkup(
+      <SettingsScreen
+        snapshot={makeSnapshot(undefined, {
+          proxyConfig: { allowLan: true, port: 8899 },
+          proxyStatus: {
+            state: "running",
+            baseUrl: "http://127.0.0.1:8899/v1",
+            lanBaseUrls: [
+              "http://192.168.1.44:8899/v1",
+              "http://10.0.0.12:8899/v1",
+            ],
+          },
+        })}
+        onCommitSnapshot={noop}
+        onPatchSnapshot={noop}
+        onShowAlert={noop}
+      />,
+    );
+    const onSwitch = extractButtonTag(onWithUrlsHtml, "settings-allow-lan-toggle");
+    expect(onSwitch).toContain('aria-checked="true"');
+    expect(onWithUrlsHtml).toContain('data-testid="settings-lan-warning-banner"');
+    expect(onWithUrlsHtml).toContain("HTTP không mã hóa trên mạng nội bộ");
+    expect(onWithUrlsHtml).toContain("8899");
+    expect(onWithUrlsHtml).toContain('data-testid="settings-lan-urls"');
+    expect(onWithUrlsHtml).toContain('data-testid="settings-lan-url-copy-0-btn"');
+    expect(onWithUrlsHtml).toContain(
+      'aria-label="Copy LAN endpoint http://192.168.1.44:8899/v1"',
+    );
+    expect(onWithUrlsHtml).toContain('data-testid="settings-lan-url-copy-1-btn"');
+    expect(onWithUrlsHtml).not.toContain('data-testid="settings-lan-urls-empty"');
+
+    const onEmptyUrlsHtml = renderToStaticMarkup(
+      <SettingsScreen
+        snapshot={makeSnapshot(undefined, {
+          proxyConfig: { allowLan: true },
+          proxyStatus: { lanBaseUrls: [] },
+        })}
+        onCommitSnapshot={noop}
+        onPatchSnapshot={noop}
+        onShowAlert={noop}
+      />,
+    );
+    expect(onEmptyUrlsHtml).toContain('data-testid="settings-lan-warning-banner"');
+    expect(onEmptyUrlsHtml).toContain('data-testid="settings-lan-urls-empty"');
+    expect(onEmptyUrlsHtml).not.toContain('data-testid="settings-lan-urls"');
+  });
+
+  it("deduplicates AppShell activeAlert against visibleWarnings and numbers secondary warning banners", () => {
+    const html = renderToStaticMarkup(
+      <AppShell
+        snapshot={makeSnapshot()}
+        activeTab="codex"
+        onSelectTab={noop}
+        onWindowControl={noop}
+        activeAlert={{
+          id: "alert-1",
+          kind: "error",
+          message: "Cảnh báo A",
+          persistent: true,
+        }}
+        onDismissActiveAlert={noop}
+        visibleWarnings={["Cảnh báo A", "Cảnh báo B", "Cảnh báo C"]}
+        onDismissWarning={noop}
+      >
+        <div />
+      </AppShell>,
+    );
+
+    expect(html.match(/Cảnh báo A/g)).toHaveLength(1);
+    expect(html).toContain('data-testid="global-alert-banner"');
+    expect(html).toContain('data-testid="global-warning-banner-0"');
+    expect(html).toContain('data-testid="global-warning-close-0-btn"');
+    expect(html).toContain('data-testid="global-warning-banner-1"');
+    expect(html).toContain('data-testid="global-warning-close-1-btn"');
+    expect(html).toContain('aria-label="Dismiss startup warning"');
   });
 });

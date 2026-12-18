@@ -76,10 +76,15 @@ export function AppShell({
     snapshot.toolSetups.codex.updateAvailable ||
     snapshot.toolSetups.antigravity.updateAvailable;
 
-  const primaryWarning = !activeAlert && visibleWarnings.length > 0 ? visibleWarnings[0] : null;
+  const activeMessage = activeAlert?.message ?? null;
+  const dedupedWarnings = activeMessage
+    ? visibleWarnings.filter((warning) => warning !== activeMessage)
+    : visibleWarnings;
+  const primaryWarning =
+    !activeAlert && dedupedWarnings.length > 0 ? dedupedWarnings[0] : null;
   const secondaryWarnings = activeAlert
-    ? visibleWarnings
-    : visibleWarnings.slice(1);
+    ? dedupedWarnings
+    : dedupedWarnings.slice(1);
 
   return (
     <div className="app-shell">
@@ -321,11 +326,12 @@ export function AppShell({
             </div>
           ) : null}
 
-          {secondaryWarnings.map((warning) => (
+          {secondaryWarnings.map((warning, index) => (
             <div
               key={warning}
               className="alert-banner alert-banner--warning"
               role="alert"
+              data-testid={`global-warning-banner-${index}`}
             >
               <span className="alert-banner-icon">
                 <AlertTriangle size={15} />
@@ -334,6 +340,7 @@ export function AppShell({
               <button
                 type="button"
                 className="icon-btn icon-btn--ghost alert-banner-close"
+                data-testid={`global-warning-close-${index}-btn`}
                 aria-label="Dismiss startup warning"
                 onClick={() => onDismissWarning(warning)}
               >

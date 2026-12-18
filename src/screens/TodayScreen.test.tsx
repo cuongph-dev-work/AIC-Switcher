@@ -49,15 +49,18 @@ function makeSnapshot(): AppSnapshot {
     totalCodexCount: 1,
     proxyConfig: {
       bindHost: "127.0.0.1",
+      allowLan: false,
       port: 8783,
       maxBodyBytes: 67_108_864,
       failoverRemainingPct: 5,
       keyPrefix: "aisw_",
       keyLast4: "7f3a",
+      extraKeys: [],
     },
     proxyStatus: {
       state: "running",
       baseUrl: "http://127.0.0.1:8783/v1",
+      lanBaseUrls: [],
       servingAccountId: "default-codex",
       servingAccountName: "Machine Default",
       error: null,

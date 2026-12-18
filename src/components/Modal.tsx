@@ -13,8 +13,13 @@ interface ModalProps {
   subtitle?: string;
   testId: string;
   variant?: "dialog" | "drawer";
+  dialogClassName?: string;
   onClose: () => void;
+  onEscape?: () => void;
   closeDisabled?: boolean;
+  closeButtonTestId?: string;
+  closeButtonAriaLabel?: string;
+  keepCloseButtonWhenDisabled?: boolean;
   closeOnBackdrop?: boolean;
   initialFocusSelector?: string;
   returnFocusElement?: HTMLElement | null;
@@ -51,8 +56,13 @@ export function Modal({
   subtitle,
   testId,
   variant = "dialog",
+  dialogClassName,
   onClose,
+  onEscape,
   closeDisabled = false,
+  closeButtonTestId,
+  closeButtonAriaLabel,
+  keepCloseButtonWhenDisabled = false,
   closeOnBackdrop = true,
   initialFocusSelector,
   returnFocusElement,
@@ -65,6 +75,8 @@ export function Modal({
   const dialogRef = useRef<HTMLDivElement>(null);
   const onCloseRef = useRef(onClose);
   onCloseRef.current = onClose;
+  const onEscapeRef = useRef(onEscape);
+  onEscapeRef.current = onEscape;
   const closeDisabledRef = useRef(closeDisabled);
   closeDisabledRef.current = closeDisabled;
   const returnFocusRef = useRef<HTMLElement | null>(returnFocusElement ?? null);
@@ -97,6 +109,10 @@ export function Modal({
       if (event.key === "Escape") {
         event.preventDefault();
         event.stopPropagation();
+        if (onEscapeRef.current) {
+          onEscapeRef.current();
+          return;
+        }
         if (closeDisabledRef.current) {
           return;
         }
@@ -167,7 +183,7 @@ export function Modal({
     >
       <div
         ref={dialogRef}
-        className={`modal-dialog ${isDrawer ? "modal-dialog--drawer" : ""}`}
+        className={`modal-dialog ${isDrawer ? "modal-dialog--drawer" : ""}${dialogClassName ? ` ${dialogClassName}` : ""}`}
         role="dialog"
         aria-modal="true"
         aria-labelledby={titleId}
@@ -181,11 +197,13 @@ export function Modal({
             </h2>
             {subtitle ? <p className="modal-subtitle">{subtitle}</p> : null}
           </div>
-          {!closeDisabled ? (
+          {!closeDisabled || keepCloseButtonWhenDisabled ? (
             <button
               type="button"
               className="icon-btn icon-btn--ghost"
-              aria-label="Close dialog"
+              data-testid={closeButtonTestId}
+              aria-label={closeButtonAriaLabel ?? "Close dialog"}
+              disabled={closeDisabled}
               onClick={onClose}
             >
               <X size={15} />

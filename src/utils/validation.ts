@@ -8,6 +8,8 @@ export type ValidationResult<T = string> =
 const CONTROL_CHAR_REGEX = /[\u0000-\u001F\u007F-\u009F]/;
 const DIGITS_ONLY_REGEX = /^\d+$/;
 
+export const MAX_PROXY_EXTRA_KEYS = 20;
+
 export function validateAccountName(raw: string): ValidationResult<string> {
   if (CONTROL_CHAR_REGEX.test(raw)) {
     return { ok: false, message: MESSAGES.MSG01 };
@@ -16,6 +18,18 @@ export function validateAccountName(raw: string): ValidationResult<string> {
   const charLen = [...trimmed].length;
   if (charLen < 1 || charLen > 64) {
     return { ok: false, message: MESSAGES.MSG01 };
+  }
+  return { ok: true, value: trimmed };
+}
+
+export function validateProxyKeyName(raw: string): ValidationResult<string> {
+  if (CONTROL_CHAR_REGEX.test(raw)) {
+    return { ok: false, message: MESSAGES.MSG33 };
+  }
+  const trimmed = raw.trim();
+  const charLen = [...trimmed].length;
+  if (charLen < 1 || charLen > 64) {
+    return { ok: false, message: MESSAGES.MSG33 };
   }
   return { ok: true, value: trimmed };
 }

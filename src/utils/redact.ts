@@ -1,5 +1,7 @@
 const DSN_CREDENTIALS_REGEX =
   /(?<![a-zA-Z0-9+.-])([a-zA-Z][a-zA-Z0-9+.-]{0,31}:\/\/)([^/\s:@]*):([^/\s@]+)@/g;
+const WINDOWS_USER_PATH_PREFIX_REGEX =
+  /(?<![A-Za-z0-9])(?:\\\\[?.]\\)?[A-Za-z]:(?:\\{1,2}|\/)users(?:\\{1,2}|\/)/gi;
 
 const PEM_BEGIN_MARKER = "-----BEGIN ";
 const PEM_END_MARKER = "-----END ";
@@ -1154,11 +1156,120 @@ function scanAndRedactSecrets(input: string, depth = 0): string {
   return out;
 }
 
+const WINDOWS_PATH_HARD_STOP_CHARS = new Set([
+  '"',
+  "'",
+  "`",
+  ";",
+  "<",
+  ">",
+  "|",
+  "?",
+  "*",
+  ":",
+  "[",
+  "]",
+  "{",
+  "}",
+]);
+
+function isAsciiControlChar(ch: string | undefined): boolean {
+  if (ch === undefined) return false;
+  const code = ch.charCodeAt(0);
+  return code < 0x20 || code === 0x7f;
+}
+
+// Single-pass O(n) boundary scanner for Windows user profile paths (supports spaces in usernames).
+function findWindowsUserPathEnd(input: string, bodyStart: number): number {
+  let j = bodyStart;
+  let lastSepPos = bodyStart - 1;
+  let parenDepth = 0;
+  let pendingSpaceBreak = -1;
+
+  while (j < input.length) {
+    const ch = input[j];
+    if (isAsciiControlChar(ch) || WINDOWS_PATH_HARD_STOP_CHARS.has(ch)) {
+      break;
+    }
+    if (ch === "(") {
+      if (pendingSpaceBreak === -1 && j > bodyStart && input[j - 1] === " ") {
+        pendingSpaceBreak = j - 1;
+      }
+      parenDepth += 1;
+      j += 1;
+      continue;
+    }
+    if (ch === ")") {
+      if (parenDepth === 0) {
+        break;
+      }
+      parenDepth -= 1;
+      j += 1;
+      continue;
+    }
+    if (ch === "," && (j + 1 >= input.length || isAsciiWhitespace(input[j + 1]))) {
+      break;
+    }
+    if (
+      input.startsWith(" -> ", j) ||
+      input.startsWith(" => ", j) ||
+      input.startsWith(" - ", j)
+    ) {
+      break;
+    }
+    if (ch === BACKSLASH_CHAR || ch === "/") {
+      pendingSpaceBreak = -1;
+      lastSepPos = j;
+      j += 1;
+      continue;
+    }
+    if (ch === " ") {
+      if (pendingSpaceBreak === -1) {
+        const startsParen = j + 1 < input.length && input[j + 1] === "(";
+        const tailSegment = input.slice(lastSepPos + 1, j);
+        const hasExtDot = tailSegment.includes(".");
+        if (startsParen || hasExtDot) {
+          pendingSpaceBreak = j;
+        }
+      }
+    }
+    j += 1;
+  }
+
+  return pendingSpaceBreak !== -1 ? pendingSpaceBreak : j;
+}
+
+function redactWindowsUserPaths(input: string): string {
+  WINDOWS_USER_PATH_PREFIX_REGEX.lastIndex = 0;
+  let match = WINDOWS_USER_PATH_PREFIX_REGEX.exec(input);
+  if (!match) {
+    return input;
+  }
+
+  let cursor = 0;
+  let out = "";
+  while (match) {
+    const start = match.index;
+    const bodyStart = start + match[0].length;
+    if (start >= cursor) {
+      const end = findWindowsUserPathEnd(input, bodyStart);
+      out += input.slice(cursor, start);
+      out += REDACT_MARKER;
+      cursor = end;
+      WINDOWS_USER_PATH_PREFIX_REGEX.lastIndex = Math.max(end, bodyStart);
+    }
+    match = WINDOWS_USER_PATH_PREFIX_REGEX.exec(input);
+  }
+  out += input.slice(cursor);
+  return out;
+}
+
 function redactAtDepth(text: string, depth: number): string {
   if (!text) return text;
   const pemCleaned = redactPemBlocks(text);
   const dsnCleaned = pemCleaned.replace(DSN_CREDENTIALS_REGEX, DSN_REPLACEMENT);
-  return scanAndRedactSecrets(dsnCleaned, depth);
+  const pathCleaned = redactWindowsUserPaths(dsnCleaned);
+  return scanAndRedactSecrets(pathCleaned, depth);
 }
 
 export function redactSensitiveUiText(text: string): string {

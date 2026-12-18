@@ -10,6 +10,8 @@ import type {
   ClearResult,
   ClearTelemetryQuery,
   CodexAccount,
+  CreateProxyKeyRequest,
+  CreateProxyKeyResponse,
   DeleteAccountRequest,
   DeleteOrphanRequest,
   DiagnosticQuery,
@@ -31,9 +33,12 @@ import type {
   PrimeNowAcceptedResponse,
   PrimeNowDoneEvent,
   PrimeNowRequest,
+  ProxyApiKeyMeta,
+  ProxyKeyIdRequest,
   RefreshAccountRequest,
   RefreshAllRequest,
   RenameAccountRequest,
+  RenameProxyKeyRequest,
   ReorderCodexRequest,
   RetryWakeupQuery,
   RevealProxyKeyResponse,
@@ -42,6 +47,7 @@ import type {
   ScheduleWriteRequest,
   SetFailoverRequest,
   SetPoolEnabledRequest,
+  SetProxyKeyEnabledRequest,
   SetWeeklyLockRequest,
   StartAgyLoginRequest,
   StartCodexLoginRequest,
@@ -63,7 +69,15 @@ import type {
 import { MESSAGES, formatMsg } from "./utils/messages";
 import { getMachineLocalDateString } from "./utils/opsFormat";
 import { validateScheduleRules, validateUsageRange } from "./utils/opsValidation";
-import { validateAccountName, validateFailoverPct, validateProxyMaxBodyMb, validateProxyPort, validateWeeklyThreshold } from "./utils/validation";
+import {
+  MAX_PROXY_EXTRA_KEYS,
+  validateAccountName,
+  validateFailoverPct,
+  validateProxyKeyName,
+  validateProxyMaxBodyMb,
+  validateProxyPort,
+  validateWeeklyThreshold,
+} from "./utils/validation";
 
 export const isTauriRuntime = (): boolean =>
   typeof window !== "undefined" &&
@@ -321,6 +335,33 @@ const tauriApi = {
     invokeTauri<WakeupRun>("retry_wakeup", {
       runId: req.runId,
     }),
+  // CMD-37
+  createProxyApiKey: (req: CreateProxyKeyRequest): Promise<CreateProxyKeyResponse> =>
+    invokeTauri<CreateProxyKeyResponse>("create_proxy_api_key", {
+      name: req.name,
+    }),
+  // CMD-38
+  revealProxyExtraKey: (req: ProxyKeyIdRequest): Promise<RevealProxyKeyResponse> =>
+    invokeTauri<RevealProxyKeyResponse>("reveal_proxy_extra_key", {
+      keyId: req.keyId,
+    }),
+  // CMD-39
+  setProxyKeyEnabled: (req: SetProxyKeyEnabledRequest): Promise<AppSnapshot> =>
+    invokeTauri<AppSnapshot>("set_proxy_extra_key_enabled", {
+      keyId: req.keyId,
+      enabled: req.enabled,
+    }),
+  // CMD-40
+  renameProxyExtraKey: (req: RenameProxyKeyRequest): Promise<AppSnapshot> =>
+    invokeTauri<AppSnapshot>("rename_proxy_extra_key", {
+      keyId: req.keyId,
+      name: req.name,
+    }),
+  // CMD-41
+  deleteProxyExtraKey: (req: ProxyKeyIdRequest): Promise<AppSnapshot> =>
+    invokeTauri<AppSnapshot>("delete_proxy_extra_key", {
+      keyId: req.keyId,
+    }),
 };
 
 type ApiClient = typeof tauriApi;
@@ -357,6 +398,7 @@ function createBrowserDevMock(): { api: ApiClient; listenEvent: ListenEventFn } 
   }
 
   let mockProxySecret = "aisw_demo0000000000000000000000007f3a";
+  const mockExtraKeySecrets = new Map<string, string>();
   let mockOrphans: OrphanAccountDir[] = [
     {
       toolId: "codex",
@@ -411,15 +453,25 @@ function createBrowserDevMock(): { api: ApiClient; listenEvent: ListenEventFn } 
             : "idle",
     }));
 
+    const allowLan = Boolean(raw.proxyConfig.allowLan);
+    const port = raw.proxyConfig.port;
+
     return {
       ...raw,
       codexAccounts,
       antigravityAccounts,
       enabledPoolCount: computeMockEnabledPoolCount(codexAccounts),
       totalCodexCount: codexAccounts.length,
+      proxyConfig: {
+        ...raw.proxyConfig,
+        allowLan,
+        bindHost: allowLan ? "0.0.0.0" : "127.0.0.1",
+        extraKeys: [...raw.proxyConfig.extraKeys],
+      },
       proxyStatus: {
         ...raw.proxyStatus,
-        baseUrl: `http://127.0.0.1:${raw.proxyConfig.port}/v1`,
+        baseUrl: `http://127.0.0.1:${port}/v1`,
+        lanBaseUrls: allowLan ? [`http://192.168.1.24:${port}/v1`] : [],
         servingAccountId: servingId,
         servingAccountName: servingAcc?.name ?? null,
       },
@@ -661,15 +713,18 @@ function createBrowserDevMock(): { api: ApiClient; listenEvent: ListenEventFn } 
     totalCodexCount: 3,
     proxyConfig: {
       bindHost: "127.0.0.1",
+      allowLan: false,
       port: 8783,
       maxBodyBytes: 67_108_864,
       failoverRemainingPct: 5,
       keyPrefix: "aisw_",
       keyLast4: "7f3a",
+      extraKeys: [],
     },
     proxyStatus: {
       state: "running",
       baseUrl: "http://127.0.0.1:8783/v1",
+      lanBaseUrls: [],
       servingAccountId: "default-codex",
       servingAccountName: "Machine Default",
       error: null,
@@ -1405,6 +1460,7 @@ function createBrowserDevMock(): { api: ApiClient; listenEvent: ListenEventFn } 
         toolSetups: nextToolSetups,
         proxyConfig: {
           ...mockState.proxyConfig,
+          allowLan: req.allowLan ?? mockState.proxyConfig.allowLan,
           port: req.proxyPort ?? mockState.proxyConfig.port,
           maxBodyBytes:
             req.proxyMaxBodyMb !== undefined
@@ -1801,6 +1857,101 @@ function createBrowserDevMock(): { api: ApiClient; listenEvent: ListenEventFn } 
       emitMock("ops-changed", { area: "today" });
       return { ...target };
     },
+
+    async createProxyApiKey(req: CreateProxyKeyRequest): Promise<CreateProxyKeyResponse> {
+      const nameChk = validateProxyKeyName(req.name);
+      if (!nameChk.ok) {
+        throwMockErr("ERR_VALIDATION", nameChk.message);
+      }
+      if (mockState.proxyConfig.extraKeys.length >= MAX_PROXY_EXTRA_KEYS) {
+        throwMockErr("ERR_CONFLICT", MESSAGES.MSG34);
+      }
+      const hex = Math.floor(Math.random() * 0xffff_ffff)
+        .toString(16)
+        .padStart(8, "0");
+      const id = `pkey_${hex}`;
+      const alnum = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+      let body = "";
+      for (let idx = 0; idx < 32; idx += 1) {
+        body += alnum[Math.floor(Math.random() * alnum.length)];
+      }
+      const secret = `aisw_${body}`;
+      const key: ProxyApiKeyMeta = {
+        id,
+        name: nameChk.value,
+        keyPrefix: "aisw_",
+        keyLast4: secret.slice(-4),
+        enabled: true,
+        createdAt: new Date().toISOString(),
+        lastUsedAt: null,
+      };
+      mockExtraKeySecrets.set(id, secret);
+      const snapshot = commitMock({
+        ...mockState,
+        proxyConfig: {
+          ...mockState.proxyConfig,
+          extraKeys: [...mockState.proxyConfig.extraKeys, key],
+        },
+      });
+      return { key, secret, snapshot };
+    },
+
+    async revealProxyExtraKey(req: ProxyKeyIdRequest): Promise<RevealProxyKeyResponse> {
+      const meta = mockState.proxyConfig.extraKeys.find((k) => k.id === req.keyId);
+      const secret = mockExtraKeySecrets.get(req.keyId);
+      if (!meta || !secret) {
+        throwMockErr("ERR_NOT_FOUND", MESSAGES.MSG20);
+      }
+      return { secret };
+    },
+
+    async setProxyKeyEnabled(req: SetProxyKeyEnabledRequest): Promise<AppSnapshot> {
+      if (!mockState.proxyConfig.extraKeys.some((k) => k.id === req.keyId)) {
+        throwMockErr("ERR_NOT_FOUND", MESSAGES.MSG20);
+      }
+      return commitMock({
+        ...mockState,
+        proxyConfig: {
+          ...mockState.proxyConfig,
+          extraKeys: mockState.proxyConfig.extraKeys.map((k) =>
+            k.id === req.keyId ? { ...k, enabled: req.enabled } : k,
+          ),
+        },
+      });
+    },
+
+    async renameProxyExtraKey(req: RenameProxyKeyRequest): Promise<AppSnapshot> {
+      const nameChk = validateProxyKeyName(req.name);
+      if (!nameChk.ok) {
+        throwMockErr("ERR_VALIDATION", nameChk.message);
+      }
+      if (!mockState.proxyConfig.extraKeys.some((k) => k.id === req.keyId)) {
+        throwMockErr("ERR_NOT_FOUND", MESSAGES.MSG20);
+      }
+      return commitMock({
+        ...mockState,
+        proxyConfig: {
+          ...mockState.proxyConfig,
+          extraKeys: mockState.proxyConfig.extraKeys.map((k) =>
+            k.id === req.keyId ? { ...k, name: nameChk.value } : k,
+          ),
+        },
+      });
+    },
+
+    async deleteProxyExtraKey(req: ProxyKeyIdRequest): Promise<AppSnapshot> {
+      if (!mockState.proxyConfig.extraKeys.some((k) => k.id === req.keyId)) {
+        throwMockErr("ERR_NOT_FOUND", MESSAGES.MSG20);
+      }
+      mockExtraKeySecrets.delete(req.keyId);
+      return commitMock({
+        ...mockState,
+        proxyConfig: {
+          ...mockState.proxyConfig,
+          extraKeys: mockState.proxyConfig.extraKeys.filter((k) => k.id !== req.keyId),
+        },
+      });
+    },
   };
 
   return {
@@ -1870,6 +2021,11 @@ export const api: ApiClient = {
   clearTelemetry: (req) => getClient().clearTelemetry(req),
   exportUsage: (req) => getClient().exportUsage(req),
   retryWakeup: (req) => getClient().retryWakeup(req),
+  createProxyApiKey: (req) => getClient().createProxyApiKey(req),
+  revealProxyExtraKey: (req) => getClient().revealProxyExtraKey(req),
+  setProxyKeyEnabled: (req) => getClient().setProxyKeyEnabled(req),
+  renameProxyExtraKey: (req) => getClient().renameProxyExtraKey(req),
+  deleteProxyExtraKey: (req) => getClient().deleteProxyExtraKey(req),
 };
 
 export async function listenEvent<K extends keyof AppEventMap>(

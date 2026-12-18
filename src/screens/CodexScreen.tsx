@@ -22,6 +22,7 @@ import {
 } from "../components/CodexModals";
 import { CodexQueueRow } from "../components/CodexQueueRow";
 import { ProxyControlDeck } from "../components/ProxyControlDeck";
+import { ProxyKeysModal } from "../components/ProxyKeysModal";
 import { api, extractErrorPayload } from "../tauri";
 import type {
   AppSnapshot,
@@ -77,6 +78,7 @@ type ActiveModal =
       triggerEl: HTMLElement | null;
     }
   | { kind: "rotate_key"; triggerEl: HTMLElement | null }
+  | { kind: "proxy_keys"; triggerEl: HTMLElement | null }
   | null;
 
 export function CodexScreen({
@@ -284,6 +286,17 @@ export function CodexScreen({
     }
   };
 
+  const handleCopyLanEndpoint = async () => {
+    const lanUrl = snapshot.proxyStatus.lanBaseUrls[0];
+    if (!lanUrl) return;
+    try {
+      await copyTextToClipboard(lanUrl);
+      onShowAlert(MESSAGES.MSG39, "success");
+    } catch {
+      onShowAlert("Failed to copy LAN Endpoint to clipboard.", "error", true);
+    }
+  };
+
   const handleCopyKey = async () => {
     if (copyKeyInFlightRef.current) return;
     copyKeyInFlightRef.current = true;
@@ -293,8 +306,13 @@ export function CodexScreen({
         const res = await api.revealProxyApiKey();
         secret = res.secret;
       } catch (err: unknown) {
+        const payload = extractErrorPayload(err);
+        if (payload.code === "ERR_UNAUTHORIZED") {
+          onOpsUnauthorized?.();
+          return;
+        }
         onShowAlert(
-          mapErrorToMessage("proxy_key", extractErrorPayload(err)),
+          mapErrorToMessage("proxy_key", payload),
           "error",
           true,
         );
@@ -645,6 +663,7 @@ export function CodexScreen({
         onSetFailover={handleSetFailover}
         onToggleProxy={handleToggleProxy}
         onCopyEndpoint={handleCopyEndpoint}
+        onCopyLanEndpoint={handleCopyLanEndpoint}
         onCopyKey={handleCopyKey}
         onOpsUnauthorized={onOpsUnauthorized}
         onOpenRotateKey={(triggerEl) => {
@@ -652,6 +671,12 @@ export function CodexScreen({
           modalBusyRef.current = false;
           setModalBusy(false);
           setActiveModal({ kind: "rotate_key", triggerEl });
+        }}
+        onOpenKeysModal={(triggerEl) => {
+          setModalError(null);
+          modalBusyRef.current = false;
+          setModalBusy(false);
+          setActiveModal({ kind: "proxy_keys", triggerEl });
         }}
       />
 
@@ -1060,7 +1085,15 @@ export function CodexScreen({
               }
             } catch (err: unknown) {
               if (modalSeqRef.current === seq) {
-                const msg = mapErrorToMessage("proxy_key", extractErrorPayload(err));
+                const payload = extractErrorPayload(err);
+                if (payload.code === "ERR_UNAUTHORIZED") {
+                  if (mountedRef.current) {
+                    setActiveModal(null);
+                  }
+                  onOpsUnauthorized?.();
+                  return;
+                }
+                const msg = mapErrorToMessage("proxy_key", payload);
                 if (mountedRef.current) {
                   setModalError(msg);
                 } else {
@@ -1079,6 +1112,26 @@ export function CodexScreen({
           onClose={() => {
             if (!modalBusyRef.current) setActiveModal(null);
           }}
+        />
+      ) : null}
+
+      {activeModal?.kind === "proxy_keys" ? (
+        <ProxyKeysModal
+          proxyConfig={snapshot.proxyConfig}
+          returnFocusElement={activeModal.triggerEl}
+          onCommitSnapshot={onCommitSnapshot}
+          onShowAlert={onShowAlert}
+          onOpsUnauthorized={onOpsUnauthorized}
+          onOpenRotatePrimary={() => {
+            setModalError(null);
+            modalBusyRef.current = false;
+            setModalBusy(false);
+            setActiveModal({
+              kind: "rotate_key",
+              triggerEl: activeModal.triggerEl,
+            });
+          }}
+          onClose={() => setActiveModal(null)}
         />
       ) : null}
     </div>

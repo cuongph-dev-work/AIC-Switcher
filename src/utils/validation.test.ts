@@ -4,6 +4,7 @@ import {
   validateAccountName,
   validateFailoverPct,
   validatePoolEnable,
+  validateProxyKeyName,
   validateProxyMaxBodyMb,
   validateProxyPort,
   validateWeeklyThreshold,
@@ -77,5 +78,37 @@ describe("frontend input validation", () => {
     expect(validateProxyMaxBodyMb(1)).toEqual({ ok: false, message: MESSAGES.MSG29 });
     expect(validateProxyMaxBodyMb(257)).toEqual({ ok: false, message: MESSAGES.MSG29 });
     expect(validateProxyMaxBodyMb(64.5)).toEqual({ ok: false, message: MESSAGES.MSG29 });
+  });
+
+  it("validates proxy API key names (1..64 Unicode scalars, control chars rejected before trim)", () => {
+    expect(validateProxyKeyName("  MacBook LAN  ")).toEqual({
+      ok: true,
+      value: "MacBook LAN",
+    });
+    const emoji64 = "K1🔑" + "x".repeat(61);
+    expect([...emoji64].length).toBe(64);
+    expect(validateProxyKeyName(emoji64)).toEqual({ ok: true, value: emoji64 });
+    expect(validateProxyKeyName(emoji64 + "y")).toEqual({
+      ok: false,
+      message: MESSAGES.MSG33,
+    });
+    expect(validateProxyKeyName("")).toEqual({ ok: false, message: MESSAGES.MSG33 });
+    expect(validateProxyKeyName("   ")).toEqual({ ok: false, message: MESSAGES.MSG33 });
+    expect(validateProxyKeyName("bad\nkey")).toEqual({
+      ok: false,
+      message: MESSAGES.MSG33,
+    });
+    expect(validateProxyKeyName("bad\rkey")).toEqual({
+      ok: false,
+      message: MESSAGES.MSG33,
+    });
+    expect(validateProxyKeyName("bad\0key")).toEqual({
+      ok: false,
+      message: MESSAGES.MSG33,
+    });
+    expect(validateProxyKeyName("bad\tkey")).toEqual({
+      ok: false,
+      message: MESSAGES.MSG33,
+    });
   });
 });

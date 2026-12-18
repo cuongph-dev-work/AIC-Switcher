@@ -54,15 +54,18 @@ function makeSnapshot(): AppSnapshot {
     totalCodexCount: 2,
     proxyConfig: {
       bindHost: "127.0.0.1",
+      allowLan: false,
       port: 8783,
       maxBodyBytes: 67_108_864,
       failoverRemainingPct: 5,
       keyPrefix: "aisw_",
       keyLast4: "7f3a",
+      extraKeys: [],
     },
     proxyStatus: {
       state: "running",
       baseUrl: "http://127.0.0.1:8783/v1",
+      lanBaseUrls: [],
       servingAccountId: "cdx_slot_a",
       servingAccountName: "Slot Alpha",
       error: null,

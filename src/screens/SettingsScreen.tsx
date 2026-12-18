@@ -1,5 +1,15 @@
 import { useEffect, useRef, useState, type KeyboardEvent } from "react";
-import { AlertCircle, ArrowUpCircle, FolderOpen, RefreshCw, RotateCcw, Stethoscope, Trash2 } from "lucide-react";
+import {
+  AlertCircle,
+  AlertTriangle,
+  ArrowUpCircle,
+  Copy,
+  FolderOpen,
+  RefreshCw,
+  RotateCcw,
+  Stethoscope,
+  Trash2,
+} from "lucide-react";
 import type { AlertBannerKind } from "../components/AppShell";
 import { AskAiBox } from "../components/AskAiBox";
 import { OrphanModal } from "../components/OrphanModal";
@@ -12,8 +22,8 @@ import type {
   UpdateSettingsRequest,
 } from "../types";
 import { executeCliToolUpdate, getCliUpdateButtonState } from "../utils/cliUpdate";
-import { browseCliExecutable } from "../utils/mainWindowPlugins";
-import { mapErrorToMessage } from "../utils/messages";
+import { browseCliExecutable, copyTextToClipboard } from "../utils/mainWindowPlugins";
+import { MESSAGES, mapErrorToMessage } from "../utils/messages";
 import { validateProxyMaxBodyMb, validateProxyPort } from "../utils/validation";
 
 interface SettingsScreenProps {
@@ -27,6 +37,7 @@ interface SettingsScreenProps {
 }
 
 type BooleanSettingKey =
+  | "allowLan"
   | "autoStartProxy"
   | "autoRefreshCodexOauth"
   | "launchOnStartup"
@@ -56,6 +67,7 @@ export function SettingsScreen({
   const [maxBodyServerError, setMaxBodyServerError] = useState<string | null>(null);
   const [applyingMaxBody, setApplyingMaxBody] = useState(false);
 
+  const [lanServerError, setLanServerError] = useState<string | null>(null);
   const [togglingKeys, setTogglingKeys] = useState<Set<string>>(() => new Set());
 
   const [scanningOrphans, setScanningOrphans] = useState(false);
@@ -96,6 +108,10 @@ export function SettingsScreen({
     setMaxBodyInput(String(savedMaxBodyMb));
     setMaxBodyServerError(null);
   }, [savedMaxBodyMb]);
+
+  useEffect(() => {
+    setLanServerError(null);
+  }, [snapshot.proxyConfig.allowLan, snapshot.proxyConfig.port]);
 
   const portValidation = validateProxyPort(portInput);
   const portValidationError = !portValidation.ok ? portValidation.message : null;
@@ -213,7 +229,12 @@ export function SettingsScreen({
       const next = await api.updateAppSettings(req);
       onCommitSnapshot(next);
     } catch (err: unknown) {
-      const msg = mapErrorToMessage("settings_cli", extractErrorPayload(err));
+      const payload = extractErrorPayload(err);
+      if (payload.code === "ERR_UNAUTHORIZED") {
+        onOpsUnauthorized?.();
+        return;
+      }
+      const msg = mapErrorToMessage("settings_cli", payload);
       if (mountedRef.current) {
         setCliError(msg);
       }
@@ -241,7 +262,12 @@ export function SettingsScreen({
       const next = await api.updateAppSettings(req);
       onCommitSnapshot(next);
     } catch (err: unknown) {
-      const msg = mapErrorToMessage("settings_cli", extractErrorPayload(err));
+      const payload = extractErrorPayload(err);
+      if (payload.code === "ERR_UNAUTHORIZED") {
+        onOpsUnauthorized?.();
+        return;
+      }
+      const msg = mapErrorToMessage("settings_cli", payload);
       if (mountedRef.current) {
         setCliError(msg);
       }
@@ -285,6 +311,10 @@ export function SettingsScreen({
       onCommitSnapshot(next);
     } catch (err: unknown) {
       const payload = extractErrorPayload(err);
+      if (payload.code === "ERR_UNAUTHORIZED") {
+        onOpsUnauthorized?.();
+        return;
+      }
       const msg = mapErrorToMessage("settings_proxy_port", payload, {
         port: targetPort,
       });
@@ -318,10 +348,12 @@ export function SettingsScreen({
       });
       onCommitSnapshot(next);
     } catch (err: unknown) {
-      const msg = mapErrorToMessage(
-        "settings_proxy_max_body",
-        extractErrorPayload(err),
-      );
+      const payload = extractErrorPayload(err);
+      if (payload.code === "ERR_UNAUTHORIZED") {
+        onOpsUnauthorized?.();
+        return;
+      }
+      const msg = mapErrorToMessage("settings_proxy_max_body", payload);
       if (mountedRef.current) {
         setMaxBodyServerError(msg);
       } else {
@@ -342,18 +374,27 @@ export function SettingsScreen({
     if (togglingKeysRef.current.has(key)) return;
     togglingKeysRef.current.add(key);
     setTogglingKeys((prev) => new Set(prev).add(key));
+    if (key === "allowLan") {
+      setLanServerError(null);
+    }
     try {
       const req: UpdateSettingsRequest = { [key]: nextValue };
       const next = await api.updateAppSettings(req);
       onCommitSnapshot(next);
     } catch (err: unknown) {
-      onShowAlert(
-        mapErrorToMessage("settings_general", extractErrorPayload(err), {
-          port: snapshot.proxyConfig.port,
-        }),
-        "error",
-        true,
-      );
+      const payload = extractErrorPayload(err);
+      if (payload.code === "ERR_UNAUTHORIZED") {
+        onOpsUnauthorized?.();
+        return;
+      }
+      const msg = mapErrorToMessage("settings_general", payload, {
+        port: snapshot.proxyConfig.port,
+      });
+      if (key === "allowLan" && mountedRef.current) {
+        setLanServerError(msg);
+      } else {
+        onShowAlert(msg, "error", true);
+      }
     } finally {
       togglingKeysRef.current.delete(key);
       if (mountedRef.current) {
@@ -363,6 +404,15 @@ export function SettingsScreen({
           return next;
         });
       }
+    }
+  };
+
+  const handleCopyLanUrl = async (url: string) => {
+    try {
+      await copyTextToClipboard(url);
+      onShowAlert(MESSAGES.MSG39, "success");
+    } catch {
+      onShowAlert("Failed to copy LAN Endpoint to clipboard.", "error", true);
     }
   };
 
@@ -702,6 +752,75 @@ export function SettingsScreen({
             </button>
           </div>
         </div>
+
+        <div className="settings-row">
+          <div className="settings-row-info">
+            <span className="settings-row-label">Allow LAN access</span>
+            <span className="settings-row-desc">
+              Bind 0.0.0.0 on local port for RFC 1918 devices on your local network (default OFF).
+            </span>
+            {lanServerError ? (
+              <div className="inline-alert" role="alert">
+                <AlertCircle size={13} />
+                <span>{lanServerError}</span>
+              </div>
+            ) : null}
+          </div>
+          <button
+            type="button"
+            role="switch"
+            aria-checked={snapshot.proxyConfig.allowLan}
+            aria-label="Allow LAN access"
+            data-testid="settings-allow-lan-toggle"
+            className={`switch ${snapshot.proxyConfig.allowLan ? "switch--on" : ""}`}
+            disabled={opsUnauthorized || togglingKeys.has("allowLan")}
+            onClick={() =>
+              void handleToggleSetting("allowLan", !snapshot.proxyConfig.allowLan)
+            }
+          >
+            <span className="switch-thumb" />
+          </button>
+        </div>
+
+        {snapshot.proxyConfig.allowLan ? (
+          <div className="settings-lan-panel">
+            <div
+              className="inline-alert inline-alert--warning settings-lan-warning"
+              data-testid="settings-lan-warning-banner"
+            >
+              <AlertTriangle size={14} />
+              <span>
+                Proxy chạy qua <strong>HTTP không mã hóa trên mạng nội bộ</strong> (chỉ nhận IP dải RFC 1918 và bắt buộc API key cho mọi route kể cả /health). Hãy mở cổng TCP {snapshot.proxyConfig.port} trên Windows Defender Firewall nếu thiết bị khác trong LAN không kết nối được.
+              </span>
+            </div>
+
+            {snapshot.proxyStatus.lanBaseUrls.length > 0 ? (
+              <div className="settings-lan-urls" data-testid="settings-lan-urls">
+                {snapshot.proxyStatus.lanBaseUrls.map((url, index) => (
+                  <div key={url} className="settings-lan-url-row">
+                    <code className="settings-lan-url-text mono tabular" title={url}>
+                      {url}
+                    </code>
+                    <button
+                      type="button"
+                      className="btn btn--sm"
+                      data-testid={`settings-lan-url-copy-${index}-btn`}
+                      aria-label={`Copy LAN endpoint ${url}`}
+                      onClick={() => void handleCopyLanUrl(url)}
+                    >
+                      <Copy size={12} />
+                      <span>Copy</span>
+                    </button>
+                  </div>
+                ))}
+              </div>
+            ) : (
+              <div className="settings-lan-empty" data-testid="settings-lan-urls-empty">
+                Không tìm thấy địa chỉ mạng nội bộ (RFC 1918) đang hoạt động trên máy.
+              </div>
+            )}
+          </div>
+        ) : null}
 
         <div className="settings-row">
           <div className="settings-row-info">

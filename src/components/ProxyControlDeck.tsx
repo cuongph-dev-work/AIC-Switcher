@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { AlertCircle, Copy, RotateCw } from "lucide-react";
+import { AlertCircle, Copy, KeyRound, RotateCw } from "lucide-react";
 import { AskAiBox } from "./AskAiBox";
 import type { AssistanceKind, FailoverThreshold, ProxyConfig, ProxyStatus } from "../types";
 import {
@@ -18,8 +18,10 @@ interface ProxyControlDeckProps {
   onSetFailover: (pct: FailoverThreshold) => Promise<void>;
   onToggleProxy: () => Promise<void>;
   onCopyEndpoint: () => Promise<void>;
+  onCopyLanEndpoint: () => Promise<void>;
   onCopyKey: () => Promise<void>;
   onOpenRotateKey: (triggerEl: HTMLElement) => void;
+  onOpenKeysModal: (triggerEl: HTMLElement) => void;
   onOpsUnauthorized?: () => void;
 }
 
@@ -31,8 +33,10 @@ export function ProxyControlDeck({
   onSetFailover,
   onToggleProxy,
   onCopyEndpoint,
+  onCopyLanEndpoint,
   onCopyKey,
   onOpenRotateKey,
+  onOpenKeysModal,
   onOpsUnauthorized,
 }: ProxyControlDeckProps) {
   const [askKind, setAskKind] = useState<Extract<AssistanceKind, "provider" | "synara">>("provider");
@@ -42,6 +46,11 @@ export function ProxyControlDeck({
   const safeProxyError = proxyStatus.error
     ? redactSensitiveUiText(proxyStatus.error).trim()
     : "";
+  const extraCount = proxyConfig.extraKeys.length;
+  const totalKeyCount = 1 + extraCount;
+  const lanUrls = proxyStatus.lanBaseUrls;
+  const primaryLanUrl = lanUrls[0] ?? null;
+  const lanMoreCount = lanUrls.length > 1 ? lanUrls.length - 1 : 0;
 
   return (
     <section className="card proxy-deck" aria-label="Codex Local Proxy control">
@@ -49,7 +58,21 @@ export function ProxyControlDeck({
         <div className="proxy-deck-status">
           <span className={`status-dot status-dot--${proxyStatus.state}`} />
           <div className="proxy-deck-status-text">
-            <div className="proxy-deck-title">{proxyMeta.label}</div>
+            <div className="proxy-deck-title-row">
+              <span className="proxy-deck-title">{proxyMeta.label}</span>
+              {proxyConfig.allowLan ? (
+                <span
+                  className={`lan-badge ${
+                    proxyStatus.state === "running"
+                      ? "lan-badge--running"
+                      : "lan-badge--neutral"
+                  }`}
+                  data-testid="codex-proxy-lan-badge"
+                >
+                  LAN
+                </span>
+              ) : null}
+            </div>
             <div className="proxy-deck-serving">{proxyMeta.deckSubline}</div>
           </div>
         </div>
@@ -113,6 +136,29 @@ export function ProxyControlDeck({
           </button>
         </div>
 
+        {proxyConfig.allowLan && primaryLanUrl ? (
+          <div className="patchbay-group">
+            <span className="patchbay-label">LAN</span>
+            <span
+              className="patchbay-value mono tabular"
+              data-testid="codex-lan-endpoint-value"
+              title={lanUrls.join("\n")}
+            >
+              {primaryLanUrl}
+              {lanMoreCount > 0 ? ` +${lanMoreCount} more` : ""}
+            </span>
+            <button
+              type="button"
+              className="icon-btn"
+              data-testid="codex-copy-lan-endpoint-btn"
+              aria-label="Copy LAN endpoint"
+              onClick={() => void onCopyLanEndpoint()}
+            >
+              <Copy size={13} />
+            </button>
+          </div>
+        ) : null}
+
         <div className="patchbay-group">
           <span className="patchbay-label">API key</span>
           <span className="patchbay-value mono tabular">{maskedKey}</span>
@@ -133,6 +179,16 @@ export function ProxyControlDeck({
             onClick={(e) => onOpenRotateKey(e.currentTarget)}
           >
             <RotateCw size={13} />
+          </button>
+          <button
+            type="button"
+            className="btn btn--sm"
+            data-testid="codex-manage-keys-btn"
+            disabled={opsUnauthorized}
+            onClick={(e) => onOpenKeysModal(e.currentTarget)}
+          >
+            <KeyRound size={12} />
+            <span>Keys ({totalKeyCount})</span>
           </button>
         </div>
       </div>

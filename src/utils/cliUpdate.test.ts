@@ -32,15 +32,18 @@ function makeSnapshot(codexSetup?: CliSetupInfo): AppSnapshot {
     totalCodexCount: 0,
     proxyConfig: {
       bindHost: "127.0.0.1",
+      allowLan: false,
       port: 8783,
       maxBodyBytes: 67_108_864,
       failoverRemainingPct: 5,
       keyPrefix: "aisw_",
       keyLast4: "abcd",
+      extraKeys: [],
     },
     proxyStatus: {
       state: "stopped",
       baseUrl: "http://127.0.0.1:8783/v1",
+      lanBaseUrls: [],
       servingAccountId: null,
       servingAccountName: null,
       error: null,

@@ -1,22 +1,26 @@
 import { describe, expect, it } from "vitest";
 import { normalizeErrorPayload } from "../tauri";
 import {
+  LOCAL_CONFIG_SAVE_FALLBACK,
   MESSAGES,
+  collectDismissedOnAlertClose,
   filterVisibleWarnings,
   formatFailoverToast,
+  formatLocalConfigUpstreamError,
   formatMsg,
   formatPrimeNowError,
   getDefaultUpstreamError,
   getProxyStatusMeta,
   mapErrorToMessage,
+  reconcileDismissedWarnings,
   redactSensitiveUiText,
   shouldShowProxyStartButton,
 } from "./messages";
 import { getAgyRowStatus } from "./quota";
 
 describe("message catalog, error mapping, and edge helpers", () => {
-  it("contains all MSG01..MSG32 messages and interpolates placeholders", () => {
-    expect(Object.keys(MESSAGES)).toHaveLength(32);
+  it("contains all MSG01..MSG41 messages and interpolates placeholders", () => {
+    expect(Object.keys(MESSAGES)).toHaveLength(41);
     expect(formatMsg("MSG07", { port: 8783 })).toBe(
       "Cổng 8783 đang được tiến trình khác sử dụng. Hãy chọn cổng khác trong Settings.",
     );
@@ -34,6 +38,15 @@ describe("message catalog, error mapping, and edge helpers", () => {
     );
     expect(formatMsg("MSG32", { detail: "EACCES" })).toBe(
       "Không thể cập nhật CLI (EACCES).",
+    );
+    expect(formatMsg("MSG36", { keyName: "MacBook & $' LAN" })).toBe(
+      "Đã tạo API key mới (MacBook & $' LAN).",
+    );
+    expect(formatMsg("MSG37", { keyName: "iPad Pro" })).toBe(
+      "Đã đổi tên API key thành iPad Pro.",
+    );
+    expect(formatMsg("MSG38", { keyName: "Old Key" })).toBe(
+      "Đã xóa API key (Old Key).",
     );
   });
 
@@ -759,5 +772,112 @@ describe("message catalog, error mapping, and edge helpers", () => {
     const evenQuotedKey = redactSensitiveUiText('\\\\"access_token\\\\": \\\\"secret\\\\"');
     expect(evenQuotedKey).toContain("[REDACTED]");
     expect(evenQuotedKey).not.toContain("secret");
+  });
+
+  it("maps LAN/multi-key ERR_UPSTREAM directly without MSG19, redacts Windows profile paths, and deduplicates warnings", () => {
+    const msg40FromBackend =
+      "Không thể lưu cấu hình cục bộ (Access denied on C:\\Users\\John Doe\\AppData\\Local\\AI Account Switcher\\state.json). Mọi thay đổi chưa lưu đã được hoàn tác.";
+    for (const ctx of [
+      "proxy_key",
+      "proxy_key_create",
+      "proxy_key_toggle",
+      "proxy_key_rename",
+      "proxy_key_delete",
+      "settings_cli",
+      "settings_proxy_port",
+      "settings_proxy_max_body",
+      "settings_general",
+    ] as const) {
+      const mapped = mapErrorToMessage(ctx, {
+        code: "ERR_UPSTREAM",
+        message: msg40FromBackend,
+      });
+      expect(mapped).not.toContain("John Doe");
+      expect(mapped).not.toContain("state.json");
+      expect(mapped).toBe(
+        "Không thể lưu cấu hình cục bộ (Access denied on [REDACTED]). Mọi thay đổi chưa lưu đã được hoàn tác.",
+      );
+      expect(
+        mapErrorToMessage(ctx, {
+          code: "ERR_UPSTREAM",
+          message:
+            "Không thể lưu cấu hình cục bộ (C:\\Users\\John Doe\\AppData\\Local\\state.json). Mọi thay đổi chưa lưu đã được hoàn tác.",
+        }),
+      ).toBe(
+        "Không thể lưu cấu hình cục bộ ([REDACTED]). Mọi thay đổi chưa lưu đã được hoàn tác.",
+      );
+      expect(
+        mapErrorToMessage(ctx, { code: "ERR_UPSTREAM", message: "   " }),
+      ).toBe(LOCAL_CONFIG_SAVE_FALLBACK);
+      expect(LOCAL_CONFIG_SAVE_FALLBACK).not.toContain("{detail}");
+      expect(LOCAL_CONFIG_SAVE_FALLBACK).not.toContain("()");
+    }
+
+    expect(
+      formatLocalConfigUpstreamError(
+        "C:\\\\Users\\\\John Doe\\\\AppData\\\\Local\\\\state.json bearer TopSecret aisw_abc123",
+      ),
+    ).not.toMatch(/John Doe|TopSecret|abc123/);
+
+    expect(
+      redactSensitiveUiText(
+        "Access denied moving \\\\?\\C:\\Users\\John Doe\\AppData\\Local\\state.json (os error 5) & c:/users/Alice/config.json",
+      ),
+    ).toBe("Access denied moving [REDACTED] (os error 5) & [REDACTED]");
+
+    expect(
+      redactSensitiveUiText(
+        '{"error":"c:/users/Alice/AppData/Local/state.json and BeArEr eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjMifQ.sig"}',
+      ),
+    ).toBe('{"error":"[REDACTED] and BeArEr [REDACTED]"}');
+
+    const pathStressStart = performance.now();
+    const spaceyUserPath = `C:\\Users\\John${" ".repeat(20_000)}\\file.json (os error 5)`;
+    expect(redactSensitiveUiText(spaceyUserPath)).toBe("[REDACTED] (os error 5)");
+    expect(performance.now() - pathStressStart).toBeLessThan(250);
+
+    expect(
+      mapErrorToMessage("proxy_key_create", { code: "ERR_CONFLICT", message: "cap" }),
+    ).toBe(MESSAGES.MSG34);
+    expect(
+      mapErrorToMessage("proxy_key_create", { code: "ERR_VALIDATION", message: "bad" }),
+    ).toBe(MESSAGES.MSG33);
+    expect(
+      mapErrorToMessage("proxy_key_reveal", { code: "ERR_VALIDATION", message: "bad id" }),
+    ).toBe(MESSAGES.MSG20);
+    expect(
+      mapErrorToMessage("proxy_key_toggle", { code: "ERR_VALIDATION", message: "bad id" }),
+    ).toBe(MESSAGES.MSG20);
+    expect(
+      mapErrorToMessage("proxy_key_delete", { code: "ERR_VALIDATION", message: "bad id" }),
+    ).toBe(MESSAGES.MSG20);
+    expect(
+      mapErrorToMessage("proxy_key_rename", { code: "ERR_VALIDATION", message: MESSAGES.MSG20 }),
+    ).toBe(MESSAGES.MSG20);
+    expect(
+      mapErrorToMessage("proxy_key_rename", { code: "ERR_VALIDATION", message: "bad name" }),
+    ).toBe(MESSAGES.MSG33);
+
+    // Warning deduplication, activeAlert overlap & dismiss reconciliation
+    expect(
+      filterVisibleWarnings(
+        [MESSAGES.MSG22, MESSAGES.MSG17, MESSAGES.MSG35, MESSAGES.MSG17],
+        new Set([MESSAGES.MSG22]),
+        MESSAGES.MSG17,
+      ),
+    ).toEqual([MESSAGES.MSG35]);
+
+    const nextDismissedOnClose = collectDismissedOnAlertClose(
+      new Set<string>(),
+      MESSAGES.MSG17,
+      [MESSAGES.MSG22, MESSAGES.MSG17],
+    );
+    expect(nextDismissedOnClose.has(MESSAGES.MSG17)).toBe(true);
+
+    const reconciled = reconcileDismissedWarnings(
+      new Set([MESSAGES.MSG17, MESSAGES.MSG35]),
+      [MESSAGES.MSG35],
+    );
+    expect([...reconciled]).toEqual([MESSAGES.MSG35]);
   });
 });

@@ -12,11 +12,13 @@ import { UsageScreen } from "./screens/UsageScreen";
 import { api, extractErrorPayload, listenEvent } from "./tauri";
 import type { AppSnapshot, AppTab, WindowControlAction } from "./types";
 import {
+  collectDismissedOnAlertClose,
   filterVisibleWarnings,
   formatFailoverToast,
   formatMsg,
   formatPrimeNowError,
   mapErrorToMessage,
+  reconcileDismissedWarnings,
   redactSensitiveUiText,
 } from "./utils/messages";
 import { resolveOpsToastActivation } from "./utils/notifications";
@@ -30,15 +32,18 @@ const EMPTY_SNAPSHOT: AppSnapshot = {
   totalCodexCount: 0,
   proxyConfig: {
     bindHost: "127.0.0.1",
+    allowLan: false,
     port: 8783,
     maxBodyBytes: 67_108_864,
     failoverRemainingPct: 5,
     keyPrefix: "aisw_",
     keyLast4: "0000",
+    extraKeys: [],
   },
   proxyStatus: {
     state: "stopped",
     baseUrl: "http://127.0.0.1:8783/v1",
+    lanBaseUrls: [],
     servingAccountId: null,
     servingAccountName: null,
     error: null,
@@ -125,6 +130,16 @@ export function App() {
   const initialFocusDoneRef = useRef(false);
   const activeTabRef = useRef<AppTab>(activeTab);
   activeTabRef.current = activeTab;
+  const activeAlertRef = useRef<AlertBannerState | null>(activeAlert);
+  activeAlertRef.current = activeAlert;
+  const snapshotWarningsRef = useRef<string[]>(snapshot.warnings);
+  snapshotWarningsRef.current = snapshot.warnings;
+
+  useEffect(() => {
+    setDismissedWarnings((prev) =>
+      reconcileDismissedWarnings(prev, snapshot.warnings),
+    );
+  }, [snapshot.warnings]);
 
   const clearAlertTimer = useCallback(() => {
     if (alertTimerRef.current !== null) {
@@ -153,6 +168,16 @@ export function App() {
 
   const dismissActiveAlert = useCallback(() => {
     clearAlertTimer();
+    const closing = activeAlertRef.current;
+    if (closing) {
+      setDismissedWarnings((prev) =>
+        collectDismissedOnAlertClose(
+          prev,
+          closing.message,
+          snapshotWarningsRef.current,
+        ),
+      );
+    }
     setActiveAlert(null);
   }, [clearAlertTimer]);
 
@@ -448,8 +473,13 @@ export function App() {
   }, []);
 
   const visibleWarnings = useMemo(
-    () => filterVisibleWarnings(snapshot.warnings, dismissedWarnings),
-    [snapshot.warnings, dismissedWarnings],
+    () =>
+      filterVisibleWarnings(
+        snapshot.warnings,
+        dismissedWarnings,
+        activeAlert?.message ?? null,
+      ),
+    [snapshot.warnings, dismissedWarnings, activeAlert?.message],
   );
 
   const handleTriggerCodexRelogin = useCallback(

@@ -614,6 +614,9 @@ export function RotateKeyModal({
       <p>
         Generate a new DPAPI-encrypted proxy API key. The previous key stops working immediately for Synara Codex clients.
       </p>
+      <p className="modal-note">
+        Lưu ý: Xoay khóa chính chỉ thay thế Primary Key và giữ nguyên hoạt động của các API key phụ.
+      </p>
       {serverError ? (
         <div className="inline-alert" role="alert">
           <AlertCircle size={14} />
