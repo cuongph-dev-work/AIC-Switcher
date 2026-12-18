@@ -118,7 +118,7 @@ const OPENING_DOUBLE_QUOTE_DELIMS = new Set([
   ")",
 ]);
 const STRICT_JSON_STRING_START_DELIMS = new Set([":", ",", "[", "=", "("]);
-const DANGLING_OPENER_DELIMS = new Set(["=", ":", "[", "{", ",", "(", ";"]);
+const DANGLING_OPENER_DELIMS = new Set(["=", ":", "[", "{", ",", "(", ";", "\\"]);
 
 const IDENT_CHAR_REGEX = /^[a-zA-Z0-9_]$/;
 const ASCII_ALPHA_REGEX = /^[a-zA-Z]$/;
@@ -138,8 +138,6 @@ const MAX_JSON_NUMBER_LEN = 32;
 const MAX_NEXT_REDACTION_WRAPPER_SKIP = 8;
 const MAX_KEY_NAMESPACE_SCAN_LEN = 64;
 const MAX_NEXT_REDACTION_WS_SKIP = 8;
-const DANGLING_PROBE_TAIL_CHARS = 256;
-const DANGLING_PROBE_MAX_INDENT = 257;
 const DANGLING_PROBE_QUOTED = '"__aisw_probe__"';
 const BARE_TOKEN_PREFIX_MIN_SUFFIX: ReadonlyArray<readonly [string, number, boolean]> = [
   ["github_pat_", 12, false],
@@ -348,9 +346,13 @@ function skipHorizontalWs(input: string, pos: number): number {
   return cursor;
 }
 
-function countLeadingBackslashes(input: string, pos: number): number {
+function countLeadingBackslashes(
+  input: string,
+  pos: number,
+  limit = input.length,
+): number {
   let runEnd = pos;
-  while (runEnd < input.length && input[runEnd] === BACKSLASH_CHAR) {
+  while (runEnd < limit && input[runEnd] === BACKSLASH_CHAR) {
     runEnd += 1;
   }
   return runEnd - pos;
@@ -360,12 +362,13 @@ function escapedWsSeqLenAt(
   input: string,
   pos: number,
   letters: ReadonlySet<string>,
+  limit = input.length,
 ): number {
-  if (pos >= input.length || input[pos] !== BACKSLASH_CHAR) {
+  if (pos >= limit || input[pos] !== BACKSLASH_CHAR) {
     return 0;
   }
-  const k = countLeadingBackslashes(input, pos);
-  if (pos + k >= input.length || !letters.has(input[pos + k])) {
+  const k = countLeadingBackslashes(input, pos, limit);
+  if (pos + k >= limit || !letters.has(input[pos + k])) {
     return 0;
   }
   return k + 1;
@@ -626,7 +629,12 @@ function skipJsonWs(
       cursor += 1;
       continue;
     }
-    const seqLen = escapedWsSeqLenAt(input, cursor, ALL_ESCAPED_WS_LETTERS);
+    const seqLen = escapedWsSeqLenAt(
+      input,
+      cursor,
+      ALL_ESCAPED_WS_LETTERS,
+      limit,
+    );
     if (seqLen > 0 && cursor + seqLen <= limit) {
       cursor += seqLen;
       continue;
@@ -972,23 +980,35 @@ function endsWithOpenerBeforeQuote(input: string): boolean {
   );
 }
 
-function hasUnclosedContainer(text: string): boolean {
-  let rawBracket = 0;
-  let rawBrace = 0;
-  let qaBracket = 0;
-  let qaBrace = 0;
+function closersFromStack(stack: readonly string[]): string {
+  const takeLen = Math.min(stack.length, MAX_CONTAINER_STACK_DEPTH);
+  let out = "";
+  for (let idx = stack.length - 1; idx >= stack.length - takeLen; idx -= 1) {
+    out += stack[idx];
+  }
+  return out;
+}
+
+function collectUnclosedContainerClosers(text: string): {
+  qaClosers: string;
+  rawClosers: string;
+} {
+  const rawStack: string[] = [];
+  const qaStack: string[] = [];
   let inDouble = false;
   let escaped = false;
   for (let idx = 0; idx < text.length; idx += 1) {
     const ch = text[idx];
     if (ch === "[") {
-      rawBracket += 1;
-    } else if (ch === "]") {
-      rawBracket = Math.max(0, rawBracket - 1);
+      rawStack.push("]");
     } else if (ch === "{") {
-      rawBrace += 1;
-    } else if (ch === "}") {
-      rawBrace = Math.max(0, rawBrace - 1);
+      rawStack.push("}");
+    } else if (
+      (ch === "]" || ch === "}") &&
+      rawStack.length > 0 &&
+      rawStack[rawStack.length - 1] === ch
+    ) {
+      rawStack.pop();
     }
     if (inDouble) {
       if (escaped) {
@@ -1002,72 +1022,48 @@ function hasUnclosedContainer(text: string): boolean {
       inDouble = true;
       escaped = false;
     } else if (ch === "[") {
-      qaBracket += 1;
-    } else if (ch === "]") {
-      qaBracket = Math.max(0, qaBracket - 1);
+      qaStack.push("]");
     } else if (ch === "{") {
-      qaBrace += 1;
-    } else if (ch === "}") {
-      qaBrace = Math.max(0, qaBrace - 1);
+      qaStack.push("}");
+    } else if (
+      (ch === "]" || ch === "}") &&
+      qaStack.length > 0 &&
+      qaStack[qaStack.length - 1] === ch
+    ) {
+      qaStack.pop();
     }
   }
-  return rawBracket > 0 || rawBrace > 0 || qaBracket > 0 || qaBrace > 0;
+  return {
+    qaClosers: closersFromStack(qaStack),
+    rawClosers: closersFromStack(rawStack),
+  };
+}
+
+function probeDanglingWithClosers(
+  parsed: string,
+  padEvenBs: boolean,
+  closers: string,
+): boolean {
+  const suffix = `${DANGLING_PROBE_QUOTED}${closers}`;
+  const probe = `${parsed}${padEvenBs ? BACKSLASH_CHAR : ""}${suffix}`;
+  const probed = scanAndRedactSecrets(probe, MAX_JSON_STRING_DEPTH);
+  return !probed.endsWith(suffix);
 }
 
 function hasDanglingSecretOpenerAtEnd(parsed: string): boolean {
   if (!endsWithOpenerBeforeQuote(parsed)) {
     return false;
   }
-  if (hasUnclosedContainer(parsed)) {
+  const trailingBs = countTrailingBackslashes(parsed, parsed.length);
+  const padEvenBs = trailingBs % 2 === 1;
+  const { qaClosers, rawClosers } = collectUnclosedContainerClosers(parsed);
+  if (probeDanglingWithClosers(parsed, padEvenBs, qaClosers)) {
     return true;
   }
-
-  let rawWsStart = parsed.length;
-  let lastNl = -1;
-  while (rawWsStart > 0 && ALL_WS_CHARS.has(parsed[rawWsStart - 1])) {
-    rawWsStart -= 1;
-    if (lastNl === -1 && LINE_BREAK_CHARS.has(parsed[rawWsStart])) {
-      lastNl = rawWsStart;
-    }
-  }
-
-  let scanStart = rawWsStart;
-  let trailingEscaped: { isEven: boolean; letter: string } | null = null;
-  while (hasAnyEscapedWsBefore(parsed, scanStart)) {
-    const letter = parsed[scanStart - 1];
-    const bs = countTrailingBackslashes(parsed, scanStart - 1);
-    if (trailingEscaped === null) {
-      trailingEscaped = { isEven: bs % 2 === 0, letter };
-    }
-    scanStart -= 1 + bs;
-  }
-
-  let tailStart = Math.max(0, scanStart - DANGLING_PROBE_TAIL_CHARS);
-  if (tailStart > 0 && tailStart < scanStart) {
-    const code = parsed.charCodeAt(tailStart);
-    if (code >= 0xdc00 && code <= 0xdfff) {
-      tailStart += 1;
-    }
-  }
-
-  let probe = parsed.slice(tailStart, scanStart);
-  if (trailingEscaped !== null) {
-    probe += (trailingEscaped.isEven ? "\\\\" : "\\") + trailingEscaped.letter;
-  }
-  if (lastNl !== -1) {
-    probe +=
-      NEWLINE_CHAR +
-      parsed.slice(
-        lastNl + 1,
-        Math.min(parsed.length, lastNl + 1 + DANGLING_PROBE_MAX_INDENT),
-      );
-  } else if (rawWsStart < parsed.length) {
-    probe += parsed[rawWsStart];
-  }
-  probe += DANGLING_PROBE_QUOTED;
-
-  const probed = scanAndRedactSecrets(probe, MAX_JSON_STRING_DEPTH);
-  return !probed.endsWith(DANGLING_PROBE_QUOTED);
+  return (
+    rawClosers !== qaClosers &&
+    probeDanglingWithClosers(parsed, padEvenBs, rawClosers)
+  );
 }
 
 function findDoubleQuotedJsonSpan(
@@ -1285,10 +1281,14 @@ interface QuoteOpener {
   openLen: number;
 }
 
-function detectQuoteOpenerAt(input: string, pos: number): QuoteOpener | null {
-  const k = countLeadingBackslashes(input, pos);
+function detectQuoteOpenerAt(
+  input: string,
+  pos: number,
+  limit = input.length,
+): QuoteOpener | null {
+  const k = countLeadingBackslashes(input, pos, limit);
   const quotePos = pos + k;
-  if (quotePos >= input.length) {
+  if (quotePos >= limit) {
     return null;
   }
   const q = input[quotePos];
@@ -1603,7 +1603,7 @@ function skipJsonStringAt(
   q: string,
   limit: number,
 ): number | null {
-  const opener = detectQuoteOpenerAt(input, pos);
+  const opener = detectQuoteOpenerAt(input, pos, limit);
   if (!opener || opener.depth !== depth || opener.q !== q) {
     return null;
   }
@@ -1618,7 +1618,7 @@ function skipJsonStringAt(
       k += 2;
       continue;
     }
-    const innerOpener = detectQuoteOpenerAt(input, k);
+    const innerOpener = detectQuoteOpenerAt(input, k, limit);
     if (innerOpener) {
       if (innerOpener.depth === depth && innerOpener.q === q) {
         return k + innerOpener.openLen <= limit ? k + innerOpener.openLen : null;
@@ -1633,7 +1633,7 @@ function skipJsonStringAt(
       continue;
     }
     if (input[k] === BACKSLASH_CHAR) {
-      k += countLeadingBackslashes(input, k);
+      k += countLeadingBackslashes(input, k, limit);
       continue;
     }
     k += 1;

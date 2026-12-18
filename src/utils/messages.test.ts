@@ -1682,6 +1682,46 @@ describe("message catalog, error mapping, and edge helpers", () => {
         'Upstream error "token\\u003dmy_secret_123 " ok',
         'Upstream error "token=[REDACTED] " ok',
       ],
+      [
+        'Upstream error "missing [ token\\u003dmy_secret_123 " ok',
+        'Upstream error "missing [ token=[REDACTED] " ok',
+      ],
+      [
+        'bad " near x_token=1 \\n Bearer \\\\" my_secret"',
+        'bad " near x_token=[REDACTED] \\n Bearer \\\\"[REDACTED]"',
+      ],
+      [
+        'bad " near x_token=1 \\n token=\\\\" my_secret"',
+        'bad " near x_token=[REDACTED] \\n token=\\\\"[REDACTED]"',
+      ],
+      [
+        'Upstream error "token\\u003dmy_secret_123 token=\\\\\\\\n\\\\\\\\t" ok',
+        'Upstream error "token=[REDACTED] token=[REDACTED]" ok',
+      ],
+      [
+        'Upstream error "token\\u003dmy_secret_123 Bearer \\\\n\\\\t" ok',
+        'Upstream error "token=[REDACTED] Bearer \\\\n\\\\t" ok',
+      ],
+      [
+        'Upstream error "token\\u003dmy_secret_123 path=C:\\\\\\\\dir\\\\\\\\" ok',
+        'Upstream error "token=[REDACTED] path=C:\\\\\\\\dir\\\\\\\\" ok',
+      ],
+      [
+        'bad " near x_token=1 \\n Bearer\\\\t" my_secret"',
+        'bad " near x_token=[REDACTED] \\n Bearer\\\\t"[REDACTED]"',
+      ],
+      [
+        'bad " near x_token=1 \\n api_key=[\\n  ", live_secret_val"\\n]',
+        'bad " near x_token=[REDACTED] \\n api_key=[REDACTED]',
+      ],
+      [
+        'bad " near \\" x_token=1 \\n api_key=[\\n  ", live_secret_val"\\n]',
+        'bad " near \\" x_token=[REDACTED] \\n api_key=[REDACTED]',
+      ],
+      [
+        'bad " near x_token=1 \\n api_key=[\\"a]b\\"\\n  ", live_secret_val"\\n]',
+        'bad " near x_token=[REDACTED] \\n api_key=[REDACTED]',
+      ],
     ] as const;
 
     for (const [input, expected] of [
@@ -1776,6 +1816,24 @@ describe("message catalog, error mapping, and edge helpers", () => {
     );
     expect(redactSensitiveUiText(tailWsOut)).toBe(tailWsOut);
     expect(performance.now() - tailWsStart).toBeLessThan(250);
+
+    const longAuthWs = `bad " near x_token=1 \\n Authorization:${" ".repeat(260)}DPoP " my_secret"`;
+    const longAuthOut = redactSensitiveUiText(longAuthWs);
+    expect(longAuthOut).toBe(
+      `bad " near x_token=[REDACTED] \\n Authorization:${" ".repeat(260)}[REDACTED]`,
+    );
+    expect(longAuthOut).not.toContain("my_secret");
+    expect(redactSensitiveUiText(longAuthOut)).toBe(longAuthOut);
+
+    const repeatedDangling =
+      'bad " near x_token=1 \\n Bearer " my_secret" '.repeat(2_000);
+    const danglingStart = performance.now();
+    const repeatedDanglingOut = redactSensitiveUiText(repeatedDangling);
+    expect(repeatedDanglingOut).not.toContain("my_secret");
+    expect(redactSensitiveUiText(repeatedDanglingOut)).toBe(
+      repeatedDanglingOut,
+    );
+    expect(performance.now() - danglingStart).toBeLessThan(250);
 
     expect(
       redactSensitiveUiText(
