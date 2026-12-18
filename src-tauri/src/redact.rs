@@ -3627,16 +3627,16 @@ fn redact_non_strict_json_string_value(
         .min(raw_inner.len());
     let p_trim = maps.start_map[trim_rel];
 
-    let mut must_use_b2 = json_spans
+    let mut must_merge_crossing = json_spans
         .iter()
         .any(|s| s.start <= p_start && s.end > p_start);
-    if !must_use_b2
+    if !must_merge_crossing
         && json_spans
             .iter()
             .any(|s| s.start > p_start && s.start < p_trim)
     {
         let tail_spans = collect_redact_at_depth_spans(&parsed[p_start..], depth + 1, strip_paths);
-        must_use_b2 = json_spans.iter().any(|s| {
+        must_merge_crossing = json_spans.iter().any(|s| {
             s.start > p_start
                 && s.start < p_trim
                 && !tail_spans
@@ -3645,15 +3645,20 @@ fn redact_non_strict_json_string_value(
         });
     }
 
-    if !must_use_b2 {
+    if !must_merge_crossing {
         let prefix_spans: Vec<RedactSpan> = json_spans
             .into_iter()
             .filter(|s| s.end <= p_start)
             .collect();
-        if all_spans_covered_by(&prefix_spans, &outer_spans) {
+        let prefix_outer_spans: Vec<RedactSpan> = outer_spans
+            .into_iter()
+            .filter(|s| s.end <= p_start)
+            .collect();
+        if all_spans_covered_by(&prefix_spans, &prefix_outer_spans) {
             return None;
         }
-        let prefix_redacted = merge_and_apply_spans(&parsed[..p_start], prefix_spans, outer_spans);
+        let prefix_redacted =
+            merge_and_apply_spans(&parsed[..p_start], prefix_spans, prefix_outer_spans);
         let encoded_prefix = serde_json::to_string(&prefix_redacted).ok()?;
         let emitted = encoded_prefix.strip_suffix('"')?.to_string();
         *ctx = sim.sim_ctx;
@@ -3732,36 +3737,67 @@ fn try_redact_double_quoted_json_string(
         if !needs_json_isolation || raw_slice == "\"\"" {
             return None;
         }
-        let decoded_key = serde_json::from_str::<String>(raw_slice).ok()?;
-        if decoded_key.is_empty()
-            || !decoded_key.is_ascii()
-            || decoded_key.bytes().any(is_key_boundary)
-        {
-            return None;
+        let parsed = serde_json::from_str::<String>(raw_slice).ok()?;
+        if !parsed.is_empty() && parsed.is_ascii() && !parsed.bytes().any(is_key_boundary) {
+            let key_kind = classify_sensitive_key(&parsed);
+            if key_kind != SensitiveKeyKind::None {
+                let is_auth_header =
+                    ends_with_ignore_ascii_case(&parsed, AUTHORIZATION_KEY_SUFFIX);
+                let val_pos =
+                    resolve_val_pos_after_delim(input, bytes, after_ws, false, is_auth_header);
+                if let Some((next_idx, pop_count)) = try_redact_key_value_body(
+                    input,
+                    bytes,
+                    KvBodyMeta {
+                        emit_start: i,
+                        val_pos,
+                        full_key: &parsed,
+                        key_kind,
+                        key_was_quoted: true,
+                        pop_count: 0,
+                    },
+                    ctx,
+                    out,
+                ) {
+                    return Some(RedactionStep {
+                        next_idx,
+                        pop_count,
+                        preserve_ctx: false,
+                    });
+                }
+            }
         }
-        let key_kind = classify_sensitive_key(&decoded_key);
-        if key_kind == SensitiveKeyKind::None {
-            return None;
-        }
-        let is_auth_header = ends_with_ignore_ascii_case(&decoded_key, AUTHORIZATION_KEY_SUFFIX);
-        let val_pos = resolve_val_pos_after_delim(input, bytes, after_ws, false, is_auth_header);
-        return try_redact_key_value_body(
-            input,
-            bytes,
-            KvBodyMeta {
-                emit_start: i,
-                val_pos,
-                full_key: &decoded_key,
-                key_kind,
-                key_was_quoted: true,
+        let strict_start =
+            !ctx.quote_stack.contains(&(b'"', 0)) && is_strict_json_string_start(bytes, i);
+        if !strict_start {
+            let res = redact_non_strict_json_string_value(
+                input,
+                JsonSpanCandidate {
+                    start: i,
+                    cursor,
+                    after_end,
+                },
+                &parsed,
+                depth,
+                strip_paths,
+                ctx,
+            )?;
+            out.push_str(&res.emitted);
+            return Some(RedactionStep {
+                next_idx: res.next_idx,
                 pop_count: 0,
-            },
-            ctx,
-            out,
-        )
-        .map(|(next_idx, pop_count)| RedactionStep {
-            next_idx,
-            pop_count,
+                preserve_ctx: res.preserve_ctx,
+            });
+        }
+        let redacted = redact_at_depth(&parsed, depth + 1, strip_paths);
+        if redacted == parsed {
+            return None;
+        }
+        let encoded = serde_json::to_string(&redacted).ok()?;
+        out.push_str(&encoded);
+        return Some(RedactionStep {
+            next_idx: after_end,
+            pop_count: 0,
             preserve_ctx: false,
         });
     }
@@ -6645,6 +6681,36 @@ mod tests {
                 "api_key=[REDACTED]",
                 &["my_secret"][..],
             ),
+            (
+                r#"{"token\u003dSECRET_123": "ok"}"#,
+                r#"{"token=[REDACTED]": "ok"}"#,
+                &["SECRET_123"][..],
+            ),
+            (
+                r#"{"\u002d----BEGIN PRIVATE KEY-----\nMIIE_SECRET\n-----END PRIVATE KEY-----": "ok"}"#,
+                r#"{"[REDACTED_PEM]": "ok"}"#,
+                &["MIIE_SECRET"][..],
+            ),
+            (
+                r#""https:\/\/user:my_secret@host\/v1": 500"#,
+                r#""https://user:[REDACTED]@host/v1": 500"#,
+                &["my_secret"][..],
+            ),
+            (
+                r#"Failed "https:\/\/user:my_secret@host\/v1": 500"#,
+                r#"Failed "https://user:[REDACTED]@host/v1": 500"#,
+                &["my_secret"][..],
+            ),
+            (
+                r#"{"a":1,"foo\u002dbar": "api_key=SECRET"}"#,
+                r#"{"a":1,"foo\u002dbar": "api_key=[REDACTED]"}"#,
+                &["SECRET"][..],
+            ),
+            (
+                r#"{"\"foo": "api_key=SECRET"}"#,
+                r#"{"\"foo": "api_key=[REDACTED]"}"#,
+                &["SECRET"][..],
+            ),
         ];
         for (input, expected, forbidden) in secret_cases {
             let out = redact_sensitive_text(input);
@@ -6705,6 +6771,8 @@ mod tests {
             r"D:\app\tmaxToken=100",
             r#"{"ok":"line1\rmaxToken=100\tmaxToken=100"}"#,
             r#"{"public\u005fkey": "ssh-ed25519 AAAA"}"#,
+            r#"{"foo\u002dbar": "ok"}"#,
+            r#"{"a":1,"foo\u002dbar": "ok"}"#,
             r#"\"api_key=[REDACTED]\""#,
         ];
         for safe in safe_cases {
@@ -7744,6 +7812,14 @@ mod tests {
             (
                 r"C:\\Users\\Alice\\new_folder\\state.json",
                 "[REDACTED]",
+            ),
+            (
+                r#"{"C:\/Users\/Alice\/state.json": "ok"}"#,
+                r#"{"[REDACTED]": "ok"}"#,
+            ),
+            (
+                r#"{"\u0043:/Temp/secret_dir/file.txt": "ok"}"#,
+                r#"{"[REDACTED]": "ok"}"#,
             ),
         ] {
             let path_out = sanitize_config_error_detail(path_in);

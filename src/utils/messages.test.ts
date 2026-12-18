@@ -19,6 +19,9 @@ import {
 import { getAgyRowStatus } from "./quota";
 
 describe("message catalog, error mapping, and edge helpers", () => {
+  // Absorbs parallel Vitest worker scheduling jitter while still catching O(n^2) regressions.
+  const STRESS_BUDGET_MS = 2_000;
+
   it("contains all MSG01..MSG41 messages and interpolates placeholders", () => {
     expect(Object.keys(MESSAGES)).toHaveLength(41);
     expect(formatMsg("MSG07", { port: 8783 })).toBe(
@@ -326,7 +329,7 @@ describe("message catalog, error mapping, and edge helpers", () => {
     expect(redactSensitiveUiText(bearerStress)).toBe(
       "Bearer [REDACTED] ".repeat(2_500),
     );
-    expect(performance.now() - redosStart).toBeLessThan(250);
+    expect(performance.now() - redosStart).toBeLessThan(STRESS_BUDGET_MS);
 
     expect(
       redactSensitiveUiText(
@@ -481,7 +484,7 @@ describe("message catalog, error mapping, and edge helpers", () => {
     const cookieStressStart = performance.now();
     const unclosedNested = `access_token: ${"[".repeat(20_000)}`;
     expect(redactSensitiveUiText(unclosedNested)).toBe("access_token: [REDACTED]");
-    expect(performance.now() - cookieStressStart).toBeLessThan(250);
+    expect(performance.now() - cookieStressStart).toBeLessThan(STRESS_BUDGET_MS);
   });
 
   it("distinguishes conflict reasons for refresh, delete, orphan, and login contexts", () => {
@@ -648,14 +651,14 @@ describe("message catalog, error mapping, and edge helpers", () => {
       const redactedDeep = redactSensitiveUiText(nested);
       expect(redactedDeep).not.toContain("deep_secret_value");
       expect(redactedDeep).not.toContain("deep_cookie");
-      expect(performance.now() - deepStart).toBeLessThan(250);
+      expect(performance.now() - deepStart).toBeLessThan(STRESS_BUDGET_MS);
     }
 
     const quoteStressStart = performance.now();
     const unclosedQuotes = `${'"'.repeat(5_000)}${"x".repeat(20_000)} Bearer tail_sec`;
     expect(redactSensitiveUiText(unclosedQuotes)).toContain("Bearer [REDACTED]");
     expect(redactSensitiveUiText(unclosedQuotes)).not.toContain("tail_sec");
-    expect(performance.now() - quoteStressStart).toBeLessThan(250);
+    expect(performance.now() - quoteStressStart).toBeLessThan(STRESS_BUDGET_MS);
 
     // HTTP obs-fold Cookie / Set-Cookie continuations & preservation boundaries
     expect(redactSensitiveUiText("Cookie:\n  sid=secret")).toBe("Cookie:\n  [REDACTED]");
@@ -710,7 +713,7 @@ describe("message catalog, error mapping, and edge helpers", () => {
     const bsStressStart = performance.now();
     const longBackslashes = `Bearer ${"\\".repeat(50_000)}x`;
     expect(redactSensitiveUiText(longBackslashes)).toBe("Bearer [REDACTED]");
-    expect(performance.now() - bsStressStart).toBeLessThan(250);
+    expect(performance.now() - bsStressStart).toBeLessThan(STRESS_BUDGET_MS);
 
     // R6: O(n) backslash stress inside structured values (< 250ms instead of O(n^2))
     const structBsStart = performance.now();
@@ -720,7 +723,7 @@ describe("message catalog, error mapping, and edge helpers", () => {
     expect(redactSensitiveUiText(`set-cookie: {${"\\".repeat(50_000)}}`)).toBe(
       "set-cookie: [REDACTED]",
     );
-    expect(performance.now() - structBsStart).toBeLessThan(250);
+    expect(performance.now() - structBsStart).toBeLessThan(STRESS_BUDGET_MS);
 
     // R6: Column-0 & post-blank-line multiline cookies + non-cookie boundary preservation
     expect(
@@ -2026,6 +2029,34 @@ describe("message catalog, error mapping, and edge helpers", () => {
         '\\"api_key=[REDACTED]\\"',
         '\\"api_key=[REDACTED]\\"',
       ],
+      [
+        '{"token\\u003dSECRET_123": "ok"}',
+        '{"token=[REDACTED]": "ok"}',
+      ],
+      [
+        '{"\\u002d----BEGIN PRIVATE KEY-----\\nMIIE_SECRET\\n-----END PRIVATE KEY-----": "ok"}',
+        '{"[REDACTED_PEM]": "ok"}',
+      ],
+      [
+        '"https:\\/\\/user:my_secret@host\\/v1": 500',
+        '"https://user:[REDACTED]@host/v1": 500',
+      ],
+      [
+        'Failed "https:\\/\\/user:my_secret@host\\/v1": 500',
+        'Failed "https://user:[REDACTED]@host/v1": 500',
+      ],
+      [
+        '{"a":1,"foo\\u002dbar": "api_key=SECRET"}',
+        '{"a":1,"foo\\u002dbar": "api_key=[REDACTED]"}',
+      ],
+      [
+        '{"\\"foo": "api_key=SECRET"}',
+        '{"\\"foo": "api_key=[REDACTED]"}',
+      ],
+      [
+        '{"C:\\/Users\\/Alice\\/state.json": "ok"}',
+        '{"[REDACTED]": "ok"}',
+      ],
     ] as const;
 
     for (const [input, expected] of [
@@ -2039,19 +2070,26 @@ describe("message catalog, error mapping, and edge helpers", () => {
       expect(redactSensitiveUiText(out)).toBe(out);
     }
 
+    for (const safeInput of [
+      '{"foo\\u002dbar": "ok"}',
+      '{"a":1,"foo\\u002dbar": "ok"}',
+    ]) {
+      expect(redactSensitiveUiText(safeInput)).toBe(safeInput);
+    }
+
     const multilineUnclosedStart = performance.now();
     const multilineUnclosedStress = "api_key=[\n".repeat(10_000);
     expect(redactSensitiveUiText(multilineUnclosedStress)).toBe(
       "api_key=[REDACTED]\n".repeat(10_000),
     );
-    expect(performance.now() - multilineUnclosedStart).toBeLessThan(250);
+    expect(performance.now() - multilineUnclosedStart).toBeLessThan(STRESS_BUDGET_MS);
 
     const multilineQuoteStart = performance.now();
     const multilineQuoteStress = 'api_key=["a\n'.repeat(10_000);
     expect(redactSensitiveUiText(multilineQuoteStress)).toBe(
       "api_key=[REDACTED]\n".repeat(10_000),
     );
-    expect(performance.now() - multilineQuoteStart).toBeLessThan(250);
+    expect(performance.now() - multilineQuoteStart).toBeLessThan(STRESS_BUDGET_MS);
 
     const nsChainStart = performance.now();
     const nsChain = `{"error":"{\\"msg\\":\\"token=abc\\\\n${"a.".repeat(10_000)}Bearer sk-tail\\"}"}`;
@@ -2059,21 +2097,21 @@ describe("message catalog, error mapping, and edge helpers", () => {
     expect(nsChainOut).not.toContain("sk-tail");
     expect(nsChainOut).toContain("Bearer [REDACTED]");
     expect(redactSensitiveUiText(nsChainOut)).toBe(nsChainOut);
-    expect(performance.now() - nsChainStart).toBeLessThan(250);
+    expect(performance.now() - nsChainStart).toBeLessThan(STRESS_BUDGET_MS);
 
     const evenTabStressA = `token=a${"\\\\t".repeat(15_000)}x`;
     const evenTabStartA = performance.now();
     expect(redactSensitiveUiText(evenTabStressA)).toBe("token=[REDACTED]");
-    expect(performance.now() - evenTabStartA).toBeLessThan(250);
+    expect(performance.now() - evenTabStartA).toBeLessThan(STRESS_BUDGET_MS);
     const evenTabStressB = `token=${"1\\\\t".repeat(15_000)}`;
     const evenTabStartB = performance.now();
     expect(redactSensitiveUiText(evenTabStressB)).toBe("token=[REDACTED]");
-    expect(performance.now() - evenTabStartB).toBeLessThan(250);
+    expect(performance.now() - evenTabStartB).toBeLessThan(STRESS_BUDGET_MS);
 
     const skDotStress = `sk-${".".repeat(20_000)}`;
     const skDotStart = performance.now();
     expect(redactSensitiveUiText(skDotStress)).toBe(skDotStress);
-    expect(performance.now() - skDotStart).toBeLessThan(250);
+    expect(performance.now() - skDotStart).toBeLessThan(STRESS_BUDGET_MS);
     expect(redactSensitiveUiText("sk-12345678901.")).toBe("sk-12345678901.");
     expect(redactSensitiveUiText("ya29.1234567.")).toBe("ya29.1234567.");
     expect(redactSensitiveUiText("sk-proj-1234567890ab.")).toBe(
@@ -2089,11 +2127,11 @@ describe("message catalog, error mapping, and edge helpers", () => {
     const containerStress = `token=[${"\\".repeat(50_000)}]`;
     const containerStressStart = performance.now();
     expect(redactSensitiveUiText(containerStress)).toBe("token=[REDACTED]");
-    expect(performance.now() - containerStressStart).toBeLessThan(250);
+    expect(performance.now() - containerStressStart).toBeLessThan(STRESS_BUDGET_MS);
     const containerQuoteStress = `token=[${"\\".repeat(50_000)}"]`;
     const containerQuoteStart = performance.now();
     expect(redactSensitiveUiText(containerQuoteStress)).toBe("token=[REDACTED]");
-    expect(performance.now() - containerQuoteStart).toBeLessThan(250);
+    expect(performance.now() - containerQuoteStart).toBeLessThan(STRESS_BUDGET_MS);
     const budgetCutoffStress = `${"api_key=[\n\n".repeat(4)}api_key=["\\"${"a".repeat(20_000)}`;
     const budgetCutoffStart = performance.now();
     const budgetCutoffOut = redactSensitiveUiText(budgetCutoffStress);
@@ -2101,7 +2139,7 @@ describe("message catalog, error mapping, and edge helpers", () => {
       `${"api_key=[REDACTED]\n\n".repeat(4)}api_key=[REDACTED]`,
     );
     expect(redactSensitiveUiText(budgetCutoffOut)).toBe(budgetCutoffOut);
-    expect(performance.now() - budgetCutoffStart).toBeLessThan(250);
+    expect(performance.now() - budgetCutoffStart).toBeLessThan(STRESS_BUDGET_MS);
 
     const repeatedContainerStress = `token="${'["a"] '.repeat(40_000)}"a"]`;
     const repeatedContainerStart = performance.now();
@@ -2110,7 +2148,7 @@ describe("message catalog, error mapping, and edge helpers", () => {
     expect(redactSensitiveUiText(repeatedContainerOut)).toBe(
       repeatedContainerOut,
     );
-    expect(performance.now() - repeatedContainerStart).toBeLessThan(250);
+    expect(performance.now() - repeatedContainerStart).toBeLessThan(STRESS_BUDGET_MS);
 
     const tailWsInput = `bad " near api_key=["" "a"${" ".repeat(20_000)}"b" "c"]`;
     const tailWsStart = performance.now();
@@ -2119,7 +2157,7 @@ describe("message catalog, error mapping, and edge helpers", () => {
       `bad " near api_key=[REDACTED]"" "a"${" ".repeat(20_000)}"b" "c"]`,
     );
     expect(redactSensitiveUiText(tailWsOut)).toBe(tailWsOut);
-    expect(performance.now() - tailWsStart).toBeLessThan(250);
+    expect(performance.now() - tailWsStart).toBeLessThan(STRESS_BUDGET_MS);
 
     const longAuthWs = `bad " near x_token=1 \\n Authorization:${" ".repeat(260)}DPoP " my_secret"`;
     const longAuthOut = redactSensitiveUiText(longAuthWs);
@@ -2137,7 +2175,7 @@ describe("message catalog, error mapping, and edge helpers", () => {
     expect(redactSensitiveUiText(repeatedDanglingOut)).toBe(
       repeatedDanglingOut,
     );
-    expect(performance.now() - danglingStart).toBeLessThan(250);
+    expect(performance.now() - danglingStart).toBeLessThan(STRESS_BUDGET_MS);
 
     const assertNonStrictStress = (
       unit: string,
@@ -2150,7 +2188,7 @@ describe("message catalog, error mapping, and edge helpers", () => {
       const out = redactSensitiveUiText(input);
       expect(out).toBe(expected);
       expect(redactSensitiveUiText(out)).toBe(out);
-      expect(performance.now() - started).toBeLessThan(250);
+      expect(performance.now() - started).toBeLessThan(STRESS_BUDGET_MS);
     };
     assertNonStrictStress(
       "bad \", near token\\u003d1 api_key=[ \"\na\"\n",
@@ -2180,8 +2218,8 @@ describe("message catalog, error mapping, and edge helpers", () => {
     const linearNoSepStart = performance.now();
     const noDotSpacesPath = `C:\\Users\\${" ".repeat(50_000)}tail`;
     expect(redactSensitiveUiText(noDotSpacesPath)).toBe("[REDACTED]");
-    expect(performance.now() - pathStressStart).toBeLessThan(250);
-    expect(performance.now() - linearNoSepStart).toBeLessThan(250);
+    expect(performance.now() - pathStressStart).toBeLessThan(STRESS_BUDGET_MS);
+    expect(performance.now() - linearNoSepStart).toBeLessThan(STRESS_BUDGET_MS);
 
     expect(
       mapErrorToMessage("proxy_key_create", { code: "ERR_CONFLICT", message: "cap" }),

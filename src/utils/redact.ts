@@ -1105,31 +1105,37 @@ function redactNonStrictJsonStringValue(
   );
   const pTrim = maps.startMap[trimRel];
 
-  let mustUseB2 = jsonSpans.some((s) => s.start <= pStart && s.end > pStart);
-  if (
-    !mustUseB2 &&
-    jsonSpans.some((s) => s.start > pStart && s.start < pTrim)
-  ) {
-    const tailSpans = collectRedactAtDepthSpans(parsed.slice(pStart), depth + 1);
-    mustUseB2 = jsonSpans.some(
-      (s) =>
-        s.start > pStart &&
-        s.start < pTrim &&
-        !tailSpans.some(
-          (ts) => pStart + ts.start === s.start && pStart + ts.end === s.end,
-        ),
-    );
-  }
+  let mustMergeCrossing = jsonSpans.some(
+    (s) => s.start <= pStart && s.end > pStart,
+  );
+  let resolvedMustMergeCrossing =
+    mustMergeCrossing ||
+    (jsonSpans.some((s) => s.start > pStart && s.start < pTrim) &&
+      (() => {
+        const tailSpans = collectRedactAtDepthSpans(
+          parsed.slice(pStart),
+          depth + 1,
+        );
+        return jsonSpans.some(
+          (s) =>
+            s.start > pStart &&
+            s.start < pTrim &&
+            !tailSpans.some(
+              (ts) => pStart + ts.start === s.start && pStart + ts.end === s.end,
+            ),
+        );
+      })());
 
-  if (!mustUseB2) {
+  if (!resolvedMustMergeCrossing) {
     const prefixSpans = jsonSpans.filter((s) => s.end <= pStart);
-    if (allSpansCoveredBy(prefixSpans, outerSpans)) {
+    const prefixOuterSpans = outerSpans.filter((s) => s.end <= pStart);
+    if (allSpansCoveredBy(prefixSpans, prefixOuterSpans)) {
       return null;
     }
     const prefixRedacted = mergeAndApplySpans(
       parsed.slice(0, pStart),
       prefixSpans,
-      outerSpans,
+      prefixOuterSpans,
     );
     const encodedPrefix = JSON.stringify(prefixRedacted).slice(0, -1);
     copyScanContext(ctx, sim.simCtx);
@@ -1209,37 +1215,57 @@ function tryRedactDoubleQuotedStringValue(
     if (!needsJsonIsolation || rawSlice === '""') {
       return null;
     }
-    let decodedKey: unknown;
+    let parsed: unknown;
     try {
-      decodedKey = JSON.parse(rawSlice);
+      parsed = JSON.parse(rawSlice);
     } catch {
       return null;
     }
-    if (
-      typeof decodedKey !== "string" ||
-      decodedKey.length === 0 ||
-      !/^[A-Za-z0-9_-]+$/.test(decodedKey)
-    ) {
+    if (typeof parsed !== "string") {
       return null;
     }
-    const keyKind = classifySensitiveKey(decodedKey);
-    if (keyKind === "none") {
+    if (parsed.length > 0 && /^[A-Za-z0-9_-]+$/.test(parsed)) {
+      const keyKind = classifySensitiveKey(parsed);
+      if (keyKind !== "none") {
+        const kvStep = tryRedactKeyValueBody(
+          input,
+          i,
+          {
+            pos: afterWs,
+            fullKey: parsed,
+            keyKind,
+            keyWasQuoted: true,
+            allowDoubleTab: false,
+          },
+          ctx.quoteStack,
+          ctx.containerStack,
+          ctx.multilineFailBudget,
+        );
+        if (kvStep) {
+          return kvStep;
+        }
+      }
+    }
+    const strictStart =
+      !hasEnclosingQuote(ctx.quoteStack, '"', 0) &&
+      isStrictJsonStringStart(input, i);
+    if (!strictStart) {
+      return redactNonStrictJsonStringValue(
+        input,
+        { start: i, cursor },
+        parsed,
+        depth,
+        ctx,
+      );
+    }
+    const redacted = redactAtDepth(parsed, depth + 1);
+    if (redacted === parsed) {
       return null;
     }
-    return tryRedactKeyValueBody(
-      input,
-      i,
-      {
-        pos: afterWs,
-        fullKey: decodedKey,
-        keyKind,
-        keyWasQuoted: true,
-        allowDoubleTab: false,
-      },
-      ctx.quoteStack,
-      ctx.containerStack,
-      ctx.multilineFailBudget,
-    );
+    return {
+      emitted: JSON.stringify(redacted),
+      nextIndex: afterEnd,
+    };
   }
   if (!isClosingDoubleQuoteBoundary(input, afterEnd)) {
     return null;
@@ -3171,8 +3197,15 @@ function jwtEndAt(input: string, i: number): number | null {
 }
 
 function bareTokenEndAt(input: string, i: number): number | null {
+  const first = input[i];
+  if (first !== "e" && first !== "g" && first !== "s" && first !== "y") {
+    return null;
+  }
   if (!isBareTokenStartBoundary(input, i)) {
     return null;
+  }
+  if (first === "e") {
+    return jwtEndAt(input, i);
   }
 
   for (const [prefix, minSuffix, allowDotOrDash] of BARE_TOKEN_PREFIX_MIN_SUFFIX) {
@@ -3197,7 +3230,7 @@ function bareTokenEndAt(input: string, i: number): number | null {
     }
   }
 
-  return jwtEndAt(input, i);
+  return null;
 }
 
 function tryRedactBareToken(input: string, i: number): ScanStepResult | null {
@@ -3205,12 +3238,34 @@ function tryRedactBareToken(input: string, i: number): ScanStepResult | null {
   return end === null ? null : { emitted: REDACT_MARKER, nextIndex: end };
 }
 
+function startsWithAsciiIgnoreCase(
+  input: string,
+  start: number,
+  lowerNeedle: string,
+): boolean {
+  if (start + lowerNeedle.length > input.length) {
+    return false;
+  }
+  for (let k = 0; k < lowerNeedle.length; k += 1) {
+    const ch = input.charCodeAt(start + k);
+    const lower = ch >= 65 && ch <= 90 ? ch + 32 : ch;
+    if (lower !== lowerNeedle.charCodeAt(k)) {
+      return false;
+    }
+  }
+  return true;
+}
+
 function findStandaloneAuthTokStart(input: string, i: number): number {
+  const first = input.charCodeAt(i);
+  if (first !== 66 && first !== 98) {
+    return -1;
+  }
   for (const scheme of STANDALONE_AUTH_SCHEMES) {
     const after = i + scheme.length;
     if (
       after >= input.length ||
-      input.slice(i, after).toLowerCase() !== scheme
+      !startsWithAsciiIgnoreCase(input, i, scheme)
     ) {
       continue;
     }
@@ -4526,6 +4581,9 @@ function findWindowsUserPathEnd(
 
 function collectWindowsPathSpans(input: string): RedactSpan[] {
   const spans: RedactSpan[] = [];
+  if (!input.includes(":")) {
+    return spans;
+  }
   WINDOWS_USER_PATH_PREFIX_REGEX.lastIndex = 0;
   let match = WINDOWS_USER_PATH_PREFIX_REGEX.exec(input);
   if (!match) {
