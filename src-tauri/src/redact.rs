@@ -3309,8 +3309,8 @@ fn collect_secret_spans(input: &str, depth: usize, strip_paths: bool) -> Vec<Red
     spans
 }
 
-fn apply_pass_and_map_spans_inner(
-    text: String,
+fn apply_pass_and_map_spans(
+    text: &str,
     orig_starts: &[usize],
     orig_ends: &[usize],
     spans: Vec<RedactSpan>,
@@ -3319,7 +3319,7 @@ fn apply_pass_and_map_spans_inner(
 ) -> (String, Vec<usize>, Vec<usize>, Vec<RedactSpan>) {
     if pass_spans.is_empty() {
         return if rebuild_text {
-            (text, orig_starts.to_vec(), orig_ends.to_vec(), spans)
+            (text.to_string(), orig_starts.to_vec(), orig_ends.to_vec(), spans)
         } else {
             (String::new(), Vec::new(), Vec::new(), spans)
         };
@@ -3403,8 +3403,8 @@ fn collect_redact_at_depth_spans(parsed: &str, depth: usize, strip_paths: bool) 
         orig_starts.extend(std::iter::repeat_n(idx, ch_len));
         orig_ends.extend(std::iter::repeat_n(idx + ch_len, ch_len));
     }
-    let (text, orig_starts, orig_ends, spans) = apply_pass_and_map_spans_inner(
-        parsed.to_string(),
+    let (text, orig_starts, orig_ends, spans) = apply_pass_and_map_spans(
+        parsed,
         &orig_starts,
         &orig_ends,
         Vec::new(),
@@ -3417,8 +3417,8 @@ fn collect_redact_at_depth_spans(parsed: &str, depth: usize, strip_paths: bool) 
     } else {
         secret_spans
     };
-    let (_, _, _, final_spans) = apply_pass_and_map_spans_inner(
-        String::new(),
+    let (_, _, _, final_spans) = apply_pass_and_map_spans(
+        "",
         &orig_starts,
         &orig_ends,
         spans,
@@ -7822,6 +7822,31 @@ mod tests {
                 r#"err="-----BEGIN PRIVATE KEY-----\nMIIE_secret_body\n-----END PRIVATE KEY-----\ntoken\u003dSECRET_1"hello""#,
                 r#"err="[REDACTED_PEM]\ntoken=[REDACTED]"hello""#,
                 &["MIIE_secret_body", "SECRET_1"][..],
+            ),
+            (
+                r#"\`token`=secret"#,
+                r#"\`token`=secret"#,
+                &[][..],
+            ),
+            (
+                r#"\`token`="secret""#,
+                r#"\`token`="secret""#,
+                &[][..],
+            ),
+            (
+                r#"`token`=secret"#,
+                r#"`token`=[REDACTED]"#,
+                &["secret"][..],
+            ),
+            (
+                r#"\\\\\\\\\\\\\\\"token\\\\\\\\\\\\\\\"=secret"#,
+                r#"\\\\\\\\\\\\\\\"token\\\\\\\\\\\\\\\"=secret"#,
+                &[][..],
+            ),
+            (
+                r#"\\\\\\\"token\\\\\\\"=secret"#,
+                r#"\\\\\\\"token\\\\\\\"=[REDACTED]"#,
+                &["secret"][..],
             ),
         ];
         for (input, expected, forbidden) in secret_cases {

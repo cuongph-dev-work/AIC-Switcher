@@ -4044,10 +4044,7 @@ function consumeOptionalClosingKeyQuote(
   }
   const closeDepth = quoteDepthFromBackslashes(openQuote.q, bs);
   const openDepth = quoteDepthFromBackslashes(openQuote.q, openQuote.escapeLen);
-  if (closeDepth !== null && closeDepth === openDepth) {
-    return pos + bs + 1;
-  }
-  return openDepth === null && bs === openQuote.escapeLen ? pos + bs + 1 : pos;
+  return closeDepth !== null && closeDepth === openDepth ? pos + bs + 1 : pos;
 }
 
 function extendAuthSchemeValueEnd(
@@ -4621,11 +4618,19 @@ function advanceScanChar(input: string, i: number, ctx: ScanContext): number {
     const escapeLen = ESCAPABLE_QUOTE_CHARS.has(ch) ? bs : 0;
     const qDepth = quoteDepthFromBackslashes(ch, bs);
     ctx.trailingBackslashes = 0;
-    const pushed =
-      qDepth !== null &&
-      updateEnclosingQuoteStack(input, i, ch, qDepth, ctx.quoteStack);
-    pruneContainerStack(ctx.containerStack, ctx.quoteStack.length);
-    ctx.openQuote = { q: ch, escapeLen, stackDepth: pushed ? qDepth : null };
+    if (qDepth !== null) {
+      const pushed = updateEnclosingQuoteStack(
+        input,
+        i,
+        ch,
+        qDepth,
+        ctx.quoteStack,
+      );
+      pruneContainerStack(ctx.containerStack, ctx.quoteStack.length);
+      ctx.openQuote = { q: ch, escapeLen, stackDepth: pushed ? qDepth : null };
+    } else {
+      ctx.openQuote = null;
+    }
   } else {
     ctx.trailingBackslashes = 0;
     updateContainerStack(ch, ctx.quoteStack.length, ctx.containerStack);
@@ -4756,7 +4761,7 @@ interface PassMapState {
   spans: RedactSpan[];
 }
 
-function applyPassAndMapSpansInner(
+function applyPassAndMapSpans(
   state: PassMapState,
   passSpans: readonly RedactSpan[],
   rebuildText: boolean,
@@ -4847,7 +4852,7 @@ function collectRedactAtDepthSpans(parsed: string, depth: number): RedactSpan[] 
     origStarts[k] = k;
     origEnds[k] = k + 1;
   }
-  const state = applyPassAndMapSpansInner(
+  const state = applyPassAndMapSpans(
     { text: parsed, origStarts, origEnds, spans: [] },
     pemSpans,
     true,
@@ -4856,7 +4861,7 @@ function collectRedactAtDepthSpans(parsed: string, depth: number): RedactSpan[] 
     collectSecretSpans(state.text, depth),
     collectWindowsPathSpans(state.text),
   );
-  return applyPassAndMapSpansInner(state, combined, false).spans;
+  return applyPassAndMapSpans(state, combined, false).spans;
 }
 
 interface JsonOffsetMap {

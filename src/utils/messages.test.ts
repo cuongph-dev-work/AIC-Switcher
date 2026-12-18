@@ -2597,6 +2597,19 @@ describe("message catalog, error mapping, and edge helpers", () => {
         'err="[REDACTED_PEM]\\ntoken=[REDACTED]"hello"',
         ["MIIE_secret_body", "SECRET_1"],
       ],
+      ['\\`token`=secret', '\\`token`=secret', []],
+      ['\\`token`="secret"', '\\`token`="secret"', []],
+      ["`token`=secret", "`token`=[REDACTED]", ["secret"]],
+      [
+        `${"\\".repeat(15)}"token${"\\".repeat(15)}"=secret`,
+        `${"\\".repeat(15)}"token${"\\".repeat(15)}"=secret`,
+        [],
+      ],
+      [
+        `${"\\".repeat(7)}"token${"\\".repeat(7)}"=secret`,
+        `${"\\".repeat(7)}"token${"\\".repeat(7)}"=[REDACTED]`,
+        ["secret"],
+      ],
     ];
     for (const [input, expected, forbidden] of decodedRegressionCases) {
       const out = redactSensitiveUiText(input);
