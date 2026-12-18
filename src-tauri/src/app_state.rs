@@ -5,18 +5,21 @@ use crate::login_watch::{
     DEFAULT_LOGIN_WATCH_TIMEOUT,
 };
 use crate::models::{
-    compute_initials, extract_semver_string, is_version_outdated, validate_account_id,
-    validate_account_name, validate_failover_pct, validate_max_body_mb, validate_proxy_port,
+    compute_initials, extract_semver_string, format_msg40, format_msg41, is_version_outdated,
+    normalize_proxy_config, validate_account_id, validate_account_name, validate_failover_pct,
+    validate_max_body_mb, validate_proxy_key_id, validate_proxy_key_name, validate_proxy_port,
     validate_weekly_threshold, AccountState, AppEventSink, AppSnapshot, AppTab, BinaryPathPatch,
-    CliSetupInfo, CliSetupSource, DeleteAccountRequest, DeleteOrphanRequest, EmptyResponse,
-    ErrorCode, ErrorPayload, FailoverReason, ImportDefaultCodexRequest, LoginStartedResponse,
-    NavigateTabEvent, OrphanScanResponse, PrimeNowAcceptedResponse, ProxyServerState,
-    RefreshAccountRequest, RefreshAllRequest, RenameAccountRequest, RevealProxyKeyResponse,
-    RotateProxyKeyResponse, SetFailoverRequest, SetPoolEnabledRequest, SetWeeklyLockRequest,
-    StartAgyLoginMode, StartAgyLoginRequest, StartCodexLoginMode, StartCodexLoginRequest,
-    StoredCodexAccount, SwapAntigravityRequest, SwapAntigravityResponse, ToolId,
-    ToolSetupsSnapshot, UpdateCliRequest, UpdateCliResponse, UpdateSettingsRequest, WeeklyLock,
-    WindowControlAction, WindowControlRequest, MSG17_CREDENTIAL_STORE, MSG20_NOT_FOUND,
+    CliSetupInfo, CliSetupSource, CreateProxyKeyRequest, CreateProxyKeyResponse,
+    DeleteAccountRequest, DeleteOrphanRequest, EmptyResponse, ErrorCode, ErrorPayload,
+    FailoverReason, ImportDefaultCodexRequest, LoginStartedResponse, NavigateTabEvent,
+    OrphanScanResponse, PrimeNowAcceptedResponse, ProxyApiKeyMeta, ProxyKeyIdRequest,
+    ProxyServerState, RefreshAccountRequest, RefreshAllRequest, RenameAccountRequest,
+    RenameProxyKeyRequest, RevealProxyKeyResponse, RotateProxyKeyResponse, SetFailoverRequest,
+    SetPoolEnabledRequest, SetProxyKeyEnabledRequest, SetWeeklyLockRequest, StartAgyLoginMode,
+    StartAgyLoginRequest, StartCodexLoginMode, StartCodexLoginRequest, StoredCodexAccount,
+    SwapAntigravityRequest, SwapAntigravityResponse, ToolId, ToolSetupsSnapshot, UpdateCliRequest,
+    UpdateCliResponse, UpdateSettingsRequest, WeeklyLock, WindowControlAction,
+    WindowControlRequest, LAN_PROXY_BIND_HOST, MSG17_CREDENTIAL_STORE, MSG20_NOT_FOUND,
     MSG30_CLI_UPDATE_BUSY,
 };
 use crate::prime::{run_prime_now_job, PrimeJobDeps, PrimeLockGuard, PrimeNowJob, PrimeTimingConfig};
@@ -38,8 +41,13 @@ use crate::win_junction::{
 };
 use crate::win_registry;
 use crate::win_vault::{
-    load_agy_cred_dpapi, load_or_init_proxy_key, read_proxy_key, restore_proxy_key_bytes,
-    rotate_proxy_key, save_agy_cred_dpapi, ProxyKeyLoaded, RotatedProxyKey,
+    create_extra_key_tx, delete_extra_key_tx, load_agy_cred_dpapi, load_extra_key_hash_locked,
+    load_keys_for_start_locked, load_or_init_proxy_key, read_proxy_key,
+    recompute_extra_key_warning_locked, restore_proxy_key_bytes, reveal_extra_key_locked,
+    rotate_primary_key_tx, rotate_proxy_key, save_agy_cred_dpapi, sha256_secret,
+    sync_boot_state_and_keys_tx, BootKeysSyncOutcome, CreateExtraKeyTxOutcome,
+    DeleteExtraKeyTxOutcome, ProxyKeyLoaded, RotatePrimaryKeyTxOutcome, RotatedProxyKey,
+    StartProxyKeysOutcome, VaultTxFailure,
 };
 use chrono::Utc;
 use std::collections::HashSet;
@@ -153,6 +161,64 @@ pub trait ProxyKeyVaultBackend: Send + Sync {
     fn read(&self, store: &Store) -> Result<String, ErrorPayload>;
     fn rotate(&self, store: &Store) -> Result<RotatedProxyKey, ErrorPayload>;
     fn restore(&self, store: &Store, prev: Option<&[u8]>) -> Result<(), ErrorPayload>;
+
+    fn sync_boot_state_and_keys(
+        &self,
+        store: &Store,
+        allow_create_primary: bool,
+    ) -> Result<BootKeysSyncOutcome, ErrorPayload> {
+        sync_boot_state_and_keys_tx(store, allow_create_primary)
+    }
+
+    fn load_keys_for_start(
+        &self,
+        store: &Store,
+        _allow_init_primary: bool,
+        extra_keys: &[ProxyApiKeyMeta],
+    ) -> Result<StartProxyKeysOutcome, ErrorPayload> {
+        let loaded = self.load_or_init(store)?;
+        let primary_key_prefix = loaded.key_prefix.clone();
+        let primary_key_last4 = loaded.key_last4.clone();
+        let primary_secret = loaded.into_secret();
+        let primary_hash = sha256_secret(&primary_secret);
+        let extra_key_warning = recompute_extra_key_warning_locked(store, extra_keys);
+        Ok(StartProxyKeysOutcome {
+            primary_secret,
+            primary_hash,
+            primary_key_prefix,
+            primary_key_last4,
+            extra_hashes: Vec::new(),
+            extra_key_warning,
+        })
+    }
+
+    fn rotate_primary_tx(&self, store: &Store) -> Result<RotatePrimaryKeyTxOutcome, VaultTxFailure> {
+        rotate_primary_key_tx(store)
+    }
+
+    fn create_extra_key_tx(
+        &self,
+        store: &Store,
+        clean_name: &str,
+    ) -> Result<CreateExtraKeyTxOutcome, VaultTxFailure> {
+        create_extra_key_tx(store, clean_name)
+    }
+
+    fn delete_extra_key_tx(
+        &self,
+        store: &Store,
+        key_id: &str,
+    ) -> Result<DeleteExtraKeyTxOutcome, VaultTxFailure> {
+        delete_extra_key_tx(store, key_id)
+    }
+
+    fn reveal_extra_key(&self, store: &Store, key_id: &str) -> Result<String, ErrorPayload> {
+        reveal_extra_key_locked(store, key_id)
+    }
+
+    fn load_extra_key_hash(&self, store: &Store, key_id: &str) -> Result<[u8; 32], ErrorPayload> {
+        load_extra_key_hash_locked(store, key_id)
+    }
 }
 
 #[derive(Default)]
@@ -170,6 +236,14 @@ impl ProxyKeyVaultBackend for RealProxyKeyVaultBackend {
     }
     fn restore(&self, store: &Store, prev: Option<&[u8]>) -> Result<(), ErrorPayload> {
         restore_proxy_key_bytes(store, prev)
+    }
+    fn load_keys_for_start(
+        &self,
+        store: &Store,
+        allow_init_primary: bool,
+        extra_keys: &[ProxyApiKeyMeta],
+    ) -> Result<StartProxyKeysOutcome, ErrorPayload> {
+        load_keys_for_start_locked(store, allow_init_primary, extra_keys)
     }
 }
 
@@ -201,12 +275,7 @@ fn is_safe_codex_junction_source(
     Ok(!(p_src.starts_with(p_accounts) || p_prep.starts_with(p_src) || p_src.starts_with(p_prep)))
 }
 
-fn sync_runtime_config_from_state(
-    runtime: &ProxyRuntimeState,
-    state: &StoredState,
-    warnings: &[String],
-) {
-    runtime.port.store(state.proxy_config.port, Ordering::Release);
+fn sync_runtime_config_from_state(runtime: &ProxyRuntimeState, state: &StoredState) {
     runtime
         .max_body_bytes
         .store(state.proxy_config.max_body_bytes as usize, Ordering::Release);
@@ -220,10 +289,6 @@ fn sync_runtime_config_from_state(
         .model_registry
         .lock()
         .unwrap_or_else(|e| e.into_inner()) = state.model_registry.models.clone();
-    *runtime
-        .startup_warnings
-        .lock()
-        .unwrap_or_else(|e| e.into_inner()) = warnings.to_vec();
 }
 
 pub struct AppController {
@@ -239,7 +304,7 @@ pub struct AppController {
     pub proxy_handle: Arc<tokio::sync::RwLock<Option<ProxyServerHandle>>>,
     pub(crate) proxy_control_lock: tokio::sync::Mutex<()>,
     pub rotate_key_lock: tokio::sync::Mutex<()>,
-    pub startup_warnings: std::sync::Mutex<Vec<String>>,
+    boot_initialized: std::sync::atomic::AtomicBool,
     pub agy_backend: Arc<dyn AgyCliBackend>,
     pub proc_backend: Arc<dyn LoginProcessBackend>,
     pub startup_backend: Arc<dyn StartupRegistryBackend>,
@@ -253,15 +318,16 @@ pub struct AppController {
 
 impl AppController {
     pub fn new(store: Store, sink: Arc<dyn AppEventSink>) -> Self {
-        let (state, initial_warnings, state_loaded) = match store.load_state_resilient() {
-            Ok(outcome) => (outcome.state, outcome.warnings, true),
-            Err(_) => (StoredState::default(), Vec::new(), false),
+        let (state, was_corrupt, state_loaded) = match store.load_state_resilient() {
+            Ok(outcome) => (outcome.state, outcome.was_corrupt, true),
+            Err(_) => (StoredState::default(), false, false),
         };
         let ops = Arc::new(crate::ops::OpsRuntime::new(
             &store,
             state_loaded.then_some(&state),
         ));
         let runtime = Arc::new(ProxyRuntimeState::from_stored(&state, String::new()));
+        runtime.set_warning_flags(|w| w.corrupt_state_warning = was_corrupt);
         let proxy_handle = Arc::new(tokio::sync::RwLock::new(None));
         Self {
             store,
@@ -276,7 +342,7 @@ impl AppController {
             proxy_handle,
             proxy_control_lock: tokio::sync::Mutex::new(()),
             rotate_key_lock: tokio::sync::Mutex::new(()),
-            startup_warnings: std::sync::Mutex::new(initial_warnings),
+            boot_initialized: std::sync::atomic::AtomicBool::new(false),
             agy_backend: Arc::new(RealAgyCliBackend),
             proc_backend: Arc::new(RealLoginProcessBackend),
             startup_backend: Arc::new(RealStartupRegistryBackend),
@@ -355,81 +421,113 @@ impl AppController {
 
     /// CMD-01: load_snapshot
     pub async fn load_snapshot(&self) -> Result<AppSnapshot, ErrorPayload> {
-        let pre_warnings = std::mem::take(
-            &mut *self
-                .startup_warnings
-                .lock()
-                .unwrap_or_else(|e| e.into_inner()),
-        );
+        let (mut state, was_boot_initialized, proxy_key_ok) = {
+            let _control = self.proxy_control_lock.lock().await;
+            let was_boot_initialized = self.boot_initialized.load(Ordering::Acquire);
+            let proxy_running = self.runtime.is_running();
 
-        let (mut state, mut warnings, proxy_key_ok) = {
-            let _rot_guard = self.rotate_key_lock.lock().await;
-            let store = self.store.clone();
-            let runtime = Arc::clone(&self.runtime);
-            let vault_backend = Arc::clone(&self.vault_backend);
-            tokio::task::spawn_blocking(move || {
-                let outcome = store
-                    .load_state_resilient()
-                    .map_err(|e| ErrorPayload::new(ErrorCode::ErrUpstream, e.to_string()))?;
-                let mut warnings = pre_warnings;
-                for w in outcome.warnings {
-                    if !warnings.contains(&w) {
-                        warnings.push(w);
-                    }
-                }
-                let mut state = outcome.state;
+            let (state, proxy_key_ok) = {
+                let _rot_guard = self.rotate_key_lock.lock().await;
+                let store = self.store.clone();
+                let runtime = Arc::clone(&self.runtime);
+                let vault_backend = Arc::clone(&self.vault_backend);
+                let allow_create_primary = !(was_boot_initialized && proxy_running);
 
-                // Initialize or read proxy-key.dpapi (graceful degrade on DPAPI error)
-                let proxy_key_ok = match vault_backend.load_or_init(&store) {
-                    Ok(loaded) => {
-                        if state.proxy_config.key_last4 != loaded.key_last4
-                            || state.proxy_config.key_prefix != loaded.key_prefix
-                        {
-                            let l4 = loaded.key_last4.clone();
-                            let pref = loaded.key_prefix.clone();
-                            let _ = store.update_state(|st| {
-                                st.proxy_config.key_last4 = l4.clone();
-                                st.proxy_config.key_prefix = pref.clone();
-                                Ok(())
-                            });
-                            state.proxy_config.key_last4 = loaded.key_last4.clone();
-                            state.proxy_config.key_prefix = loaded.key_prefix.clone();
+                let (state, proxy_key_ok, proxy_key_warning, extra_key_warning, was_corrupt) =
+                    tokio::task::spawn_blocking(move || {
+                        match vault_backend.sync_boot_state_and_keys(&store, allow_create_primary) {
+                            Ok(outcome) => Ok((
+                                outcome.state_outcome.state,
+                                outcome.proxy_key_ok,
+                                outcome.proxy_key_warning,
+                                outcome.extra_key_warning,
+                                outcome.state_outcome.was_corrupt,
+                            )),
+                            Err(_) => {
+                                let fallback = store.load_state_resilient().ok();
+                                let was_corrupt = fallback.as_ref().is_some_and(|o| o.was_corrupt);
+                                let st = fallback.map(|o| o.state).unwrap_or_default();
+                                Ok::<_, ErrorPayload>((st, false, true, false, was_corrupt))
+                            }
                         }
-                        runtime.set_api_key_secret(loaded.into_secret());
-                        true
-                    }
-                    Err(_) => {
+                    })
+                    .await
+                    .map_err(|e| ErrorPayload::new(ErrorCode::ErrUpstream, e.to_string()))??;
+
+                runtime.set_warning_flags(|w| {
+                    w.corrupt_state_warning |= was_corrupt;
+                    w.proxy_key_warning = proxy_key_warning;
+                    w.extra_key_warning = extra_key_warning;
+                });
+                sync_runtime_config_from_state(&runtime, &state);
+
+                if !was_boot_initialized {
+                    runtime.init_proxy_intent(state.settings.auto_start_proxy);
+                    runtime.clear_key_ram();
+                    self.boot_initialized.store(true, Ordering::Release);
+                    if !proxy_key_ok {
                         runtime.set_status(
                             ProxyServerState::Errored,
                             Some(MSG17_CREDENTIAL_STORE.to_string()),
                         );
-                        if !warnings.contains(&MSG17_CREDENTIAL_STORE.to_string()) {
-                            warnings.push(MSG17_CREDENTIAL_STORE.to_string());
-                        }
-                        false
                     }
-                };
+                } else if !proxy_key_ok && !proxy_running {
+                    runtime.clear_key_ram();
+                    runtime.set_status(
+                        ProxyServerState::Errored,
+                        Some(MSG17_CREDENTIAL_STORE.to_string()),
+                    );
+                }
 
-                sync_runtime_config_from_state(&runtime, &state, &warnings);
+                (state, proxy_key_ok)
+            };
 
-                Ok::<(StoredState, Vec<String>, bool), ErrorPayload>((
-                    state,
-                    warnings,
-                    proxy_key_ok,
-                ))
-            })
-            .await
-            .map_err(|e| ErrorPayload::new(ErrorCode::ErrUpstream, e.to_string()))??
+            let (eff_allow_lan, eff_port) = if proxy_running {
+                self.proxy_handle
+                    .read()
+                    .await
+                    .as_ref()
+                    .and_then(ProxyServerHandle::bound_config)
+                    .unwrap_or((state.proxy_config.allow_lan, state.proxy_config.port))
+            } else {
+                (state.proxy_config.allow_lan, state.proxy_config.port)
+            };
+
+            if eff_allow_lan {
+                let scan_started_at = std::time::Instant::now();
+                let scanned_ips =
+                    tokio::task::spawn_blocking(crate::win_lan::scan_active_lan_ipv4s)
+                        .await
+                        .unwrap_or_default();
+                let same_target =
+                    was_boot_initialized && self.runtime.current_lan_target() == (true, eff_port);
+                if same_target {
+                    self.runtime
+                        .update_lan_scan_if_fresh(eff_port, scanned_ips, scan_started_at);
+                } else {
+                    self.runtime.set_lan_state_force(
+                        true,
+                        eff_port,
+                        scanned_ips,
+                        Some(scan_started_at),
+                    );
+                }
+            } else {
+                self.runtime
+                    .set_lan_state_force(false, eff_port, Vec::new(), None);
+            }
+
+            (state, was_boot_initialized, proxy_key_ok)
         };
 
-        if state.settings.auto_start_proxy && proxy_key_ok && !self.runtime.is_running() {
-            if let Err(err) = self.start_proxy_internal(&state).await {
-                self.runtime
-                    .set_status(ProxyServerState::Errored, Some(err.message));
+        if !was_boot_initialized && state.settings.auto_start_proxy && proxy_key_ok {
+            let intent = self.runtime.current_proxy_intent();
+            if intent.desired {
+                let _ = self.start_proxy_internal(intent.epoch).await;
             }
         }
 
-        let early_snap = build_app_snapshot(&state, &self.runtime, warnings.clone());
+        let early_snap = build_app_snapshot(&state, &self.runtime, Vec::new());
         self.sink.emit_snapshot_changed(&early_snap);
         self.sink.rebuild_tray();
 
@@ -438,7 +536,7 @@ impl AppController {
         let locks = Arc::clone(&self.locks);
         let agy_backend = Arc::clone(&self.agy_backend);
         let cli_detect_backend = Arc::clone(&self.cli_detect_backend);
-        let (loaded_state, warnings) = tokio::task::spawn_blocking(move || {
+        let loaded_state = tokio::task::spawn_blocking(move || {
             // Detect CLI setups
             let detected_setups = cli_detect_backend.detect(Some(&state.tool_setups));
             if detected_setups != state.tool_setups {
@@ -530,18 +628,14 @@ impl AppController {
                                                         a.state = AccountState::Idle;
                                                     }
                                                 }
-                                            } else if !warnings
-                                                .contains(&MSG17_CREDENTIAL_STORE.to_string())
-                                            {
-                                                warnings.push(MSG17_CREDENTIAL_STORE.to_string());
+                                            } else {
+                                                runtime.set_warning_flags(|w| {
+                                                    w.agy_key_warning = true
+                                                });
                                             }
                                         }
                                         Ok(None) | Err(_) => {
-                                            if !warnings
-                                                .contains(&MSG17_CREDENTIAL_STORE.to_string())
-                                            {
-                                                warnings.push(MSG17_CREDENTIAL_STORE.to_string());
-                                            }
+                                            runtime.set_warning_flags(|w| w.agy_key_warning = true);
                                             let missing_dpapi = store
                                                 .antigravity_cred_path(&acc_id)
                                                 .map(|p| !p.exists())
@@ -570,16 +664,16 @@ impl AppController {
                 }
             }
 
-            sync_runtime_config_from_state(&runtime, &state, &warnings);
+            sync_runtime_config_from_state(&runtime, &state);
 
             let _ = scan_orphan_profile_dirs(&store, &runtime, &locks);
-            Ok::<(StoredState, Vec<String>), ErrorPayload>((state, warnings))
+            Ok::<StoredState, ErrorPayload>(state)
         })
         .await
         .map_err(|e| ErrorPayload::new(ErrorCode::ErrUpstream, e.to_string()))??;
 
         let latest_state = self.load_state_async().await.unwrap_or(loaded_state);
-        let snap = build_app_snapshot(&latest_state, &self.runtime, warnings);
+        let snap = build_app_snapshot(&latest_state, &self.runtime, Vec::new());
         self.sink.emit_snapshot_changed(&snap);
         self.sink.rebuild_tray();
         Ok(snap)
@@ -1365,43 +1459,87 @@ impl AppController {
         Ok(snap)
     }
 
-    async fn start_proxy_internal(&self, state: &StoredState) -> Result<(), ErrorPayload> {
+    async fn start_proxy_internal(&self, expected_epoch: u64) -> Result<(), ErrorPayload> {
         let _control = self.proxy_control_lock.lock().await;
-        if !self.runtime.proxy_desired.load(Ordering::Acquire) {
+        if !self.runtime.matches_proxy_intent(true, expected_epoch) {
             return Ok(());
         }
+
+        let _rot_guard = self.rotate_key_lock.lock().await;
+        if !self.runtime.matches_proxy_intent(true, expected_epoch) {
+            return Ok(());
+        }
+
+        let state = self.load_state_async().await?;
+        let port = state.proxy_config.port;
+        let allow_lan = state.proxy_config.allow_lan;
+        let configured_extra_keys = state.proxy_config.extra_keys.clone();
+
         let mut handle_guard = self.proxy_handle.write().await;
         if self.runtime.is_running()
             && handle_guard
                 .as_ref()
-                .is_some_and(|handle| handle.owns_loopback(state.proxy_config.port))
+                .is_some_and(|handle| handle.owns_listener(port, allow_lan))
         {
             return Ok(());
         }
 
-        {
-            let _rot_guard = self.rotate_key_lock.lock().await;
-            let store = self.store.clone();
-            let vault_backend = Arc::clone(&self.vault_backend);
-            let key_loaded =
-                tokio::task::spawn_blocking(move || vault_backend.load_or_init(&store))
-                    .await
-                    .map_err(|e| ErrorPayload::new(ErrorCode::ErrCredentialStore, e.to_string()))?;
-
-            match key_loaded {
-                Ok(loaded) => {
-                    self.runtime.set_api_key_secret(loaded.into_secret());
-                }
-                Err(e) => {
-                    self.runtime
-                        .set_status(ProxyServerState::Errored, Some(e.message.clone()));
-                    return Err(e);
-                }
-            }
+        if let Some(mut old_handle) = handle_guard.take() {
+            old_handle.stop().await;
+            self.runtime.clear_affinity_all();
+            self.runtime.clear_key_ram();
+            self.runtime.set_serving_id(None);
+            self.runtime.set_status(ProxyServerState::Stopped, None);
         }
 
-        let port = state.proxy_config.port;
-        self.runtime.port.store(port, Ordering::Release);
+        let store = self.store.clone();
+        let vault_backend = Arc::clone(&self.vault_backend);
+        let keys_res = tokio::task::spawn_blocking(move || {
+            vault_backend.load_keys_for_start(&store, true, &configured_extra_keys)
+        })
+        .await
+        .map_err(|e| ErrorPayload::new(ErrorCode::ErrCredentialStore, e.to_string()))?;
+
+        let keys = match keys_res {
+            Ok(loaded) => {
+                self.runtime.set_warning_flags(|w| {
+                    w.proxy_key_warning = false;
+                    w.extra_key_warning = loaded.extra_key_warning;
+                });
+                loaded
+            }
+            Err(e) => {
+                self.runtime.set_warning_flags(|w| w.proxy_key_warning = true);
+                self.runtime.clear_key_ram();
+                self.runtime.clear_affinity_all();
+                self.runtime.set_serving_id(None);
+                self.runtime
+                    .set_status(ProxyServerState::Errored, Some(e.message.clone()));
+                return Err(e);
+            }
+        };
+
+        if !self.runtime.matches_proxy_intent(true, expected_epoch) {
+            return Ok(());
+        }
+
+        if allow_lan {
+            let scan_started_at = std::time::Instant::now();
+            let scanned_ips =
+                tokio::task::spawn_blocking(crate::win_lan::scan_active_lan_ipv4s)
+                    .await
+                    .unwrap_or_default();
+            self.runtime.set_lan_state_force(
+                true,
+                port,
+                scanned_ips,
+                Some(scan_started_at),
+            );
+        } else {
+            self.runtime
+                .set_lan_state_force(false, port, Vec::new(), None);
+        }
+
         self.runtime.max_body_bytes.store(
             state.proxy_config.max_body_bytes as usize,
             Ordering::Release,
@@ -1418,30 +1556,38 @@ impl AppController {
         ) {
             Ok(rs) => rs,
             Err(e) => {
+                self.runtime.clear_key_ram();
+                self.runtime.clear_affinity_all();
+                self.runtime.set_serving_id(None);
                 self.runtime
                     .set_status(ProxyServerState::Errored, Some(e.message.clone()));
                 return Err(e);
             }
         };
 
-        if !self.runtime.proxy_desired.load(Ordering::Acquire) {
+        if !self.runtime.matches_proxy_intent(true, expected_epoch) {
             return Ok(());
         }
-        let listener = match ProxyServerHandle::bind_loopback(port).await {
+        let listener = match ProxyServerHandle::bind_for_mode(port, allow_lan).await {
             Ok(l) => l,
             Err(e) => {
+                self.runtime.clear_key_ram();
+                self.runtime.clear_affinity_all();
+                self.runtime.set_serving_id(None);
                 self.runtime
                     .set_status(ProxyServerState::Errored, Some(e.message.clone()));
                 return Err(e);
             }
         };
 
-        let server_handle = ProxyServerHandle::spawn_with_listener(listener, router_state);
-        *handle_guard = Some(server_handle);
-
+        self.runtime.set_running_keys(
+            keys.primary_secret.clone(),
+            keys.primary_hash,
+            keys.extra_hashes.clone(),
+        );
         self.runtime.set_status(ProxyServerState::Running, None);
         let eligible = crate::runtime::eligible_codex_accounts(
-            state,
+            &state,
             &self.runtime,
             &HashSet::new(),
             Utc::now(),
@@ -1453,15 +1599,17 @@ impl AppController {
             Ordering::Release,
         );
 
+        let server_handle = ProxyServerHandle::spawn_with_listener(listener, router_state);
+        *handle_guard = Some(server_handle);
+
         Ok(())
     }
 
     /// CMD-14: start_codex_proxy
     pub async fn start_codex_proxy(&self) -> Result<AppSnapshot, ErrorPayload> {
-        self.runtime.proxy_desired.store(true, Ordering::Release);
+        let my_epoch = self.runtime.set_proxy_intent(true);
+        let res = self.start_proxy_internal(my_epoch).await;
         let state = self.load_state_async().await?;
-
-        let res = self.start_proxy_internal(&state).await;
         let snap = build_app_snapshot(&state, &self.runtime, Vec::new());
         emit_snapshot_and_tray(&state, &self.runtime, self.sink.as_ref());
         res?;
@@ -1470,18 +1618,24 @@ impl AppController {
 
     /// CMD-15: stop_codex_proxy
     pub async fn stop_codex_proxy(&self) -> Result<AppSnapshot, ErrorPayload> {
-        self.runtime.proxy_desired.store(false, Ordering::Release);
-        let _control = self.proxy_control_lock.lock().await;
-        if self.runtime.proxy_desired.load(Ordering::Acquire) {
-            return self.get_snapshot().await;
+        let my_epoch = self.runtime.set_proxy_intent(false);
+        {
+            let _control = self.proxy_control_lock.lock().await;
+            if !self.runtime.matches_proxy_intent(false, my_epoch) {
+                drop(_control);
+                return self.get_snapshot().await;
+            }
+            let mut handle_guard = self.proxy_handle.write().await;
+            if let Some(mut handle) = handle_guard.take() {
+                handle.stop().await;
+            }
+            drop(handle_guard);
+            let _rot_guard = self.rotate_key_lock.lock().await;
+            self.runtime.clear_key_ram();
+            self.runtime.clear_affinity_all();
+            self.runtime.set_serving_id(None);
+            self.runtime.set_status(ProxyServerState::Stopped, None);
         }
-        let mut handle_guard = self.proxy_handle.write().await;
-        if let Some(mut handle) = handle_guard.take() {
-            handle.stop().await;
-        }
-        self.runtime.set_status(ProxyServerState::Stopped, None);
-        self.runtime.set_serving_id(None);
-        self.runtime.clear_affinity_all();
 
         let snap = self.get_snapshot().await?;
         self.sink.emit_snapshot_changed(&snap);
@@ -1489,9 +1643,17 @@ impl AppController {
         Ok(snap)
     }
 
-    pub(crate) async fn recover_proxy_listener(&self) -> Result<(), ErrorPayload> {
-        let state = self.load_state_async().await?;
-        self.start_proxy_internal(&state).await
+    pub(crate) async fn recover_proxy_listener(
+        &self,
+        expected_epoch: u64,
+    ) -> Result<(), ErrorPayload> {
+        let res = self.start_proxy_internal(expected_epoch).await;
+        if res.is_err() {
+            if let Ok(state) = self.load_state_async().await {
+                emit_snapshot_and_tray(&state, &self.runtime, self.sink.as_ref());
+            }
+        }
+        res
     }
     /// CMD-16: set_proxy_failover_threshold
     pub async fn set_proxy_failover_threshold(
@@ -1542,36 +1704,48 @@ impl AppController {
 
     /// CMD-18: rotate_proxy_api_key
     pub async fn rotate_proxy_api_key(&self) -> Result<RotateProxyKeyResponse, ErrorPayload> {
-        let _rotate_guard = self.rotate_key_lock.lock().await;
-        let store = self.store.clone();
-        let vault = Arc::clone(&self.vault_backend);
+        let (secret, updated_state) = {
+            let _control = self.proxy_control_lock.lock().await;
+            let _rotate_guard = self.rotate_key_lock.lock().await;
+            let store = self.store.clone();
+            let vault = Arc::clone(&self.vault_backend);
 
-        let (secret, updated_state) = tokio::task::spawn_blocking(move || {
-            let mut rotated = vault.rotate(&store)?;
-            let new_last4 = rotated.key_last4.clone();
-            let new_prefix = rotated.key_prefix.clone();
+            let tx_res = tokio::task::spawn_blocking(move || vault.rotate_primary_tx(&store))
+                .await
+                .map_err(|e| ErrorPayload::new(ErrorCode::ErrCredentialStore, e.to_string()))?;
 
-            let save_res = store.update_state(|st| {
-                st.proxy_config.key_last4 = new_last4;
-                st.proxy_config.key_prefix = new_prefix;
-                Ok(st.clone())
-            });
-
-            match save_res {
-                Ok(st) => {
+            match tx_res {
+                Ok(mut rotated) => {
                     let secret = std::mem::take(&mut rotated.secret);
-                    Ok((secret, st))
+                    let primary_hash = rotated.primary_hash;
+                    let was_proxy_key_errored = self.runtime.warning_flags_snapshot().proxy_key_warning;
+                    self.runtime.set_warning_flags(|w| w.proxy_key_warning = false);
+                    if self.runtime.is_running() {
+                        self.runtime
+                            .update_primary_key_in_ram(secret.clone(), primary_hash);
+                    }
+                    if self.runtime.current_status_state() == ProxyServerState::Errored
+                        && was_proxy_key_errored
+                    {
+                        self.runtime.set_status(ProxyServerState::Stopped, None);
+                        self.runtime.set_proxy_intent(false);
+                    }
+                    (secret, rotated.snapshot_state.clone())
                 }
-                Err(err) => {
-                    let _ = vault.restore(&store, rotated.previous_cipher_bytes.as_deref());
-                    Err(ErrorPayload::new(ErrorCode::ErrCredentialStore, err.to_string()))
+                Err(failure) => {
+                    if failure.double_fault {
+                        self.runtime.set_warning_flags(|w| w.proxy_key_warning = true);
+                        drop(_rotate_guard);
+                        drop(_control);
+                        if let Ok(state) = self.load_state_async().await {
+                            emit_snapshot_and_tray(&state, &self.runtime, self.sink.as_ref());
+                        }
+                    }
+                    return Err(failure.error);
                 }
             }
-        })
-        .await
-        .map_err(|e| ErrorPayload::new(ErrorCode::ErrCredentialStore, e.to_string()))??;
+        };
 
-        self.runtime.set_api_key_secret(secret.clone());
         let snap = build_app_snapshot(&updated_state, &self.runtime, Vec::new());
         emit_snapshot_and_tray(&updated_state, &self.runtime, self.sink.as_ref());
 
@@ -1579,6 +1753,238 @@ impl AppController {
             secret,
             snapshot: snap,
         })
+    }
+
+    /// CMD-37: create_proxy_api_key
+    pub async fn create_proxy_api_key(
+        &self,
+        req: CreateProxyKeyRequest,
+    ) -> Result<CreateProxyKeyResponse, ErrorPayload> {
+        let clean_name = validate_proxy_key_name(&req.name)?;
+        let (key, secret, updated_state) = {
+            let _rotate_guard = self.rotate_key_lock.lock().await;
+            let store = self.store.clone();
+            let vault = Arc::clone(&self.vault_backend);
+            let name_for_tx = clean_name.clone();
+
+            let tx_res = tokio::task::spawn_blocking(move || {
+                vault.create_extra_key_tx(&store, &name_for_tx)
+            })
+            .await
+            .map_err(|e| ErrorPayload::new(ErrorCode::ErrCredentialStore, e.to_string()))?;
+
+            match tx_res {
+                Ok(mut created) => {
+                    let secret = std::mem::take(&mut created.secret);
+                    let hash = created.key_hash;
+                    if self.runtime.is_running() {
+                        self.runtime.upsert_extra_key_hash(&created.key.id, hash);
+                    }
+                    self.runtime
+                        .set_warning_flags(|w| w.extra_key_warning = created.extra_key_warning);
+                    (created.key.clone(), secret, created.snapshot_state.clone())
+                }
+                Err(failure) => {
+                    if failure.double_fault {
+                        self.runtime.set_warning_flags(|w| w.extra_key_warning = true);
+                        drop(_rotate_guard);
+                        if let Ok(state) = self.load_state_async().await {
+                            emit_snapshot_and_tray(&state, &self.runtime, self.sink.as_ref());
+                        }
+                    }
+                    return Err(failure.error);
+                }
+            }
+        };
+
+        let snap = build_app_snapshot(&updated_state, &self.runtime, Vec::new());
+        emit_snapshot_and_tray(&updated_state, &self.runtime, self.sink.as_ref());
+        Ok(CreateProxyKeyResponse {
+            key,
+            secret,
+            snapshot: snap,
+        })
+    }
+
+    /// CMD-38: reveal_proxy_extra_key
+    pub async fn reveal_proxy_extra_key(
+        &self,
+        req: ProxyKeyIdRequest,
+    ) -> Result<RevealProxyKeyResponse, ErrorPayload> {
+        let key_id = validate_proxy_key_id(&req.key_id)?.to_string();
+        let _rotate_guard = self.rotate_key_lock.lock().await;
+        let store = self.store.clone();
+        let vault = Arc::clone(&self.vault_backend);
+        let secret = tokio::task::spawn_blocking(move || vault.reveal_extra_key(&store, &key_id))
+            .await
+            .map_err(|e| ErrorPayload::new(ErrorCode::ErrCredentialStore, e.to_string()))??;
+        Ok(RevealProxyKeyResponse { secret })
+    }
+
+    /// CMD-39: set_proxy_extra_key_enabled
+    pub async fn set_proxy_extra_key_enabled(
+        &self,
+        req: SetProxyKeyEnabledRequest,
+    ) -> Result<AppSnapshot, ErrorPayload> {
+        let key_id = validate_proxy_key_id(&req.key_id)?.to_string();
+        let updated_state = {
+            let _rotate_guard = self.rotate_key_lock.lock().await;
+            let store = self.store.clone();
+            let vault = Arc::clone(&self.vault_backend);
+            let target_id = key_id.clone();
+            let target_enabled = req.enabled;
+
+            let exists = tokio::task::spawn_blocking(move || {
+                store
+                    .inspect_state(|st| st.proxy_config.extra_keys.iter().any(|k| k.id == target_id))
+                    .map_err(|e| ErrorPayload::new(ErrorCode::ErrUpstream, format_msg40(&format!("{e:#}"))))
+            })
+            .await
+            .map_err(|e| ErrorPayload::new(ErrorCode::ErrUpstream, format_msg40(&e.to_string())))??;
+            if !exists {
+                return Err(ErrorPayload::new(ErrorCode::ErrNotFound, MSG20_NOT_FOUND));
+            }
+
+            let loaded_hash = if target_enabled {
+                let store_hash = self.store.clone();
+                let id_hash = key_id.clone();
+                let h = tokio::task::spawn_blocking(move || {
+                    vault.load_extra_key_hash(&store_hash, &id_hash)
+                })
+                .await
+                .map_err(|e| ErrorPayload::new(ErrorCode::ErrCredentialStore, e.to_string()))??;
+                Some(h)
+            } else {
+                None
+            };
+
+            let store_save = self.store.clone();
+            let id_save = key_id.clone();
+            let (updated, extra_warning) = tokio::task::spawn_blocking(move || {
+                let st = store_save
+                    .update_state(|st| {
+                        let Some(entry) =
+                            st.proxy_config.extra_keys.iter_mut().find(|k| k.id == id_save)
+                        else {
+                            return Err(anyhow::anyhow!("not_found"));
+                        };
+                        entry.enabled = target_enabled;
+                        Ok(st.clone())
+                    })
+                    .map_err(|e| {
+                        if e.to_string().contains("not_found") {
+                            ErrorPayload::new(ErrorCode::ErrNotFound, MSG20_NOT_FOUND)
+                        } else {
+                            ErrorPayload::new(ErrorCode::ErrUpstream, format_msg40(&format!("{e:#}")))
+                        }
+                    })?;
+                let warn =
+                    recompute_extra_key_warning_locked(&store_save, &st.proxy_config.extra_keys);
+                Ok::<_, ErrorPayload>((st, warn))
+            })
+            .await
+            .map_err(|e| ErrorPayload::new(ErrorCode::ErrUpstream, format_msg40(&e.to_string())))??;
+
+            if self.runtime.is_running() {
+                if let Some(h) = loaded_hash {
+                    self.runtime.upsert_extra_key_hash(&key_id, h);
+                } else {
+                    self.runtime.remove_extra_key_hash(&key_id);
+                }
+            }
+            self.runtime
+                .set_warning_flags(|w| w.extra_key_warning = extra_warning);
+            updated
+        };
+
+        let snap = build_app_snapshot(&updated_state, &self.runtime, Vec::new());
+        emit_snapshot_and_tray(&updated_state, &self.runtime, self.sink.as_ref());
+        Ok(snap)
+    }
+
+    /// CMD-40: rename_proxy_extra_key
+    pub async fn rename_proxy_extra_key(
+        &self,
+        req: RenameProxyKeyRequest,
+    ) -> Result<AppSnapshot, ErrorPayload> {
+        let key_id = validate_proxy_key_id(&req.key_id)?.to_string();
+        let clean_name = validate_proxy_key_name(&req.name)?;
+
+        let updated_state = {
+            let _rotate_guard = self.rotate_key_lock.lock().await;
+            let store = self.store.clone();
+            tokio::task::spawn_blocking(move || {
+                store
+                    .update_state(|st| {
+                        let Some(entry) =
+                            st.proxy_config.extra_keys.iter_mut().find(|k| k.id == key_id)
+                        else {
+                            return Err(anyhow::anyhow!("not_found"));
+                        };
+                        entry.name = clean_name;
+                        Ok(st.clone())
+                    })
+                    .map_err(|e| {
+                        if e.to_string().contains("not_found") {
+                            ErrorPayload::new(ErrorCode::ErrNotFound, MSG20_NOT_FOUND)
+                        } else {
+                            ErrorPayload::new(ErrorCode::ErrUpstream, format_msg40(&format!("{e:#}")))
+                        }
+                    })
+            })
+            .await
+            .map_err(|e| ErrorPayload::new(ErrorCode::ErrUpstream, format_msg40(&e.to_string())))??
+        };
+
+        let snap = build_app_snapshot(&updated_state, &self.runtime, Vec::new());
+        emit_snapshot_and_tray(&updated_state, &self.runtime, self.sink.as_ref());
+        Ok(snap)
+    }
+
+    /// CMD-41: delete_proxy_extra_key
+    pub async fn delete_proxy_extra_key(
+        &self,
+        req: ProxyKeyIdRequest,
+    ) -> Result<AppSnapshot, ErrorPayload> {
+        let key_id = validate_proxy_key_id(&req.key_id)?.to_string();
+        let updated_state = {
+            let _rotate_guard = self.rotate_key_lock.lock().await;
+            let store = self.store.clone();
+            let vault = Arc::clone(&self.vault_backend);
+            let target_id = key_id.clone();
+
+            let tx_res = tokio::task::spawn_blocking(move || {
+                vault.delete_extra_key_tx(&store, &target_id)
+            })
+            .await
+            .map_err(|e| ErrorPayload::new(ErrorCode::ErrCredentialStore, e.to_string()))?;
+
+            match tx_res {
+                Ok(deleted) => {
+                    self.runtime.remove_extra_key_hash(&key_id);
+                    self.runtime.remove_extra_key_last_used(&key_id);
+                    self.runtime
+                        .set_warning_flags(|w| w.extra_key_warning = deleted.extra_key_warning);
+                    deleted.snapshot_state
+                }
+                Err(failure) => {
+                    if failure.double_fault {
+                        self.runtime.remove_extra_key_hash(&key_id);
+                        self.runtime.remove_extra_key_last_used(&key_id);
+                        self.runtime.set_warning_flags(|w| w.extra_key_warning = true);
+                        drop(_rotate_guard);
+                        if let Ok(state) = self.load_state_async().await {
+                            emit_snapshot_and_tray(&state, &self.runtime, self.sink.as_ref());
+                        }
+                    }
+                    return Err(failure.error);
+                }
+            }
+        };
+
+        let snap = build_app_snapshot(&updated_state, &self.runtime, Vec::new());
+        emit_snapshot_and_tray(&updated_state, &self.runtime, self.sink.as_ref());
+        Ok(snap)
     }
 
     /// CMD-19: swap_antigravity_account
@@ -1948,12 +2354,50 @@ impl AppController {
         Ok(snap)
     }
 
+    async fn restore_listener_or_mark_errored(
+        &self,
+        old_port: u16,
+        old_allow_lan: bool,
+        err_msg: &str,
+    ) -> bool {
+        let Ok(listener) = ProxyServerHandle::bind_for_mode(old_port, old_allow_lan).await else {
+            let _rot_guard = self.rotate_key_lock.lock().await;
+            self.runtime.clear_key_ram();
+            self.runtime.clear_affinity_all();
+            self.runtime.set_serving_id(None);
+            self.runtime
+                .set_status(ProxyServerState::Errored, Some(err_msg.to_string()));
+            return false;
+        };
+        let Ok(router_state) = ProxyRouterState::new(
+            self.store.clone(),
+            Arc::clone(&self.runtime),
+            Arc::clone(&self.locks),
+            Arc::clone(&self.sink),
+        ) else {
+            drop(listener);
+            let _rot_guard = self.rotate_key_lock.lock().await;
+            self.runtime.clear_key_ram();
+            self.runtime.clear_affinity_all();
+            self.runtime.set_serving_id(None);
+            self.runtime
+                .set_status(ProxyServerState::Errored, Some(err_msg.to_string()));
+            return false;
+        };
+        let mut guard = self.proxy_handle.write().await;
+        *guard = Some(ProxyServerHandle::spawn_with_listener(
+            listener,
+            router_state,
+        ));
+        true
+    }
+
     /// CMD-23: update_app_settings
     pub async fn update_app_settings(
         &self,
         req: UpdateSettingsRequest,
     ) -> Result<AppSnapshot, ErrorPayload> {
-        // 1. Fail-fast validation
+        // 1. Fail-fast validation before acquiring proxy_control_lock
         if let Some(port) = req.proxy_port {
             validate_proxy_port(port)?;
         }
@@ -1963,11 +2407,10 @@ impl AppController {
             None
         };
 
-        let current_state = self.load_state_async().await?;
-
+        let initial_state = self.load_state_async().await?;
         let codex_patch = req.codex_binary_patch.clone();
         let agy_patch = req.agy_binary_patch.clone();
-        let current_setups = current_state.tool_setups.clone();
+        let current_setups = initial_state.tool_setups.clone();
 
         let (next_codex_setup, next_agy_setup) = tokio::task::spawn_blocking(move || {
             let resolve_patch = |tool_id: ToolId,
@@ -2026,63 +2469,150 @@ impl AppController {
             Ok::<(CliSetupInfo, CliSetupInfo), ErrorPayload>((c, a))
         })
         .await
-        .map_err(|e| ErrorPayload::new(ErrorCode::ErrUpstream, e.to_string()))??;
+        .map_err(|e| ErrorPayload::new(ErrorCode::ErrUpstream, format_msg40(&e.to_string())))??;
 
-        let old_port = current_state.proxy_config.port;
-        let new_port = req.proxy_port.unwrap_or(old_port);
-        let port_changed = new_port != old_port;
+        enum PendingRebind {
+            None,
+            PreBoundPortChange {
+                listener: tokio::net::TcpListener,
+                router_state: ProxyRouterState,
+            },
+            StoppedOldModeChange {
+                listener: tokio::net::TcpListener,
+                router_state: ProxyRouterState,
+            },
+        }
 
-        // 2. If port changed while proxy is running and still desired, bind new listener first under proxy_control_lock.
-        let _control = if port_changed {
-            Some(self.proxy_control_lock.lock().await)
-        } else {
-            None
+        // Hold proxy_control_lock continuously across Steps 2-5.
+        let mut _control = self.proxy_control_lock.lock().await;
+        let current_state = self.load_state_async().await?;
+        let bound_info = {
+            let guard = self.proxy_handle.read().await;
+            guard.as_ref().and_then(ProxyServerHandle::bound_config)
         };
-        let should_rebind = port_changed
-            && self.runtime.proxy_desired.load(Ordering::Acquire)
-            && !*self.runtime.subscribe_shutdown().borrow()
-            && {
-                let guard = self.proxy_handle.read().await;
-                self.runtime.is_running() && guard.is_some()
-            };
-        let pending_server_parts = if should_rebind {
-            let listener = ProxyServerHandle::bind_loopback(new_port).await?;
+        let proxy_running = self.runtime.is_running() && bound_info.is_some();
+        let (old_allow_lan, old_port) = bound_info.unwrap_or((
+            current_state.proxy_config.allow_lan,
+            current_state.proxy_config.port,
+        ));
+        let target_port = req.proxy_port.unwrap_or(old_port);
+        let target_allow_lan = req.allow_lan.unwrap_or(old_allow_lan);
+
+        // 2. Rebind active proxy listener if port or bind mode changed
+        let pending_rebind = if proxy_running && target_port != old_port {
+            let listener = ProxyServerHandle::bind_for_mode(target_port, target_allow_lan).await?;
             let router_state = ProxyRouterState::new(
                 self.store.clone(),
                 Arc::clone(&self.runtime),
                 Arc::clone(&self.locks),
                 Arc::clone(&self.sink),
             )?;
-            Some((listener, router_state))
+            PendingRebind::PreBoundPortChange {
+                listener,
+                router_state,
+            }
+        } else if proxy_running && target_allow_lan != old_allow_lan {
+            let old_handle = {
+                let mut guard = self.proxy_handle.write().await;
+                guard.take()
+            };
+            if let Some(mut handle) = old_handle {
+                handle.stop().await;
+            }
+            let bind_res = async {
+                let listener =
+                    ProxyServerHandle::bind_for_mode(target_port, target_allow_lan).await?;
+                let router_state = ProxyRouterState::new(
+                    self.store.clone(),
+                    Arc::clone(&self.runtime),
+                    Arc::clone(&self.locks),
+                    Arc::clone(&self.sink),
+                )?;
+                Ok::<_, ErrorPayload>((listener, router_state))
+            }
+            .await;
+
+            match bind_res {
+                Ok((listener, router_state)) => PendingRebind::StoppedOldModeChange {
+                    listener,
+                    router_state,
+                },
+                Err(bind_err) => {
+                    let restored = self
+                        .restore_listener_or_mark_errored(
+                            old_port,
+                            old_allow_lan,
+                            &bind_err.message,
+                        )
+                        .await;
+                    drop(_control);
+                    if !restored {
+                        emit_snapshot_and_tray(&current_state, &self.runtime, self.sink.as_ref());
+                    }
+                    return Err(bind_err);
+                }
+            }
         } else {
-            None
+            PendingRebind::None
         };
 
-        // 3. Apply Registry startup change if requested
+        // 3. Apply HKCU Run startup change if requested
         let old_launch = current_state.settings.launch_on_startup;
         let new_launch = req.launch_on_startup.unwrap_or(old_launch);
         let launch_changed = new_launch != old_launch;
         if launch_changed {
             let startup = Arc::clone(&self.startup_backend);
-            if let Err(e) =
+            if let Err(reg_err) =
                 tokio::task::spawn_blocking(move || startup.set_launch_on_startup(new_launch))
                     .await
-                    .map_err(|e| ErrorPayload::new(ErrorCode::ErrInvalidState, e.to_string()))
+                    .map_err(|e| ErrorPayload::new(ErrorCode::ErrUpstream, e.to_string()))
                     .and_then(|r| r)
             {
-                drop(pending_server_parts);
-                return Err(e);
+                let mut sock_rollback_ok = true;
+                match pending_rebind {
+                    PendingRebind::None => {}
+                    PendingRebind::PreBoundPortChange { listener, .. } => {
+                        drop(listener);
+                    }
+                    PendingRebind::StoppedOldModeChange { listener, .. } => {
+                        drop(listener);
+                        let msg07 = format!(
+                            "Cổng {old_port} đang được tiến trình khác sử dụng. Hãy chọn cổng khác trong Settings."
+                        );
+                        sock_rollback_ok = self
+                            .restore_listener_or_mark_errored(old_port, old_allow_lan, &msg07)
+                            .await;
+                    }
+                }
+                drop(_control);
+                if !sock_rollback_ok {
+                    emit_snapshot_and_tray(&current_state, &self.runtime, self.sink.as_ref());
+                    return Err(ErrorPayload::new(
+                        ErrorCode::ErrUpstream,
+                        format_msg41(&reg_err.message),
+                    ));
+                }
+                return Err(ErrorPayload::new(
+                    ErrorCode::ErrUpstream,
+                    format_msg40(&reg_err.message),
+                ));
             }
         }
 
-        // 4. Atomically write state.json; on failure rollback new_listener and Registry!
+        // 4. Atomically write state.json; on failure rollback new listener and HKCU Run cleanly
         let store_save = self.store.clone();
         let save_res = tokio::task::spawn_blocking(move || {
             store_save
                 .update_state(|st| {
                     st.tool_setups.codex = next_codex_setup;
                     st.tool_setups.antigravity = next_agy_setup;
-                    st.proxy_config.port = new_port;
+                    st.proxy_config.allow_lan = target_allow_lan;
+                    st.proxy_config.bind_host = if target_allow_lan {
+                        LAN_PROXY_BIND_HOST.to_string()
+                    } else {
+                        crate::models::DEFAULT_PROXY_BIND_HOST.to_string()
+                    };
+                    st.proxy_config.port = target_port;
                     if let Some(max_b) = validated_max_body_bytes {
                         st.proxy_config.max_body_bytes = max_b;
                     }
@@ -2098,65 +2628,141 @@ impl AppController {
                     if let Some(v) = req.minimize_to_tray_on_close {
                         st.settings.minimize_to_tray_on_close = v;
                     }
+                    normalize_proxy_config(&mut st.proxy_config);
                     Ok(st.clone())
                 })
-                .map_err(|e| ErrorPayload::new(ErrorCode::ErrUpstream, e.to_string()))
+                .map_err(|e| format!("{e:#}"))
         })
         .await
-        .map_err(|e| ErrorPayload::new(ErrorCode::ErrUpstream, e.to_string()))
+        .map_err(|e| e.to_string())
         .and_then(|r| r);
 
         let updated_state = match save_res {
             Ok(st) => st,
-            Err(err) => {
-                drop(pending_server_parts);
+            Err(disk_detail) => {
+                let mut reg_rollback_ok = true;
                 if launch_changed {
                     let startup = Arc::clone(&self.startup_backend);
-                    let _ = tokio::task::spawn_blocking(move || {
+                    reg_rollback_ok = tokio::task::spawn_blocking(move || {
                         startup.set_launch_on_startup(old_launch)
                     })
-                    .await;
+                    .await
+                    .ok()
+                    .and_then(Result::ok)
+                    .is_some();
                 }
-                return Err(err);
+
+                let mut sock_rollback_ok = true;
+                match pending_rebind {
+                    PendingRebind::None => {}
+                    PendingRebind::PreBoundPortChange { listener, .. } => {
+                        drop(listener);
+                    }
+                    PendingRebind::StoppedOldModeChange { listener, .. } => {
+                        drop(listener);
+                        let msg07 = format!(
+                            "Cổng {old_port} đang được tiến trình khác sử dụng. Hãy chọn cổng khác trong Settings."
+                        );
+                        sock_rollback_ok = self
+                            .restore_listener_or_mark_errored(old_port, old_allow_lan, &msg07)
+                            .await;
+                    }
+                }
+
+                drop(_control);
+                if !sock_rollback_ok {
+                    emit_snapshot_and_tray(&current_state, &self.runtime, self.sink.as_ref());
+                }
+                if reg_rollback_ok && sock_rollback_ok {
+                    return Err(ErrorPayload::new(
+                        ErrorCode::ErrUpstream,
+                        format_msg40(&disk_detail),
+                    ));
+                }
+                return Err(ErrorPayload::new(
+                    ErrorCode::ErrUpstream,
+                    format_msg41(&disk_detail),
+                ));
             }
         };
 
-        // 5. Only AFTER state.json succeeded: hot-update RAM & swap listener if port changed
+        // 5a. Stop old handle first if we pre-bound a new port
+        let new_server_parts = match pending_rebind {
+            PendingRebind::None => None,
+            PendingRebind::PreBoundPortChange {
+                listener,
+                router_state,
+            } => {
+                let old_handle = {
+                    let mut guard = self.proxy_handle.write().await;
+                    guard.take()
+                };
+                if let Some(mut old) = old_handle {
+                    old.stop().await;
+                }
+                Some((listener, router_state))
+            }
+            PendingRebind::StoppedOldModeChange {
+                listener,
+                router_state,
+            } => Some((listener, router_state)),
+        };
+
+        // 5b-1. Scan OS LAN adapters outside lan_state before activating listener
+        let (scan_started_at_opt, scanned_ips) = if target_allow_lan {
+            let started = std::time::Instant::now();
+            let ips = tokio::task::spawn_blocking(crate::win_lan::scan_active_lan_ipv4s)
+                .await
+                .unwrap_or_default();
+            (Some(started), ips)
+        } else {
+            (None, Vec::new())
+        };
+
+        // 5b-2. Reset MSG07 Errored -> Stopped and clear desired intent when changing port or allowLan
+        let port_or_mode_changed = target_port != old_port || target_allow_lan != old_allow_lan;
+        if self.runtime.current_status_state() == ProxyServerState::Errored
+            && !self.runtime.warning_flags_snapshot().proxy_key_warning
+            && port_or_mode_changed
+        {
+            let _rot_guard = self.rotate_key_lock.lock().await;
+            self.runtime.set_status(ProxyServerState::Stopped, None);
+            self.runtime.set_proxy_intent(false);
+        }
+
+        // 5b-3. Synchronize pure RAM state and lan_state before spawning new listener
         self.runtime.max_body_bytes.store(
             updated_state.proxy_config.max_body_bytes as usize,
             Ordering::Release,
         );
-        self.runtime
-            .port
-            .store(updated_state.proxy_config.port, Ordering::Release);
         self.runtime.minimize_to_tray_on_close.store(
             updated_state.settings.minimize_to_tray_on_close,
             Ordering::Release,
         );
-
-        if let Some((new_listener, router_state)) = pending_server_parts {
-            let old_handle = if self.runtime.proxy_desired.load(Ordering::Acquire)
-                && !*self.runtime.subscribe_shutdown().borrow()
-            {
-                let mut handle_guard = self.proxy_handle.write().await;
-                if self.runtime.is_running() && handle_guard.is_some() {
-                    let old_handle = handle_guard.take();
-                    let new_handle =
-                        ProxyServerHandle::spawn_with_listener(new_listener, router_state);
-                    *handle_guard = Some(new_handle);
-                    old_handle
-                } else {
-                    drop(new_listener);
-                    None
-                }
-            } else {
-                drop(new_listener);
-                None
-            };
-            if let Some(mut old) = old_handle {
-                old.stop().await;
+        if proxy_running && target_allow_lan == old_allow_lan && target_port == old_port && target_allow_lan {
+            if let Some(started) = scan_started_at_opt {
+                self.runtime
+                    .update_lan_scan_if_fresh(target_port, scanned_ips, started);
             }
+        } else {
+            self.runtime.set_lan_state_force(
+                target_allow_lan,
+                target_port,
+                scanned_ips,
+                scan_started_at_opt,
+            );
         }
+
+        // 5c. Spawn new listener if rebound
+        if let Some((new_listener, router_state)) = new_server_parts {
+            let mut guard = self.proxy_handle.write().await;
+            *guard = Some(ProxyServerHandle::spawn_with_listener(
+                new_listener,
+                router_state,
+            ));
+        }
+
+        // 5d. Release proxy_control_lock before building/emitting snapshot
         drop(_control);
 
         let snap = build_app_snapshot(&updated_state, &self.runtime, Vec::new());
@@ -2883,20 +3489,19 @@ mod tests {
 
         let sink = Arc::new(TestSink::default());
         let ctrl = AppController::new(store.clone(), sink);
-        ctrl.runtime.set_api_key_secret(init.secret.clone());
+        ctrl.runtime.set_api_key_secret_for_test(init.secret.clone());
+        ctrl.runtime.set_status(ProxyServerState::Running, None);
 
         // Lock state.json without FILE_SHARE_DELETE so MoveFileExW fails!
         let _lock = lock_file_no_delete(&store.state_path());
         let err = ctrl.rotate_proxy_api_key().await.unwrap_err();
-        assert_eq!(err.code, ErrorCode::ErrCredentialStore);
+        assert_eq!(err.code, ErrorCode::ErrUpstream);
+        assert!(err.message.contains("hoàn tác"));
         drop(_lock);
 
         // Key on disk and in RAM must still be the original secret!
         assert_eq!(read_proxy_key(&store).unwrap(), init.secret);
-        assert_eq!(
-            *ctrl.runtime.api_key_secret.read().unwrap(),
-            init.secret
-        );
+        assert_eq!(ctrl.runtime.read_primary_secret_for_diagnostics(), init.secret);
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -3237,7 +3842,7 @@ mod tests {
         });
 
         ctrl.start_codex_proxy().await.unwrap();
-        assert_eq!(ctrl.runtime.port.load(Ordering::Acquire), port1);
+        assert_eq!(ctrl.runtime.current_port(), port1);
 
         // Lock state.json so MoveFileExW fails during CMD-23
         let _lock = lock_file_no_delete(&store.state_path());
@@ -3253,7 +3858,7 @@ mod tests {
         drop(_lock);
 
         // Both port1 (proxy still running on port1) AND Registry (still disabled) must be rolled back!
-        assert_eq!(ctrl.runtime.port.load(Ordering::Acquire), port1);
+        assert_eq!(ctrl.runtime.current_port(), port1);
         assert!(
             !win_registry::is_launch_on_startup_enabled_at(
                 &test_subkey,
@@ -3313,7 +3918,8 @@ mod tests {
 
         let sink = Arc::new(TestSink::default());
         let ctrl = Arc::new(AppController::new(store.clone(), sink));
-        ctrl.runtime.set_api_key_secret(init.secret.clone());
+        ctrl.runtime.set_api_key_secret_for_test(init.secret.clone());
+        ctrl.runtime.set_status(ProxyServerState::Running, None);
 
         let mut tasks = Vec::new();
         for _ in 0..6 {
@@ -3326,7 +3932,7 @@ mod tests {
 
         let disk_secret = read_proxy_key(&store).unwrap();
         let disk_state = store.load_state_resilient().unwrap().state;
-        let ram_secret = ctrl.runtime.api_key_secret.read().unwrap().clone();
+        let ram_secret = ctrl.runtime.read_primary_secret_for_diagnostics();
         assert_eq!(ram_secret, disk_secret);
         assert_eq!(
             disk_state.proxy_config.key_last4,
@@ -3940,6 +4546,237 @@ mod tests {
             .find(|a| a.id == "default-codex")
             .unwrap();
         assert_eq!(def.email.as_deref(), Some("default.user@company.vn"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn cmd01_reload_while_running_is_idempotent_and_isolates_provider_warning() {
+        let dir = std::env::temp_dir().join(format!("aisw-cmd01-reload-{}", Uuid::new_v4()));
+        let store = Store::for_test(dir.clone()).unwrap();
+        let free = ProxyServerHandle::bind_loopback(0).await.unwrap();
+        let port = free.local_addr().unwrap().port();
+        drop(free);
+
+        let mut state = StoredState::default();
+        state.proxy_config.port = port;
+        state.settings.auto_start_proxy = true;
+        store.save_state(&state).unwrap();
+
+        let sink = Arc::new(TestSink::default());
+        let mut ctrl = AppController::new(store.clone(), sink);
+        ctrl.agy_backend = Arc::new(MockAgy::with_emails(
+            vec![Some("broken@example.com".into())],
+            None,
+        ));
+        ctrl.cli_detect_backend = Arc::new(MockCliDetect);
+        // Set AGY cred read failure via fake setups so agy_key_warning gets set
+        state.tool_setups.antigravity.detected = true;
+        state.tool_setups.antigravity.binary_path = Some(r"C:\fake\agy.exe".into());
+        store.save_state(&state).unwrap();
+
+        struct FixedAgyCliDetect(ToolSetupsSnapshot);
+        impl CliDetectBackend for FixedAgyCliDetect {
+            fn detect(&self, _prev: Option<&ToolSetupsSnapshot>) -> ToolSetupsSnapshot {
+                self.0.clone()
+            }
+        }
+        ctrl.cli_detect_backend = Arc::new(FixedAgyCliDetect(state.tool_setups.clone()));
+
+        let first = ctrl.load_snapshot().await.unwrap();
+        assert_eq!(first.proxy_status.state, ProxyServerState::Running);
+        assert!(ctrl.runtime.warning_flags_snapshot().agy_key_warning);
+        assert!(!ctrl.runtime.warning_flags_snapshot().proxy_key_warning);
+        let original_secret = ctrl.runtime.read_primary_secret_for_diagnostics();
+        assert!(original_secret.starts_with("aisw_"));
+
+        // Delete proxy-key.dpapi on disk while running and call CMD-01 again -> must NOT regenerate file or wipe key_ram!
+        fs::remove_file(store.proxy_key_path()).unwrap();
+        let reload = ctrl.load_snapshot().await.unwrap();
+        assert_eq!(reload.proxy_status.state, ProxyServerState::Running);
+        assert!(!store.proxy_key_path().exists());
+        assert!(ctrl.runtime.warning_flags_snapshot().proxy_key_warning);
+        assert_eq!(ctrl.runtime.read_primary_secret_for_diagnostics(), original_secret);
+
+        // CMD-18 rotates Primary Key: clears proxy_key_warning, KEEPS agy_key_warning!
+        let rotated = ctrl.rotate_proxy_api_key().await.unwrap();
+        assert!(!ctrl.runtime.warning_flags_snapshot().proxy_key_warning);
+        assert!(ctrl.runtime.warning_flags_snapshot().agy_key_warning);
+        assert!(rotated.snapshot.warnings.contains(&MSG17_CREDENTIAL_STORE.to_string()));
+        assert!(store.proxy_key_path().exists());
+
+        ctrl.shutdown_gracefully().await;
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn cmd23_allow_lan_rebind_and_cmd37_to_41_live_multi_key_lifecycle() {
+        let dir = std::env::temp_dir().join(format!("aisw-lan-cmd37-41-{}", Uuid::new_v4()));
+        let store = Store::for_test(dir.clone()).unwrap();
+        let free1 = ProxyServerHandle::bind_loopback(0).await.unwrap();
+        let port1 = free1.local_addr().unwrap().port();
+        drop(free1);
+
+        let mut st = StoredState::default();
+        st.proxy_config.port = port1;
+        st.proxy_config.allow_lan = false;
+        st.settings.auto_start_proxy = false;
+        store.save_state(&st).unwrap();
+
+        let sink = Arc::new(TestSink::default());
+        let mut ctrl = AppController::new(store.clone(), sink);
+        ctrl.cli_detect_backend = Arc::new(MockCliDetect);
+        ctrl.agy_backend = Arc::new(MockAgy::with_emails(vec![], None));
+        let _snap0 = ctrl.load_snapshot().await.unwrap();
+        let snap_started = ctrl.start_codex_proxy().await.unwrap();
+        assert_eq!(snap_started.proxy_status.state, ProxyServerState::Running);
+        assert!(!snap_started.proxy_config.allow_lan);
+
+        // Toggle allowLan = true on same port (Branch 2b) while running.
+        let snap_lan = ctrl
+            .update_app_settings(UpdateSettingsRequest {
+                allow_lan: Some(true),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert!(snap_lan.proxy_config.allow_lan);
+        assert_eq!(snap_lan.proxy_config.bind_host, "0.0.0.0");
+        assert!(ctrl
+            .proxy_handle
+            .read()
+            .await
+            .as_ref()
+            .unwrap()
+            .owns_listener(port1, true));
+
+        // Lock state.json -> toggling allowLan back to false fails cleanly with MSG40 and restores 0.0.0.0 listener!
+        let lock_state = lock_file_no_delete(&store.state_path());
+        let err = ctrl
+            .update_app_settings(UpdateSettingsRequest {
+                allow_lan: Some(false),
+                ..Default::default()
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::ErrUpstream);
+        assert!(err.message.contains("hoàn tác"));
+        drop(lock_state);
+        assert!(ctrl
+            .proxy_handle
+            .read()
+            .await
+            .as_ref()
+            .unwrap()
+            .owns_listener(port1, true));
+
+        // CMD-37..41 multi-key lifecycle while proxy is running
+        let created = ctrl
+            .create_proxy_api_key(CreateProxyKeyRequest {
+                name: "  Device One  ".into(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(created.key.name, "Device One");
+        let extra_secret = created.secret.clone();
+        let key_id = created.key.id.clone();
+
+        let client = reqwest::Client::new();
+        assert_eq!(
+            client
+                .get(format!("http://127.0.0.1:{port1}/v1/models"))
+                .bearer_auth(&extra_secret)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            reqwest::StatusCode::OK
+        );
+
+        // CMD-02 merges extra_key_last_used before background 60s flush!
+        let snap_after_hit = ctrl.get_snapshot().await.unwrap();
+        assert!(snap_after_hit.proxy_config.extra_keys[0].last_used_at.is_some());
+
+        // CMD-38 reveal matches secret
+        let revealed = ctrl
+            .reveal_proxy_extra_key(ProxyKeyIdRequest {
+                key_id: key_id.clone(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(revealed.into_secret(), extra_secret);
+
+        // CMD-39 disable -> HTTP immediately returns 401
+        let snap_disabled = ctrl
+            .set_proxy_extra_key_enabled(SetProxyKeyEnabledRequest {
+                key_id: key_id.clone(),
+                enabled: false,
+            })
+            .await
+            .unwrap();
+        assert!(!snap_disabled.proxy_config.extra_keys[0].enabled);
+        assert_eq!(
+            client
+                .get(format!("http://127.0.0.1:{port1}/v1/models"))
+                .bearer_auth(&extra_secret)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            reqwest::StatusCode::UNAUTHORIZED
+        );
+
+        // CMD-40 rename does not touch secret -> CMD-39 re-enable -> 200 OK
+        let snap_renamed = ctrl
+            .rename_proxy_extra_key(RenameProxyKeyRequest {
+                key_id: key_id.clone(),
+                name: "iPad Pro".into(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(snap_renamed.proxy_config.extra_keys[0].name, "iPad Pro");
+
+        let _ = ctrl
+            .set_proxy_extra_key_enabled(SetProxyKeyEnabledRequest {
+                key_id: key_id.clone(),
+                enabled: true,
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            client
+                .get(format!("http://127.0.0.1:{port1}/v1/models"))
+                .bearer_auth(&extra_secret)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            reqwest::StatusCode::OK
+        );
+
+        // CMD-41 delete -> HTTP 401 and shutdown flush never resurrects deleted key
+        let snap_deleted = ctrl
+            .delete_proxy_extra_key(ProxyKeyIdRequest {
+                key_id: key_id.clone(),
+            })
+            .await
+            .unwrap();
+        assert!(snap_deleted.proxy_config.extra_keys.is_empty());
+        assert_eq!(
+            client
+                .get(format!("http://127.0.0.1:{port1}/v1/models"))
+                .bearer_auth(&extra_secret)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            reqwest::StatusCode::UNAUTHORIZED
+        );
+
+        ctrl.shutdown_gracefully().await;
+        let final_state = store.load_state_resilient().unwrap().state;
+        assert!(final_state.proxy_config.extra_keys.is_empty());
+        assert!(ctrl.runtime.read_primary_secret_for_diagnostics().is_empty());
 
         let _ = fs::remove_dir_all(&dir);
     }

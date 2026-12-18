@@ -53,15 +53,8 @@ pub fn rebuild(app: &AppHandle) {
         return;
     };
     let tooltip = if let Some(ctrl) = app.try_state::<Arc<AppController>>() {
-        let port = ctrl
-            .runtime
-            .port
-            .load(std::sync::atomic::Ordering::Acquire);
-        let st = *ctrl
-            .runtime
-            .status_state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let port = ctrl.runtime.current_port();
+        let st = ctrl.runtime.current_status_state();
         match st {
             ProxyServerState::Running => format!("AI Switcher · Proxy running :{port}"),
             ProxyServerState::Stopped => "AI Switcher · Proxy stopped".to_string(),

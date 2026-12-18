@@ -195,15 +195,15 @@ enum Health {
 }
 
 async fn proxy_health(controller: &AppController, bind_available: &mut bool) -> Health {
-    let desired = controller.runtime.proxy_desired.load(Ordering::Acquire);
-    let port = controller.runtime.port.load(Ordering::Acquire);
+    let intent = controller.runtime.current_proxy_intent();
+    let (allow_lan, port) = controller.runtime.current_lan_target();
     let owned = {
         let guard = controller.proxy_handle.read().await;
         guard
             .as_ref()
-            .is_some_and(|handle| handle.owns_loopback(port))
+            .is_some_and(|handle| handle.owns_listener(port, allow_lan))
     };
-    if !desired {
+    if !intent.desired {
         return if owned {
             Health::Retryable
         } else {
@@ -215,7 +215,7 @@ async fn proxy_health(controller: &AppController, bind_available: &mut bool) -> 
             return Health::Terminal;
         }
         *bind_available = false;
-        if controller.recover_proxy_listener().await.is_err() {
+        if controller.recover_proxy_listener(intent.epoch).await.is_err() {
             return Health::Terminal;
         }
         // Recheck ownership and latest intent after asynchronous vault/bind work.
@@ -228,15 +228,18 @@ async fn proxy_health(controller: &AppController, bind_available: &mut bool) -> 
         .get(format!("http://127.0.0.1:{port}/health"))
         .send()
         .await;
-    if !controller.runtime.proxy_desired.load(Ordering::Acquire) {
+    if !controller.runtime.is_proxy_desired() {
         return Health::Healthy;
     }
-    let still_owned = {
-        let guard = controller.proxy_handle.read().await;
-        guard
-            .as_ref()
-            .is_some_and(|handle| handle.owns_loopback(port))
-    };
+    let (latest_allow_lan, latest_port) = controller.runtime.current_lan_target();
+    let still_owned = latest_allow_lan == allow_lan
+        && latest_port == port
+        && {
+            let guard = controller.proxy_handle.read().await;
+            guard
+                .as_ref()
+                .is_some_and(|handle| handle.owns_listener(port, allow_lan))
+        };
     if !still_owned {
         return Health::Retryable;
     }
@@ -342,6 +345,24 @@ pub(crate) async fn episode(controller: Arc<AppController>, since: Instant) {
     }
     let interruption = controller.recovery.interruption_epoch();
     set_state(&controller, RecoveryState::Checking);
+    let (lan_enabled, lan_port) = controller.runtime.current_lan_target();
+    if lan_enabled {
+        let scan_started_at = std::time::Instant::now();
+        let ips = tokio::task::spawn_blocking(crate::win_lan::scan_active_lan_ipv4s)
+            .await
+            .unwrap_or_default();
+        let urls_changed = controller
+            .runtime
+            .update_lan_scan_if_fresh(lan_port, ips, scan_started_at);
+        if urls_changed {
+            crate::runtime::emit_latest_snapshot_and_tray_async(
+                &controller.store,
+                &controller.runtime,
+                controller.sink.as_ref(),
+            )
+            .await;
+        }
+    }
     let mut bind_available = true;
     let mut targets = None;
     let mut successful = HashSet::new();
@@ -362,16 +383,16 @@ pub(crate) async fn episode(controller: Arc<AppController>, since: Instant) {
         let started = if attempt == 0 { since } else { Instant::now() };
         let check = async {
             let intent = (
-                controller.runtime.proxy_desired.load(Ordering::Acquire),
-                controller.runtime.port.load(Ordering::Acquire),
+                controller.runtime.current_proxy_intent(),
+                controller.runtime.current_lan_target(),
             );
             if proxy != Health::Terminal {
                 proxy = proxy_health(&controller, &mut bind_available).await;
             }
             let report = quota_report(&controller, started, targets.take()).await;
             let latest = (
-                controller.runtime.proxy_desired.load(Ordering::Acquire),
-                controller.runtime.port.load(Ordering::Acquire),
+                controller.runtime.current_proxy_intent(),
+                controller.runtime.current_lan_target(),
             );
             if intent != latest {
                 proxy = proxy_health(&controller, &mut bind_available).await;

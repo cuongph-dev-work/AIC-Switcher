@@ -90,7 +90,7 @@ async fn manual_stop_does_not_probe_a_foreign_listener_or_bind() {
             .is_err()
     );
     assert!(controller.proxy_handle.read().await.is_none());
-    assert!(!controller.runtime.proxy_desired.load(Ordering::Acquire));
+    assert!(!controller.runtime.is_proxy_desired());
     drop(controller);
     std::fs::remove_dir_all(dir).unwrap();
 }
@@ -100,10 +100,7 @@ async fn foreign_port_is_terminal_and_never_receives_a_key() {
     let foreign = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let (mut controller, dir) = fixture(foreign.local_addr().unwrap().port());
     Arc::get_mut(&mut controller).unwrap().vault_backend = Arc::new(FakeVault);
-    controller
-        .runtime
-        .proxy_desired
-        .store(true, Ordering::Release);
+    controller.runtime.set_proxy_intent(true);
     let mut bind = true;
     assert!(proxy_health(&controller, &mut bind).await == Health::Terminal);
     assert!(!bind);
@@ -371,20 +368,17 @@ async fn latest_stop_wins_while_recovery_is_waiting_for_the_vault() {
         entered: entered.clone(),
         release: release.clone(),
     });
-    controller
-        .runtime
-        .proxy_desired
-        .store(true, Ordering::Release);
+    let recover_epoch = controller.runtime.set_proxy_intent(true);
     let job = controller.clone();
     let recovering = tokio::spawn(async move {
-        job.recover_proxy_listener().await.unwrap();
+        job.recover_proxy_listener(recover_epoch).await.unwrap();
     });
     entered.notified().await;
     let job = controller.clone();
     let stopping = tokio::spawn(async move {
         job.stop_codex_proxy().await.unwrap();
     });
-    while controller.runtime.proxy_desired.load(Ordering::Acquire) {
+    while controller.runtime.is_proxy_desired() {
         tokio::task::yield_now().await;
     }
     *release.0.lock().unwrap() = true;

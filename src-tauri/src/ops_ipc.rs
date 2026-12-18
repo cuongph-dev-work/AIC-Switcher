@@ -1,6 +1,9 @@
 use crate::app_state::AppController;
 use crate::models::ops::*;
-use crate::models::{ErrorCode, ErrorPayload};
+use crate::models::{
+    AppSnapshot, CreateProxyKeyRequest, CreateProxyKeyResponse, ErrorCode, ErrorPayload,
+    ProxyKeyIdRequest, RenameProxyKeyRequest, RevealProxyKeyResponse, SetProxyKeyEnabledRequest,
+};
 use serde::de::DeserializeOwned;
 use std::sync::Arc;
 use tauri::{State, Url, Webview};
@@ -25,7 +28,7 @@ fn allowed_source(label: &str, window: &str, url: &Url, allow_dev: bool) -> bool
     }
 }
 
-fn authorize(webview: &Webview) -> Result<(), ErrorPayload> {
+pub(crate) fn authorize(webview: &Webview) -> Result<(), ErrorPayload> {
     let url = webview.url().map_err(|_| unauthorized())?;
     if allowed_source(
         webview.label(),
@@ -86,6 +89,19 @@ ops_command!(get_switch_detail, SwitchQuery, SwitchDetail);
 ops_command!(clear_telemetry, ClearQuery, ClearResult);
 ops_command!(export_usage, ExportQuery, ExportView);
 ops_command!(retry_wakeup, RetryQuery, Run);
+ops_command!(
+    create_proxy_api_key,
+    CreateProxyKeyRequest,
+    CreateProxyKeyResponse
+);
+ops_command!(
+    reveal_proxy_extra_key,
+    ProxyKeyIdRequest,
+    RevealProxyKeyResponse
+);
+ops_command!(set_proxy_extra_key_enabled, SetProxyKeyEnabledRequest, AppSnapshot);
+ops_command!(rename_proxy_extra_key, RenameProxyKeyRequest, AppSnapshot);
+ops_command!(delete_proxy_extra_key, ProxyKeyIdRequest, AppSnapshot);
 
 #[cfg(test)]
 mod tests {
@@ -139,6 +155,23 @@ mod tests {
                 .as_array()
                 .unwrap()
                 .contains(&serde_json::json!("legacy-commands")));
+        }
+        let perms = include_str!("../permissions/commands.toml");
+        let ops_section_start = perms.find("identifier = \"ops-commands\"").unwrap();
+        let legacy_section = &perms[..ops_section_start];
+        let ops_section = &perms[ops_section_start..];
+        for restricted in [
+            "reveal_proxy_api_key",
+            "rotate_proxy_api_key",
+            "update_app_settings",
+            "create_proxy_api_key",
+            "reveal_proxy_extra_key",
+            "set_proxy_extra_key_enabled",
+            "rename_proxy_extra_key",
+            "delete_proxy_extra_key",
+        ] {
+            assert!(!legacy_section.contains(restricted), "{restricted} in legacy-commands");
+            assert!(ops_section.contains(restricted), "{restricted} missing from ops-commands");
         }
     }
 

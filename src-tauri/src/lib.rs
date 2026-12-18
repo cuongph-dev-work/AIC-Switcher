@@ -265,15 +265,19 @@ async fn set_proxy_failover_threshold(
 
 #[tauri::command]
 async fn reveal_proxy_api_key(
+    webview: tauri::Webview,
     ctrl: State<'_, Arc<AppController>>,
 ) -> Result<RevealProxyKeyResponse, ErrorPayload> {
+    ops_ipc::authorize(&webview)?;
     ctrl.reveal_proxy_api_key().await
 }
 
 #[tauri::command]
 async fn rotate_proxy_api_key(
+    webview: tauri::Webview,
     ctrl: State<'_, Arc<AppController>>,
 ) -> Result<RotateProxyKeyResponse, ErrorPayload> {
+    ops_ipc::authorize(&webview)?;
     ctrl.rotate_proxy_api_key().await
 }
 
@@ -313,9 +317,11 @@ async fn detect_cli_setups(
 
 #[tauri::command]
 async fn update_app_settings(
+    webview: tauri::Webview,
     ctrl: State<'_, Arc<AppController>>,
     req: tauri::ipc::Request<'_>,
 ) -> Result<AppSnapshot, ErrorPayload> {
+    ops_ipc::authorize(&webview)?;
     let payload: UpdateSettingsRequest = parse_ipc_arg(req)?;
     ctrl.update_app_settings(payload).await
 }
@@ -572,6 +578,11 @@ pub fn run() {
             ops_ipc::clear_telemetry,
             ops_ipc::export_usage,
             ops_ipc::retry_wakeup,
+            ops_ipc::create_proxy_api_key,
+            ops_ipc::reveal_proxy_extra_key,
+            ops_ipc::set_proxy_extra_key_enabled,
+            ops_ipc::rename_proxy_extra_key,
+            ops_ipc::delete_proxy_extra_key,
             load_snapshot,
             get_snapshot,
             refresh_all_quotas,

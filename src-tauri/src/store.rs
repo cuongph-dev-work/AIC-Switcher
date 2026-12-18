@@ -182,6 +182,21 @@ impl Store {
         Ok(result)
     }
 
+    /// Reads state under `STATE_IO_LOCK` and writes `state.json` atomically only when `changed` is `true`.
+    pub fn update_state_if_changed<F, R>(&self, f: F) -> Result<(bool, R)>
+    where
+        F: FnOnce(&mut StoredState) -> Result<(bool, R)>,
+    {
+        let _guard = STATE_IO_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut outcome = self.load_state_resilient_unlocked()?;
+        let (changed, result) = f(&mut outcome.state)?;
+        if changed {
+            normalize_stored_state(&mut outcome.state);
+            self.save_state_unlocked(&outcome.state)?;
+        }
+        Ok((changed, result))
+    }
+
     fn load_state_resilient_unlocked(&self) -> Result<StateLoadOutcome> {
         let path = self.state_path();
         let Some(bytes) = read_file_bytes_retry(&path)? else {

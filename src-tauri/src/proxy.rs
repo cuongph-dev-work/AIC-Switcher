@@ -13,13 +13,16 @@ use crate::refresh::{
 };
 use crate::runtime::{
     apply_codex_upstream_headers, build_no_redirect_http_client, eligible_codex_accounts,
-    emit_snapshot_and_tray, parse_retry_after_secs, persist_codex_needs_login,
-    read_response_bytes_bounded, resolve_codex_config_dir, AppLocks, CodexForwardHeaders,
+    emit_latest_snapshot_and_tray_async, emit_snapshot_and_tray, parse_retry_after_secs,
+    persist_codex_needs_login, read_response_bytes_bounded, resolve_codex_config_dir, AppLocks,
+    CodexForwardHeaders, RateLimitedAuthOutcome, ValidKeyHashes,
 };
 use crate::store::{Store, StoredState};
+use crate::win_lan::{is_rfc1918_ipv4, scan_active_lan_ipv4s, unwrap_ipv4_peer};
+use crate::win_vault::sha256_secret;
 use axum::body::{Body, Bytes};
-use axum::extract::{DefaultBodyLimit, Request, State};
-use axum::http::{header, HeaderMap, HeaderName, HeaderValue, StatusCode};
+use axum::extract::{ConnectInfo, DefaultBodyLimit, Request, State};
+use axum::http::{header, HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -102,13 +105,31 @@ pub struct ProxyServerHandle {
 }
 
 impl ProxyServerHandle {
-    pub(crate) fn owns_loopback(&self, port: u16) -> bool {
-        self.address.is_some_and(|address| {
-            address.ip() == std::net::IpAddr::V4(Ipv4Addr::LOCALHOST) && address.port() == port
-        }) && self.join_handle.as_ref().is_some_and(|handle| !handle.is_finished())
+    pub(crate) fn bound_config(&self) -> Option<(bool, u16)> {
+        self.address.map(|addr| {
+            let allow_lan = addr.ip() == std::net::IpAddr::V4(Ipv4Addr::UNSPECIFIED);
+            (allow_lan, addr.port())
+        })
     }
-    pub async fn bind_loopback(port: u16) -> Result<TcpListener, ErrorPayload> {
-        let addr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port));
+
+    pub(crate) fn owns_listener(&self, port: u16, allow_lan: bool) -> bool {
+        let expected_ip = if allow_lan {
+            std::net::IpAddr::V4(Ipv4Addr::UNSPECIFIED)
+        } else {
+            std::net::IpAddr::V4(Ipv4Addr::LOCALHOST)
+        };
+        self.address
+            .is_some_and(|address| address.ip() == expected_ip && address.port() == port)
+            && self.join_handle.as_ref().is_some_and(|handle| !handle.is_finished())
+    }
+
+    pub async fn bind_for_mode(port: u16, allow_lan: bool) -> Result<TcpListener, ErrorPayload> {
+        let host = if allow_lan {
+            Ipv4Addr::UNSPECIFIED
+        } else {
+            Ipv4Addr::LOCALHOST
+        };
+        let addr = SocketAddr::V4(SocketAddrV4::new(host, port));
         TcpListener::bind(addr).await.map_err(|_| {
             ErrorPayload::new(
                 ErrorCode::ErrConflict,
@@ -117,17 +138,24 @@ impl ProxyServerHandle {
         })
     }
 
+    pub async fn bind_loopback(port: u16) -> Result<TcpListener, ErrorPayload> {
+        Self::bind_for_mode(port, false).await
+    }
+
     pub fn spawn_with_listener(listener: TcpListener, state: ProxyRouterState) -> Self {
         let address = listener.local_addr().ok();
         let stream_cancel_tx = state.stream_cancel_tx.clone();
         let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
         let router = build_router(state);
         let join_handle = tokio::spawn(async move {
-            let _ = axum::serve(listener, router)
-                .with_graceful_shutdown(async move {
-                    let _ = shutdown_rx.await;
-                })
-                .await;
+            let _ = axum::serve(
+                listener,
+                router.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .with_graceful_shutdown(async move {
+                let _ = shutdown_rx.await;
+            })
+            .await;
         });
         Self {
             address,
@@ -169,7 +197,7 @@ pub fn build_router(state: ProxyRouterState) -> Router {
         .layer(DefaultBodyLimit::disable())
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
-            check_host_middleware,
+            proxy_security_gate_middleware,
         ))
         .with_state(state)
 }
@@ -180,94 +208,285 @@ fn openai_error_response(code: ErrorCode, message: impl Into<String>) -> Respons
     (status, Json(payload.to_openai_error_json())).into_response()
 }
 
+fn openai_rate_limited_response(retry_after_secs: u64) -> Response {
+    let mut resp = openai_error_response(
+        ErrorCode::ErrRateLimited,
+        "Too many failed authentication attempts from this peer IP",
+    );
+    if let Ok(val) = HeaderValue::from_str(&retry_after_secs.clamp(1, 60).to_string()) {
+        resp.headers_mut().insert(header::RETRY_AFTER, val);
+    }
+    resp
+}
+
 async fn not_found_handler() -> Response {
     openai_error_response(ErrorCode::ErrNotFound, "Route not found")
 }
 
-async fn check_host_middleware(
+fn parse_rfc1918_host_with_port(host_str: &str, expected_port: u16) -> Option<Ipv4Addr> {
+    let (ip_part, port_part) = host_str.split_once(':')?;
+    let port = port_part.parse::<u16>().ok()?;
+    if port != expected_port {
+        return None;
+    }
+    let ip = ip_part.parse::<Ipv4Addr>().ok()?;
+    is_rfc1918_ipv4(ip).then_some(ip)
+}
+
+fn is_loopback_host(host_str: &str, port: u16) -> bool {
+    let expected_ip = format!("127.0.0.1:{port}");
+    let expected_localhost = format!("localhost:{port}");
+    host_str == expected_ip || host_str.eq_ignore_ascii_case(&expected_localhost)
+}
+
+fn extract_candidate_token_hash(headers: &HeaderMap) -> Option<[u8; 32]> {
+    let auth_headers: Vec<_> = headers.get_all(header::AUTHORIZATION).iter().collect();
+    let x_api_keys: Vec<_> = headers.get_all("x-api-key").iter().collect();
+    if auth_headers.len() > 1 || x_api_keys.len() > 1 {
+        return None;
+    }
+
+    if let Some(auth_val) = auth_headers.first() {
+        let raw = auth_val.to_str().ok()?;
+        let token = raw.strip_prefix("Bearer ").map(str::trim).filter(|s| !s.is_empty())?;
+        return Some(sha256_secret(token));
+    }
+
+    if let Some(key_val) = x_api_keys.first() {
+        let token = key_val.to_str().ok()?.trim();
+        if !token.is_empty() {
+            return Some(sha256_secret(token));
+        }
+    }
+
+    None
+}
+
+fn verify_hashes_ct(
+    candidate_hash: Option<[u8; 32]>,
+    valid_hashes: &ValidKeyHashes,
+) -> Option<Option<String>> {
+    let has_candidate = u8::from(candidate_hash.is_some());
+    let probe = candidate_hash.unwrap_or([0u8; 32]);
+
+    let primary_hit = match valid_hashes.primary_hash {
+        Some(ref primary) => probe.ct_eq(primary).unwrap_u8() & has_candidate,
+        None => {
+            let dummy = [0u8; 32];
+            let _ = probe.ct_eq(&dummy);
+            0u8
+        }
+    };
+
+    let mut matched_extra: Option<String> = None;
+    for (key_id, extra_hash) in &valid_hashes.extra_hashes {
+        let eq = probe.ct_eq(extra_hash).unwrap_u8() & has_candidate;
+        if eq == 1 && primary_hit == 0 && matched_extra.is_none() {
+            matched_extra = Some(key_id.clone());
+        }
+    }
+
+    if has_candidate == 0 {
+        return None;
+    }
+    if primary_hit == 1 {
+        Some(None)
+    } else {
+        matched_extra.map(Some)
+    }
+}
+
+async fn validate_lan_host_with_throttled_scan(
+    state: &ProxyRouterState,
+    host_ip: Ipv4Addr,
+    expected_port: u16,
+) -> bool {
+    let mut emit_change = false;
+    let allowed = {
+        let _throttle_guard = state.runtime.lan_scan_throttle_lock.lock().await;
+        let fresh_lan = state.runtime.lan_snapshot();
+        if !fresh_lan.allow_lan || fresh_lan.port != expected_port {
+            false
+        } else if fresh_lan.allowed_lan_ips.contains(&host_ip) {
+            true
+        } else {
+            let now = std::time::Instant::now();
+            let can_scan = fresh_lan
+                .last_scan
+                .is_none_or(|prev| now.saturating_duration_since(prev) >= Duration::from_secs(30));
+            if !can_scan {
+                false
+            } else {
+                let scan_started_at = std::time::Instant::now();
+                let scanned_ips = tokio::task::spawn_blocking(scan_active_lan_ipv4s)
+                    .await
+                    .unwrap_or_default();
+                emit_change = state.runtime.update_lan_scan_if_fresh(
+                    fresh_lan.port,
+                    scanned_ips,
+                    scan_started_at,
+                );
+                state
+                    .runtime
+                    .lan_snapshot()
+                    .allowed_lan_ips
+                    .contains(&host_ip)
+            }
+        }
+    };
+
+    // Always emit outside both `lan_state` and `lan_scan_throttle_lock`.
+    if emit_change {
+        emit_latest_snapshot_and_tray_async(&state.store, &state.runtime, state.sink.as_ref())
+            .await;
+    }
+    allowed
+}
+
+async fn enforce_proxy_security_gate(
+    peer_addr: SocketAddr,
+    state: &ProxyRouterState,
+    method: &Method,
+    path: &str,
+    headers: &HeaderMap,
+) -> Option<Response> {
+    let lan = state.runtime.lan_snapshot();
+
+    // Step 1: Enforce raw TCP peer IP allowlist (ignoring X-Forwarded-For / Forwarded).
+    let Some(peer_ip) = unwrap_ipv4_peer(peer_addr.ip()) else {
+        return Some(openai_error_response(
+            ErrorCode::ErrUnauthorized,
+            "Peer address is not allowed",
+        ));
+    };
+    let peer_allowed = if lan.allow_lan {
+        peer_ip == Ipv4Addr::LOCALHOST || is_rfc1918_ipv4(peer_ip)
+    } else {
+        peer_ip == Ipv4Addr::LOCALHOST
+    };
+    if !peer_allowed {
+        return Some(openai_error_response(
+            ErrorCode::ErrUnauthorized,
+            "Peer IP is not allowed",
+        ));
+    }
+
+    // Step 2: Single Host header check (DNS rebinding guard) + throttled 30s LAN adapter rescan.
+    let hosts: Vec<_> = headers.get_all(header::HOST).iter().collect();
+    if hosts.len() != 1 {
+        return Some(openai_error_response(
+            ErrorCode::ErrUnauthorized,
+            "Invalid or missing Host header",
+        ));
+    }
+    let Ok(host_str) = hosts[0].to_str() else {
+        return Some(openai_error_response(
+            ErrorCode::ErrUnauthorized,
+            "Invalid Host header",
+        ));
+    };
+
+    let host_allowed = if is_loopback_host(host_str, lan.port) {
+        true
+    } else if lan.allow_lan {
+        match parse_rfc1918_host_with_port(host_str, lan.port) {
+            Some(host_ip) if lan.allowed_lan_ips.contains(&host_ip) => true,
+            Some(host_ip) => validate_lan_host_with_throttled_scan(state, host_ip, lan.port).await,
+            None => false,
+        }
+    } else {
+        false
+    };
+    if !host_allowed {
+        return Some(openai_error_response(
+            ErrorCode::ErrUnauthorized,
+            "Host header does not match an allowed proxy endpoint",
+        ));
+    }
+
+    // Step 3 & Step 4: Loopback GET /health exemption; non-loopback rate limit + constant-time multi-key SHA-256 auth.
+    let is_loopback_health =
+        *method == Method::GET && path == "/health" && peer_ip == Ipv4Addr::LOCALHOST;
+
+    if !is_loopback_health {
+        let candidate_hash = extract_candidate_token_hash(headers);
+        let valid_hashes = state.runtime.snapshot_valid_key_hashes();
+
+        if peer_ip == Ipv4Addr::LOCALHOST {
+            match verify_hashes_ct(candidate_hash, &valid_hashes) {
+                Some(Some(key_id)) => {
+                    state.runtime.record_extra_key_last_used(&key_id, Utc::now());
+                }
+                Some(None) => {}
+                None => {
+                    return Some(openai_error_response(
+                        ErrorCode::ErrUnauthorized,
+                        "Missing or invalid API key",
+                    ));
+                }
+            }
+        } else {
+            let outcome = {
+                let mut limiter = state
+                    .runtime
+                    .rate_limiter
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                limiter.check_and_verify(peer_ip, std::time::Instant::now(), || {
+                    verify_hashes_ct(candidate_hash, &valid_hashes)
+                })
+            };
+            match outcome {
+                RateLimitedAuthOutcome::RateLimited { retry_after_secs } => {
+                    return Some(openai_rate_limited_response(retry_after_secs));
+                }
+                RateLimitedAuthOutcome::Unauthorized => {
+                    return Some(openai_error_response(
+                        ErrorCode::ErrUnauthorized,
+                        "Missing or invalid API key",
+                    ));
+                }
+                RateLimitedAuthOutcome::Allowed(Some(key_id)) => {
+                    state.runtime.record_extra_key_last_used(&key_id, Utc::now());
+                }
+                RateLimitedAuthOutcome::Allowed(None) => {}
+            }
+        }
+    }
+
+    None
+}
+
+async fn proxy_security_gate_middleware(
+    ConnectInfo(peer_addr): ConnectInfo<SocketAddr>,
     State(state): State<ProxyRouterState>,
     req: Request,
     next: Next,
 ) -> Response {
-    let hosts: Vec<_> = req.headers().get_all(header::HOST).iter().collect();
-    if hosts.len() != 1 {
-        return openai_error_response(ErrorCode::ErrUnauthorized, "Invalid or missing Host header");
-    }
-    let Ok(host_str) = hosts[0].to_str() else {
-        return openai_error_response(ErrorCode::ErrUnauthorized, "Invalid Host header");
-    };
-    let port = state.runtime.port.load(Ordering::Acquire);
-    let expected_ip = format!("127.0.0.1:{port}");
-    let expected_localhost = format!("localhost:{port}");
-    if host_str != expected_ip && !host_str.eq_ignore_ascii_case(&expected_localhost) {
-        return openai_error_response(
-            ErrorCode::ErrUnauthorized,
-            "Host header must target loopback proxy port",
-        );
-    }
-    next.run(req).await
-}
-
-fn verify_proxy_auth(runtime: &ProxyRuntimeState, headers: &HeaderMap) -> Result<(), ErrorPayload> {
-    let auth_headers: Vec<_> = headers.get_all(header::AUTHORIZATION).iter().collect();
-    let x_api_keys: Vec<_> = headers.get_all("x-api-key").iter().collect();
-    if auth_headers.len() > 1 || x_api_keys.len() > 1 {
-        return Err(ErrorPayload::new(
-            ErrorCode::ErrUnauthorized,
-            "Duplicate authentication headers are not allowed",
-        ));
+    if let Some(rejection) = enforce_proxy_security_gate(
+        peer_addr,
+        &state,
+        req.method(),
+        req.uri().path(),
+        req.headers(),
+    )
+    .await
+    {
+        return rejection;
     }
 
-    let expected_guard = runtime
-        .api_key_secret
-        .read()
-        .unwrap_or_else(|e| e.into_inner());
-    if expected_guard.is_empty() {
-        return Err(ErrorPayload::new(
-            ErrorCode::ErrUnauthorized,
-            "Proxy API key is not initialized",
-        ));
+    let mut response = next.run(req).await;
+    // Strip all CORS headers across every proxy route and error response.
+    let cors_headers: Vec<HeaderName> = response
+        .headers()
+        .keys()
+        .filter(|name| name.as_str().to_ascii_lowercase().starts_with("access-control-"))
+        .cloned()
+        .collect();
+    for header_name in cors_headers {
+        response.headers_mut().remove(header_name);
     }
-
-    if let Some(auth_val) = auth_headers.first() {
-        let Ok(raw) = auth_val.to_str() else {
-            return Err(ErrorPayload::new(
-                ErrorCode::ErrUnauthorized,
-                "Invalid Authorization header",
-            ));
-        };
-        let Some(token) = raw.strip_prefix("Bearer ").map(str::trim).filter(|s| !s.is_empty()) else {
-            return Err(ErrorPayload::new(
-                ErrorCode::ErrUnauthorized,
-                "Authorization header must use Bearer scheme",
-            ));
-        };
-        if bool::from(token.as_bytes().ct_eq(expected_guard.as_bytes())) {
-            return Ok(());
-        }
-        return Err(ErrorPayload::new(
-            ErrorCode::ErrUnauthorized,
-            "Invalid Bearer token",
-        ));
-    }
-
-    if let Some(key_val) = x_api_keys.first() {
-        let Ok(raw) = key_val.to_str() else {
-            return Err(ErrorPayload::new(
-                ErrorCode::ErrUnauthorized,
-                "Invalid x-api-key header",
-            ));
-        };
-        let token = raw.trim();
-        if !token.is_empty() && bool::from(token.as_bytes().ct_eq(expected_guard.as_bytes())) {
-            return Ok(());
-        }
-    }
-
-    Err(ErrorPayload::new(
-        ErrorCode::ErrUnauthorized,
-        "Missing or invalid API key",
-    ))
+    response
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -491,11 +710,7 @@ async fn health_handler(State(state): State<ProxyRouterState>) -> Response {
     .into_response()
 }
 
-async fn models_handler(State(state): State<ProxyRouterState>, headers: HeaderMap) -> Response {
-    if let Err(err) = verify_proxy_auth(&state.runtime, &headers) {
-        return openai_error_response(err.code, err.message);
-    }
-
+async fn models_handler(State(state): State<ProxyRouterState>) -> Response {
     let cached = state
         .runtime
         .model_registry
@@ -1585,9 +1800,6 @@ async fn handle_codex_inference(
     body: Body,
     protocol: ClientProtocol,
 ) -> Response {
-    if let Err(err) = verify_proxy_auth(&state.runtime, &headers) {
-        return openai_error_response(err.code, err.message);
-    }
     let admission = TraceAdmission::begin(&state.runtime);
     let (raw_body, raw_bytes) = match read_and_decode_json_body(
         &state.runtime,
@@ -2379,10 +2591,6 @@ async fn handle_wham_metadata(
     headers: HeaderMap,
     endpoint: WhamEndpoint,
 ) -> Response {
-    if let Err(err) = verify_proxy_auth(&state.runtime, &headers) {
-        return openai_error_response(err.code, err.message);
-    }
-
     let telemetry_job = state
         .runtime
         .telemetry
@@ -2760,7 +2968,7 @@ mod tests {
         let listener = ProxyServerHandle::bind_loopback(0).await.unwrap();
         let bound_port = listener.local_addr().unwrap().port();
         let runtime = ProxyRuntimeState::from_stored(&state, secret.to_string());
-        runtime.port.store(bound_port, Ordering::Release);
+        runtime.set_lan_state_force(false, bound_port, Vec::new(), None);
         runtime.set_status(ProxyServerState::Running, None);
         if let Some(first) = state.codex_accounts.first() {
             runtime.set_serving_id(Some(first.id.clone()));
@@ -2803,7 +3011,7 @@ mod tests {
         let listener = ProxyServerHandle::bind_loopback(0).await.unwrap();
         let bound_port = listener.local_addr().unwrap().port();
         let mut runtime = ProxyRuntimeState::from_stored(&state, secret.to_string());
-        runtime.port.store(bound_port, Ordering::Release);
+        runtime.set_lan_state_force(false, bound_port, Vec::new(), None);
         runtime.set_status(ProxyServerState::Running, None);
         if let Some(first) = state.codex_accounts.first() {
             runtime.set_serving_id(Some(first.id.clone()));
@@ -4071,6 +4279,234 @@ mod tests {
         assert_eq!(health.serving_account_id.as_deref(), Some("cdx_1"));
         handle.stop().await;
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn lan_security_gate_enforces_multi_key_host_and_cors_and_binds_all_interfaces() {
+        let dir = std::env::temp_dir().join(format!("aisw-proxy-lan-gate-{}", Uuid::new_v4()));
+        let store = Store::for_test(dir.clone()).unwrap();
+        let mut state = StoredState::default();
+        state.proxy_config.allow_lan = true;
+        store.save_state(&state).unwrap();
+
+        let listener = ProxyServerHandle::bind_for_mode(0, true).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let primary = format!("aisw_{}", "Aa11Bb22Cc33Dd44Ee55Ff66Gg77Hh88");
+        let extra = format!("aisw_{}", "Zz99Yy88Xx77Ww66Vv55Uu44Tt33Ss22");
+        let runtime = Arc::new(ProxyRuntimeState::from_stored(&state, primary.clone()));
+        let lan_ip = Ipv4Addr::new(192, 168, 88, 99);
+        runtime.set_lan_state_force(true, port, vec![lan_ip], Some(std::time::Instant::now()));
+        runtime.set_running_keys(
+            primary.clone(),
+            sha256_secret(&primary),
+            vec![("pkey_a1b2c3d4".to_string(), sha256_secret(&extra))],
+        );
+        runtime.set_status(ProxyServerState::Running, None);
+
+        let sink = Arc::new(TestSink::default());
+        let store_dir = dir.clone();
+        let router_state = ProxyRouterState::new(
+            store,
+            Arc::clone(&runtime),
+            Arc::new(AppLocks::default()),
+            sink,
+        )
+        .unwrap();
+        let mut handle = ProxyServerHandle::spawn_with_listener(listener, router_state.clone());
+        assert!(handle.owns_listener(port, true));
+        assert!(!handle.owns_listener(port, false));
+
+        let client = reqwest::Client::new();
+        // Loopback GET /health remains key-free even when allow_lan == true.
+        let health_ok = client
+            .get(format!("http://127.0.0.1:{port}/health"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(health_ok.status(), StatusCode::OK);
+
+        // Both Primary Key and enabled Extra Key authenticate and record extra_key_last_used.
+        let primary_models = client
+            .get(format!("http://127.0.0.1:{port}/v1/models"))
+            .bearer_auth(&primary)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(primary_models.status(), StatusCode::OK);
+        assert!(runtime.extra_key_last_used.lock().unwrap().is_empty());
+
+        let extra_models = client
+            .get(format!("http://127.0.0.1:{port}/v1/models"))
+            .header("x-api-key", &extra)
+            .header("Host", format!("{lan_ip}:{port}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(extra_models.status(), StatusCode::OK);
+        assert!(extra_models
+            .headers()
+            .get("access-control-allow-origin")
+            .is_none());
+        assert!(runtime
+            .extra_key_last_used
+            .lock()
+            .unwrap()
+            .contains_key("pkey_a1b2c3d4"));
+
+        // Unknown route with wrong key returns 401 BEFORE 404 fallback.
+        let unauth_unknown = client
+            .get(format!("http://127.0.0.1:{port}/unknown/route"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(unauth_unknown.status(), StatusCode::UNAUTHORIZED);
+
+        // Authenticated unknown route returns 404.
+        let auth_unknown = client
+            .get(format!("http://127.0.0.1:{port}/unknown/route"))
+            .bearer_auth(&extra)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(auth_unknown.status(), StatusCode::NOT_FOUND);
+
+        // Removing extra key hash from RAM immediately revokes it (401).
+        runtime.remove_extra_key_hash("pkey_a1b2c3d4");
+        let revoked = client
+            .get(format!("http://127.0.0.1:{port}/v1/models"))
+            .bearer_auth(&extra)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(revoked.status(), StatusCode::UNAUTHORIZED);
+
+        // Verify RFC1918 & Host parsing helpers directly.
+        assert_eq!(
+            parse_rfc1918_host_with_port(&format!("10.1.2.3:{port}"), port),
+            Some(Ipv4Addr::new(10, 1, 2, 3))
+        );
+        assert_eq!(
+            parse_rfc1918_host_with_port(&format!("169.254.1.1:{port}"), port),
+            None
+        );
+        assert_eq!(
+            parse_rfc1918_host_with_port(&format!("evil.local:{port}"), port),
+            None
+        );
+
+        // Non-loopback peer IP gate checks: RFC 1918 + ::ffff:RFC1918 allowed; spoofing X-Forwarded-For,
+        // link-local, CGNAT, public IPv4, pure IPv6 rejected; LAN /health requires key; 31st failure -> 429.
+        let mut valid_headers = HeaderMap::new();
+        valid_headers.insert(header::HOST, HeaderValue::from_str(&format!("{lan_ip}:{port}")).unwrap());
+        let mut unauth_headers = valid_headers.clone();
+        unauth_headers.insert("x-forwarded-for", HeaderValue::from_static("127.0.0.1"));
+
+        // Non-loopback GET /health WITHOUT API key must be rejected (401)!
+        let lan_peer: SocketAddr = "192.168.88.50:41234".parse().unwrap();
+        let health_no_key = enforce_proxy_security_gate(
+            lan_peer,
+            &router_state,
+            &Method::GET,
+            "/health",
+            &unauth_headers,
+        )
+        .await
+        .unwrap();
+        assert_eq!(health_no_key.status(), StatusCode::UNAUTHORIZED);
+
+        // IPv4-mapped IPv6 peer with Primary Key passes LAN /health.
+        let mut authed_headers = valid_headers.clone();
+        authed_headers.insert(
+            header::AUTHORIZATION,
+            HeaderValue::from_str(&format!("Bearer {primary}")).unwrap(),
+        );
+        let mapped_lan_peer: SocketAddr = "[::ffff:10.0.0.8]:50000".parse().unwrap();
+        assert!(enforce_proxy_security_gate(
+            mapped_lan_peer,
+            &router_state,
+            &Method::GET,
+            "/health",
+            &authed_headers,
+        )
+        .await
+        .is_none());
+
+        // Rejected peer IPs even with X-Forwarded-For: 127.0.0.1 and valid API key:
+        for bad_peer in [
+            "169.254.1.5:1000",
+            "100.64.1.1:1000",
+            "8.8.8.8:1000",
+            "[::1]:1000",
+        ] {
+            let mut spoofed = authed_headers.clone();
+            spoofed.insert("x-forwarded-for", HeaderValue::from_static("127.0.0.1"));
+            let resp = enforce_proxy_security_gate(
+                bad_peer.parse().unwrap(),
+                &router_state,
+                &Method::GET,
+                "/v1/models",
+                &spoofed,
+            )
+            .await
+            .unwrap();
+            assert_eq!(resp.status(), StatusCode::UNAUTHORIZED, "bad_peer={bad_peer}");
+        }
+
+        // Rate limiter across middleware boundary: 30 bad attempts -> 401, 31st -> 429 + Retry-After.
+        let brute_peer: SocketAddr = "172.16.5.4:22222".parse().unwrap();
+        let mut bad_auth_headers = valid_headers.clone();
+        bad_auth_headers.insert(header::AUTHORIZATION, HeaderValue::from_static("Bearer wrong"));
+        for _ in 0..30 {
+            let r = enforce_proxy_security_gate(
+                brute_peer,
+                &router_state,
+                &Method::GET,
+                "/v1/models",
+                &bad_auth_headers,
+            )
+            .await
+            .unwrap();
+            assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
+        }
+        let blocked = enforce_proxy_security_gate(
+            brute_peer,
+            &router_state,
+            &Method::GET,
+            "/v1/models",
+            &authed_headers,
+        )
+        .await
+        .unwrap();
+        assert_eq!(blocked.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert!(blocked.headers().get(header::RETRY_AFTER).is_some());
+
+        // Loopback GET /health remains exempt even without key despite LAN brute-force lock.
+        let loopback_peer: SocketAddr = "127.0.0.1:51000".parse().unwrap();
+        assert!(enforce_proxy_security_gate(
+            loopback_peer,
+            &router_state,
+            &Method::GET,
+            "/health",
+            &unauth_headers,
+        )
+        .await
+        .is_none());
+
+        // Non-loopback peer is rejected when allow_lan is disabled.
+        runtime.set_lan_state_force(false, port, Vec::new(), None);
+        let rejected_when_off = enforce_proxy_security_gate(
+            "10.0.0.8:51000".parse().unwrap(),
+            &router_state,
+            &Method::GET,
+            "/v1/models",
+            &authed_headers,
+        )
+        .await
+        .unwrap();
+        assert_eq!(rejected_when_off.status(), StatusCode::UNAUTHORIZED);
+
+        handle.stop().await;
+        let _ = std::fs::remove_dir_all(&store_dir);
     }
 }
 
