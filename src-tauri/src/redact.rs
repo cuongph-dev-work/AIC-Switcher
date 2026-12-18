@@ -5851,15 +5851,44 @@ mod tests {
 
         let repeated_non_strict_ml = format!(
             "{}ok",
-            r#"bad " near x_token=1 \n api_key=[\n "a" "#.repeat(1_000)
+            r#"bad " near x_token=1 \n " , api_key=[\n "live_secret_val"\n] "#.repeat(1_000)
+        );
+        let expected_non_strict_ml = format!(
+            "{}ok",
+            r#"bad " near x_token=[REDACTED] \n " , api_key=[REDACTED] "#.repeat(1_000)
         );
         let t_ns_ml = std::time::Instant::now();
         let repeated_non_strict_ml_out = redact_sensitive_text(&repeated_non_strict_ml);
+        assert!(!repeated_non_strict_ml_out.contains("x_token=1"));
+        assert!(repeated_non_strict_ml_out.contains("x_token=[REDACTED]"));
+        assert!(!repeated_non_strict_ml_out.contains("live_secret_val"));
+        assert_eq!(repeated_non_strict_ml_out, expected_non_strict_ml);
         assert_eq!(
             redact_sensitive_text(&repeated_non_strict_ml_out),
             repeated_non_strict_ml_out
         );
         assert!(t_ns_ml.elapsed() < std::time::Duration::from_millis(500));
+
+        let repeated_non_strict_cross = format!(
+            "{}ok",
+            r#"bad " near x_token=1 \n api_key=[\n  \"hello\n  ", live_secret_val"\n] "#
+                .repeat(1_000)
+        );
+        let expected_non_strict_cross = format!(
+            "{}ok",
+            r#"bad " near x_token=[REDACTED] \n api_key=[REDACTED] "#.repeat(1_000)
+        );
+        let t_ns_cross = std::time::Instant::now();
+        let repeated_non_strict_cross_out = redact_sensitive_text(&repeated_non_strict_cross);
+        assert!(!repeated_non_strict_cross_out.contains("x_token=1"));
+        assert!(repeated_non_strict_cross_out.contains("x_token=[REDACTED]"));
+        assert!(!repeated_non_strict_cross_out.contains("live_secret_val"));
+        assert_eq!(repeated_non_strict_cross_out, expected_non_strict_cross);
+        assert_eq!(
+            redact_sensitive_text(&repeated_non_strict_cross_out),
+            repeated_non_strict_cross_out
+        );
+        assert!(t_ns_cross.elapsed() < std::time::Duration::from_millis(500));
 
         assert_eq!(
             redact_and_truncate("token=sk-secret ok", 20),

@@ -1875,13 +1875,31 @@ describe("message catalog, error mapping, and edge helpers", () => {
     );
     expect(performance.now() - danglingStart).toBeLessThan(250);
 
-    const repeatedNonStrictMl = `${'bad " near x_token=1 \\n api_key=[\\n "a" '.repeat(1_000)}ok`;
+    const repeatedNonStrictMl = `${'bad " near x_token=1 \\n " , api_key=[\\n "live_secret_val"\\n] '.repeat(1_000)}ok`;
+    const expectedNonStrictMl = `${'bad " near x_token=[REDACTED] \\n " , api_key=[REDACTED] '.repeat(1_000)}ok`;
     const nsMlStart = performance.now();
     const repeatedNonStrictMlOut = redactSensitiveUiText(repeatedNonStrictMl);
+    expect(repeatedNonStrictMlOut).not.toContain('x_token=1');
+    expect(repeatedNonStrictMlOut).toContain('x_token=[REDACTED]');
+    expect(repeatedNonStrictMlOut).not.toContain('live_secret_val');
+    expect(repeatedNonStrictMlOut).toBe(expectedNonStrictMl);
     expect(redactSensitiveUiText(repeatedNonStrictMlOut)).toBe(
       repeatedNonStrictMlOut,
     );
     expect(performance.now() - nsMlStart).toBeLessThan(250);
+
+    const repeatedNonStrictCross = `${'bad " near x_token=1 \\n api_key=[\\n  \\"hello\\n  ", live_secret_val"\\n] '.repeat(1_000)}ok`;
+    const expectedNonStrictCross = `${'bad " near x_token=[REDACTED] \\n api_key=[REDACTED] '.repeat(1_000)}ok`;
+    const nsCrossStart = performance.now();
+    const repeatedNonStrictCrossOut = redactSensitiveUiText(repeatedNonStrictCross);
+    expect(repeatedNonStrictCrossOut).not.toContain('x_token=1');
+    expect(repeatedNonStrictCrossOut).toContain('x_token=[REDACTED]');
+    expect(repeatedNonStrictCrossOut).not.toContain('live_secret_val');
+    expect(repeatedNonStrictCrossOut).toBe(expectedNonStrictCross);
+    expect(redactSensitiveUiText(repeatedNonStrictCrossOut)).toBe(
+      repeatedNonStrictCrossOut,
+    );
+    expect(performance.now() - nsCrossStart).toBeLessThan(250);
 
     expect(
       redactSensitiveUiText(
