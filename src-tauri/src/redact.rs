@@ -392,12 +392,10 @@ fn skip_json_ws(bytes: &[u8], mut pos: usize) -> usize {
     while pos < bytes.len() {
         if is_ascii_ws_byte(bytes[pos]) {
             pos += 1;
+        } else if let Some(ws_len) = escaped_ws_seq_len_at(bytes, pos) {
+            pos += ws_len;
         } else {
-            let next = skip_json_inline_ws(bytes, pos);
-            if next == pos {
-                break;
-            }
-            pos = next;
+            break;
         }
     }
     pos
@@ -3197,14 +3195,28 @@ fn is_stray_closing_quote_at(bytes: &[u8], quote_start: usize, quote_end: usize)
         && is_closing_quote_after_ws(bytes, quote_end)
 }
 
+fn consume_stray_closing_quote(
+    bytes: &[u8],
+    i: usize,
+    q: u8,
+    depth: usize,
+    bs: usize,
+    newline_cleared_quote: &mut Option<(u8, usize)>,
+) -> bool {
+    if *newline_cleared_quote != Some((q, depth)) {
+        return false;
+    }
+    *newline_cleared_quote = None;
+    is_stray_closing_quote_at(bytes, i.saturating_sub(bs), i + 1)
+}
+
 fn update_quote_stack(
     bytes: &[u8],
     i: usize,
     q: u8,
     depth: usize,
-    escape_len: usize,
-    quote_stack: &mut Vec<(u8, usize)>,
-    open_quote: &mut Option<(u8, usize)>,
+    bs: usize,
+    ctx: &mut ScanContext,
 ) {
     let popped_key_quote = || {
         bytes
@@ -3213,36 +3225,50 @@ fn update_quote_stack(
             .then_some((q, depth))
     };
     if q == b'\'' && depth == 0 {
-        if quote_stack.last() == Some(&(b'\'', 0)) {
-            quote_stack.pop();
-            *open_quote = popped_key_quote();
+        if ctx.quote_stack.last() == Some(&(b'\'', 0)) {
+            ctx.quote_stack.pop();
+            ctx.open_quote = popped_key_quote();
             return;
         }
         if (i > 0 && bytes[i - 1].is_ascii_alphanumeric())
-            || is_stray_closing_quote_at(bytes, i, i + 1)
+            || consume_stray_closing_quote(
+                bytes,
+                i,
+                b'\'',
+                0,
+                bs,
+                &mut ctx.newline_cleared_quote,
+            )
         {
-            *open_quote = popped_key_quote();
+            ctx.open_quote = popped_key_quote();
             return;
         }
-        if quote_stack.len() < MAX_QUOTE_STACK_DEPTH {
-            quote_stack.push((b'\'', 0));
+        if ctx.quote_stack.len() < MAX_QUOTE_STACK_DEPTH {
+            ctx.quote_stack.push((b'\'', 0));
         }
-        *open_quote = Some((b'\'', 0));
+        ctx.open_quote = Some((b'\'', 0));
         return;
     }
 
-    if let Some(idx) = quote_stack.iter().rposition(|&x| x == (q, depth)) {
-        quote_stack.truncate(idx);
-        *open_quote = popped_key_quote();
+    if let Some(idx) = ctx.quote_stack.iter().rposition(|&x| x == (q, depth)) {
+        ctx.quote_stack.truncate(idx);
+        ctx.open_quote = popped_key_quote();
     } else {
-        if is_stray_closing_quote_at(bytes, i.saturating_sub(escape_len), i + 1) {
-            *open_quote = popped_key_quote();
+        if consume_stray_closing_quote(
+            bytes,
+            i,
+            q,
+            depth,
+            bs,
+            &mut ctx.newline_cleared_quote,
+        ) {
+            ctx.open_quote = popped_key_quote();
             return;
         }
-        if quote_stack.len() < MAX_QUOTE_STACK_DEPTH {
-            quote_stack.push((q, depth));
+        if ctx.quote_stack.len() < MAX_QUOTE_STACK_DEPTH {
+            ctx.quote_stack.push((q, depth));
         }
-        *open_quote = Some((q, depth));
+        ctx.open_quote = Some((q, depth));
     }
 }
 
@@ -3256,6 +3282,7 @@ fn clear_quote_close_cache_from(
 #[derive(Clone)]
 struct ScanContext {
     open_quote: Option<(u8, usize)>,
+    newline_cleared_quote: Option<(u8, usize)>,
     quote_stack: Vec<(u8, usize)>,
     container_stack: Vec<(u8, usize)>,
     trailing_backslashes: usize,
@@ -3270,6 +3297,7 @@ impl ScanContext {
     fn new(len: usize) -> Self {
         Self {
             open_quote: None,
+            newline_cleared_quote: None,
             quote_stack: Vec::with_capacity(MAX_QUOTE_STACK_DEPTH),
             container_stack: Vec::with_capacity(MAX_CONTAINER_STACK_DEPTH),
             trailing_backslashes: 0,
@@ -3344,6 +3372,9 @@ fn advance_scan_char(
 ) -> Option<(char, usize)> {
     let ch = input[i..].chars().next()?;
     if ch == '\r' || ch == '\n' {
+        if ch == '\r' || i == 0 || bytes[i - 1] != b'\r' {
+            ctx.newline_cleared_quote = ctx.quote_stack.last().copied();
+        }
         ctx.quote_stack.clear();
         ctx.container_stack.clear();
         clear_quote_close_cache_from(&mut ctx.multiline_quote_close_pos, 0);
@@ -3357,16 +3388,7 @@ fn advance_scan_char(
         ctx.trailing_backslashes = 0;
         if let Some(q_depth) = quote_depth_from_backslashes(ch as u8, bs) {
             let prev_len = ctx.quote_stack.len();
-            let escape_len = if matches!(ch, '"' | '\'') { bs } else { 0 };
-            update_quote_stack(
-                bytes,
-                i,
-                ch as u8,
-                q_depth,
-                escape_len,
-                &mut ctx.quote_stack,
-                &mut ctx.open_quote,
-            );
+            update_quote_stack(bytes, i, ch as u8, q_depth, bs, ctx);
             prune_container_stack(&mut ctx.container_stack, ctx.quote_stack.len());
             if ctx.quote_stack.len() < prev_len {
                 clear_quote_close_cache_from(
@@ -4081,6 +4103,7 @@ fn sync_ctx_after_range(
         let base_len = truncate_len
             .map_or(ctx.quote_stack.len(), |n| n.min(ctx.quote_stack.len()))
             .saturating_sub(pop_count);
+        ctx.newline_cleared_quote = None;
         if let Some(len) = find_multiline_closing_quote_len(bytes, next_idx, base_len, ctx) {
             ctx.quote_stack.truncate(len);
             prune_container_stack(&mut ctx.container_stack, len);
@@ -8998,6 +9021,61 @@ mod tests {
                 "msg=\"line1 \"\"\nline2\" cookie: \"s3\" s4",
                 "msg=\"line1 \"\"\nline2\" cookie: [REDACTED]",
                 &["s3", "s4"][..],
+            ),
+            (
+                "a='([\"api_key: [\n  \\\"s1\\\"\n]\", \"",
+                "a='([\"api_key: [REDACTED]\", \"",
+                &["s1"][..],
+            ),
+            (
+                "a='{\"k\": \"v\"}\" safe text \" cookie: \"s1\" s2'",
+                "a='{\"k\": \"v\"}\" safe text \" cookie: [REDACTED]'",
+                &["s1", "s2"][..],
+            ),
+            (
+                "a=\"{\\\"k\\\":\\\"v\\\"}\\\" bar \\\" cookie: \\\"s1\\\" s2\"",
+                "a=\"{\\\"k\\\":\\\"v\\\"}\\\" bar \\\" cookie: [REDACTED]\"",
+                &["s1", "s2"][..],
+            ),
+            (
+                "{\"k\": \"v\"}' safe text ' cookie: 's1' s2",
+                "{\"k\": \"v\"}' safe text ' cookie: [REDACTED]",
+                &["s1", "s2"][..],
+            ),
+            (
+                "a=\"line1\n{\"k\": \"v\"}\" safe text \" cookie: \"s1\" s2",
+                "a=\"line1\n{\"k\": \"v\"}\" safe text \" cookie: [REDACTED]",
+                &["s1", "s2"][..],
+            ),
+            (
+                "a='line1\n{'k': 'v'}' safe text ' cookie: 's1' s2",
+                "a='line1\n{'k': 'v'}' safe text ' cookie: [REDACTED]",
+                &["s1", "s2"][..],
+            ),
+            (
+                "a='line1\nline2\n{}' safe text ' cookie: 's1' s2",
+                "a='line1\nline2\n{}' safe text ' cookie: [REDACTED]",
+                &["s1", "s2"][..],
+            ),
+            (
+                "a=\"({k: 1, m: \"\"\r\n, n: 2})\" cookie: \"s3\" s4",
+                "a=\"({k: 1, m: \"\"\r\n, n: 2})\" cookie: [REDACTED]",
+                &["s3", "s4"][..],
+            ),
+            (
+                "a=\"line1\nbar\\\\\" cookie: \"s1\" s2",
+                "a=\"line1\nbar\\\\\" cookie: [REDACTED]",
+                &["s1", "s2"][..],
+            ),
+            (
+                "a='line1\nbar\\\\' cookie: 's1' s2",
+                "a='line1\nbar\\\\' cookie: [REDACTED]",
+                &["s1", "s2"][..],
+            ),
+            (
+                "a=`line1\nbar\\\\` cookie: `s1` s2",
+                "a=`line1\nbar\\\\` cookie: [REDACTED]",
+                &["s1", "s2"][..],
             ),
         ];
         for (input, expected, forbidden) in secret_cases {

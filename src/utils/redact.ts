@@ -307,6 +307,7 @@ interface ScanStepResult {
 
 interface ScanContext {
   openQuote: QuoteState | null;
+  newlineClearedQuote: EnclosingQuote | null;
   quoteStack: EnclosingQuote[];
   containerStack: ContainerFrame[];
   trailingBackslashes: number;
@@ -320,6 +321,7 @@ interface ScanContext {
 function createScanContext(len: number): ScanContext {
   return {
     openQuote: null,
+    newlineClearedQuote: null,
     quoteStack: [],
     containerStack: [],
     trailingBackslashes: 0,
@@ -1247,6 +1249,9 @@ function mapOuterStepsToParsedSpans(
 
 function copyScanContext(dst: ScanContext, src: ScanContext): void {
   dst.openQuote = src.openQuote;
+  dst.newlineClearedQuote = src.newlineClearedQuote
+    ? { ...src.newlineClearedQuote }
+    : null;
   dst.quoteStack.splice(0, dst.quoteStack.length, ...src.quoteStack);
   dst.containerStack.splice(0, dst.containerStack.length, ...src.containerStack);
   dst.trailingBackslashes = src.trailingBackslashes;
@@ -1479,6 +1484,7 @@ function syncCtxAfterRange(
       baseLen,
       ctx,
     );
+    ctx.newlineClearedQuote = null;
     if (keepLen > 0) {
       ctx.quoteStack.length = keepLen;
       pruneContainerStack(ctx.containerStack, keepLen);
@@ -5045,14 +5051,35 @@ function isStrayClosingQuoteAt(
   );
 }
 
+function consumeStrayClosingQuote(
+  input: string,
+  i: number,
+  ch: string,
+  depth: number,
+  bs: number,
+  ctx: ScanContext,
+): boolean {
+  if (
+    ctx.newlineClearedQuote === null ||
+    ctx.newlineClearedQuote.q !== ch ||
+    ctx.newlineClearedQuote.depth !== depth
+  ) {
+    return false;
+  }
+  ctx.newlineClearedQuote = null;
+  return isStrayClosingQuoteAt(input, i - bs, i + 1);
+}
+
 function updateEnclosingQuoteStack(
   input: string,
   i: number,
   ch: string,
   depth: number,
-  escapeLen: number,
-  quoteStack: EnclosingQuote[],
+  bs: number,
+  ctx: ScanContext,
 ): QuoteState | null {
+  const escapeLen = ESCAPABLE_QUOTE_CHARS.has(ch) ? bs : 0;
+  const quoteStack = ctx.quoteStack;
   const poppedKeyQuote = (): QuoteState | null =>
     i + 1 < input.length && !isKeyBoundaryChar(input[i + 1])
       ? { q: ch, escapeLen, stackDepth: null }
@@ -5066,7 +5093,7 @@ function updateEnclosingQuoteStack(
     }
     if (
       (i > 0 && isAsciiAlnumChar(input[i - 1])) ||
-      isStrayClosingQuoteAt(input, i, i + 1)
+      consumeStrayClosingQuote(input, i, "'", 0, bs, ctx)
     ) {
       return poppedKeyQuote();
     }
@@ -5083,7 +5110,7 @@ function updateEnclosingQuoteStack(
       return poppedKeyQuote();
     }
   }
-  if (isStrayClosingQuoteAt(input, i - escapeLen, i + 1)) {
+  if (consumeStrayClosingQuote(input, i, ch, depth, bs, ctx)) {
     return poppedKeyQuote();
   }
   const pushed = quoteStack.length < MAX_ENCLOSING_QUOTE_DEPTH;
@@ -5145,6 +5172,12 @@ function applyRedactionStep(
 function advanceScanChar(input: string, i: number, ctx: ScanContext): number {
   const ch = input[i];
   if (LINE_BREAK_CHARS.has(ch)) {
+    if (ch === "\r" || i === 0 || input[i - 1] !== "\r") {
+      ctx.newlineClearedQuote =
+        ctx.quoteStack.length > 0
+          ? { ...ctx.quoteStack[ctx.quoteStack.length - 1] }
+          : null;
+    }
     ctx.quoteStack.length = 0;
     ctx.containerStack.length = 0;
     clearQuoteCloseCacheFrom(ctx.multilineQuoteClosePos, 0);
@@ -5155,19 +5188,11 @@ function advanceScanChar(input: string, i: number, ctx: ScanContext): number {
     ctx.openQuote = null;
   } else if (PLAIN_QUOTE_CHARS.has(ch)) {
     const bs = ctx.trailingBackslashes;
-    const escapeLen = ESCAPABLE_QUOTE_CHARS.has(ch) ? bs : 0;
     const qDepth = quoteDepthFromBackslashes(ch, bs);
     ctx.trailingBackslashes = 0;
     if (qDepth !== null) {
       const prevLen = ctx.quoteStack.length;
-      ctx.openQuote = updateEnclosingQuoteStack(
-        input,
-        i,
-        ch,
-        qDepth,
-        escapeLen,
-        ctx.quoteStack,
-      );
+      ctx.openQuote = updateEnclosingQuoteStack(input, i, ch, qDepth, bs, ctx);
       pruneContainerStack(ctx.containerStack, ctx.quoteStack.length);
       if (ctx.quoteStack.length < prevLen) {
         clearQuoteCloseCacheFrom(
