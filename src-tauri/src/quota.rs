@@ -576,6 +576,10 @@ impl Drop for EphemeralCodexHomeGuard {
 }
 
 pub fn discover_codex_models_sync(binary_path: &Path) -> Option<Vec<String>> {
+    discover_codex_models_with_timeout(binary_path, Duration::from_secs(5))
+}
+
+fn discover_codex_models_with_timeout(binary_path: &Path, timeout: Duration) -> Option<Vec<String>> {
     // Isolate app-server state/SQLite metadata in an ephemeral CODEX_HOME so `~/.codex` is untouched.
     let temp_home = std::env::temp_dir().join(format!("aisw-codex-disc-{}", uuid::Uuid::new_v4()));
     ensure_private_dir(&temp_home).ok()?;
@@ -665,7 +669,7 @@ pub fn discover_codex_models_sync(binary_path: &Path) -> Option<Vec<String>> {
         }
     });
 
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + timeout;
     let mut result = None;
     while Instant::now() < deadline {
         match rx.recv_timeout(Duration::from_millis(50)) {
@@ -2623,7 +2627,10 @@ Start-Sleep -Milliseconds 150
         )
         .unwrap();
 
-        let models = discover_codex_models_sync(&fake_bat).unwrap();
+        // Starting PowerShell on a busy hosted runner can exceed the production
+        // discovery deadline even when the protocol exchange is correct.
+        let models = discover_codex_models_with_timeout(&fake_bat, Duration::from_secs(20))
+            .expect("fake Codex server did not complete the model discovery exchange");
         assert_eq!(
             models,
             vec!["gpt-6.3-astra".to_string(), "gpt-6.2-sol".to_string()]

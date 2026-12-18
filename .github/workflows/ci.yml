@@ -15,7 +15,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, macos-14]
+        os: [windows-latest, macos-15]
 
     runs-on: ${{ matrix.os }}
 
@@ -60,5 +60,5 @@ jobs:
         run: cargo test --manifest-path src-tauri/Cargo.toml -- --skip agy --skip antigravity
 
       - name: Run mocked Antigravity macOS integration suite
-        if: matrix.os == 'macos-14'
+        if: matrix.os == 'macos-15'
         run: cargo test --manifest-path src-tauri/Cargo.toml --test antigravity_manual_mock
