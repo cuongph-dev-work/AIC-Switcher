@@ -1762,6 +1762,34 @@ describe("message catalog, error mapping, and edge helpers", () => {
         'Upstream error "Set-Cookie:\\r\\n  session=super_secret; HttpOnly " ok',
         'Upstream error "Set-Cookie:\\r\\n  [REDACTED] " ok',
       ],
+      [
+        'bad " near x_token=1 \\n api_key=[\\n  live_secret_val\\n  " msg="ok"',
+        'bad " near x_token=[REDACTED] \\n api_key=[REDACTED]" msg="ok"',
+      ],
+      [
+        'bad " near x_token=1 \\n api_key=[\\n  live_secret_val\\n  "',
+        'bad " near x_token=[REDACTED] \\n api_key=[REDACTED]"',
+      ],
+      [
+        'bad " near x_token=1 \\n api_key=\'secret1\\nsecret2\' " msg="ok"',
+        'bad " near x_token=[REDACTED] \\n api_key=\'[REDACTED]\' " msg="ok"',
+      ],
+      [
+        'bad " near token\\u003dhidden_secret \\n api_key=[\\n  live_secret_val\\n  " msg="ok"',
+        'bad " near token=[REDACTED] \\n api_key=[REDACTED]" msg="ok"',
+      ],
+      [
+        'bad " near token\\u003dhidden_secret \\n api_key=[\\n  live_secret_val\\n  "',
+        'bad " near token=[REDACTED] \\n api_key=[REDACTED]"',
+      ],
+      [
+        'bad " near token\\u003dhidden_secret \\n api_key=\'secret1\\nsecret2\' " msg="ok"',
+        'bad " near token=[REDACTED] \\n api_key=\'[REDACTED]\' " msg="ok"',
+      ],
+      [
+        'bad " near api_key=sec1\\u0020sec2 " ok',
+        'bad " near api_key=[REDACTED] " ok',
+      ],
     ] as const;
 
     for (const [input, expected] of [
@@ -1875,31 +1903,23 @@ describe("message catalog, error mapping, and edge helpers", () => {
     );
     expect(performance.now() - danglingStart).toBeLessThan(250);
 
-    const repeatedNonStrictMl = `${'bad " near x_token=1 \\n " , api_key=[\\n "live_secret_val"\\n] '.repeat(1_000)}ok`;
-    const expectedNonStrictMl = `${'bad " near x_token=[REDACTED] \\n " , api_key=[REDACTED] '.repeat(1_000)}ok`;
-    const nsMlStart = performance.now();
-    const repeatedNonStrictMlOut = redactSensitiveUiText(repeatedNonStrictMl);
-    expect(repeatedNonStrictMlOut).not.toContain('x_token=1');
-    expect(repeatedNonStrictMlOut).toContain('x_token=[REDACTED]');
-    expect(repeatedNonStrictMlOut).not.toContain('live_secret_val');
-    expect(repeatedNonStrictMlOut).toBe(expectedNonStrictMl);
-    expect(redactSensitiveUiText(repeatedNonStrictMlOut)).toBe(
-      repeatedNonStrictMlOut,
+    const assertNonStrictStress = (unit: string, expectedUnit: string) => {
+      const input = `${unit.repeat(1_000)}ok`;
+      const expected = `${expectedUnit.repeat(1_000)}ok`;
+      const started = performance.now();
+      const out = redactSensitiveUiText(input);
+      expect(out).toBe(expected);
+      expect(redactSensitiveUiText(out)).toBe(out);
+      expect(performance.now() - started).toBeLessThan(250);
+    };
+    assertNonStrictStress(
+      "bad \" near token\\u003d1 api_key=[\\n  live_secret_val\\n  \"\n a \n ",
+      "bad \" near token=[REDACTED] api_key=[REDACTED]\"\n a \n ",
     );
-    expect(performance.now() - nsMlStart).toBeLessThan(250);
-
-    const repeatedNonStrictCross = `${'bad " near x_token=1 \\n api_key=[\\n  \\"hello\\n  ", live_secret_val"\\n] '.repeat(1_000)}ok`;
-    const expectedNonStrictCross = `${'bad " near x_token=[REDACTED] \\n api_key=[REDACTED] '.repeat(1_000)}ok`;
-    const nsCrossStart = performance.now();
-    const repeatedNonStrictCrossOut = redactSensitiveUiText(repeatedNonStrictCross);
-    expect(repeatedNonStrictCrossOut).not.toContain('x_token=1');
-    expect(repeatedNonStrictCrossOut).toContain('x_token=[REDACTED]');
-    expect(repeatedNonStrictCrossOut).not.toContain('live_secret_val');
-    expect(repeatedNonStrictCrossOut).toBe(expectedNonStrictCross);
-    expect(redactSensitiveUiText(repeatedNonStrictCrossOut)).toBe(
-      repeatedNonStrictCrossOut,
+    assertNonStrictStress(
+      "bad \" near x_token=1 \\n api_key=[\\n  \\\"hello\\n  \", live_secret_val\"\\n] ",
+      "bad \" near x_token=[REDACTED] \\n api_key=[REDACTED] ",
     );
-    expect(performance.now() - nsCrossStart).toBeLessThan(250);
 
     expect(
       redactSensitiveUiText(

@@ -3017,13 +3017,20 @@ fn advance_scan_char(
     Some((ch, i + ch.len_utf8()))
 }
 
-fn outer_redaction_crosses_cursor(
+struct NonStrictOuterSim {
+    sim_inner: String,
+    outer_changed: bool,
+    remaining_budget: usize,
+}
+
+fn simulate_non_strict_outer_span(
     input: &str,
     bytes: &[u8],
     i: usize,
     cursor: usize,
-    ctx: &mut ScanContext,
-) -> bool {
+    strip_paths: bool,
+    ctx: &ScanContext,
+) -> Option<NonStrictOuterSim> {
     let mut sim_ctx = ScanContext {
         open_quote: ctx.open_quote,
         quote_stack: ctx.quote_stack.clone(),
@@ -3032,11 +3039,10 @@ fn outer_redaction_crosses_cursor(
         no_unescaped_quote_start: ctx.no_unescaped_quote_start,
         multiline_fail_budget: ctx.multiline_fail_budget,
     };
-    let Some((_, mut sim_i)) = advance_scan_char(input, bytes, i, &mut sim_ctx) else {
-        return false;
-    };
+    let (_, mut sim_i) = advance_scan_char(input, bytes, i, &mut sim_ctx)?;
+    let mut sim_inner = String::with_capacity(cursor.saturating_sub(sim_i));
     let mut scratch_out = String::new();
-    let mut crossed = false;
+    let mut outer_changed = false;
     while sim_i < cursor {
         scratch_out.clear();
         if let Some((next_i, pop_count)) = step_redaction_at(
@@ -3044,27 +3050,30 @@ fn outer_redaction_crosses_cursor(
             bytes,
             sim_i,
             MAX_JSON_STRING_DEPTH,
-            false,
+            strip_paths,
             &mut sim_ctx,
             &mut scratch_out,
         ) {
             if next_i > cursor {
-                crossed = true;
-                break;
+                return None;
             }
+            outer_changed = true;
+            sim_inner.push_str(&scratch_out);
             apply_redaction_step(bytes, next_i, pop_count, &mut sim_ctx);
             sim_i = next_i;
             continue;
         }
-        let Some((_, next_i)) = advance_scan_char(input, bytes, sim_i, &mut sim_ctx) else {
+        let Some((ch, next_i)) = advance_scan_char(input, bytes, sim_i, &mut sim_ctx) else {
             break;
         };
+        sim_inner.push(ch);
         sim_i = next_i;
     }
-    if !crossed {
-        ctx.multiline_fail_budget = sim_ctx.multiline_fail_budget;
-    }
-    crossed
+    Some(NonStrictOuterSim {
+        sim_inner,
+        outer_changed,
+        remaining_budget: sim_ctx.multiline_fail_budget,
+    })
 }
 
 fn is_closing_double_quote_boundary(bytes: &[u8], index: usize) -> bool {
@@ -3158,19 +3167,30 @@ fn try_redact_double_quoted_json_string(
     }
     let strict_start = is_strict_json_string_start(bytes, i);
     if let Ok(parsed) = serde_json::from_str::<String>(raw_slice) {
+        if !strict_start {
+            let sim = simulate_non_strict_outer_span(input, bytes, i, cursor, strip_paths, ctx)?;
+            let sim_parsed = if sim.outer_changed {
+                let mut sim_quoted = String::with_capacity(sim.sim_inner.len() + 2);
+                sim_quoted.push('"');
+                sim_quoted.push_str(&sim.sim_inner);
+                sim_quoted.push('"');
+                serde_json::from_str::<String>(&sim_quoted).ok()?
+            } else {
+                parsed
+            };
+            let redacted = redact_at_depth(&sim_parsed, depth + 1, strip_paths);
+            if redacted == sim_parsed {
+                return None;
+            }
+            ctx.multiline_fail_budget = sim.remaining_budget;
+            let encoded = serde_json::to_string(&redacted).unwrap_or_else(|_| raw_slice.to_string());
+            out.push_str(&encoded);
+            return Some(after_end);
+        }
         let redacted = redact_at_depth(&parsed, depth + 1, strip_paths);
         if redacted == parsed {
-            if !strict_start {
-                return None;
-            }
             out.push_str(raw_slice);
         } else {
-            if !strict_start
-                && after_end < bytes.len()
-                && outer_redaction_crosses_cursor(input, bytes, i, cursor, ctx)
-            {
-                return None;
-            }
             let encoded = serde_json::to_string(&redacted).unwrap_or_else(|_| raw_slice.to_string());
             out.push_str(&encoded);
         }
@@ -5723,6 +5743,41 @@ mod tests {
                 r#"Upstream error "Set-Cookie:\r\n  [REDACTED] " ok"#,
                 &["super_secret"][..],
             ),
+            (
+                r#"bad " near x_token=1 \n api_key=[\n  live_secret_val\n  " msg="ok""#,
+                r#"bad " near x_token=[REDACTED] \n api_key=[REDACTED]" msg="ok""#,
+                &["live_secret_val"][..],
+            ),
+            (
+                r#"bad " near x_token=1 \n api_key=[\n  live_secret_val\n  ""#,
+                r#"bad " near x_token=[REDACTED] \n api_key=[REDACTED]""#,
+                &["live_secret_val"][..],
+            ),
+            (
+                r#"bad " near x_token=1 \n api_key='secret1\nsecret2' " msg="ok""#,
+                r#"bad " near x_token=[REDACTED] \n api_key='[REDACTED]' " msg="ok""#,
+                &["secret1", "secret2"][..],
+            ),
+            (
+                r#"bad " near token\u003dhidden_secret \n api_key=[\n  live_secret_val\n  " msg="ok""#,
+                r#"bad " near token=[REDACTED] \n api_key=[REDACTED]" msg="ok""#,
+                &["hidden_secret", "live_secret_val"][..],
+            ),
+            (
+                r#"bad " near token\u003dhidden_secret \n api_key=[\n  live_secret_val\n  ""#,
+                r#"bad " near token=[REDACTED] \n api_key=[REDACTED]""#,
+                &["hidden_secret", "live_secret_val"][..],
+            ),
+            (
+                r#"bad " near token\u003dhidden_secret \n api_key='secret1\nsecret2' " msg="ok""#,
+                r#"bad " near token=[REDACTED] \n api_key='[REDACTED]' " msg="ok""#,
+                &["hidden_secret", "secret1", "secret2"][..],
+            ),
+            (
+                r#"bad " near api_key=sec1\u0020sec2 " ok"#,
+                r#"bad " near api_key=[REDACTED] " ok"#,
+                &["sec1", "sec2"][..],
+            ),
         ];
         for (input, expected, forbidden) in secret_cases {
             let out = redact_sensitive_text(input);
@@ -5849,46 +5904,23 @@ mod tests {
         );
         assert!(t_dangling.elapsed() < std::time::Duration::from_millis(500));
 
-        let repeated_non_strict_ml = format!(
-            "{}ok",
-            r#"bad " near x_token=1 \n " , api_key=[\n "live_secret_val"\n] "#.repeat(1_000)
+        let assert_non_strict_stress = |unit: &str, expected_unit: &str| {
+            let input = format!("{}ok", unit.repeat(1_000));
+            let expected = format!("{}ok", expected_unit.repeat(1_000));
+            let started = std::time::Instant::now();
+            let out = redact_sensitive_text(&input);
+            assert_eq!(out, expected);
+            assert_eq!(redact_sensitive_text(&out), out);
+            assert!(started.elapsed() < std::time::Duration::from_millis(500));
+        };
+        assert_non_strict_stress(
+            "bad \" near token\\u003d1 api_key=[\\n  live_secret_val\\n  \"\n a \n ",
+            "bad \" near token=[REDACTED] api_key=[REDACTED]\"\n a \n ",
         );
-        let expected_non_strict_ml = format!(
-            "{}ok",
-            r#"bad " near x_token=[REDACTED] \n " , api_key=[REDACTED] "#.repeat(1_000)
+        assert_non_strict_stress(
+            r#"bad " near x_token=1 \n api_key=[\n  \"hello\n  ", live_secret_val"\n] "#,
+            r#"bad " near x_token=[REDACTED] \n api_key=[REDACTED] "#,
         );
-        let t_ns_ml = std::time::Instant::now();
-        let repeated_non_strict_ml_out = redact_sensitive_text(&repeated_non_strict_ml);
-        assert!(!repeated_non_strict_ml_out.contains("x_token=1"));
-        assert!(repeated_non_strict_ml_out.contains("x_token=[REDACTED]"));
-        assert!(!repeated_non_strict_ml_out.contains("live_secret_val"));
-        assert_eq!(repeated_non_strict_ml_out, expected_non_strict_ml);
-        assert_eq!(
-            redact_sensitive_text(&repeated_non_strict_ml_out),
-            repeated_non_strict_ml_out
-        );
-        assert!(t_ns_ml.elapsed() < std::time::Duration::from_millis(500));
-
-        let repeated_non_strict_cross = format!(
-            "{}ok",
-            r#"bad " near x_token=1 \n api_key=[\n  \"hello\n  ", live_secret_val"\n] "#
-                .repeat(1_000)
-        );
-        let expected_non_strict_cross = format!(
-            "{}ok",
-            r#"bad " near x_token=[REDACTED] \n api_key=[REDACTED] "#.repeat(1_000)
-        );
-        let t_ns_cross = std::time::Instant::now();
-        let repeated_non_strict_cross_out = redact_sensitive_text(&repeated_non_strict_cross);
-        assert!(!repeated_non_strict_cross_out.contains("x_token=1"));
-        assert!(repeated_non_strict_cross_out.contains("x_token=[REDACTED]"));
-        assert!(!repeated_non_strict_cross_out.contains("live_secret_val"));
-        assert_eq!(repeated_non_strict_cross_out, expected_non_strict_cross);
-        assert_eq!(
-            redact_sensitive_text(&repeated_non_strict_cross_out),
-            repeated_non_strict_cross_out
-        );
-        assert!(t_ns_cross.elapsed() < std::time::Duration::from_millis(500));
 
         assert_eq!(
             redact_and_truncate("token=sk-secret ok", 20),

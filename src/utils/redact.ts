@@ -1057,19 +1057,30 @@ function tryRedactDoubleQuotedStringValue(
     if (typeof parsed !== "string") {
       return null;
     }
-    const redacted = redactAtDepth(parsed, depth + 1);
-    if (redacted === parsed) {
-      if (!strictStart) {
+    if (!strictStart) {
+      const sim = simulateNonStrictOuterSpan(input, i, cursor, ctx);
+      if (!sim) {
         return null;
       }
-      return { emitted: rawSlice, nextIndex: afterEnd };
+      const simParsed: unknown = sim.outerChanged
+        ? JSON.parse(`"${sim.simInner}"`)
+        : parsed;
+      if (typeof simParsed !== "string") {
+        return null;
+      }
+      const redacted = redactAtDepth(simParsed, depth + 1);
+      if (redacted === simParsed) {
+        return null;
+      }
+      ctx.multilineFailBudget.remaining = sim.remainingBudget;
+      return {
+        emitted: JSON.stringify(redacted),
+        nextIndex: afterEnd,
+      };
     }
-    if (
-      !strictStart &&
-      afterEnd < input.length &&
-      outerRedactionCrossesCursor(input, i, cursor, ctx)
-    ) {
-      return null;
+    const redacted = redactAtDepth(parsed, depth + 1);
+    if (redacted === parsed) {
+      return { emitted: rawSlice, nextIndex: afterEnd };
     }
     return {
       emitted: JSON.stringify(redacted),
@@ -3705,12 +3716,18 @@ function advanceScanChar(input: string, i: number, ctx: ScanContext): number {
   return i + 1;
 }
 
-function outerRedactionCrossesCursor(
+interface NonStrictOuterSim {
+  simInner: string;
+  outerChanged: boolean;
+  remainingBudget: number;
+}
+
+function simulateNonStrictOuterSpan(
   input: string,
   i: number,
   cursor: number,
   ctx: ScanContext,
-): boolean {
+): NonStrictOuterSim | null {
   const simCtx: ScanContext = {
     openQuote: ctx.openQuote,
     quoteStack: [...ctx.quoteStack],
@@ -3720,24 +3737,28 @@ function outerRedactionCrossesCursor(
     multilineFailBudget: { remaining: ctx.multilineFailBudget.remaining },
   };
   let simI = advanceScanChar(input, i, simCtx);
-  let crossed = false;
+  let simInner = "";
+  let outerChanged = false;
   while (simI < cursor) {
     const step = stepRedactionAt(input, simI, MAX_JSON_STRING_DEPTH, simCtx);
     if (step) {
       if (step.nextIndex > cursor) {
-        crossed = true;
-        break;
+        return null;
       }
+      outerChanged = true;
+      simInner += step.emitted;
       applyRedactionStep(input, step.nextIndex, step.popKeyQuote, simCtx);
       simI = step.nextIndex;
       continue;
     }
+    simInner += input[simI];
     simI = advanceScanChar(input, simI, simCtx);
   }
-  if (!crossed) {
-    ctx.multilineFailBudget.remaining = simCtx.multilineFailBudget.remaining;
-  }
-  return crossed;
+  return {
+    simInner,
+    outerChanged,
+    remainingBudget: simCtx.multilineFailBudget.remaining,
+  };
 }
 
 function scanAndRedactSecrets(input: string, depth = 0): string {
