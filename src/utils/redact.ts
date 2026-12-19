@@ -6715,18 +6715,16 @@ function findExtendedPrefixStart(
   return bsEnd - 1 - extStart >= 2 ? extStart : null;
 }
 
-function isHardWindowsBoundaryBefore(
+function hasRawOuterBoundary(
   input: string,
   pos: number,
   floor: number,
 ): boolean {
-  if (pos <= floor) {
-    return true;
-  }
-  return (
-    isWindowsUsersBoundaryBefore(input[pos - 1]) ||
-    hasAnyEscapedWsBefore(input, pos)
-  );
+  return pos <= floor || isWindowsUsersBoundaryBefore(input[pos - 1]);
+}
+
+function isUrlSchemeChar(ch: string): boolean {
+  return isAsciiAlnumChar(ch) || ch === "+" || ch === "-" || ch === ".";
 }
 
 function isSoftWindowsDelimiter(ch: string): boolean {
@@ -6759,15 +6757,12 @@ function resolveWindowsUsersPathStart(
   const floor = Math.max(cursor, prevScanFloor);
   let candidateStart: number | null =
     prevCh !== BACKSLASH_CHAR && prevCh !== "/" ? matchStart : null;
+  let candidateIsWeak = prevCh === "_";
   let fallbackSlashStart = matchStart - 1;
-  let sawUrlScheme = false;
   let p = matchStart - 1;
   while (p >= floor) {
     const ch = input[p];
-    if (
-      WINDOWS_USERS_BACK_STOP_CHARS.has(ch) ||
-      (sawUrlScheme && isAsciiWhitespace(ch))
-    ) {
+    if (WINDOWS_USERS_BACK_STOP_CHARS.has(ch)) {
       break;
     }
     if (ch === BACKSLASH_CHAR) {
@@ -6800,8 +6795,9 @@ function resolveWindowsUsersPathStart(
         ) {
           return drivePos;
         }
-        if (candidateStart === null) {
+        if (candidateStart === null || candidateIsWeak) {
           candidateStart = matchStart;
+          candidateIsWeak = false;
         }
       }
       if (
@@ -6813,27 +6809,49 @@ function resolveWindowsUsersPathStart(
           runStart >= floor + 2 && input[runStart - 2] === "."
             ? runStart - 2
             : runStart - 1;
-        if (isHardWindowsBoundaryBefore(input, dotStart, floor)) {
+        if (hasRawOuterBoundary(input, dotStart, floor)) {
           return dotStart;
         }
         if (
-          input[dotStart - 1] === ":" ||
-          input[dotStart - 1] === "[" ||
-          input[dotStart - 1] === "{"
+          hasAnyEscapedWsBefore(input, dotStart) ||
+          isSoftWindowsDelimiter(input[dotStart - 1])
         ) {
           candidateStart = dotStart;
+          candidateIsWeak = false;
+          p = dotStart - 1;
+          continue;
         }
       }
       if (runLen >= 2) {
-        if (!doubledBsAfter || isHardWindowsBoundaryBefore(input, runStart, floor)) {
-          return runStart;
+        const isEmbeddedEscWs =
+          candidateStart !== null &&
+          !hasRawOuterBoundary(input, runStart, floor) &&
+          p + 2 < matchStart &&
+          ALL_ESCAPED_WS_LETTERS.has(input[p + 1]) &&
+          (input[p + 2] === "." ||
+            input[p + 2] === "/" ||
+            input[p + 2] === BACKSLASH_CHAR);
+        if (!isEmbeddedEscWs) {
+          if (hasRawOuterBoundary(input, runStart, floor)) {
+            return runStart;
+          }
+          if (
+            !doubledBsAfter ||
+            runLen >= 4 ||
+            hasAnyEscapedWsBefore(input, runStart) ||
+            isSoftWindowsDelimiter(input[runStart - 1])
+          ) {
+            candidateStart = runStart;
+            candidateIsWeak = false;
+          }
         }
-        if (runLen >= 4 || isSoftWindowsDelimiter(input[runStart - 1])) {
-          candidateStart = runStart;
-        }
-      } else if (isHardWindowsBoundaryBefore(input, runStart, floor)) {
+      } else if (hasRawOuterBoundary(input, runStart, floor)) {
         candidateStart = runStart;
+        candidateIsWeak = false;
         break;
+      } else if (hasAnyEscapedWsBefore(input, runStart)) {
+        candidateStart = runStart;
+        candidateIsWeak = false;
       }
       p = runStart - 1;
       continue;
@@ -6845,13 +6863,28 @@ function resolveWindowsUsersPathStart(
         p + 1 < matchStart &&
         input[p + 1] === "/"
       ) {
-        sawUrlScheme = true;
-        if (!hasBackslashAfter) {
-          candidateStart = null;
-        } else if (candidateStart === null) {
-          candidateStart = matchStart;
+        let schemeStart = p - 1;
+        while (
+          schemeStart > floor &&
+          !hasAnyEscapedWsBefore(input, schemeStart) &&
+          isUrlSchemeChar(input[schemeStart - 1])
+        ) {
+          schemeStart -= 1;
         }
-        p -= 1;
+        const standaloneUrl =
+          hasRawOuterBoundary(input, schemeStart, floor) ||
+          hasAnyEscapedWsBefore(input, schemeStart);
+        if (!hasBackslashAfter && candidateIsWeak) {
+          candidateStart = null;
+          candidateIsWeak = false;
+        } else if (hasBackslashAfter && candidateStart === null) {
+          candidateStart = matchStart;
+          candidateIsWeak = false;
+        }
+        if (standaloneUrl) {
+          break;
+        }
+        p = schemeStart - 1;
         continue;
       }
       if (
@@ -6871,26 +6904,34 @@ function resolveWindowsUsersPathStart(
         ) {
           return drivePos;
         }
-        if (candidateStart === null) {
+        if (candidateStart === null || candidateIsWeak) {
           candidateStart = matchStart;
+          candidateIsWeak = false;
         }
       }
       if (p > floor && input[p - 1] === ".") {
         const dotStart =
           p >= floor + 2 && input[p - 2] === "." ? p - 2 : p - 1;
-        if (isHardWindowsBoundaryBefore(input, dotStart, floor)) {
+        if (hasRawOuterBoundary(input, dotStart, floor)) {
           return dotStart;
         }
         if (
-          input[dotStart - 1] === ":" ||
-          input[dotStart - 1] === "[" ||
-          input[dotStart - 1] === "{"
+          hasAnyEscapedWsBefore(input, dotStart) ||
+          isSoftWindowsDelimiter(input[dotStart - 1])
         ) {
           candidateStart = dotStart;
+          candidateIsWeak = false;
         }
       }
-      if (isHardWindowsBoundaryBefore(input, p, floor)) {
+      if (hasRawOuterBoundary(input, p, floor)) {
         break;
+      }
+      if (
+        hasAnyEscapedWsBefore(input, p) &&
+        (candidateStart === null || candidateIsWeak)
+      ) {
+        candidateStart = p;
+        candidateIsWeak = false;
       }
     }
     p -= 1;
@@ -6901,7 +6942,10 @@ function resolveWindowsUsersPathStart(
   if (!hasBackslashAfter) {
     return null;
   }
-  if (isHardWindowsBoundaryBefore(input, fallbackSlashStart, floor)) {
+  if (
+    hasRawOuterBoundary(input, fallbackSlashStart, floor) ||
+    hasAnyEscapedWsBefore(input, fallbackSlashStart)
+  ) {
     return fallbackSlashStart;
   }
   return matchStart;
