@@ -6641,6 +6641,9 @@ function findWindowsUserPathEnd(
         if (sepPos < tokenStart) {
           return sepPos;
         }
+        if (tokenStart > bodyStart) {
+          return tokenStart;
+        }
       }
       break;
     }
@@ -6797,6 +6800,14 @@ function resolveWindowsUsersPathStart(
     if (WINDOWS_USERS_BACK_STOP_CHARS.has(ch)) {
       break;
     }
+    if (
+      skippedUrlSchemeStart >= 0 &&
+      ch === "]" &&
+      p + 1 >= REDACT_MARKER.length &&
+      input.startsWith(REDACT_MARKER, p - REDACT_MARKER.length + 1)
+    ) {
+      break;
+    }
     if (ch === BACKSLASH_CHAR) {
       let runStart = p;
       while (runStart > floor && input[runStart - 1] === BACKSLASH_CHAR) {
@@ -6821,7 +6832,7 @@ function resolveWindowsUsersPathStart(
           return driveExt;
         }
         if (
-          drivePos === 0 ||
+          drivePos <= floor ||
           !isAsciiAlnumChar(input[drivePos - 1]) ||
           hasAnyEscapedWsBefore(input, drivePos)
         ) {
@@ -6908,7 +6919,7 @@ function resolveWindowsUsersPathStart(
         let schemeStart = p - 1;
         while (
           schemeStart > floor &&
-          !hasAnyEscapedWsBefore(input, schemeStart) &&
+          !(schemeStart > floor + 1 && hasAnyEscapedWsBefore(input, schemeStart)) &&
           isUriSchemeChar(input[schemeStart - 1])
         ) {
           schemeStart -= 1;
@@ -6923,11 +6934,21 @@ function resolveWindowsUsersPathStart(
         ) {
           afterSlashes += 1;
         }
-        const isDriveDoubleSlash =
+        const isDriveLikeDoubleSlash =
           schemeLen === 1 &&
           startsAlpha &&
-          (schemeStart === 0 || input[schemeStart - 1] !== BACKSLASH_CHAR) &&
           (afterSlashes === matchStart || sawBackslashSinceMatch);
+        const isDriveDoubleSlash =
+          isDriveLikeDoubleSlash &&
+          (schemeStart <= floor || input[schemeStart - 1] !== BACKSLASH_CHAR);
+        if (isDriveLikeDoubleSlash && !isDriveDoubleSlash) {
+          if (candidateStart === null || candidateIsWeak) {
+            candidateStart = schemeStart;
+            candidateIsWeak = false;
+          }
+          p = schemeStart - 1;
+          continue;
+        }
         if (startsAlpha && !isDriveDoubleSlash) {
           let openParenStart = schemeStart;
           while (openParenStart > floor && input[openParenStart - 1] === "(") {
@@ -6967,7 +6988,7 @@ function resolveWindowsUsersPathStart(
           return driveExt;
         }
         if (
-          drivePos === 0 ||
+          drivePos <= floor ||
           !isAsciiAlnumChar(input[drivePos - 1]) ||
           hasAnyEscapedWsBefore(input, drivePos)
         ) {

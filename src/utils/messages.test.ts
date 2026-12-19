@@ -4916,6 +4916,43 @@ describe("message catalog, error mapping, and edge helpers", () => {
       ],
       ["\\\\fileserver\\a:///Users/Alice/state.json", "[REDACTED]"],
       ["\\\\?\\C:///Users/Alice/state.json", "[REDACTED]"],
+      ["foo\\C://Users/Alice/state.json", "foo\\[REDACTED]"],
+      ["foo\\C:///Users/Alice/state.json", "foo\\[REDACTED]"],
+      ["foo\\C:////Users/Alice/state.json", "foo\\[REDACTED]"],
+      ["foo\\D://Users/John Doe/state.json", "foo\\[REDACTED]"],
+      ["foo\\c://Users/Alice/state.json", "foo\\[REDACTED]"],
+      ["foo\\C://Users/Alice\\state.json", "foo\\[REDACTED]"],
+      ["relative\\path\\C://Users/Alice/state.json", "relative\\path\\[REDACTED]"],
+      ["error:foo\\C://Users/Alice/state.json", "error:foo\\[REDACTED]"],
+      ["\\C://Users/Alice/state.json", "[REDACTED]"],
+      ["C:\\Users\\Alice\\dir\\foo\\C://Users/Bob/state.json", "[REDACTED][REDACTED]"],
+      ["C:\\Users\\Alice\\C:///Users/Bob/state.json", "[REDACTED][REDACTED]"],
+      ['{"p":"C:\\\\Users\\\\Alice\\\\C://Users/Bob/state.json"}', '{"p":"[REDACTED][REDACTED]"}'],
+      ["\\\\srv\\share\\Users\\Alice\\C:///Users/Bob/state.json", "[REDACTED][REDACTED]"],
+      ["\\\\?\\C:\\Users\\Alice\\C://Users/Bob/state.json", "[REDACTED][REDACTED]"],
+      ["C:\\Users\\Alice\\file.json\\nbar\\D://Users/Bob/state.json", "[REDACTED][REDACTED]"],
+      [
+        '{"p":"C:\\\\Users\\\\Alice\\\\a.json\\\\nbar\\\\D://Users/Bob/state.json"}',
+        '{"p":"[REDACTED][REDACTED]"}',
+      ],
+      ["C:\\Users\\Alice\\sub\\n://Users/Bob/state.json", "[REDACTED][REDACTED]"],
+      ["C:\\Users\\Alice\\dir (a\\C://Users/Bob/state.json)", "[REDACTED][REDACTED])"],
+      ["C:\\Users\\Alice\\dir\\openC:/Users/Bob/state.json", "[REDACTED]openC:/[REDACTED]"],
+      ["C:\\Users\\Alice\\dir/openC:/Users/Bob/state.json", "[REDACTED]openC:/[REDACTED]"],
+      ["C:\\Users\\Alice\\dir,openC:/Users/Bob/state.json", "[REDACTED]openC:/[REDACTED]"],
+      ["C:\\Users\\Alice\\dir\\n=openC:/Users/Bob/state.json", "[REDACTED]openC:/[REDACTED]"],
+      ["C:\\Users\\Alice\\dir\\n#openC:/Users/Bob/state.json", "[REDACTED]openC:/[REDACTED]"],
+      ["C:\\Users\\Alice\\dir\\n(x)openC:/Users/Bob/state.json", "[REDACTED]openC:/[REDACTED]"],
+      ["C:\\Users\\Alice\\dir/path:/Users/Bob/state.json", "[REDACTED]path:/[REDACTED]"],
+      [
+        '{"p":"C:\\\\Users\\\\Alice\\\\dir\\\\foo/openC:/Users/Bob/state.json"}',
+        '{"p":"[REDACTED]openC:/[REDACTED]"}',
+      ],
+      ["C:\\Users\\Alice:/file.json", "[REDACTED]:/file.json"],
+      [
+        "C:\\Users\\Alice\\dir\\foo\\nhttps://x.com/users/123\\nopenC:/Users/Bob/state.json\\nhttps://x.com/users/456",
+        "[REDACTED]\\nhttps://x.com/users/123\\nopenC:/[REDACTED]\\nhttps://x.com/users/456",
+      ],
       ["(https://api.example.com/users/123)", "(https://api.example.com/users/123)"],
       ["see ((https://api.example.com/users/123))", "see ((https://api.example.com/users/123))"],
       [
@@ -4953,7 +4990,9 @@ describe("message catalog, error mapping, and edge helpers", () => {
       ["C:\\Tools\\codex.cmd", "C:\\Tools\\codex.cmd"],
       ["\\\\non_secret=false", "\\\\non_secret=false"],
     ] as const) {
-      expect(redactSensitiveUiText(rawPath), rawPath).toBe(expectedPath);
+      const actualPath = redactSensitiveUiText(rawPath);
+      expect(actualPath, rawPath).toBe(expectedPath);
+      expect(redactSensitiveUiText(actualPath), `idempotent: ${rawPath}`).toBe(actualPath);
     }
 
     const uncDosStart = performance.now();
