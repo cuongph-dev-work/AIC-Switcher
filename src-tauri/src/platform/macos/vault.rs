@@ -26,8 +26,10 @@ const ERR_SEC_ITEM_NOT_FOUND: i32 = -25300;
 const MSG_AGY_UNSUPPORTED: &str =
     "Antigravity credential storage is not supported on macOS (manual mode only).";
 
-fn test_keychain_store() -> &'static Mutex<HashMap<(PathBuf, &'static str), Vec<u8>>> {
-    static MAP: OnceLock<Mutex<HashMap<(PathBuf, &'static str), Vec<u8>>>> = OnceLock::new();
+type TestKeychainMap = HashMap<(PathBuf, &'static str), Vec<u8>>;
+
+fn test_keychain_store() -> &'static Mutex<TestKeychainMap> {
+    static MAP: OnceLock<Mutex<TestKeychainMap>> = OnceLock::new();
     MAP.get_or_init(|| Mutex::new(HashMap::new()))
 }
 

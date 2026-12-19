@@ -40,16 +40,18 @@ pub fn create(app: &AppHandle) -> tauri::Result<()> {
     let icon = tauri::image::Image::from_bytes(include_bytes!("../icons/tray-icon.png"))?;
     let menu = build_context_menu(app)?;
 
-    let builder = TrayIconBuilder::with_id(TRAY_ID)
-        .icon(icon)
+    let builder = TrayIconBuilder::with_id(TRAY_ID);
+    #[cfg(target_os = "macos")]
+    let builder = builder.icon_templated(icon);
+    #[cfg(not(target_os = "macos"))]
+    let builder = builder.icon(icon);
+    builder
         .tooltip("AI Switcher")
         .menu(&menu)
         .show_menu_on_left_click(false)
         .on_menu_event(handle_menu_event)
-        .on_tray_icon_event(handle_tray_icon_event);
-    #[cfg(target_os = "macos")]
-    let builder = builder.icon_as_template(true);
-    builder.build(app)?;
+        .on_tray_icon_event(handle_tray_icon_event)
+        .build(app)?;
     Ok(())
 }
 
