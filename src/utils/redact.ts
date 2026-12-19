@@ -5228,67 +5228,137 @@ function lookupSqDecision(
   return null;
 }
 
+interface MatchedSensitiveKey {
+  readonly fullKey: string;
+  readonly kind: Exclude<SensitiveKeyKind, "none">;
+  readonly keyWasQuoted: boolean;
+}
+
 interface SqQuoteInfo {
   readonly pos: number;
   readonly alnumPrev: boolean;
   readonly closingAfterWs: boolean;
-  readonly plainBadClose: boolean;
-  readonly plainSoftBadClose: boolean;
+  readonly sensitiveKvOpener: boolean;
 }
 
 interface SqDpScore {
+  readonly sensitiveBadCloses: number;
   readonly badCloses: number;
   readonly endOpen: boolean;
   readonly firstBadPos: number;
 }
 
-// Walks backwards from `p` over inline whitespace (' ', '\t', '\v', '\f') and
-// escaped tab runs (\t, \\t, ...), matching standalone KV delimiter whitespace before a quote.
-function prevKvDelimNonWsChar(
+// Extracts a sensitive key immediately preceding the `:`/`=` delimiter at `delimPos`,
+// staying within `[minStart, delimPos)` and matching `tryRedactKeyValue` boundaries.
+function sensitiveKeyBeforeKvDelim(
   input: string,
-  p: number,
-): { readonly ch: string; readonly skippedWs: boolean } | null {
-  let j = p;
-  while (j > 0) {
-    if (isInlineWsChar(input[j - 1])) {
-      j -= 1;
+  minStart: number,
+  delimPos: number,
+): MatchedSensitiveKey | null {
+  let keyEnd = trimTrailingWithEscapedWsEnd(
+    input,
+    delimPos,
+    isInlineWsChar,
+    ESCAPED_TAB_LETTERS,
+  );
+  if (keyEnd <= minStart) {
+    return null;
+  }
+  let keyWasQuoted = false;
+  let closingQuote = "";
+  if (PLAIN_QUOTE_CHARS.has(input[keyEnd - 1])) {
+    keyWasQuoted = true;
+    closingQuote = input[keyEnd - 1];
+    keyEnd -= 1;
+    while (keyEnd > minStart && input[keyEnd - 1] === BACKSLASH_CHAR) {
+      keyEnd -= 1;
+    }
+  }
+  let keyStart = keyEnd;
+  while (keyStart > minStart && !isKeyBoundaryChar(input[keyStart - 1])) {
+    keyStart -= 1;
+  }
+  if (
+    keyStart < keyEnd &&
+    keyStart > minStart &&
+    input[keyStart - 1] === BACKSLASH_CHAR &&
+    ALL_ESCAPED_WS_LETTERS.has(input[keyStart])
+  ) {
+    keyStart += 1;
+  }
+  if (keyStart >= keyEnd || isEscapedWsNonSecretKey(input, keyStart, keyEnd)) {
+    return null;
+  }
+  if (keyWasQuoted) {
+    let qPos = keyStart;
+    const nsFloor = Math.max(minStart, keyStart - MAX_KEY_NAMESPACE_SCAN_LEN);
+    while (qPos > nsFloor && isKeyNamespaceChar(input[qPos - 1])) {
+      qPos -= 1;
+    }
+    if (qPos <= minStart || input[qPos - 1] !== closingQuote) {
+      return null;
+    }
+  }
+  const fullKey = input.slice(keyStart, keyEnd);
+  const kind = classifySensitiveKey(fullKey);
+  if (kind === "none") {
+    return null;
+  }
+  return { fullKey, kind, keyWasQuoted };
+}
+
+// Finds the earliest unquoted `cookie` / `set-cookie` KV delimiter on `[start, lineEnd)`.
+function findFirstCookieDelimOnLine(
+  input: string,
+  start: number,
+  lineEnd: number,
+): number | null {
+  for (let p = start; p < lineEnd; p += 1) {
+    if (!KEY_VALUE_SEPARATORS.has(input[p])) {
       continue;
     }
-    if (ESCAPED_TAB_LETTERS.has(input[j - 1])) {
-      const bs = countTrailingBackslashes(input, j - 1);
-      if (bs > 0) {
-        j -= bs + 1;
-        continue;
-      }
+    const matched = sensitiveKeyBeforeKvDelim(input, start, p);
+    if (
+      matched !== null &&
+      !matched.keyWasQuoted &&
+      matched.kind === "secret" &&
+      matched.fullKey.toLowerCase().endsWith("cookie")
+    ) {
+      return p;
     }
-    break;
   }
-  return j === 0 ? null : { ch: input[j - 1], skippedWs: j < p };
+  return null;
 }
 
-// Classifies how `'` at `p` behaves when closing a plain/stray quote vs a value quote.
-// Preceding `:`/`=` after inline whitespace or escaped `\t` marks a hard bad close on plain
-// quotes; adjacent `:`/`=` with a closing delimiter acts only as a soft tie-breaker so
-// single-quoted values ending in `=`/`:` (e.g. base64 `'sid=YWJj='`) remain valid closes.
-function classifySingleQuoteClose(
+// Returns true when `'` at `p` follows `:`/`=` (after optional inline whitespace or escaped `\t`)
+// owned by a sensitive key or an inner assignment inside an unquoted cookie header.
+function isSensitiveKvOpenerAt(
   input: string,
+  minStart: number,
   p: number,
-): {
-  readonly closingAfterWs: boolean;
-  readonly plainBadClose: boolean;
-  readonly plainSoftBadClose: boolean;
-} {
-  const closingAfterWs = isClosingQuoteAfterWs(input, p + 1);
-  const prev = prevKvDelimNonWsChar(input, p);
-  const afterKvSep = prev !== null && KEY_VALUE_SEPARATORS.has(prev.ch);
-  const skippedWs = prev !== null && prev.skippedWs;
-  const plainBadClose = (afterKvSep && skippedWs) || !closingAfterWs;
-  const plainSoftBadClose = !plainBadClose && afterKvSep;
-  return { closingAfterWs, plainBadClose, plainSoftBadClose };
+  cookieDelimPos: number | null,
+): boolean {
+  const j = trimTrailingWithEscapedWsEnd(
+    input,
+    p,
+    isInlineWsChar,
+    ESCAPED_TAB_LETTERS,
+  );
+  if (j <= minStart || !KEY_VALUE_SEPARATORS.has(input[j - 1])) {
+    return false;
+  }
+  const delimPos = j - 1;
+  if (cookieDelimPos !== null && cookieDelimPos < delimPos) {
+    return true;
+  }
+  return sensitiveKeyBeforeKvDelim(input, minStart, delimPos) !== null;
 }
 
-// Minimize `(badCloses asc, endOpen asc, firstBadPos desc)`; exact ties return true (fail-closed).
+// Minimize `(sensitiveBadCloses asc, badCloses asc, endOpen asc, firstBadPos desc)`; exact ties return true (fail-closed).
 function isSqScoreLe(a: SqDpScore, b: SqDpScore): boolean {
+  if (a.sensitiveBadCloses !== b.sensitiveBadCloses) {
+    return a.sensitiveBadCloses < b.sensitiveBadCloses;
+  }
   if (a.badCloses !== b.badCloses) {
     return a.badCloses < b.badCloses;
   }
@@ -5310,15 +5380,7 @@ function shouldSuppressStraySingleQuote(
       return found;
     }
   }
-  const quotes: SqQuoteInfo[] = [
-    {
-      pos: i,
-      alnumPrev: false,
-      closingAfterWs: true,
-      plainBadClose: false,
-      plainSoftBadClose: false,
-    },
-  ];
+  const rawQuotes: Array<{ readonly pos: number; readonly curBs: number }> = [];
   const lineEnd = forEachQuoteOnLine(
     input,
     i + 1,
@@ -5326,31 +5388,47 @@ function shouldSuppressStraySingleQuote(
     "'",
     0,
     (p, curBs) => {
-      const alnumPrev =
-        curBs === 0 && p > 0 && isAsciiAlnumChar(input[p - 1]);
-      const { closingAfterWs, plainBadClose, plainSoftBadClose } =
-        classifySingleQuoteClose(input, p);
-      quotes.push({
-        pos: p,
-        alnumPrev,
-        closingAfterWs,
-        plainBadClose,
-        plainSoftBadClose,
-      });
+      rawQuotes.push({ pos: p, curBs });
     },
   );
+  const cookieDelimPos =
+    rawQuotes.length > 0
+      ? findFirstCookieDelimOnLine(input, i + 1, lineEnd)
+      : null;
+  const quotes: SqQuoteInfo[] = [
+    {
+      pos: i,
+      alnumPrev: false,
+      closingAfterWs: true,
+      sensitiveKvOpener: false,
+    },
+  ];
+  for (const { pos: p, curBs } of rawQuotes) {
+    const alnumPrev = curBs === 0 && p > 0 && isAsciiAlnumChar(input[p - 1]);
+    const closingAfterWs = isClosingQuoteAfterWs(input, p + 1);
+    const sensitiveKvOpener = isSensitiveKvOpenerAt(
+      input,
+      i + 1,
+      p,
+      cookieDelimPos,
+    );
+    quotes.push({ pos: p, alnumPrev, closingAfterWs, sensitiveKvOpener });
+  }
   const decisions = new Array<SqLineDecision>(quotes.length);
   let closedScore: SqDpScore = {
+    sensitiveBadCloses: 0,
     badCloses: 0,
     endOpen: false,
     firstBadPos: lineEnd,
   };
   let openPlainScore: SqDpScore = {
+    sensitiveBadCloses: 0,
     badCloses: 0,
     endOpen: true,
     firstBadPos: lineEnd,
   };
   let openValueScore: SqDpScore = {
+    sensitiveBadCloses: 0,
     badCloses: 0,
     endOpen: true,
     firstBadPos: lineEnd,
@@ -5361,25 +5439,29 @@ function shouldSuppressStraySingleQuote(
       pos: info.pos,
       suppress: isSqScoreLe(closedScore, openPlainScore),
     };
+    const plainBad = info.sensitiveKvOpener || !info.closingAfterWs;
     const nextOpenPlain: SqDpScore = {
-      badCloses: closedScore.badCloses + (info.plainBadClose ? 1 : 0),
+      sensitiveBadCloses:
+        closedScore.sensitiveBadCloses + (info.sensitiveKvOpener ? 1 : 0),
+      badCloses: closedScore.badCloses + (plainBad ? 1 : 0),
       endOpen: closedScore.endOpen,
-      firstBadPos:
-        info.plainBadClose || info.plainSoftBadClose
-          ? info.pos
-          : closedScore.firstBadPos,
+      firstBadPos: plainBad ? info.pos : closedScore.firstBadPos,
     };
     const valBad = !info.closingAfterWs;
     const nextOpenValue: SqDpScore = {
+      sensitiveBadCloses: closedScore.sensitiveBadCloses,
       badCloses: closedScore.badCloses + (valBad ? 1 : 0),
       endOpen: closedScore.endOpen,
       firstBadPos: valBad ? info.pos : closedScore.firstBadPos,
     };
-    const nextClosed: SqDpScore = info.alnumPrev
-      ? closedScore
-      : info.closingAfterWs
-        ? openPlainScore
-        : openValueScore;
+    let nextClosed: SqDpScore;
+    if (info.alnumPrev) {
+      nextClosed = closedScore;
+    } else if (info.closingAfterWs) {
+      nextClosed = openPlainScore;
+    } else {
+      nextClosed = openValueScore;
+    }
     closedScore = nextClosed;
     openPlainScore = nextOpenPlain;
     openValueScore = nextOpenValue;

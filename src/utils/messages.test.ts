@@ -3995,6 +3995,116 @@ describe("message catalog, error mapping, and edge helpers", () => {
         "a='line1\n{}' cookie:[REDACTED]",
         ["s1", "s2"],
       ],
+      [
+        "a='line1\n{}' cookie:' 's1' 's2",
+        "a='line1\n{}' cookie:[REDACTED]",
+        ["s1", "s2"],
+      ],
+      [
+        "a='line1\n{}' cookie:' 's1' s2",
+        "a='line1\n{}' cookie:[REDACTED]",
+        ["s1", "s2"],
+      ],
+      [
+        "a='line1\n{}' cookie:' 's1'",
+        "a='line1\n{}' cookie:[REDACTED]",
+        ["s1"],
+      ],
+      [
+        "a='line1\n{}' cookie=' 's1' 's2",
+        "a='line1\n{}' cookie=[REDACTED]",
+        ["s1", "s2"],
+      ],
+      [
+        "a='line1\n{}' cookie: k=' 's1' 's2",
+        "a='line1\n{}' cookie: [REDACTED]",
+        ["s1", "s2"],
+      ],
+      [
+        "a='line1\n{}' cookie: k=' 's1' s2",
+        "a='line1\n{}' cookie: [REDACTED]",
+        ["s1", "s2"],
+      ],
+      [
+        "a='line1\n{}' cookie: k=' s1's2",
+        "a='line1\n{}' cookie: [REDACTED]",
+        ["s1", "s2"],
+      ],
+      [
+        "a='line1\n{}' cookie: ' 'sid=YWJj='",
+        "a='line1\n{}' cookie: [REDACTED]",
+        ["sid=YWJj="],
+      ],
+      [
+        "a='line1\n{}' cookie: ' 'sid=YWJj=='",
+        "a='line1\n{}' cookie: [REDACTED]",
+        ["sid=YWJj=="],
+      ],
+      [
+        "a='line1\n{}' cookie: ' 's1:'",
+        "a='line1\n{}' cookie: [REDACTED]",
+        ["s1:"],
+      ],
+      [
+        "a='line1\n{}' cookie: ' 's1=' 's2'",
+        "a='line1\n{}' cookie: [REDACTED]",
+        ["s1=", "s2"],
+      ],
+      [
+        "a='line1\n{}' cookie: ' 's1=' s2",
+        "a='line1\n{}' cookie: [REDACTED]",
+        ["s1=", "s2"],
+      ],
+      [
+        "a='line1\n{}' cookie: ' 's1_'",
+        "a='line1\n{}' cookie: [REDACTED]",
+        ["s1_"],
+      ],
+      [
+        "a='line1\n{}' cookie: k=' 's1=' 's2'",
+        "a='line1\n{}' cookie: [REDACTED]",
+        ["s1=", "s2"],
+      ],
+      [
+        "a='line1\n{}' cookie: s1 'a=' s2 '",
+        "a='line1\n{}' cookie: [REDACTED]",
+        ["s1", "s2"],
+      ],
+      [
+        "a='line1\n{}' foo:\\t ' cookie: 's1' s2",
+        "a='line1\n{}' foo:\\t ' cookie: [REDACTED]",
+        ["s1", "s2"],
+      ],
+      [
+        "a='line1\n{}' foo: ' cookie: 's1' s2",
+        "a='line1\n{}' foo: ' cookie: [REDACTED]",
+        ["s1", "s2"],
+      ],
+      [
+        "a='line1\n{}' foo= ' cookie: 's1' s2",
+        "a='line1\n{}' foo= ' cookie: [REDACTED]",
+        ["s1", "s2"],
+      ],
+      [
+        "a='line1\n{}' max_token:' cookie: 's1' s2",
+        "a='line1\n{}' max_token:' cookie: [REDACTED]",
+        ["s1", "s2"],
+      ],
+      [
+        "a='line1\n{}' \\ncookie: ' sid_'=secret",
+        "a='line1\n{}' \\ncookie: [REDACTED]",
+        ["sid_", "secret"],
+      ],
+      [
+        "a='line1\n{}' cookie : ' sid_'=secret",
+        "a='line1\n{}' cookie : [REDACTED]",
+        ["sid_", "secret"],
+      ],
+      [
+        "a='line1\n{}' \"token\": ' 's1 's2'",
+        "a='line1\n{}' \"token\": '[REDACTED]'s1 's2'",
+        ['"token": \' \''],
+      ],
     ];
     for (const [input, expected, forbidden] of decodedRegressionCases) {
       const out = redactSensitiveUiText(input);

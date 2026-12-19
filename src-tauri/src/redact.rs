@@ -3277,64 +3277,141 @@ fn scan_quote_parity_in_range(
 }
 
 #[derive(Clone, Copy)]
+struct MatchedSensitiveKey<'a> {
+    full_key: &'a str,
+    kind: SensitiveKeyKind,
+    key_was_quoted: bool,
+}
+
+#[derive(Clone, Copy)]
 struct SqQuoteInfo {
     pos: usize,
     alnum_prev: bool,
     closing_after_ws: bool,
-    plain_bad_close: bool,
-    plain_soft_bad_close: bool,
+    sensitive_kv_opener: bool,
 }
 
 fn is_kv_separator_byte(b: u8) -> bool {
     matches!(b, b':' | b'=')
 }
 
-/// Walks backwards from `p` over inline ASCII whitespace (`' '`, `'\t'`, `\v`, `\f`) and
-/// escaped tab runs (`\t`, `\\t`, ...), matching `skip_horiz_ws_standalone` before a quote.
-/// Returns `Some((prev_byte, skipped_ws))` where `skipped_ws` is `true` if any delimiter
-/// whitespace or escaped tab was skipped.
-fn prev_kv_delim_non_ws_byte(bytes: &[u8], p: usize) -> Option<(u8, bool)> {
-    let mut j = p;
-    while j > 0 {
-        if is_inline_ascii_ws_byte(bytes[j - 1]) {
-            j -= 1;
+/// Extracts a sensitive key immediately preceding the `:`/`=` delimiter at `delim_pos`,
+/// staying within `[min_start, delim_pos)` and matching `try_redact_key_value` boundaries.
+fn sensitive_key_before_kv_delim<'a>(
+    input: &'a str,
+    bytes: &[u8],
+    min_start: usize,
+    delim_pos: usize,
+) -> Option<MatchedSensitiveKey<'a>> {
+    let mut key_end = min_start + trim_horiz_bridge_ws_end(&bytes[min_start..delim_pos]).len();
+    if key_end <= min_start {
+        return None;
+    }
+    let mut key_was_quoted = false;
+    let mut closing_quote = 0u8;
+    if matches!(bytes[key_end - 1], b'"' | b'\'' | b'`') {
+        key_was_quoted = true;
+        closing_quote = bytes[key_end - 1];
+        key_end -= 1;
+        while key_end > min_start && bytes[key_end - 1] == b'\\' {
+            key_end -= 1;
+        }
+    }
+    let mut key_start = key_end;
+    while key_start > min_start && !is_key_boundary(bytes[key_start - 1]) {
+        key_start -= 1;
+    }
+    if key_start < key_end
+        && key_start > min_start
+        && bytes[key_start - 1] == b'\\'
+        && matches!(bytes[key_start], b'n' | b'r' | b't')
+    {
+        key_start += 1;
+    }
+    if key_start >= key_end || is_escaped_ws_non_secret_key(input, key_start, key_end) {
+        return None;
+    }
+    if key_was_quoted {
+        let mut q_pos = key_start;
+        let ns_floor = min_start.max(key_start.saturating_sub(MAX_KEY_NAMESPACE_SCAN_LEN));
+        while q_pos > ns_floor && is_key_namespace_byte(bytes[q_pos - 1]) {
+            q_pos -= 1;
+        }
+        if q_pos <= min_start || bytes[q_pos - 1] != closing_quote {
+            return None;
+        }
+    }
+    // Every byte in `key_start..key_end` is ASCII (`!is_key_boundary`), so slicing is UTF-8 safe.
+    let full_key = &input[key_start..key_end];
+    let kind = classify_sensitive_key(full_key);
+    if kind == SensitiveKeyKind::None {
+        return None;
+    }
+    Some(MatchedSensitiveKey {
+        full_key,
+        kind,
+        key_was_quoted,
+    })
+}
+
+/// Finds the earliest unquoted `cookie` / `set-cookie` KV delimiter on `[start, line_end)`.
+fn find_first_cookie_delim_on_line(
+    input: &str,
+    bytes: &[u8],
+    start: usize,
+    line_end: usize,
+) -> Option<usize> {
+    for p in start..line_end {
+        if !is_kv_separator_byte(bytes[p]) {
             continue;
         }
-        if bytes[j - 1] == b't' {
-            let bs = count_trailing_backslashes(bytes, j - 1);
-            if bs > 0 {
-                j -= bs + 1;
-                continue;
+        if let Some(matched) = sensitive_key_before_kv_delim(input, bytes, start, p) {
+            if !matched.key_was_quoted
+                && matched.kind == SensitiveKeyKind::Secret
+                && ends_with_ignore_ascii_case(matched.full_key, "cookie")
+            {
+                return Some(p);
             }
         }
-        break;
     }
-    j.checked_sub(1).map(|idx| (bytes[idx], j < p))
+    None
+}
+
+/// Returns `true` when `'` at `p` follows `:`/`=` (after optional inline whitespace or escaped
+/// `\t`) owned by a sensitive key or an inner assignment inside an unquoted cookie header.
+fn is_sensitive_kv_opener_at(
+    input: &str,
+    bytes: &[u8],
+    min_start: usize,
+    p: usize,
+    cookie_delim_pos: Option<usize>,
+) -> bool {
+    let j = min_start + trim_horiz_bridge_ws_end(&bytes[min_start..p]).len();
+    if j <= min_start || !is_kv_separator_byte(bytes[j - 1]) {
+        return false;
+    }
+    let delim_pos = j - 1;
+    if cookie_delim_pos.is_some_and(|c| c < delim_pos) {
+        return true;
+    }
+    sensitive_key_before_kv_delim(input, bytes, min_start, delim_pos).is_some()
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 struct SqDpScore {
+    sensitive_bad_closes: usize,
     bad_closes: usize,
     end_open: bool,
     // Larger underlying position means the prefix stayed clean longer.
     first_bad_rev: std::cmp::Reverse<usize>,
 }
 
-/// Classifies how `'` at `p` behaves when closing a plain/stray quote vs a value quote.
-/// Preceding `:`/`=` after inline whitespace or escaped `\t` marks a hard bad close on plain
-/// quotes; adjacent `:`/`=` with a closing delimiter acts only as a soft tie-breaker so
-/// single-quoted values ending in `=`/`:` (e.g. base64 `'sid=YWJj='`) remain valid closes.
-fn classify_single_quote_close(bytes: &[u8], p: usize) -> (bool, bool, bool) {
-    let closing_after_ws = is_closing_quote_after_ws(bytes, p + 1);
-    let prev = prev_kv_delim_non_ws_byte(bytes, p);
-    let after_kv_sep = prev.is_some_and(|(b, _)| is_kv_separator_byte(b));
-    let skipped_ws = prev.is_some_and(|(_, skipped)| skipped);
-    let plain_bad_close = (after_kv_sep && skipped_ws) || !closing_after_ws;
-    let plain_soft_bad_close = !plain_bad_close && after_kv_sep;
-    (closing_after_ws, plain_bad_close, plain_soft_bad_close)
-}
-
-fn should_suppress_stray_single_quote(bytes: &[u8], i: usize, ctx: &mut ScanContext) -> bool {
+fn should_suppress_stray_single_quote(
+    input: &str,
+    bytes: &[u8],
+    i: usize,
+    ctx: &mut ScanContext,
+) -> bool {
     if let Some(cached) = ctx.sq_line_parity.as_ref() {
         if cached.start <= i && i < cached.line_end {
             if let Ok(idx) = cached.decisions.binary_search_by_key(&i, |&(pos, _)| pos) {
@@ -3342,48 +3419,63 @@ fn should_suppress_stray_single_quote(bytes: &[u8], i: usize, ctx: &mut ScanCont
             }
         }
     }
-    let mut quotes = vec![SqQuoteInfo {
+    let mut raw_quotes = Vec::new();
+    let line_end = for_each_quote_on_line(bytes, i + 1, bytes.len(), b'\'', 0, |p, cur_bs| {
+        raw_quotes.push((p, cur_bs));
+    });
+    let cookie_delim_pos = if raw_quotes.is_empty() {
+        None
+    } else {
+        find_first_cookie_delim_on_line(input, bytes, i + 1, line_end)
+    };
+    let mut quotes = Vec::with_capacity(raw_quotes.len() + 1);
+    quotes.push(SqQuoteInfo {
         pos: i,
         alnum_prev: false,
         closing_after_ws: true,
-        plain_bad_close: false,
-        plain_soft_bad_close: false,
-    }];
-    let line_end = for_each_quote_on_line(bytes, i + 1, bytes.len(), b'\'', 0, |p, cur_bs| {
+        sensitive_kv_opener: false,
+    });
+    for (p, cur_bs) in raw_quotes {
         let alnum_prev = cur_bs == 0 && p > 0 && bytes[p - 1].is_ascii_alphanumeric();
-        let (closing_after_ws, plain_bad_close, plain_soft_bad_close) =
-            classify_single_quote_close(bytes, p);
+        let closing_after_ws = is_closing_quote_after_ws(bytes, p + 1);
+        let sensitive_kv_opener =
+            is_sensitive_kv_opener_at(input, bytes, i + 1, p, cookie_delim_pos);
         quotes.push(SqQuoteInfo {
             pos: p,
             alnum_prev,
             closing_after_ws,
-            plain_bad_close,
-            plain_soft_bad_close,
+            sensitive_kv_opener,
         });
-    });
-    // Minimize `(bad_closes, end_open, Reverse(first_bad_pos))`; exact ties fail-closed (suppress).
+    }
+    // Minimize `(sensitive_bad_closes, bad_closes, end_open, Reverse(first_bad_pos))`; exact ties fail-closed (suppress).
     let mut decisions = vec![(0usize, false); quotes.len()];
     let mut closed_score = SqDpScore {
+        sensitive_bad_closes: 0,
         bad_closes: 0,
         end_open: false,
         first_bad_rev: std::cmp::Reverse(line_end),
     };
     let mut open_plain_score = SqDpScore {
+        sensitive_bad_closes: 0,
         bad_closes: 0,
         end_open: true,
         first_bad_rev: std::cmp::Reverse(line_end),
     };
     let mut open_value_score = SqDpScore {
+        sensitive_bad_closes: 0,
         bad_closes: 0,
         end_open: true,
         first_bad_rev: std::cmp::Reverse(line_end),
     };
     for (k, &info) in quotes.iter().enumerate().rev() {
         decisions[k] = (info.pos, closed_score <= open_plain_score);
+        let plain_bad = info.sensitive_kv_opener || !info.closing_after_ws;
         let next_open_plain = SqDpScore {
-            bad_closes: closed_score.bad_closes + usize::from(info.plain_bad_close),
+            sensitive_bad_closes: closed_score.sensitive_bad_closes
+                + usize::from(info.sensitive_kv_opener),
+            bad_closes: closed_score.bad_closes + usize::from(plain_bad),
             end_open: closed_score.end_open,
-            first_bad_rev: if info.plain_bad_close || info.plain_soft_bad_close {
+            first_bad_rev: if plain_bad {
                 std::cmp::Reverse(info.pos)
             } else {
                 closed_score.first_bad_rev
@@ -3391,6 +3483,7 @@ fn should_suppress_stray_single_quote(bytes: &[u8], i: usize, ctx: &mut ScanCont
         };
         let val_bad = !info.closing_after_ws;
         let next_open_value = SqDpScore {
+            sensitive_bad_closes: closed_score.sensitive_bad_closes,
             bad_closes: closed_score.bad_closes + usize::from(val_bad),
             end_open: closed_score.end_open,
             first_bad_rev: if val_bad {
@@ -3471,6 +3564,7 @@ fn has_odd_remaining_quotes_on_line(
 }
 
 fn consume_stray_closing_quote(
+    input: &str,
     bytes: &[u8],
     i: usize,
     q: u8,
@@ -3487,7 +3581,7 @@ fn consume_stray_closing_quote(
         return false;
     }
     let should_suppress = if slot_idx == SLOT_SQ_D0 {
-        should_suppress_stray_single_quote(bytes, i, ctx)
+        should_suppress_stray_single_quote(input, bytes, i, ctx)
     } else {
         has_odd_remaining_quotes_on_line(bytes, i, q, depth, ctx)
     };
@@ -3498,6 +3592,7 @@ fn consume_stray_closing_quote(
 }
 
 fn update_quote_stack(
+    input: &str,
     bytes: &[u8],
     i: usize,
     q: u8,
@@ -3518,7 +3613,7 @@ fn update_quote_stack(
             return;
         }
         if (i > 0 && bytes[i - 1].is_ascii_alphanumeric())
-            || consume_stray_closing_quote(bytes, i, b'\'', 0, bs, ctx)
+            || consume_stray_closing_quote(input, bytes, i, b'\'', 0, bs, ctx)
         {
             ctx.open_quote = popped_key_quote();
             return;
@@ -3534,7 +3629,7 @@ fn update_quote_stack(
         ctx.quote_stack.truncate(idx);
         ctx.open_quote = popped_key_quote();
     } else {
-        if consume_stray_closing_quote(bytes, i, q, depth, bs, ctx) {
+        if consume_stray_closing_quote(input, bytes, i, q, depth, bs, ctx) {
             ctx.open_quote = popped_key_quote();
             return;
         }
@@ -3694,7 +3789,7 @@ fn advance_scan_char(
         ctx.trailing_backslashes = 0;
         if let Some(q_depth) = quote_depth_from_backslashes(ch as u8, bs) {
             let prev_len = ctx.quote_stack.len();
-            update_quote_stack(bytes, i, ch as u8, q_depth, bs, ctx);
+            update_quote_stack(input, bytes, i, ch as u8, q_depth, bs, ctx);
             prune_container_stack(&mut ctx.container_stack, ctx.quote_stack.len());
             if ctx.quote_stack.len() < prev_len {
                 clear_quote_close_cache_from(
@@ -9974,6 +10069,116 @@ mod tests {
                 "a='line1\n{}' cookie:' 's1 's2'",
                 "a='line1\n{}' cookie:[REDACTED]",
                 &["s1", "s2"][..],
+            ),
+            (
+                "a='line1\n{}' cookie:' 's1' 's2",
+                "a='line1\n{}' cookie:[REDACTED]",
+                &["s1", "s2"][..],
+            ),
+            (
+                "a='line1\n{}' cookie:' 's1' s2",
+                "a='line1\n{}' cookie:[REDACTED]",
+                &["s1", "s2"][..],
+            ),
+            (
+                "a='line1\n{}' cookie:' 's1'",
+                "a='line1\n{}' cookie:[REDACTED]",
+                &["s1"][..],
+            ),
+            (
+                "a='line1\n{}' cookie=' 's1' 's2",
+                "a='line1\n{}' cookie=[REDACTED]",
+                &["s1", "s2"][..],
+            ),
+            (
+                "a='line1\n{}' cookie: k=' 's1' 's2",
+                "a='line1\n{}' cookie: [REDACTED]",
+                &["s1", "s2"][..],
+            ),
+            (
+                "a='line1\n{}' cookie: k=' 's1' s2",
+                "a='line1\n{}' cookie: [REDACTED]",
+                &["s1", "s2"][..],
+            ),
+            (
+                "a='line1\n{}' cookie: k=' s1's2",
+                "a='line1\n{}' cookie: [REDACTED]",
+                &["s1", "s2"][..],
+            ),
+            (
+                "a='line1\n{}' cookie: ' 'sid=YWJj='",
+                "a='line1\n{}' cookie: [REDACTED]",
+                &["sid=YWJj="][..],
+            ),
+            (
+                "a='line1\n{}' cookie: ' 'sid=YWJj=='",
+                "a='line1\n{}' cookie: [REDACTED]",
+                &["sid=YWJj=="][..],
+            ),
+            (
+                "a='line1\n{}' cookie: ' 's1:'",
+                "a='line1\n{}' cookie: [REDACTED]",
+                &["s1:"][..],
+            ),
+            (
+                "a='line1\n{}' cookie: ' 's1=' 's2'",
+                "a='line1\n{}' cookie: [REDACTED]",
+                &["s1=", "s2"][..],
+            ),
+            (
+                "a='line1\n{}' cookie: ' 's1=' s2",
+                "a='line1\n{}' cookie: [REDACTED]",
+                &["s1=", "s2"][..],
+            ),
+            (
+                "a='line1\n{}' cookie: ' 's1_'",
+                "a='line1\n{}' cookie: [REDACTED]",
+                &["s1_"][..],
+            ),
+            (
+                "a='line1\n{}' cookie: k=' 's1=' 's2'",
+                "a='line1\n{}' cookie: [REDACTED]",
+                &["s1=", "s2"][..],
+            ),
+            (
+                "a='line1\n{}' cookie: s1 'a=' s2 '",
+                "a='line1\n{}' cookie: [REDACTED]",
+                &["s1", "s2"][..],
+            ),
+            (
+                "a='line1\n{}' foo:\\t ' cookie: 's1' s2",
+                "a='line1\n{}' foo:\\t ' cookie: [REDACTED]",
+                &["s1", "s2"][..],
+            ),
+            (
+                "a='line1\n{}' foo: ' cookie: 's1' s2",
+                "a='line1\n{}' foo: ' cookie: [REDACTED]",
+                &["s1", "s2"][..],
+            ),
+            (
+                "a='line1\n{}' foo= ' cookie: 's1' s2",
+                "a='line1\n{}' foo= ' cookie: [REDACTED]",
+                &["s1", "s2"][..],
+            ),
+            (
+                "a='line1\n{}' max_token:' cookie: 's1' s2",
+                "a='line1\n{}' max_token:' cookie: [REDACTED]",
+                &["s1", "s2"][..],
+            ),
+            (
+                "a='line1\n{}' \\ncookie: ' sid_'=secret",
+                "a='line1\n{}' \\ncookie: [REDACTED]",
+                &["sid_", "secret"][..],
+            ),
+            (
+                "a='line1\n{}' cookie : ' sid_'=secret",
+                "a='line1\n{}' cookie : [REDACTED]",
+                &["sid_", "secret"][..],
+            ),
+            (
+                "a='line1\n{}' \"token\": ' 's1 's2'",
+                "a='line1\n{}' \"token\": '[REDACTED]'s1 's2'",
+                &["\"token\": ' '"][..],
             ),
         ];
         for (input, expected, forbidden) in secret_cases {
