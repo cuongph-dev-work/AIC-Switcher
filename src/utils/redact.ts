@@ -1,4 +1,19 @@
-const WINDOWS_USERS_HINT_REGEX = /users(?:\\|\/)/i;
+const WINDOWS_USERS_ANCHOR_REGEX = /users(?:\\{1,2}|\/)/gi;
+const WINDOWS_USERS_BACK_STOP_CHARS = new Set([
+  "\r",
+  "\n",
+  "\t",
+  '"',
+  "'",
+  "`",
+  ";",
+  "<",
+  ">",
+  "|",
+  "*",
+  "=",
+  ",",
+]);
 const WINDOWS_PATH_HARD_STOP_CHARS = new Set([
   '"',
   "`",
@@ -328,32 +343,6 @@ const LINE_PARITY_SLOT_INDICES = [
 
 type LineParitySlotIndex = (typeof LINE_PARITY_SLOT_INDICES)[number];
 
-// `odd` covers `[pos, lineEnd)` inclusive of the quote at `pos`.
-interface LineQuoteParity {
-  readonly pos: number;
-  readonly lineEnd: number;
-  readonly odd: boolean;
-}
-
-type LineQuoteParitySlots = Record<
-  LineParitySlotIndex,
-  LineQuoteParity | null
->;
-
-function createEmptyLineQuoteParitySlots(): LineQuoteParitySlots {
-  return {
-    [SLOT_DQ_D0]: null,
-    [SLOT_SQ_D0]: null,
-    [SLOT_BT_D0]: null,
-    [SLOT_DQ_D1]: null,
-    [SLOT_SQ_D1]: null,
-    [SLOT_DQ_D3]: null,
-    [SLOT_SQ_D3]: null,
-    [SLOT_DQ_D7]: null,
-    [SLOT_SQ_D7]: null,
-  };
-}
-
 interface SqLineDecision {
   readonly pos: number;
   readonly suppress: boolean;
@@ -365,18 +354,12 @@ interface SqLineParityCache {
   readonly decisions: readonly SqLineDecision[];
 }
 
-interface NonSqLineParityCache {
-  readonly start: number;
-  readonly lineEnd: number;
-  readonly positions: readonly number[];
-}
-
-type NonSqLineParitySlots = Record<
+type LineQuoteDecisionSlots = Record<
   LineParitySlotIndex,
-  NonSqLineParityCache | null
+  SqLineParityCache | null
 >;
 
-function createEmptyNonSqLineParitySlots(): NonSqLineParitySlots {
+function createEmptyLineQuoteDecisionSlots(): LineQuoteDecisionSlots {
   return {
     [SLOT_DQ_D0]: null,
     [SLOT_SQ_D0]: null,
@@ -390,9 +373,9 @@ function createEmptyNonSqLineParitySlots(): NonSqLineParitySlots {
   };
 }
 
-function copyNonSqLineParitySlots(
-  dst: NonSqLineParitySlots,
-  src: NonSqLineParitySlots,
+function copyLineQuoteDecisionSlots(
+  dst: LineQuoteDecisionSlots,
+  src: LineQuoteDecisionSlots,
 ): void {
   for (const idx of LINE_PARITY_SLOT_INDICES) {
     dst[idx] = src[idx];
@@ -401,10 +384,7 @@ function copyNonSqLineParitySlots(
 
 interface ScanContext {
   openQuote: QuoteState | null;
-  // SLOT_SQ_D0 is routed to `sqLineParity` while sharing its index in `unclosedBeforeNlMask`.
-  lineQuoteParity: LineQuoteParitySlots;
-  sqLineParity: SqLineParityCache | null;
-  nonSqLineParity: NonSqLineParitySlots;
+  lineQuoteDecisions: LineQuoteDecisionSlots;
   unclosedBeforeNlMask: number;
   quoteStack: EnclosingQuote[];
   containerStack: ContainerFrame[];
@@ -419,9 +399,7 @@ interface ScanContext {
 function createScanContext(len: number): ScanContext {
   return {
     openQuote: null,
-    lineQuoteParity: createEmptyLineQuoteParitySlots(),
-    sqLineParity: null,
-    nonSqLineParity: createEmptyNonSqLineParitySlots(),
+    lineQuoteDecisions: createEmptyLineQuoteDecisionSlots(),
     unclosedBeforeNlMask: 0,
     quoteStack: [],
     containerStack: [],
@@ -1353,30 +1331,17 @@ function mapOuterStepsToParsedSpans(
   return outerSpans;
 }
 
-function copyLineQuoteParitySlots(
-  dst: LineQuoteParitySlots,
-  src: LineQuoteParitySlots,
-): void {
-  for (const idx of LINE_PARITY_SLOT_INDICES) {
-    dst[idx] = src[idx];
-  }
-}
-
 function absorbLookaheadState(dst: ScanContext, src: ScanContext): void {
   dst.multilineFailBudget.remaining = src.multilineFailBudget.remaining;
   dst.multilineQuoteScanBudget.remaining =
     src.multilineQuoteScanBudget.remaining;
   dst.singleLineFailBudget.remaining = src.singleLineFailBudget.remaining;
-  copyLineQuoteParitySlots(dst.lineQuoteParity, src.lineQuoteParity);
-  dst.sqLineParity = src.sqLineParity;
-  copyNonSqLineParitySlots(dst.nonSqLineParity, src.nonSqLineParity);
+  copyLineQuoteDecisionSlots(dst.lineQuoteDecisions, src.lineQuoteDecisions);
 }
 
 function copyScanContext(dst: ScanContext, src: ScanContext): void {
   dst.openQuote = src.openQuote;
-  copyLineQuoteParitySlots(dst.lineQuoteParity, src.lineQuoteParity);
-  dst.sqLineParity = src.sqLineParity;
-  copyNonSqLineParitySlots(dst.nonSqLineParity, src.nonSqLineParity);
+  copyLineQuoteDecisionSlots(dst.lineQuoteDecisions, src.lineQuoteDecisions);
   dst.unclosedBeforeNlMask = src.unclosedBeforeNlMask;
   dst.quoteStack.splice(0, dst.quoteStack.length, ...src.quoteStack);
   dst.containerStack.splice(0, dst.containerStack.length, ...src.containerStack);
@@ -5218,50 +5183,6 @@ function isStrayClosingQuoteAt(
   return validPrev && isClosingQuoteAfterWs(input, quoteEnd);
 }
 
-function forEachQuoteOnLine(
-  input: string,
-  start: number,
-  end: number,
-  q: string,
-  depth: number,
-  onQuote: (pos: number, curBs: number) => void,
-): number {
-  let bs = 0;
-  let p = start;
-  while (p < end) {
-    const ch = input[p];
-    if (LINE_BREAK_CHARS.has(ch)) {
-      break;
-    }
-    if (ch === BACKSLASH_CHAR) {
-      bs += 1;
-      p += 1;
-      continue;
-    }
-    const curBs = bs;
-    bs = 0;
-    if (ch === q && quoteDepthFromBackslashes(ch, curBs) === depth) {
-      onQuote(p, curBs);
-    }
-    p += 1;
-  }
-  return p;
-}
-
-function scanQuoteParityInRange(
-  input: string,
-  start: number,
-  end: number,
-  q: string,
-  depth: number,
-): { odd: boolean; endPos: number } {
-  let odd = false;
-  const endPos = forEachQuoteOnLine(input, start, end, q, depth, () => {
-    odd = !odd;
-  });
-  return { odd, endPos };
-}
-
 function lookupSqDecision(
   decisions: readonly SqLineDecision[],
   targetPos: number,
@@ -5291,10 +5212,13 @@ interface SqQuoteInfo {
   readonly isCookieSpan: boolean;
 }
 
-interface LineValueSkip {
-  readonly kind: "skip" | "pendingSq";
-  readonly pos: number;
-}
+type LineValueSkip =
+  | { readonly kind: "skip"; readonly pos: number }
+  | {
+      readonly kind: "pendingTarget";
+      readonly pos: number;
+      readonly quotePos: number;
+    };
 
 interface LineValueScanOpts {
   readonly isAuthHeader: boolean;
@@ -5313,6 +5237,7 @@ interface SqLineState {
   openQuote: QuoteState | null;
   nonSqQuotes: EnclosingQuote[];
   pendingSensitiveValPos: number | null;
+  readonly target: EnclosingQuote;
 }
 
 interface SqDpScore {
@@ -5331,10 +5256,11 @@ function findLineEnd(input: string, start: number): number {
   return end;
 }
 
-function hasUnescapedSingleQuote(
+function hasTargetQuoteAtDepth(
   input: string,
   start: number,
   end: number,
+  target: EnclosingQuote,
 ): boolean {
   let bs = 0;
   for (let idx = start; idx < end; idx += 1) {
@@ -5343,7 +5269,10 @@ function hasUnescapedSingleQuote(
       bs += 1;
       continue;
     }
-    if (ch === "'" && bs % 2 === 0) {
+    if (
+      ch === target.q &&
+      quoteDepthFromBackslashes(ch, bs) === target.depth
+    ) {
       return true;
     }
     bs = 0;
@@ -5361,58 +5290,20 @@ function openQuoteAfterSkip(
   return null;
 }
 
-interface SqParityCursor {
-  unclosedMask: number;
-  cache: LineQuoteParitySlots;
-}
-
-function stepNonSqQuote(
-  input: string,
-  lineInput: string,
-  state: SqLineState,
-  quote: { ch: string; depth: number; curBs: number },
-  parity: SqParityCursor,
-): void {
-  const { ch, depth, curBs } = quote;
-  const escapeLen = ESCAPABLE_QUOTE_CHARS.has(ch) ? curBs : 0;
-  const poppedKeyQuote = (): QuoteState | null =>
-    state.p + 1 < lineInput.length && !isKeyBoundaryChar(lineInput[state.p + 1])
-      ? { q: ch, escapeLen, stackDepth: null }
-      : null;
-  for (let idx = state.nonSqQuotes.length - 1; idx >= 0; idx -= 1) {
-    if (state.nonSqQuotes[idx].q === ch && state.nonSqQuotes[idx].depth === depth) {
-      state.nonSqQuotes.length = idx;
-      state.openQuote = poppedKeyQuote();
-      return;
-    }
-  }
-  const slotIdx = quoteParitySlot(ch, depth);
-  if (slotIdx !== null) {
-    const maskBit = 1 << slotIdx;
-    const allowPrev = (parity.unclosedMask & maskBit) !== 0;
-    if (
-      isStrayClosingQuoteAt(input, state.p - curBs, state.p + 1, allowPrev) &&
-      hasOddRemainingQuotesInCache(input, state.p, ch, depth, parity.cache)
-    ) {
-      parity.unclosedMask &= ~maskBit;
-      state.openQuote = poppedKeyQuote();
-      return;
-    }
-  }
-  if (state.nonSqQuotes.length < MAX_ENCLOSING_QUOTE_DEPTH) {
-    state.nonSqQuotes.push({ q: ch, depth });
-  }
-  state.openQuote = { q: ch, escapeLen, stackDepth: depth };
-}
-
-function isSqSpanCutByEnclosing(
+function isTargetSpanCutByEnclosing(
   lineInput: string,
   valPos: number,
   nextI: number,
   enclosing: readonly EnclosingQuote[],
+  target: EnclosingQuote,
 ): boolean {
-  const encWithSq: EnclosingQuote[] = [...enclosing, { q: "'", depth: 0 }];
-  const encSpan = parseQuotedOrEscapedOuterSpan(lineInput, valPos, encWithSq, []);
+  const encWithTarget: EnclosingQuote[] = [...enclosing, target];
+  const encSpan = parseQuotedOrEscapedOuterSpan(
+    lineInput,
+    valPos,
+    encWithTarget,
+    [],
+  );
   return encSpan === null || encSpan.nextI !== nextI;
 }
 
@@ -5422,6 +5313,7 @@ function scanSingleLineValueSkip(
   lineInput: string,
   valPos: number,
   enclosing: readonly EnclosingQuote[],
+  target: EnclosingQuote,
   opts: LineValueScanOpts,
 ): LineValueSkip | null {
   const lineEnd = lineInput.length;
@@ -5446,11 +5338,21 @@ function scanSingleLineValueSkip(
     const span = parseQuotedOrEscapedOuterSpan(lineInput, valPos, enclosing, []);
     if (span !== null) {
       if (
-        opener.q === "'" &&
-        opener.depth === 0 &&
-        isSqSpanCutByEnclosing(lineInput, valPos, span.nextI, enclosing)
+        opener.q === target.q &&
+        opener.depth === target.depth &&
+        isTargetSpanCutByEnclosing(
+          lineInput,
+          valPos,
+          span.nextI,
+          enclosing,
+          target,
+        )
       ) {
-        return { kind: "pendingSq", pos: valPos };
+        return {
+          kind: "pendingTarget",
+          pos: valPos,
+          quotePos: valPos + opener.openLen - 1,
+        };
       }
       return { kind: "skip", pos: span.nextI };
     }
@@ -5480,7 +5382,7 @@ function scanSingleLineValueSkip(
   }
   const ws = skipWsAndEscapedTabs(lineInput, rawEnd, false, true);
   if (ws > rawEnd && ws < lineEnd) {
-    const argSkip = scanSingleLineValueSkip(lineInput, ws, enclosing, {
+    const argSkip = scanSingleLineValueSkip(lineInput, ws, enclosing, target, {
       isAuthHeader: false,
       allowStructured: true,
       allowUnquoted: true,
@@ -5502,11 +5404,11 @@ function applySqLineSkip(
   if (skip === null) {
     return false;
   }
-  if (skip.kind === "pendingSq") {
+  if (skip.kind === "pendingTarget") {
     if (popKeyQuote && state.nonSqQuotes.length > 0) {
       state.nonSqQuotes.pop();
     }
-    state.pendingSensitiveValPos = skip.pos;
+    state.pendingSensitiveValPos = skip.quotePos;
     state.p = skip.pos;
     state.openQuote = null;
     return true;
@@ -5525,7 +5427,7 @@ function applySqLineSkip(
 function trySkipSqLineKv(
   lineInput: string,
   state: SqLineState,
-  quotesOut: SqQuoteInfo[] | null,
+  quotesOut: SqQuoteInfo[],
 ): boolean {
   const lineEnd = lineInput.length;
   let keyEnd = state.p;
@@ -5580,12 +5482,18 @@ function trySkipSqLineKv(
       valEnclosing,
     );
     if (cookieEnd <= valPos) {
-      const skip = scanSingleLineValueSkip(lineInput, valPos, valEnclosing, {
-        isAuthHeader: false,
-        allowStructured: false,
-        allowUnquoted: false,
-        allowAuthExtend: false,
-      });
+      const skip = scanSingleLineValueSkip(
+        lineInput,
+        valPos,
+        valEnclosing,
+        state.target,
+        {
+          isAuthHeader: false,
+          allowStructured: false,
+          allowUnquoted: false,
+          allowAuthExtend: false,
+        },
+      );
       return applySqLineSkip(lineInput, state, skip, false);
     }
     const structEnd = scanStructuredValueEnd(
@@ -5605,10 +5513,7 @@ function trySkipSqLineKv(
             valEnclosing,
           )
         : cookieEnd;
-    if (
-      quotesOut !== null &&
-      hasUnescapedSingleQuote(lineInput, valPos, finalEnd)
-    ) {
+    if (hasTargetQuoteAtDepth(lineInput, valPos, finalEnd, state.target)) {
       quotesOut.push({
         pos: valPos,
         alnumPrev: false,
@@ -5626,12 +5531,18 @@ function trySkipSqLineKv(
   }
   const isSecret = keyKind === "secret";
   const allowUnquoted = isSecret && anyWsPos === valPos;
-  const skip = scanSingleLineValueSkip(lineInput, anyWsPos, valEnclosing, {
-    isAuthHeader,
-    allowStructured: isSecret,
-    allowUnquoted,
-    allowAuthExtend: allowUnquoted,
-  });
+  const skip = scanSingleLineValueSkip(
+    lineInput,
+    anyWsPos,
+    valEnclosing,
+    state.target,
+    {
+      isAuthHeader,
+      allowStructured: isSecret,
+      allowUnquoted,
+      allowAuthExtend: allowUnquoted,
+    },
+  );
   return applySqLineSkip(lineInput, state, skip, shouldPopKeyQuote);
 }
 
@@ -5639,7 +5550,7 @@ function trySkipSqLineRedaction(
   lineInput: string,
   state: SqLineState,
   canStartTok: boolean,
-  quotesOut: SqQuoteInfo[] | null,
+  quotesOut: SqQuoteInfo[],
 ): boolean {
   const ch = lineInput[state.p];
   if (ch === "a") {
@@ -5661,6 +5572,7 @@ function trySkipSqLineRedaction(
         lineInput,
         tokStart,
         state.nonSqQuotes,
+        state.target,
         {
           isAuthHeader: false,
           allowStructured: true,
@@ -5704,11 +5616,13 @@ function trySkipSqLineRedaction(
   return false;
 }
 
-// Single-pass forward scan of `[i + 1, lineEnd)` collecting depth-0 single quotes
-// while reusing the real redaction parsers to skip redacted non-`'` spans.
-function collectSqLineQuotes(
+// Single-pass forward scan of `[i + 1, lineEnd)` collecting quotes matching `target`
+// while reusing the real redaction parsers to skip redacted spans and avoiding raw parity checks.
+function collectLineQuotes(
   input: string,
   i: number,
+  target: EnclosingQuote,
+  targetSlot: LineParitySlotIndex,
   ctx: ScanContext,
 ): SqLineScan {
   const lineEnd = findLineEnd(input, i + 1);
@@ -5723,127 +5637,16 @@ function collectSqLineQuotes(
     },
   ];
   const nonSqQuotes = ctx.quoteStack.filter(
-    (item) => !(item.q === "'" && item.depth === 0),
+    (item) => !(item.q === target.q && item.depth === target.depth),
   );
-  const parityCache = createEmptyLineQuoteParitySlots();
-  copyLineQuoteParitySlots(parityCache, ctx.lineQuoteParity);
-  const parity: SqParityCursor = {
-    unclosedMask: ctx.unclosedBeforeNlMask,
-    cache: parityCache,
-  };
+  let unclosedMask = ctx.unclosedBeforeNlMask & ~(1 << targetSlot);
   let bs = 0;
   const state: SqLineState = {
     p: i + 1,
     openQuote: null,
     nonSqQuotes,
     pendingSensitiveValPos: null,
-  };
-  while (state.p < lineEnd) {
-    const ch = lineInput[state.p];
-    if (ch === BACKSLASH_CHAR) {
-      bs += 1;
-      state.openQuote = null;
-      state.p += 1;
-      continue;
-    }
-    const curBs = bs;
-    bs = 0;
-    if (PLAIN_QUOTE_CHARS.has(ch)) {
-      const qDepth = quoteDepthFromBackslashes(ch, curBs);
-      if (ch === "'" && qDepth === 0) {
-        const alnumPrev =
-          curBs === 0 &&
-          state.p > 0 &&
-          isAsciiAlnumChar(lineInput[state.p - 1]);
-        const closingAfterWs = isClosingQuoteAfterWs(input, state.p + 1);
-        const isPending = state.pendingSensitiveValPos === state.p;
-        if (isPending) {
-          state.pendingSensitiveValPos = null;
-        }
-        quotes.push({
-          pos: state.p,
-          alnumPrev,
-          closingAfterWs,
-          sensitiveKvOpener: isPending,
-          isCookieSpan: false,
-        });
-        state.openQuote = { q: ch, escapeLen: 0, stackDepth: 0 };
-      } else if (qDepth !== null) {
-        stepNonSqQuote(
-          input,
-          lineInput,
-          state,
-          { ch, depth: qDepth, curBs },
-          parity,
-        );
-      } else {
-        state.openQuote = null;
-      }
-      state.p += 1;
-      continue;
-    }
-    const canStartTok =
-      state.p === i + 1 ||
-      isKeyBoundaryChar(lineInput[state.p - 1]) ||
-      hasAnyEscapedWsBefore(lineInput, state.p);
-    if (trySkipSqLineRedaction(lineInput, state, canStartTok, quotes)) {
-      continue;
-    }
-    if (!isKeyNamespaceChar(ch)) {
-      state.openQuote = null;
-    }
-    state.p += 1;
-  }
-  return { lineEnd, quotes };
-}
-
-function binarySearchPosition(
-  positions: readonly number[],
-  target: number,
-): number {
-  let lo = 0;
-  let hi = positions.length - 1;
-  while (lo <= hi) {
-    const mid = (lo + hi) >>> 1;
-    const pos = positions[mid];
-    if (pos === target) {
-      return mid;
-    }
-    if (pos < target) {
-      lo = mid + 1;
-    } else {
-      hi = mid - 1;
-    }
-  }
-  return -1;
-}
-
-function collectNonSqLineQuotePositions(
-  input: string,
-  i: number,
-  targetCh: string,
-  targetDepth: number,
-  targetSlot: LineParitySlotIndex,
-  ctx: ScanContext,
-): NonSqLineParityCache {
-  const lineEnd = findLineEnd(input, i + 1);
-  const lineInput = input.slice(0, lineEnd);
-  const positions: number[] = [i];
-  const nonSqQuotes = ctx.quoteStack.filter(
-    (item) => !(item.q === targetCh && item.depth === targetDepth),
-  );
-  const parityCache = createEmptyLineQuoteParitySlots();
-  copyLineQuoteParitySlots(parityCache, ctx.lineQuoteParity);
-  const parity: SqParityCursor = {
-    unclosedMask: ctx.unclosedBeforeNlMask & ~(1 << targetSlot),
-    cache: parityCache,
-  };
-  let bs = 0;
-  const state: SqLineState = {
-    p: i + 1,
-    openQuote: null,
-    nonSqQuotes,
-    pendingSensitiveValPos: null,
+    target,
   };
   const poppedKeyQuote = (
     nbPos: number,
@@ -5865,27 +5668,54 @@ function collectNonSqLineQuotePositions(
     bs = 0;
     if (PLAIN_QUOTE_CHARS.has(ch)) {
       const qDepth = quoteDepthFromBackslashes(ch, curBs);
-      if (qDepth === targetDepth && ch === targetCh) {
-        positions.push(state.p);
-        const escapeLen = ESCAPABLE_QUOTE_CHARS.has(ch) ? curBs : 0;
-        let foundIdx = -1;
-        for (let idx = state.nonSqQuotes.length - 1; idx >= 0; idx -= 1) {
-          if (
-            state.nonSqQuotes[idx].q === targetCh &&
-            state.nonSqQuotes[idx].depth === targetDepth
-          ) {
-            foundIdx = idx;
-            break;
-          }
+      const escapeLen = ESCAPABLE_QUOTE_CHARS.has(ch) ? curBs : 0;
+      if (qDepth === null) {
+        state.openQuote = null;
+      } else if (ch === target.q && qDepth === target.depth) {
+        const alnumPrev =
+          target.q === "'" &&
+          target.depth === 0 &&
+          curBs === 0 &&
+          state.p > 0 &&
+          isAsciiAlnumChar(lineInput[state.p - 1]);
+        const closingAfterWs = isClosingQuoteAfterWs(input, state.p + 1);
+        const isPending = state.pendingSensitiveValPos === state.p;
+        if (isPending) {
+          state.pendingSensitiveValPos = null;
         }
-        if (foundIdx >= 0) {
-          state.nonSqQuotes.length = foundIdx;
-          state.openQuote = poppedKeyQuote(state.p + 1, ch, escapeLen);
+        quotes.push({
+          pos: state.p,
+          alnumPrev,
+          closingAfterWs,
+          sensitiveKvOpener: isPending,
+          isCookieSpan: false,
+        });
+        if (target.q === "'" && target.depth === 0) {
+          state.openQuote = { q: ch, escapeLen: 0, stackDepth: 0 };
         } else {
-          if (state.nonSqQuotes.length < MAX_ENCLOSING_QUOTE_DEPTH) {
-            state.nonSqQuotes.push({ q: targetCh, depth: targetDepth });
+          let foundIdx = -1;
+          for (let idx = state.nonSqQuotes.length - 1; idx >= 0; idx -= 1) {
+            if (
+              state.nonSqQuotes[idx].q === target.q &&
+              state.nonSqQuotes[idx].depth === target.depth
+            ) {
+              foundIdx = idx;
+              break;
+            }
           }
-          state.openQuote = { q: ch, escapeLen, stackDepth: targetDepth };
+          if (foundIdx >= 0) {
+            state.nonSqQuotes.length = foundIdx;
+            state.openQuote = poppedKeyQuote(state.p + 1, ch, escapeLen);
+          } else if (
+            isStrayClosingQuoteAt(input, state.p - curBs, state.p + 1, false)
+          ) {
+            state.openQuote = poppedKeyQuote(state.p + 1, ch, escapeLen);
+          } else {
+            if (state.nonSqQuotes.length < MAX_ENCLOSING_QUOTE_DEPTH) {
+              state.nonSqQuotes.push(target);
+            }
+            state.openQuote = { q: ch, escapeLen, stackDepth: target.depth };
+          }
         }
       } else if (ch === "'" && qDepth === 0) {
         const top =
@@ -5902,21 +5732,64 @@ function collectNonSqLineQuotePositions(
         ) {
           state.openQuote = poppedKeyQuote(state.p + 1, ch, 0);
         } else {
-          if (state.nonSqQuotes.length < MAX_ENCLOSING_QUOTE_DEPTH) {
-            state.nonSqQuotes.push({ q: "'", depth: 0 });
+          const maskBit = 1 << SLOT_SQ_D0;
+          const allowPrev = (unclosedMask & maskBit) !== 0;
+          if (
+            isStrayClosingQuoteAt(
+              input,
+              state.p - curBs,
+              state.p + 1,
+              allowPrev,
+            )
+          ) {
+            unclosedMask &= ~maskBit;
+            state.openQuote = poppedKeyQuote(state.p + 1, ch, 0);
+          } else {
+            if (state.nonSqQuotes.length < MAX_ENCLOSING_QUOTE_DEPTH) {
+              state.nonSqQuotes.push({ q: "'", depth: 0 });
+            }
+            state.openQuote = { q: ch, escapeLen: 0, stackDepth: 0 };
           }
-          state.openQuote = { q: ch, escapeLen: 0, stackDepth: 0 };
         }
-      } else if (qDepth !== null) {
-        stepNonSqQuote(
-          input,
-          lineInput,
-          state,
-          { ch, depth: qDepth, curBs },
-          parity,
-        );
       } else {
-        state.openQuote = null;
+        let foundIdx = -1;
+        for (let idx = state.nonSqQuotes.length - 1; idx >= 0; idx -= 1) {
+          if (
+            state.nonSqQuotes[idx].q === ch &&
+            state.nonSqQuotes[idx].depth === qDepth
+          ) {
+            foundIdx = idx;
+            break;
+          }
+        }
+        if (foundIdx >= 0) {
+          state.nonSqQuotes.length = foundIdx;
+          state.openQuote = poppedKeyQuote(state.p + 1, ch, escapeLen);
+        } else {
+          const slotIdx = quoteParitySlot(ch, qDepth);
+          let suppressed = false;
+          if (slotIdx !== null) {
+            const maskBit = 1 << slotIdx;
+            const allowPrev = (unclosedMask & maskBit) !== 0;
+            suppressed = isStrayClosingQuoteAt(
+              input,
+              state.p - curBs,
+              state.p + 1,
+              allowPrev,
+            );
+            if (suppressed) {
+              unclosedMask &= ~maskBit;
+            }
+          }
+          if (suppressed) {
+            state.openQuote = poppedKeyQuote(state.p + 1, ch, escapeLen);
+          } else {
+            if (state.nonSqQuotes.length < MAX_ENCLOSING_QUOTE_DEPTH) {
+              state.nonSqQuotes.push({ q: ch, depth: qDepth });
+            }
+            state.openQuote = { q: ch, escapeLen, stackDepth: qDepth };
+          }
+        }
       }
       state.p += 1;
       continue;
@@ -5925,7 +5798,7 @@ function collectNonSqLineQuotePositions(
       state.p === i + 1 ||
       isKeyBoundaryChar(lineInput[state.p - 1]) ||
       hasAnyEscapedWsBefore(lineInput, state.p);
-    if (trySkipSqLineRedaction(lineInput, state, canStartTok, null)) {
+    if (trySkipSqLineRedaction(lineInput, state, canStartTok, quotes)) {
       continue;
     }
     if (!isKeyNamespaceChar(ch)) {
@@ -5933,34 +5806,7 @@ function collectNonSqLineQuotePositions(
     }
     state.p += 1;
   }
-  return { start: i, lineEnd, positions };
-}
-
-function shouldSuppressStrayNonSqQuote(
-  input: string,
-  i: number,
-  targetCh: string,
-  targetDepth: number,
-  slotIdx: LineParitySlotIndex,
-  ctx: ScanContext,
-): boolean {
-  const cached = ctx.nonSqLineParity[slotIdx];
-  if (cached !== null && cached.start <= i && i < cached.lineEnd) {
-    const idx = binarySearchPosition(cached.positions, i);
-    if (idx >= 0) {
-      return (cached.positions.length - idx) % 2 === 1;
-    }
-  }
-  const computed = collectNonSqLineQuotePositions(
-    input,
-    i,
-    targetCh,
-    targetDepth,
-    slotIdx,
-    ctx,
-  );
-  ctx.nonSqLineParity[slotIdx] = computed;
-  return computed.positions.length % 2 === 1;
+  return { lineEnd, quotes };
 }
 
 // Minimize `(cookieCuts asc, sensitiveBadCloses asc, badCloses asc, endOpen asc, firstBadPos desc)`; exact ties return true (fail-closed).
@@ -5980,19 +5826,19 @@ function isSqScoreLe(a: SqDpScore, b: SqDpScore): boolean {
   return a.firstBadPos >= b.firstBadPos;
 }
 
-function shouldSuppressStraySingleQuote(
+function shouldSuppressStrayQuote(
   input: string,
   i: number,
+  target: EnclosingQuote,
+  slotIdx: LineParitySlotIndex,
   ctx: ScanContext,
 ): boolean {
-  const cached = ctx.sqLineParity;
+  const cached = ctx.lineQuoteDecisions[slotIdx];
   if (cached !== null && cached.start <= i && i < cached.lineEnd) {
     const found = lookupSqDecision(cached.decisions, i);
-    if (found !== null) {
-      return found;
-    }
+    return found !== null ? found : true;
   }
-  const { lineEnd, quotes } = collectSqLineQuotes(input, i, ctx);
+  const { lineEnd, quotes } = collectLineQuotes(input, i, target, slotIdx, ctx);
   const decisions: SqLineDecision[] = [];
   let closedScore: SqDpScore = {
     cookieCuts: 0,
@@ -6063,71 +5909,8 @@ function shouldSuppressStraySingleQuote(
     openValueScore = nextOpenValue;
   }
   decisions.reverse();
-  ctx.sqLineParity = { start: i, lineEnd, decisions };
+  ctx.lineQuoteDecisions[slotIdx] = { start: i, lineEnd, decisions };
   return decisions[0].suppress;
-}
-
-// Precondition: `i` (and any cached `pos`) points at a matching `(ch, depth)` quote; returns whether `[i, lineEnd)` has odd count of such quotes.
-function hasOddRemainingQuotesInCache(
-  input: string,
-  i: number,
-  ch: string,
-  depth: number,
-  cache: LineQuoteParitySlots,
-): boolean {
-  const slotIdx = quoteParitySlot(ch, depth);
-  if (slotIdx === null) {
-    return false;
-  }
-  const cached = cache[slotIdx];
-  if (cached !== null) {
-    if (cached.pos === i) {
-      return cached.odd;
-    }
-    if (cached.pos < i && i < cached.lineEnd) {
-      const delta = scanQuoteParityInRange(
-        input,
-        cached.pos + 1,
-        i,
-        ch,
-        depth,
-      );
-      const oddFromI = cached.odd === delta.odd;
-      cache[slotIdx] = {
-        pos: i,
-        lineEnd: cached.lineEnd,
-        odd: oddFromI,
-      };
-      return oddFromI;
-    }
-    if (i < cached.pos) {
-      const delta = scanQuoteParityInRange(input, i + 1, cached.pos, ch, depth);
-      if (delta.endPos === cached.pos) {
-        const oddFromI = delta.odd === cached.odd;
-        cache[slotIdx] = {
-          pos: i,
-          lineEnd: cached.lineEnd,
-          odd: oddFromI,
-        };
-        return oddFromI;
-      }
-      const oddFromI = !delta.odd;
-      cache[slotIdx] = {
-        pos: i,
-        lineEnd: delta.endPos,
-        odd: oddFromI,
-      };
-      return oddFromI;
-    }
-  }
-  const scanned = scanQuoteParityInRange(input, i + 1, input.length, ch, depth);
-  const oddFromI = !scanned.odd;
-  cache[slotIdx] = {
-    pos: i,
-    lineEnd: scanned.endPos,
-    odd: oddFromI,
-  };
-  return oddFromI;
 }
 
 function consumeStrayClosingQuote(
@@ -6147,10 +5930,13 @@ function consumeStrayClosingQuote(
   if (!isStrayClosingQuoteAt(input, i - bs, i + 1, allowQuoteOrNlPrev)) {
     return false;
   }
-  const shouldSuppress =
-    slotIdx === SLOT_SQ_D0
-      ? shouldSuppressStraySingleQuote(input, i, ctx)
-      : shouldSuppressStrayNonSqQuote(input, i, ch, depth, slotIdx, ctx);
+  const shouldSuppress = shouldSuppressStrayQuote(
+    input,
+    i,
+    { q: ch, depth },
+    slotIdx,
+    ctx,
+  );
   if (shouldSuppress) {
     ctx.unclosedBeforeNlMask &= ~maskBit;
   }
@@ -6922,167 +6708,179 @@ function findWindowsUserPathEnd(
   return pendingSpaceBreak !== -1 ? pendingSpaceBreak : j;
 }
 
-function matchPathSlashEnd(input: string, pos: number): number | null {
-  if (pos >= input.length) {
-    return null;
-  }
-  const ch = input[pos];
-  if (ch === "/") {
-    return pos + 1;
-  }
-  if (ch === BACKSLASH_CHAR) {
-    return pos + 1 < input.length && input[pos + 1] === BACKSLASH_CHAR
-      ? pos + 2
-      : pos + 1;
-  }
-  return null;
+function isAsciiAlphaCode(code: number): boolean {
+  return (code >= 65 && code <= 90) || (code >= 97 && code <= 122);
 }
 
-function matchUsersSegmentEnd(input: string, pos: number): number | null {
-  if (pos + 5 >= input.length) {
-    return null;
-  }
-  if (input.slice(pos, pos + 5).toLowerCase() !== "users") {
-    return null;
-  }
-  return matchPathSlashEnd(input, pos + 5);
-}
-
-function matchDriveUsersPrefix(input: string, pos: number): number | null {
-  if (pos + 2 >= input.length) {
-    return null;
-  }
-  const drive = input.charCodeAt(pos);
-  const isAlpha =
-    (drive >= 65 && drive <= 90) || (drive >= 97 && drive <= 122);
-  if (!isAlpha || input[pos + 1] !== ":") {
-    return null;
-  }
-  const afterSlash = matchPathSlashEnd(input, pos + 2);
-  return afterSlash !== null ? matchUsersSegmentEnd(input, afterSlash) : null;
-}
-
-function isValidWindowsPrefixBoundary(input: string, start: number): boolean {
+function isWindowsUsersBoundaryBefore(ch: string): boolean {
   return (
-    start === 0 ||
-    !isAsciiAlnumChar(input[start - 1]) ||
-    hasAnyEscapedWsBefore(input, start)
+    isAsciiWhitespace(ch) || WINDOWS_USERS_BACK_STOP_CHARS.has(ch) || ch === "("
   );
 }
 
-function scanUncUsersPrefixEnd(
+function resolveWindowsUsersPathStart(
   input: string,
-  segStart: number,
-): { bodyStart: number | null; scannedEnd: number } {
-  let pos = segStart;
-  let hasSeg = false;
-  while (pos < input.length) {
-    const ch = input[pos];
-    if (isAsciiWhitespace(ch) || WINDOWS_PATH_HARD_STOP_CHARS.has(ch) || ch === "(" || ch === ")") {
-      return { bodyStart: null, scannedEnd: pos };
+  matchStart: number,
+  hasBackslashAfter: boolean,
+  doubledBsAfter: boolean,
+  cursor: number,
+  prevScanFloor: number,
+): number | null {
+  const prevCh = matchStart > 0 ? input[matchStart - 1] : "";
+  if (
+    matchStart > 0 &&
+    isAsciiAlnumChar(prevCh) &&
+    !hasAnyEscapedWsBefore(input, matchStart)
+  ) {
+    return null;
+  }
+  if (matchStart === 0 || (prevCh !== BACKSLASH_CHAR && prevCh !== "/")) {
+    return matchStart;
+  }
+  const floor = Math.max(cursor, prevScanFloor);
+  let fallbackSlashStart = matchStart - 1;
+  let p = matchStart - 1;
+  while (p >= floor) {
+    const ch = input[p];
+    if (WINDOWS_USERS_BACK_STOP_CHARS.has(ch)) {
+      break;
     }
-    const segEndStart = pos;
-    while (pos < input.length) {
-      const c = input[pos];
+    if (
+      ch === ":" &&
+      p + 2 < matchStart &&
+      input[p + 1] === "/" &&
+      input[p + 2] === "/"
+    ) {
+      return hasBackslashAfter ? matchStart - 1 : null;
+    }
+    if (ch === BACKSLASH_CHAR) {
+      let runStart = p;
+      while (runStart > floor && input[runStart - 1] === BACKSLASH_CHAR) {
+        runStart -= 1;
+      }
+      if (p === matchStart - 1) {
+        fallbackSlashStart = runStart;
+      }
+      const runLen = p - runStart + 1;
       if (
-        c === BACKSLASH_CHAR ||
-        c === "/" ||
-        isAsciiWhitespace(c) ||
-        WINDOWS_PATH_HARD_STOP_CHARS.has(c) ||
-        c === "(" ||
-        c === ")"
+        runStart >= floor + 3 &&
+        (input[runStart - 1] === "?" || input[runStart - 1] === ".") &&
+        input[runStart - 2] === BACKSLASH_CHAR &&
+        input[runStart - 3] === BACKSLASH_CHAR
+      ) {
+        return runStart - 3;
+      }
+      if (
+        runStart >= floor + 2 &&
+        input[runStart - 1] === ":" &&
+        isAsciiAlphaCode(input.charCodeAt(runStart - 2))
+      ) {
+        const drivePos = runStart - 2;
+        if (
+          drivePos >= floor + 4 &&
+          (input.startsWith("\\\\?\\", drivePos - 4) ||
+            input.startsWith("\\\\.\\", drivePos - 4))
+        ) {
+          return drivePos - 4;
+        }
+        if (
+          drivePos > 0 &&
+          isAsciiAlnumChar(input[drivePos - 1]) &&
+          !hasAnyEscapedWsBefore(input, drivePos)
+        ) {
+          return null;
+        }
+        return drivePos;
+      }
+      if (runLen >= 2) {
+        const prevBeforeRun = runStart > floor ? input[runStart - 1] : "";
+        if (
+          !doubledBsAfter ||
+          runStart === floor ||
+          isWindowsUsersBoundaryBefore(prevBeforeRun)
+        ) {
+          return runStart;
+        }
+      } else if (runStart > floor && input[runStart - 1] === ".") {
+        const dotStart =
+          runStart >= floor + 2 && input[runStart - 2] === "."
+            ? runStart - 2
+            : runStart - 1;
+        if (
+          dotStart === floor ||
+          isWindowsUsersBoundaryBefore(input[dotStart - 1])
+        ) {
+          return dotStart;
+        }
+      } else if (
+        runStart === floor ||
+        isWindowsUsersBoundaryBefore(input[runStart - 1])
       ) {
         break;
       }
-      pos += 1;
+      p = runStart - 1;
+      continue;
     }
-    if (pos === segEndStart) {
-      return { bodyStart: null, scannedEnd: pos };
-    }
-    const slashEnd = matchPathSlashEnd(input, pos);
-    if (slashEnd === null) {
-      return { bodyStart: null, scannedEnd: pos };
-    }
-    if (hasSeg && input.slice(segEndStart, pos).toLowerCase() === "users") {
-      return { bodyStart: slashEnd, scannedEnd: slashEnd };
-    }
-    hasSeg = true;
-    pos = slashEnd;
-  }
-  return { bodyStart: null, scannedEnd: pos };
-}
-
-function matchWindowsUserPathPrefix(
-  input: string,
-  i: number,
-  uncState: { scannedUntil: number },
-): number | null {
-  const isExtended =
-    input.startsWith("\\\\?\\", i) || input.startsWith("\\\\.\\", i);
-  if (isExtended) {
-    const cur = i + 4;
-    const driveBody = matchDriveUsersPrefix(input, cur);
-    if (driveBody !== null) {
-      return driveBody;
-    }
-    if (input.slice(cur, cur + 3).toLowerCase() === "unc") {
-      const uncSlashEnd = matchPathSlashEnd(input, cur + 3);
-      if (uncSlashEnd !== null) {
-        const res = scanUncUsersPrefixEnd(input, uncSlashEnd);
-        uncState.scannedUntil = Math.max(uncState.scannedUntil, res.scannedEnd);
-        return res.bodyStart;
+    if (ch === "/") {
+      if (
+        p >= floor + 2 &&
+        input[p - 1] === ":" &&
+        isAsciiAlphaCode(input.charCodeAt(p - 2))
+      ) {
+        const drivePos = p - 2;
+        if (
+          drivePos > 0 &&
+          isAsciiAlnumChar(input[drivePos - 1]) &&
+          !hasAnyEscapedWsBefore(input, drivePos)
+        ) {
+          return null;
+        }
+        return drivePos;
+      }
+      if (p === floor || isWindowsUsersBoundaryBefore(input[p - 1])) {
+        break;
       }
     }
-    return null;
+    p -= 1;
   }
-  if (!isValidWindowsPrefixBoundary(input, i)) {
-    return null;
-  }
-  const driveBody = matchDriveUsersPrefix(input, i);
-  if (driveBody !== null) {
-    return driveBody;
-  }
-  if (
-    i >= uncState.scannedUntil &&
-    input.startsWith("\\\\", i) &&
-    i + 2 < input.length &&
-    !isAsciiWhitespace(input[i + 2]) &&
-    input[i + 2] !== BACKSLASH_CHAR
-  ) {
-    const res = scanUncUsersPrefixEnd(input, i + 2);
-    uncState.scannedUntil = Math.max(uncState.scannedUntil, res.scannedEnd);
-    if (res.bodyStart !== null) {
-      return res.bodyStart;
-    }
-  }
-  if (
-    (i === 0 || (input[i - 1] !== "/" && input[i - 1] !== BACKSLASH_CHAR)) &&
-    i + 5 < input.length &&
-    input.slice(i, i + 5).toLowerCase() === "users" &&
-    input[i + 5] === BACKSLASH_CHAR
-  ) {
-    return matchPathSlashEnd(input, i + 5);
-  }
-  return null;
+  return hasBackslashAfter ? fallbackSlashStart : null;
 }
 
 function collectWindowsPathSpans(input: string): RedactSpan[] {
   const spans: RedactSpan[] = [];
-  if (!WINDOWS_USERS_HINT_REGEX.test(input)) {
-    return spans;
-  }
-  const uncState = { scannedUntil: 0 };
-  let i = 0;
-  while (i < input.length) {
-    const bodyStart = matchWindowsUserPathPrefix(input, i, uncState);
-    if (bodyStart !== null) {
-      const openedBySingleQuote = i > 0 && input[i - 1] === "'";
-      const end = findWindowsUserPathEnd(input, bodyStart, openedBySingleQuote);
-      spans.push({ start: i, end, replacement: REDACT_MARKER });
-      i = end;
+  WINDOWS_USERS_ANCHOR_REGEX.lastIndex = 0;
+  let cursor = 0;
+  let prevScanFloor = 0;
+  let match: RegExpExecArray | null;
+  while ((match = WINDOWS_USERS_ANCHOR_REGEX.exec(input)) !== null) {
+    const matchStart = match.index;
+    const bodyStart = matchStart + match[0].length;
+    if (matchStart < cursor) {
       continue;
     }
-    i += 1;
+    const delim = match[0].slice(5);
+    const hasBackslashAfter = delim.startsWith(BACKSLASH_CHAR);
+    const doubledBsAfter = delim === "\\\\";
+    const start = resolveWindowsUsersPathStart(
+      input,
+      matchStart,
+      hasBackslashAfter,
+      doubledBsAfter,
+      cursor,
+      prevScanFloor,
+    );
+    if (start === null) {
+      prevScanFloor = bodyStart;
+      continue;
+    }
+    const openedBySingleQuote = start > 0 && input[start - 1] === "'";
+    const end = findWindowsUserPathEnd(input, bodyStart, openedBySingleQuote);
+    spans.push({ start, end, replacement: REDACT_MARKER });
+    cursor = end;
+    prevScanFloor = end;
+    if (end > WINDOWS_USERS_ANCHOR_REGEX.lastIndex) {
+      WINDOWS_USERS_ANCHOR_REGEX.lastIndex = end;
+    }
   }
   return spans;
 }

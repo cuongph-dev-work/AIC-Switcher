@@ -4613,26 +4613,92 @@ describe("message catalog, error mapping, and edge helpers", () => {
     expect(btCookieOut).toBe("a=`line1\n{}` Cookie: [REDACTED] ");
     expect(redactSensitiveUiText(btCookieOut)).toBe(btCookieOut);
 
-    expect(redactSensitiveUiText("Users\\Alice\\AppData\\state.json")).toBe(
-      "[REDACTED]",
+    for (const [raw, expected] of [
+      [
+        "a=`line1\n{}` p1` Cookie: a=`1; sid=TOPSECRET123",
+        "a=`line1\n{}` p1` Cookie: [REDACTED]",
+      ],
+      [
+        'a="line1\n{}" x" y" Cookie: z=a"b; sid=TOPSECRET123',
+        'a="line1\n{}" x" y" Cookie: [REDACTED]',
+      ],
+      [
+        'a=\\"line1\n{}\\" x\\" Cookie: y=a\\"b; sid=TOPSECRET123',
+        'a=\\"line1\n{}\\" x\\" Cookie: [REDACTED]',
+      ],
+      [
+        "a=\\'line1\n{}\\' x\\' Cookie: y=a\\'b; sid=TOPSECRET123",
+        "a=\\'line1\n{}\\' x\\' Cookie: [REDACTED]",
+      ],
+      [
+        'x" }\' Cookie: a=1 \' ; z="1; sid=TOPSECRET123',
+        'x" }\' Cookie: [REDACTED]',
+      ],
+      [
+        "a='line1\n{}' y\" Cookie: a=1; b=\"2 ' sid=TOPSECRET123 token='\"' token='\"'",
+        "a='line1\n{}' y\" Cookie: [REDACTED]",
+      ],
+    ] as const) {
+      const out = redactSensitiveUiText(raw);
+      expect(out, raw).toBe(expected);
+      expect(out, raw).not.toContain("TOPSECRET123");
+      expect(redactSensitiveUiText(out), out).toBe(out);
+    }
+
+    const crossQuoteStress = `x\` ${'y" Cookie: a=" x` \\n d" '.repeat(4_001)}`;
+    const crossQuoteStart = performance.now();
+    const crossQuoteOut = redactSensitiveUiText(crossQuoteStress);
+    expect(performance.now() - crossQuoteStart).toBeLessThan(STRESS_BUDGET_MS);
+    expect(crossQuoteOut).toBe(
+      `x\` ${'y" Cookie: [REDACTED] \\n d" '.repeat(4_001)}`,
     );
-    expect(redactSensitiveUiText("\\\\fileserver\\Users\\Alice\\state.json")).toBe(
-      "[REDACTED]",
-    );
-    expect(
-      redactSensitiveUiText(
+    expect(redactSensitiveUiText(crossQuoteOut)).toBe(crossQuoteOut);
+
+    for (const [rawPath, expectedPath] of [
+      ["Users\\Alice\\AppData\\state.json", "[REDACTED]"],
+      ["Users/Alice/AppData/state.json", "[REDACTED]"],
+      ["\\Users\\Alice\\AppData\\state.json", "[REDACTED]"],
+      ["\\\\Users\\Alice\\state.json", "[REDACTED]"],
+      [".\\Users\\Alice\\AppData\\state.json", "[REDACTED]"],
+      ["..\\Users\\Alice\\AppData\\state.json", "[REDACTED]"],
+      ["C:\\foo\\Users\\Alice\\AppData\\state.json", "[REDACTED]"],
+      ["\\\\?\\C:\\foo\\Users\\Alice\\AppData\\state.json", "[REDACTED]"],
+      ["\\\\fileserver\\Users\\Alice\\state.json", "[REDACTED]"],
+      ["\\\\fileserver\\Program Files\\Users\\Alice\\state.json", "[REDACTED]"],
+      ["\\\\fileserver\\share (1)\\Users\\Alice\\state.json", "[REDACTED]"],
+      [
         "\\\\?\\UNC\\fileserver\\share\\Users\\Alice\\state.json",
-      ),
-    ).toBe("[REDACTED]");
-    expect(redactSensitiveUiText("https://api.example.com/users/123")).toBe(
-      "https://api.example.com/users/123",
-    );
-    expect(redactSensitiveUiText("C:\\Tools\\codex.cmd")).toBe(
-      "C:\\Tools\\codex.cmd",
-    );
-    expect(redactSensitiveUiText("\\\\non_secret=false")).toBe(
-      "\\\\non_secret=false",
-    );
+        "[REDACTED]",
+      ],
+      [
+        "\\\\?\\Volume{12345678-1234-1234-1234-1234567890ab}\\Users\\Alice\\state.json",
+        "[REDACTED]",
+      ],
+      ["\\\\?\\UNC\\Users\\Alice\\state.json", "[REDACTED]"],
+      ["foo\\\\server\\Users\\Alice\\state.json", "foo[REDACTED]"],
+      ["openC:\\Users\\Alice\\state.json", "openC:\\Users\\Alice\\state.json"],
+      [
+        "https://api.example.com/users/123",
+        "https://api.example.com/users/123",
+      ],
+      ["/api/users/me", "/api/users/me"],
+      ["C:\\Tools\\codex.cmd", "C:\\Tools\\codex.cmd"],
+      ["\\\\non_secret=false", "\\\\non_secret=false"],
+    ] as const) {
+      expect(redactSensitiveUiText(rawPath), rawPath).toBe(expectedPath);
+    }
+
+    const uncDosStart = performance.now();
+    const uncDosInput = `${"\\\\?\\UNC\\a".repeat(10_000)} users\\x`;
+    const uncDosOut = redactSensitiveUiText(uncDosInput);
+    expect(performance.now() - uncDosStart).toBeLessThan(STRESS_BUDGET_MS);
+    expect(uncDosOut).toBe(`${"\\\\?\\UNC\\a".repeat(10_000)} [REDACTED]`);
+
+    const uncRepeatStart = performance.now();
+    const uncRepeatInput = "\\\\?\\UNC\\users\\a".repeat(2_000);
+    const uncRepeatOut = redactSensitiveUiText(uncRepeatInput);
+    expect(performance.now() - uncRepeatStart).toBeLessThan(STRESS_BUDGET_MS);
+    expect(uncRepeatOut).toBe("[REDACTED]".repeat(2_000));
 
     expect(
       redactSensitiveUiText(
