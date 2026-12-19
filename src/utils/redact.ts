@@ -5690,33 +5690,7 @@ function collectLineQuotes(
           sensitiveKvOpener: isPending,
           isCookieSpan: false,
         });
-        if (target.q === "'" && target.depth === 0) {
-          state.openQuote = { q: ch, escapeLen: 0, stackDepth: 0 };
-        } else {
-          let foundIdx = -1;
-          for (let idx = state.nonSqQuotes.length - 1; idx >= 0; idx -= 1) {
-            if (
-              state.nonSqQuotes[idx].q === target.q &&
-              state.nonSqQuotes[idx].depth === target.depth
-            ) {
-              foundIdx = idx;
-              break;
-            }
-          }
-          if (foundIdx >= 0) {
-            state.nonSqQuotes.length = foundIdx;
-            state.openQuote = poppedKeyQuote(state.p + 1, ch, escapeLen);
-          } else if (
-            isStrayClosingQuoteAt(input, state.p - curBs, state.p + 1, false)
-          ) {
-            state.openQuote = poppedKeyQuote(state.p + 1, ch, escapeLen);
-          } else {
-            if (state.nonSqQuotes.length < MAX_ENCLOSING_QUOTE_DEPTH) {
-              state.nonSqQuotes.push(target);
-            }
-            state.openQuote = { q: ch, escapeLen, stackDepth: target.depth };
-          }
-        }
+        state.openQuote = { q: ch, escapeLen, stackDepth: target.depth };
       } else if (ch === "'" && qDepth === 0) {
         const top =
           state.nonSqQuotes.length > 0
@@ -6763,12 +6737,16 @@ function resolveWindowsUsersPathStart(
       }
       const runLen = p - runStart + 1;
       if (
-        runStart >= floor + 3 &&
-        (input[runStart - 1] === "?" || input[runStart - 1] === ".") &&
-        input[runStart - 2] === BACKSLASH_CHAR &&
-        input[runStart - 3] === BACKSLASH_CHAR
+        runStart > floor &&
+        (input[runStart - 1] === "?" || input[runStart - 1] === ".")
       ) {
-        return runStart - 3;
+        let extStart = runStart - 1;
+        while (extStart > floor && input[extStart - 1] === BACKSLASH_CHAR) {
+          extStart -= 1;
+        }
+        if (runStart - 1 - extStart >= 2) {
+          return extStart;
+        }
       }
       if (
         runStart >= floor + 2 &&
@@ -6829,6 +6807,13 @@ function resolveWindowsUsersPathStart(
       ) {
         const drivePos = p - 2;
         if (
+          drivePos >= floor + 4 &&
+          (input.startsWith("\\\\?\\", drivePos - 4) ||
+            input.startsWith("\\\\.\\", drivePos - 4))
+        ) {
+          return drivePos - 4;
+        }
+        if (
           drivePos > 0 &&
           isAsciiAlnumChar(input[drivePos - 1]) &&
           !hasAnyEscapedWsBefore(input, drivePos)
@@ -6836,6 +6821,16 @@ function resolveWindowsUsersPathStart(
           return null;
         }
         return drivePos;
+      }
+      if (p > floor && input[p - 1] === ".") {
+        const dotStart =
+          p >= floor + 2 && input[p - 2] === "." ? p - 2 : p - 1;
+        if (
+          dotStart === floor ||
+          isWindowsUsersBoundaryBefore(input[dotStart - 1])
+        ) {
+          return dotStart;
+        }
       }
       if (p === floor || isWindowsUsersBoundaryBefore(input[p - 1])) {
         break;

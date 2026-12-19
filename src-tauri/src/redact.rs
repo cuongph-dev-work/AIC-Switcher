@@ -3648,7 +3648,6 @@ fn collect_line_quotes(
     target_slot: usize,
     ctx: &ScanContext,
 ) -> SqLineScan {
-    let (target_q, target_depth) = target;
     let line_end = find_line_end(bytes, i + 1);
     let line_input = &input[..line_end];
     let line_bytes = &bytes[..line_end];
@@ -3710,28 +3709,7 @@ fn collect_line_quotes(
                         sensitive_kv_opener: is_pending,
                         is_cookie_span: false,
                     });
-                    if target == (b'\'', 0) {
-                        state.open_quote = Some((b, 0));
-                    } else if let Some(idx) = state
-                        .non_sq_quotes
-                        .iter()
-                        .rposition(|&x| x == (target_q, target_depth))
-                    {
-                        state.non_sq_quotes.truncate(idx);
-                        state.open_quote = popped_key_quote(state.p + 1, b, target_depth);
-                    } else if is_stray_closing_quote_at(
-                        bytes,
-                        state.p.saturating_sub(cur_bs),
-                        state.p + 1,
-                        false,
-                    ) {
-                        state.open_quote = popped_key_quote(state.p + 1, b, target_depth);
-                    } else {
-                        if state.non_sq_quotes.len() < MAX_QUOTE_STACK_DEPTH {
-                            state.non_sq_quotes.push(target);
-                        }
-                        state.open_quote = Some(target);
-                    }
+                    state.open_quote = Some(target);
                 } else if b == b'\'' && d == 0 {
                     if state.non_sq_quotes.last() == Some(&(b'\'', 0)) {
                         state.non_sq_quotes.pop();
@@ -12392,6 +12370,18 @@ mod tests {
             (
                 "a='line1\n{}' y\" Cookie: a=1; b=\"2 ' sid=TOPSECRET123 token='\"' token='\"'",
                 "a='line1\n{}' y\" Cookie: [REDACTED]",
+            ),
+            (
+                "a=\"line1\n{}\" x\" \"foo Cookie: b=\"1; sid=TOPSECRET123",
+                "a=\"line1\n{}\" x\" \"foo Cookie: [REDACTED]",
+            ),
+            (
+                "a=`line1\n{}` x` `foo Cookie: b=`1; sid=TOPSECRET123",
+                "a=`line1\n{}` x` `foo Cookie: [REDACTED]",
+            ),
+            (
+                "a=\\\"line1\n{}\\\" x\\\" \\\"foo Cookie: b=\\\"1; sid=TOPSECRET123",
+                "a=\\\"line1\n{}\\\" x\\\" \\\"foo Cookie: [REDACTED]",
             ),
         ] {
             let out = redact_sensitive_text(raw);

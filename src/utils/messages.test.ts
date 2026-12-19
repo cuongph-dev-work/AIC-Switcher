@@ -4638,6 +4638,18 @@ describe("message catalog, error mapping, and edge helpers", () => {
         "a='line1\n{}' y\" Cookie: a=1; b=\"2 ' sid=TOPSECRET123 token='\"' token='\"'",
         "a='line1\n{}' y\" Cookie: [REDACTED]",
       ],
+      [
+        'a="line1\n{}" x" "foo Cookie: b="1; sid=TOPSECRET123',
+        'a="line1\n{}" x" "foo Cookie: [REDACTED]',
+      ],
+      [
+        "a=`line1\n{}` x` `foo Cookie: b=`1; sid=TOPSECRET123",
+        "a=`line1\n{}` x` `foo Cookie: [REDACTED]",
+      ],
+      [
+        'a=\\"line1\n{}\\" x\\" \\"foo Cookie: b=\\"1; sid=TOPSECRET123',
+        'a=\\"line1\n{}\\" x\\" \\"foo Cookie: [REDACTED]',
+      ],
     ] as const) {
       const out = redactSensitiveUiText(raw);
       expect(out, raw).toBe(expected);
@@ -4661,8 +4673,15 @@ describe("message catalog, error mapping, and edge helpers", () => {
       ["\\\\Users\\Alice\\state.json", "[REDACTED]"],
       [".\\Users\\Alice\\AppData\\state.json", "[REDACTED]"],
       ["..\\Users\\Alice\\AppData\\state.json", "[REDACTED]"],
+      ["./Users/Alice/AppData/state.json", "[REDACTED]"],
+      ["../Users/Alice/AppData/state.json", "[REDACTED]"],
       ["C:\\foo\\Users\\Alice\\AppData\\state.json", "[REDACTED]"],
       ["\\\\?\\C:\\foo\\Users\\Alice\\AppData\\state.json", "[REDACTED]"],
+      ["\\\\?\\C:/foo/Users/Alice/AppData/state.json", "[REDACTED]"],
+      [
+        '{"p":"\\\\\\\\?\\\\UNC\\\\fileserver\\\\Users\\\\Alice\\\\a.json"}',
+        '{"p":"[REDACTED]"}',
+      ],
       ["\\\\fileserver\\Users\\Alice\\state.json", "[REDACTED]"],
       ["\\\\fileserver\\Program Files\\Users\\Alice\\state.json", "[REDACTED]"],
       ["\\\\fileserver\\share (1)\\Users\\Alice\\state.json", "[REDACTED]"],
