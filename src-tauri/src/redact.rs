@@ -2385,7 +2385,7 @@ fn try_redact_bare_token(bytes: &[u8], i: usize, out: &mut String) -> Option<usi
     Some(end)
 }
 
-fn try_redact_aisw_token(input: &str, bytes: &[u8], i: usize, out: &mut String) -> Option<usize> {
+fn aisw_token_end_at(input: &str, bytes: &[u8], i: usize) -> Option<usize> {
     if !input[i..].starts_with(AISW_PREFIX) || !is_aisw_boundary_at(bytes, i) {
         return None;
     }
@@ -2404,9 +2404,11 @@ fn try_redact_aisw_token(input: &str, bytes: &[u8], i: usize, out: &mut String) 
         }
         end += 1;
     }
-    if end == body_start {
-        return None;
-    }
+    (end > body_start).then_some(end)
+}
+
+fn try_redact_aisw_token(input: &str, bytes: &[u8], i: usize, out: &mut String) -> Option<usize> {
+    let end = aisw_token_end_at(input, bytes, i)?;
     out.push_str(AISW_PREFIX);
     out.push_str(REDACTED_MARKER);
     Some(end)
@@ -2457,12 +2459,7 @@ fn try_redact_standalone_auth(
     Some(tok_end)
 }
 
-fn try_redact_uri_credentials(
-    input: &str,
-    bytes: &[u8],
-    i: usize,
-    out: &mut String,
-) -> Option<usize> {
+fn uri_credentials_span_at(input: &str, bytes: &[u8], i: usize) -> Option<(usize, usize)> {
     if !input[i..].starts_with("://") {
         return None;
     }
@@ -2496,17 +2493,27 @@ fn try_redact_uri_credentials(
         auth_end += 1;
     }
     let at_rel = bytes[auth_start..auth_end].iter().rposition(|&b| b == b'@')?;
-    let userinfo = &input[auth_start..auth_start + at_rel];
-    if userinfo.is_empty() {
+    if at_rel == 0 {
         return None;
     }
+    Some((auth_start, auth_start + at_rel + 1))
+}
+
+fn try_redact_uri_credentials(
+    input: &str,
+    bytes: &[u8],
+    i: usize,
+    out: &mut String,
+) -> Option<usize> {
+    let (auth_start, next_i) = uri_credentials_span_at(input, bytes, i)?;
+    let userinfo = &input[auth_start..next_i - 1];
     out.push_str("://");
     if let Some(colon_rel) = userinfo.find(':') {
         out.push_str(&userinfo[..=colon_rel]);
     }
     out.push_str(REDACTED_MARKER);
     out.push('@');
-    Some(auth_start + at_rel + 1)
+    Some(next_i)
 }
 
 fn try_skip_quoted_key_internal_colon(
@@ -3293,9 +3300,26 @@ enum LineValueSkip {
     PendingSq(usize),
 }
 
+#[derive(Clone, Copy)]
+struct LineValueScanOpts {
+    is_auth_header: bool,
+    allow_structured: bool,
+    allow_unquoted: bool,
+    allow_auth_extend: bool,
+}
+
 struct SqLineScan {
     line_end: usize,
     quotes: Vec<SqQuoteInfo>,
+}
+
+struct SqLineState {
+    p: usize,
+    open_quote: Option<(u8, usize)>,
+    non_sq_quotes: Vec<(u8, usize)>,
+    cookie_start: Option<usize>,
+    cookie_end: usize,
+    pending_sensitive_val_pos: Option<usize>,
 }
 
 fn is_kv_separator_byte(b: u8) -> bool {
@@ -3315,101 +3339,269 @@ fn is_cookie_inner_opener_at(bytes: &[u8], cookie_val_start: usize, p: usize) ->
     j > cookie_val_start && is_kv_separator_byte(bytes[j - 1])
 }
 
-fn open_quote_after_skip(bytes: &[u8], pos: usize, line_end: usize) -> Option<(u8, usize)> {
-    if pos < line_end && !is_key_boundary(bytes[pos]) {
-        classify_quote_ending_at(bytes, pos - 1)
+fn open_quote_after_skip(line_bytes: &[u8], pos: usize) -> Option<(u8, usize)> {
+    if pos < line_bytes.len() && !is_key_boundary(line_bytes[pos]) {
+        pos.checked_sub(1)
+            .and_then(|qp| classify_quote_ending_at(line_bytes, qp))
     } else {
         None
     }
 }
 
-/// Scans one redacted value span within `[val_pos, line_end)` using the same
-/// quote/container/token/auth parsers as `try_redact_key_value_body` and `try_redact_standalone_auth`.
-#[allow(clippy::too_many_arguments)]
-fn scan_single_line_redacted_value_end(
-    input: &str,
-    bytes: &[u8],
+fn toggle_non_sq_quote(stack: &mut Vec<(u8, usize)>, q: u8, depth: usize) {
+    if let Some(idx) = stack.iter().rposition(|&x| x == (q, depth)) {
+        stack.truncate(idx);
+        return;
+    }
+    if stack.len() < MAX_QUOTE_STACK_DEPTH {
+        stack.push((q, depth));
+    }
+}
+
+/// Scans one redacted value span within `line_input` starting at `val_pos` using the same
+/// marker/container/quote/token/auth parsers as `try_redact_key_value_body` and `try_redact_standalone_auth`.
+fn scan_single_line_value_skip(
+    line_input: &str,
+    line_bytes: &[u8],
     val_pos: usize,
-    line_end: usize,
-    is_auth_header: bool,
-    allow_auth_extend: bool,
-    quoted_only: bool,
-    fail_budget: &mut usize,
+    enclosing: &[(u8, usize)],
+    opts: LineValueScanOpts,
 ) -> Option<LineValueSkip> {
-    if val_pos >= line_end {
+    if val_pos >= line_bytes.len() {
         return None;
     }
-    let b = bytes[val_pos];
-    if b == b'\'' {
-        return Some(LineValueSkip::PendingSq(val_pos));
-    }
-    let line_input = &input[..line_end];
-    let line_bytes = &bytes[..line_end];
-    if matches!(b, b'"' | b'`' | b'\\') {
-        if *fail_budget > 0 {
-            if let Some((_, _, next_i)) =
-                parse_quoted_or_escaped_outer_span(line_bytes, val_pos, &[], &[])
-            {
-                return Some(LineValueSkip::Skip(next_i));
+    if opts.allow_structured {
+        if let Some(m_len) = preserved_marker_len_at(line_bytes, val_pos) {
+            let marker_end = val_pos + m_len;
+            if marker_end >= line_bytes.len() || is_unquoted_delimiter(line_bytes[marker_end]) {
+                return Some(LineValueSkip::Skip(marker_end));
             }
-            *fail_budget = fail_budget.saturating_sub(line_end - val_pos);
         }
+        if let Some(struct_end) =
+            scan_structured_container_end(line_input, line_bytes, val_pos, enclosing, false, None)
+        {
+            return Some(LineValueSkip::Skip(struct_end));
+        }
+    }
+    if let Some((q_depth, q_byte, _)) = detect_quote_opener_at(line_bytes, val_pos) {
+        if let Some((_, _, next_i)) =
+            parse_quoted_or_escaped_outer_span(line_bytes, val_pos, enclosing, &[])
+        {
+            if q_byte == b'\'' && q_depth == 0 {
+                let count = enclosing.len().min(MAX_QUOTE_STACK_DEPTH);
+                let mut enc_with_sq = [(0u8, 0usize); MAX_QUOTE_STACK_DEPTH + 1];
+                enc_with_sq[..count].copy_from_slice(&enclosing[..count]);
+                enc_with_sq[count] = (b'\'', 0);
+                let enc_span = parse_quoted_or_escaped_outer_span(
+                    line_bytes,
+                    val_pos,
+                    &enc_with_sq[..count + 1],
+                    &[],
+                );
+                if enc_span.is_none_or(|(_, _, enc_next)| enc_next != next_i) {
+                    return Some(LineValueSkip::PendingSq(val_pos));
+                }
+            }
+            return Some(LineValueSkip::Skip(next_i));
+        }
+    }
+    if !opts.allow_unquoted {
         return None;
     }
-    if quoted_only {
-        return None;
-    }
-    if matches!(b, b'{' | b'[') && preserved_marker_len_at(line_bytes, val_pos).is_none() {
-        if *fail_budget == 0 {
-            return None;
-        }
-        let c_end = scan_json_container_end(line_bytes, val_pos, &[]);
-        if c_end > val_pos {
-            return Some(LineValueSkip::Skip(c_end));
-        }
-        *fail_budget = fail_budget.saturating_sub(line_end - val_pos);
-        return None;
-    }
-    let raw_end = scan_unquoted_token_end(line_input, line_bytes, val_pos, &[], is_auth_header);
+    let raw_end =
+        scan_unquoted_token_end(line_input, line_bytes, val_pos, enclosing, opts.is_auth_header);
     if raw_end == val_pos {
         return None;
     }
-    if !allow_auth_extend {
+    if !opts.allow_auth_extend
+        || preserved_marker_len_at(line_bytes, val_pos) == Some(raw_end - val_pos)
+    {
         return Some(LineValueSkip::Skip(raw_end));
     }
     let raw_tok = &line_input[val_pos..raw_end];
-    if raw_tok == REDACTED_PEM_MARKER || raw_tok == REDACTED_KEY_MARKER {
-        return Some(LineValueSkip::Skip(raw_end));
-    }
     let auth_candidate = raw_tok.strip_suffix(':').unwrap_or(raw_tok);
-    if !is_auth_scheme_word(auth_candidate, is_auth_header) {
+    if !is_auth_scheme_word(auth_candidate, opts.is_auth_header) {
         return Some(LineValueSkip::Skip(raw_end));
     }
     let ws = skip_horiz_ws_standalone(line_bytes, raw_end);
-    if ws > raw_end && ws < line_end {
-        if let Some(arg_skip) = scan_single_line_redacted_value_end(
-            input,
-            bytes,
-            ws,
-            line_end,
-            false,
-            false,
-            false,
-            fail_budget,
-        ) {
+    if ws > raw_end && ws < line_bytes.len() {
+        let arg_opts = LineValueScanOpts {
+            is_auth_header: false,
+            allow_structured: true,
+            allow_unquoted: true,
+            allow_auth_extend: false,
+        };
+        if let Some(arg_skip) =
+            scan_single_line_value_skip(line_input, line_bytes, ws, enclosing, arg_opts)
+        {
             return Some(arg_skip);
         }
     }
     Some(LineValueSkip::Skip(raw_end))
 }
 
+fn apply_sq_line_skip(
+    line_bytes: &[u8],
+    state: &mut SqLineState,
+    skip: Option<LineValueSkip>,
+    pop_key_quote: bool,
+) -> bool {
+    let Some(skip) = skip else {
+        return false;
+    };
+    match skip {
+        LineValueSkip::PendingSq(sq_pos) => {
+            if pop_key_quote {
+                state.non_sq_quotes.pop();
+            }
+            state.pending_sensitive_val_pos = Some(sq_pos);
+            state.p = sq_pos;
+            state.open_quote = None;
+            true
+        }
+        LineValueSkip::Skip(val_end) if val_end > state.p => {
+            if pop_key_quote {
+                state.non_sq_quotes.pop();
+            }
+            state.p = val_end;
+            state.open_quote = open_quote_after_skip(line_bytes, state.p);
+            true
+        }
+        LineValueSkip::Skip(_) => false,
+    }
+}
+
+fn try_skip_sq_line_kv(line_input: &str, line_bytes: &[u8], state: &mut SqLineState) -> bool {
+    let mut key_end = state.p;
+    while key_end < line_bytes.len() && !is_key_boundary(line_bytes[key_end]) {
+        key_end += 1;
+    }
+    if key_end == state.p || is_escaped_ws_non_secret_key(line_input, state.p, key_end) {
+        return false;
+    }
+    let full_key = &line_input[state.p..key_end];
+    let key_kind = classify_sensitive_key(full_key);
+    if key_kind == SensitiveKeyKind::None {
+        return false;
+    }
+    let is_auth_header = ends_with_ignore_ascii_case(full_key, AUTHORIZATION_KEY_SUFFIX);
+    let stack_has_escaped = state.non_sq_quotes.iter().any(|&(_, d)| d > 0);
+    let Some((val_pos, consumed_key_quote)) = resolve_kv_value_pos(
+        line_input,
+        line_bytes,
+        key_end,
+        state.open_quote,
+        stack_has_escaped,
+        is_auth_header,
+    ) else {
+        return false;
+    };
+    let should_pop_key_quote = consumed_key_quote
+        && !state.non_sq_quotes.is_empty()
+        && state.non_sq_quotes.last() == state.open_quote.as_ref();
+    let val_enclosing =
+        &state.non_sq_quotes[..state.non_sq_quotes.len() - usize::from(should_pop_key_quote)];
+    let any_ws_pos = skip_all_ascii_ws(line_bytes, val_pos);
+    if is_cookie_secret_key(full_key, key_kind) && !consumed_key_quote {
+        let cookie_end = scan_cookie_header_end(line_bytes, val_pos, state.p, val_enclosing);
+        if cookie_end > val_pos {
+            if state.cookie_start.is_none() || state.p >= state.cookie_end {
+                state.cookie_start = Some(val_pos);
+                state.cookie_end = cookie_end;
+            } else if cookie_end > state.cookie_end {
+                state.cookie_end = cookie_end;
+            }
+            if any_ws_pos < cookie_end && line_bytes[any_ws_pos] == b'\'' {
+                return apply_sq_line_skip(
+                    line_bytes,
+                    state,
+                    Some(LineValueSkip::PendingSq(any_ws_pos)),
+                    should_pop_key_quote,
+                );
+            }
+        }
+        return false;
+    }
+    let is_secret = key_kind == SensitiveKeyKind::Secret;
+    let allow_unquoted = is_secret && any_ws_pos == val_pos;
+    let skip = scan_single_line_value_skip(
+        line_input,
+        line_bytes,
+        any_ws_pos,
+        val_enclosing,
+        LineValueScanOpts {
+            is_auth_header,
+            allow_structured: is_secret,
+            allow_unquoted,
+            allow_auth_extend: allow_unquoted,
+        },
+    );
+    apply_sq_line_skip(line_bytes, state, skip, should_pop_key_quote)
+}
+
+fn try_skip_sq_line_redaction(
+    line_input: &str,
+    line_bytes: &[u8],
+    state: &mut SqLineState,
+    can_start_tok: bool,
+) -> bool {
+    let b = line_bytes[state.p];
+    if b == b'a' {
+        if let Some(end) = aisw_token_end_at(line_input, line_bytes, state.p) {
+            if apply_sq_line_skip(line_bytes, state, Some(LineValueSkip::Skip(end)), false) {
+                return true;
+            }
+        }
+    }
+    if can_start_tok {
+        if let Some(tok_start) = match_standalone_auth_scheme(line_bytes, state.p) {
+            let skip = scan_single_line_value_skip(
+                line_input,
+                line_bytes,
+                tok_start,
+                &state.non_sq_quotes,
+                LineValueScanOpts {
+                    is_auth_header: false,
+                    allow_structured: true,
+                    allow_unquoted: true,
+                    allow_auth_extend: false,
+                },
+            );
+            if apply_sq_line_skip(line_bytes, state, skip, false) {
+                return true;
+            }
+        }
+    }
+    if b == b':' {
+        if let Some((_, next_i)) = uri_credentials_span_at(line_input, line_bytes, state.p) {
+            if apply_sq_line_skip(
+                line_bytes,
+                state,
+                Some(LineValueSkip::Skip(next_i)),
+                false,
+            ) {
+                return true;
+            }
+        }
+    }
+    if can_start_tok && !is_key_boundary(b) && try_skip_sq_line_kv(line_input, line_bytes, state) {
+        return true;
+    }
+    if matches!(b, b'e' | b'g' | b's' | b'y') {
+        if let Some(end) = bare_token_end_at(line_bytes, state.p) {
+            return apply_sq_line_skip(line_bytes, state, Some(LineValueSkip::Skip(end)), false);
+        }
+    }
+    false
+}
+
 /// Single-pass forward scan of `[i + 1, line_end)` collecting depth-0 single quotes
-/// while reusing the real KV and standalone-auth parsers to skip redacted non-`'` values.
+/// while reusing the real redaction parsers to skip redacted non-`'` spans.
 fn collect_sq_line_quotes(
     input: &str,
     bytes: &[u8],
     i: usize,
-    stack_has_escaped: bool,
+    ctx_quote_stack: &[(u8, usize)],
 ) -> SqLineScan {
     let line_end = find_line_end(bytes, i + 1);
     let line_input = &input[..line_end];
@@ -3420,18 +3612,26 @@ fn collect_sq_line_quotes(
         closing_after_ws: true,
         sensitive_kv_opener: false,
     }];
+    let non_sq_quotes = ctx_quote_stack
+        .iter()
+        .copied()
+        .filter(|&(q, d)| !(q == b'\'' && d == 0))
+        .collect();
     let mut bs = 0usize;
-    let mut open_quote: Option<(u8, usize)> = None;
-    let mut cookie_val_start: Option<usize> = None;
-    let mut pending_sensitive_val_pos: Option<usize> = None;
-    let mut fail_budget = (line_end - i).saturating_mul(2);
-    let mut p = i + 1;
-    while p < line_end {
-        let b = bytes[p];
+    let mut state = SqLineState {
+        p: i + 1,
+        open_quote: None,
+        non_sq_quotes,
+        cookie_start: None,
+        cookie_end: 0,
+        pending_sensitive_val_pos: None,
+    };
+    while state.p < line_end {
+        let b = line_bytes[state.p];
         if b == b'\\' {
             bs += 1;
-            open_quote = None;
-            p += 1;
+            state.open_quote = None;
+            state.p += 1;
             continue;
         }
         let cur_bs = bs;
@@ -3439,120 +3639,44 @@ fn collect_sq_line_quotes(
         if matches!(b, b'"' | b'\'' | b'`') {
             let q_depth = quote_depth_from_backslashes(b, cur_bs);
             if b == b'\'' && q_depth == Some(0) {
-                let alnum_prev = cur_bs == 0 && p > 0 && bytes[p - 1].is_ascii_alphanumeric();
-                let closing_after_ws = is_closing_quote_after_ws(bytes, p + 1);
-                let is_pending = pending_sensitive_val_pos == Some(p);
+                let alnum_prev =
+                    cur_bs == 0 && state.p > 0 && line_bytes[state.p - 1].is_ascii_alphanumeric();
+                let closing_after_ws = is_closing_quote_after_ws(bytes, state.p + 1);
+                let is_pending = state.pending_sensitive_val_pos == Some(state.p);
                 if is_pending {
-                    pending_sensitive_val_pos = None;
+                    state.pending_sensitive_val_pos = None;
                 }
+                let in_cookie_range = state
+                    .cookie_start
+                    .is_some_and(|cs| state.p >= cs && state.p < state.cookie_end);
                 let sensitive_kv_opener = is_pending
-                    || cookie_val_start
-                        .is_some_and(|cs| is_cookie_inner_opener_at(bytes, cs, p));
+                    || (in_cookie_range
+                        && state
+                            .cookie_start
+                            .is_some_and(|cs| is_cookie_inner_opener_at(bytes, cs, state.p)));
                 quotes.push(SqQuoteInfo {
-                    pos: p,
+                    pos: state.p,
                     alnum_prev,
                     closing_after_ws,
                     sensitive_kv_opener,
                 });
+            } else if let Some(d) = q_depth {
+                toggle_non_sq_quote(&mut state.non_sq_quotes, b, d);
             }
-            open_quote = q_depth.map(|d| (b, d));
-            p += 1;
+            state.open_quote = q_depth.map(|d| (b, d));
+            state.p += 1;
             continue;
         }
-        let can_start_tok =
-            p == i + 1 || is_key_boundary(bytes[p - 1]) || has_any_escaped_ws_before(bytes, p);
-        if can_start_tok {
-            if let Some(tok_start) = match_standalone_auth_scheme(line_bytes, p) {
-                if let Some(skip) = scan_single_line_redacted_value_end(
-                    input,
-                    bytes,
-                    tok_start,
-                    line_end,
-                    false,
-                    false,
-                    false,
-                    &mut fail_budget,
-                ) {
-                    match skip {
-                        LineValueSkip::PendingSq(sq_pos) => {
-                            pending_sensitive_val_pos = Some(sq_pos);
-                            p = sq_pos;
-                            open_quote = None;
-                            continue;
-                        }
-                        LineValueSkip::Skip(val_end) if val_end > p => {
-                            p = val_end;
-                            open_quote = open_quote_after_skip(bytes, p, line_end);
-                            continue;
-                        }
-                        LineValueSkip::Skip(_) => {}
-                    }
-                }
-            }
-        }
-        if can_start_tok && !is_key_boundary(b) {
-            let mut key_end = p;
-            while key_end < line_end && !is_key_boundary(bytes[key_end]) {
-                key_end += 1;
-            }
-            if key_end > p && !is_escaped_ws_non_secret_key(line_input, p, key_end) {
-                let full_key = &line_input[p..key_end];
-                let key_kind = classify_sensitive_key(full_key);
-                if key_kind != SensitiveKeyKind::None {
-                    let is_auth_header =
-                        ends_with_ignore_ascii_case(full_key, AUTHORIZATION_KEY_SUFFIX);
-                    if let Some((val_pos, consumed_key_quote)) = resolve_kv_value_pos(
-                        line_input,
-                        line_bytes,
-                        key_end,
-                        open_quote,
-                        stack_has_escaped,
-                        is_auth_header,
-                    ) {
-                        let is_unquoted_cookie =
-                            is_cookie_secret_key(full_key, key_kind) && !consumed_key_quote;
-                        if is_unquoted_cookie && cookie_val_start.is_none() {
-                            cookie_val_start = Some(val_pos);
-                        }
-                        let any_ws_pos = skip_all_ascii_ws(line_bytes, val_pos);
-                        if any_ws_pos < line_end && bytes[any_ws_pos] == b'\'' {
-                            pending_sensitive_val_pos = Some(any_ws_pos);
-                        } else if !is_unquoted_cookie && any_ws_pos == val_pos {
-                            let quoted_only = key_kind == SensitiveKeyKind::QuotedOnly;
-                            if let Some(skip) = scan_single_line_redacted_value_end(
-                                input,
-                                bytes,
-                                val_pos,
-                                line_end,
-                                is_auth_header,
-                                !quoted_only,
-                                quoted_only,
-                                &mut fail_budget,
-                            ) {
-                                match skip {
-                                    LineValueSkip::PendingSq(sq_pos) => {
-                                        pending_sensitive_val_pos = Some(sq_pos);
-                                        p = sq_pos;
-                                        open_quote = None;
-                                        continue;
-                                    }
-                                    LineValueSkip::Skip(val_end) if val_end > p => {
-                                        p = val_end;
-                                        open_quote = open_quote_after_skip(bytes, p, line_end);
-                                        continue;
-                                    }
-                                    LineValueSkip::Skip(_) => {}
-                                }
-                            }
-                        }
-                    }
-                }
-            }
+        let can_start_tok = state.p == i + 1
+            || is_key_boundary(line_bytes[state.p - 1])
+            || has_any_escaped_ws_before(line_bytes, state.p);
+        if try_skip_sq_line_redaction(line_input, line_bytes, &mut state, can_start_tok) {
+            continue;
         }
         if !is_key_namespace_byte(b) {
-            open_quote = None;
+            state.open_quote = None;
         }
-        p += 1;
+        state.p += 1;
     }
     SqLineScan { line_end, quotes }
 }
@@ -3579,9 +3703,8 @@ fn should_suppress_stray_single_quote(
             }
         }
     }
-    let stack_has_escaped = ctx.quote_stack.iter().any(|&(_, d)| d > 0);
     let SqLineScan { line_end, quotes } =
-        collect_sq_line_quotes(input, bytes, i, stack_has_escaped);
+        collect_sq_line_quotes(input, bytes, i, &ctx.quote_stack);
     // Minimize `(sensitive_bad_closes, bad_closes, end_open, Reverse(first_bad_pos))`; exact ties fail-closed (suppress).
     let mut decisions = vec![(0usize, false); quotes.len()];
     let mut closed_score = SqDpScore {
@@ -10394,6 +10517,136 @@ mod tests {
                 "a='line1\n{}' `` `token\\`: ` ' cookie: 's1' s2",
                 "a='line1\n{}' `` `token\\`: ` ' cookie: [REDACTED]",
                 &["s1", "s2"][..],
+            ),
+            (
+                "a='line1\n{}' password={\"a\":1}cookie: x= ' s0 cookie: s1 's2",
+                "a='line1\n{}' password=[REDACTED] x= ' s0 cookie: [REDACTED]",
+                &["s2"][..],
+            ),
+            (
+                "a='line1\n{}' password=[\"a\"]cookie: x= ' s0 cookie: s1 's2",
+                "a='line1\n{}' password=[REDACTED] x= ' s0 cookie: [REDACTED]",
+                &["s2"][..],
+            ),
+            (
+                "a='line1\n{}' Bearer {\"a\":1}cookie: x= ' s0 cookie: s1 's2",
+                "a='line1\n{}' Bearer [REDACTED] x= ' s0 cookie: [REDACTED]",
+                &["s2"][..],
+            ),
+            (
+                "a='line1\n{}' password=Bearer {\"a\":1}cookie: x= ' s0 cookie: s1 's2",
+                "a='line1\n{}' password=[REDACTED] x= ' s0 cookie: [REDACTED]",
+                &["s2"][..],
+            ),
+            (
+                "a='line1\n{}' password=[a]cookie:x=1 foo= ' cookie: 's1' s2",
+                "a='line1\n{}' password=[REDACTED] foo= ' cookie: [REDACTED]",
+                &["s1", "s2"][..],
+            ),
+            (
+                "a='line1\n{}' \"x_token:bearer:\": ' a \"x\" ' cookie: 's1' s2",
+                "a='line1\n{}' \"x_token:bearer:\": '[REDACTED]' cookie: [REDACTED]",
+                &["a \"x\"", "s1", "s2"][..],
+            ),
+            (
+                "a='line1\n{}' \"x_token:bearer:\": ' 's1 's2'",
+                "a='line1\n{}' \"x_token:bearer:\": '[REDACTED]'s1 's2'",
+                &["\"x_token:bearer:\": ' '"][..],
+            ),
+            (
+                "a='line1\n{}' Bearer ' cookie: 's1' s2",
+                "a='line1\n{}' Bearer ' cookie: [REDACTED]",
+                &["s1", "s2"][..],
+            ),
+            (
+                "a='line1\n{}' Basic ' cookie: 's1' s2",
+                "a='line1\n{}' Basic ' cookie: [REDACTED]",
+                &["s1", "s2"][..],
+            ),
+            (
+                "a='line1\n{}' Bearer: ' cookie: 's1' s2",
+                "a='line1\n{}' Bearer: ' cookie: [REDACTED]",
+                &["s1", "s2"][..],
+            ),
+            (
+                "a='line1\n{}' authorization =foo ' cookie: 's1' s2",
+                "a='line1\n{}' authorization =[REDACTED] ' cookie: [REDACTED]",
+                &["foo", "s1", "s2"][..],
+            ),
+            (
+                "a='line1\n{}' authorization: Bearer ' cookie: 's1' s2",
+                "a='line1\n{}' authorization: [REDACTED] ' cookie: [REDACTED]",
+                &["Bearer", "s1", "s2"][..],
+            ),
+            (
+                "a='line1\n{}' token= ' cookie: 's1' s2",
+                "a='line1\n{}' token= ' cookie: [REDACTED]",
+                &["s1", "s2"][..],
+            ),
+            (
+                "a='line1\n{}' password=\\cookie:x=1 foo= ' cookie: 's1' s2",
+                "a='line1\n{}' password=[REDACTED] foo= ' cookie: [REDACTED]",
+                &["cookie:x=1", "s1", "s2"][..],
+            ),
+            (
+                "a='line1\n{}' Bearer \\cookie:x=1 foo= ' cookie: 's1' s2",
+                "a='line1\n{}' Bearer [REDACTED] foo= ' cookie: [REDACTED]",
+                &["cookie:x=1", "s1", "s2"][..],
+            ),
+            (
+                "a='line1\n{}' token=\\a token=\\b token=\\c password=\"cookie:x=1\" foo= ' cookie: 's1' s2",
+                "a='line1\n{}' token=[REDACTED] token=[REDACTED] token=[REDACTED] password=\"[REDACTED]\" foo= ' cookie: [REDACTED]",
+                &["cookie:x=1", "s1", "s2"][..],
+            ),
+            (
+                "a='line1\n{}' key=\\a key=\\b key=\\c password=\"cookie:x=1\" foo= ' cookie: 's1' s2",
+                "a='line1\n{}' key=\\a key=\\b key=\\c password=\"[REDACTED]\" foo= ' cookie: [REDACTED]",
+                &["cookie:x=1", "s1", "s2"][..],
+            ),
+            (
+                "a='line1\n{}' token: 'cookie: x=1 ' foo= ' cookie: 's1' s2",
+                "a='line1\n{}' token: '[REDACTED]' foo= ' cookie: [REDACTED]",
+                &["cookie: x=1", "s1", "s2"][..],
+            ),
+            (
+                "a='line1\n{}' password='x cookie: y=1 ' foo= ' cookie: 's1' s2",
+                "a='line1\n{}' password='[REDACTED]' foo= ' cookie: [REDACTED]",
+                &["cookie: y=1", "s1", "s2"][..],
+            ),
+            (
+                "a='line1\n{}' key='cookie: x=1 ' foo= ' cookie: 's1' s2",
+                "a='line1\n{}' key='[REDACTED]' foo= ' cookie: [REDACTED]",
+                &["cookie: x=1", "s1", "s2"][..],
+            ),
+            (
+                "a='line1\n{}' Bearer 'cookie: x=1 ' foo= ' cookie: 's1' s2",
+                "a='line1\n{}' Bearer '[REDACTED]' foo= ' cookie: [REDACTED]",
+                &["cookie: x=1", "s1", "s2"][..],
+            ),
+            (
+                "a='line1\n{}' https://u:cookie:p@example.com foo= ' cookie: 's1' s2",
+                "a='line1\n{}' https://u:[REDACTED]@example.com foo= ' cookie: [REDACTED]",
+                &["cookie:p", "s1", "s2"][..],
+            ),
+            (
+                "a='line1\n{}' password=\\x\"cookie:x=1\" foo= ' cookie: 's1' s2",
+                "a='line1\n{}' password=[REDACTED]\"cookie:[REDACTED]\" foo= ' cookie: [REDACTED]",
+                &["s1", "s2"][..],
+            ),
+            (
+                "a='line1\n{}' token=\" cookie: \" token=\" cookie: \" token=\" cookie: \" password=\"cookie:x=1\" foo= ' cookie: 's1' s2",
+                "a='line1\n{}' token=\" cookie: \" token=\" cookie: \" token=\" cookie: \" password=\"[REDACTED]\" foo= ' cookie: [REDACTED]",
+                &["cookie:x=1", "s1", "s2"][..],
+            ),
+            (
+                "a='line1\n{}' password=\"x\"token: ' 's1 's2'",
+                "a='line1\n{}' password=\"[REDACTED]\"token: '[REDACTED]'s1 's2'",
+                &["token: ' '"][..],
+            ),
+            (
+                "a='line1\n{}' password=\"x\"token\": ' 's1 's2'",
+                "a='line1\n{}' password=\"[REDACTED]\"token\": '[REDACTED]'s1 's2'",
+                &["token\": ' '"][..],
             ),
         ];
         for (input, expected, forbidden) in secret_cases {
