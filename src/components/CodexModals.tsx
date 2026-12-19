@@ -12,6 +12,7 @@ interface AddCodexModalProps {
   initialMode: CodexAddMode;
   initialName: string;
   hasDefaultAccount: boolean;
+  platformOs?: "windows" | "macos";
   submitting: boolean;
   serverError: string | null;
   returnFocusElement?: HTMLElement | null;
@@ -25,6 +26,7 @@ export function AddCodexModal({
   initialMode,
   initialName,
   hasDefaultAccount,
+  platformOs = "windows",
   submitting,
   serverError,
   returnFocusElement,
@@ -122,7 +124,11 @@ export function AddCodexModal({
             onClick={() => handleModeChange("new_profile")}
           >
             <span className="mode-option-title">New isolated OAuth</span>
-            <span className="mode-option-desc">Separate CODEX_HOME + junctions</span>
+            <span className="mode-option-desc">
+              {platformOs === "macos"
+                ? "Separate CODEX_HOME + symlinks"
+                : "Separate CODEX_HOME + junctions"}
+            </span>
           </button>
         </div>
 
@@ -551,7 +557,9 @@ export function CodexDeleteModal({
             onChange={(e) => setDeleteFiles(e.target.checked)}
             disabled={submitting}
           />
-          <span>Also delete isolated profile directory (safe junction removal)</span>
+          <span>
+            Also delete isolated profile directory (safe link / directory removal)
+          </span>
         </label>
       ) : null}
 
@@ -566,6 +574,7 @@ export function CodexDeleteModal({
 }
 
 interface RotateKeyModalProps {
+  platformOs?: "windows" | "macos";
   submitting: boolean;
   serverError: string | null;
   returnFocusElement?: HTMLElement | null;
@@ -574,6 +583,7 @@ interface RotateKeyModalProps {
 }
 
 export function RotateKeyModal({
+  platformOs = "windows",
   submitting,
   serverError,
   returnFocusElement,
@@ -612,7 +622,9 @@ export function RotateKeyModal({
       }
     >
       <p>
-        Generate a new DPAPI-encrypted proxy API key. The previous key stops working immediately for Synara Codex clients.
+        {platformOs === "macos"
+          ? "Generate a new proxy API key stored in Apple Keychain. The previous key stops working immediately for Synara Codex clients."
+          : "Generate a new DPAPI-encrypted proxy API key. The previous key stops working immediately for Synara Codex clients."}
       </p>
       <p className="modal-note">
         Lưu ý: Xoay khóa chính chỉ thay thế Primary Key và giữ nguyên hoạt động của các API key phụ.

@@ -94,6 +94,7 @@ export function ProxyKeyCreateForm({
 
 interface ProxyKeysModalProps {
   proxyConfig: ProxyConfig;
+  platformOs?: "windows" | "macos";
   returnFocusElement?: HTMLElement | null;
   onCommitSnapshot: (snapshot: AppSnapshot) => void;
   onShowAlert: (message: string, kind: AlertBannerKind, persistent?: boolean) => void;
@@ -104,6 +105,7 @@ interface ProxyKeysModalProps {
 
 export function ProxyKeysModal({
   proxyConfig,
+  platformOs,
   returnFocusElement,
   onCommitSnapshot,
   onShowAlert,
@@ -264,6 +266,7 @@ export function ProxyKeysModal({
         },
         extractPayload: extractErrorPayload,
         errorContext: "proxy_key",
+        platformOs,
       });
     } finally {
       copyingPrimaryRef.current = false;
@@ -309,7 +312,7 @@ export function ProxyKeysModal({
         return;
       }
       if (mountedRef.current && sessionIdRef.current === callSessionId) {
-        setAlertError(mapErrorToMessage("proxy_key_create", payload));
+        setAlertError(mapErrorToMessage("proxy_key_create", payload, { platformOs }));
       }
     } finally {
       creatingRef.current = false;
@@ -353,6 +356,7 @@ export function ProxyKeysModal({
         },
         extractPayload: extractErrorPayload,
         errorContext: "proxy_key_reveal",
+        platformOs,
       });
     } finally {
       copyingKeyIdsRef.current.delete(keyId);
@@ -392,7 +396,7 @@ export function ProxyKeysModal({
         return;
       }
       if (mountedRef.current && sessionIdRef.current === callSessionId) {
-        setAlertError(mapErrorToMessage("proxy_key_toggle", payload));
+        setAlertError(mapErrorToMessage("proxy_key_toggle", payload, { platformOs }));
       }
     } finally {
       togglingKeyIdsRef.current.delete(keyId);
@@ -468,6 +472,7 @@ export function ProxyKeysModal({
           payload,
           keyId,
           extraKeysRef.current,
+          platformOs,
         );
         setAlertError(outcome.alertMessage);
         if (!outcome.keepInline) {
@@ -533,6 +538,7 @@ export function ProxyKeysModal({
           payload,
           keyId,
           extraKeysRef.current,
+          platformOs,
         );
         setAlertError(outcome.alertMessage);
         if (!outcome.keepInline) {

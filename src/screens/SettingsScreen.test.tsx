@@ -74,6 +74,17 @@ function makeSnapshot(
       totalSizeLabel: "0 B",
     },
     warnings: [],
+    platformCapabilities: {
+      os: "windows",
+      arch: "x64",
+      supportsCodex: true,
+      supportsAgyLogin: true,
+      supportsAgySwitch: true,
+      supportsLaunchAtLogin: true,
+      supportsNotifications: true,
+      supportsCliUpdate: { codex: true, agy: true },
+      usesNativeWindowControls: false,
+    },
   };
 }
 

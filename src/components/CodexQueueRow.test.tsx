@@ -221,6 +221,17 @@ describe("CodexQueueRow Option 01B stacked quota & email", () => {
       },
       orphanSummary: { count: 0, totalSizeBytes: 0, totalSizeLabel: "0 B" },
       warnings: [],
+      platformCapabilities: {
+        os: "windows",
+        arch: "x64",
+        supportsCodex: true,
+        supportsAgyLogin: true,
+        supportsAgySwitch: true,
+        supportsLaunchAtLogin: true,
+        supportsNotifications: true,
+        supportsCliUpdate: { codex: true, agy: true },
+        usesNativeWindowControls: false,
+      },
     };
 
     const html = renderToStaticMarkup(

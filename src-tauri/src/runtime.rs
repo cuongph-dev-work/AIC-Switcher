@@ -3,13 +3,12 @@ use crate::models::{
     derive_snapshot_agy_state, normalize_rfc3339_utc, AccountState, AntigravityAccount,
     AppEventSink, AppSnapshot, CodexAccount, ErrorCode, ErrorPayload, FailoverEvent,
     FailoverReason, OrphanSummary, ProxyServerState, ProxyStatus, StartCodexLoginMode,
-    StoredCodexAccount, ToolId, DEFAULT_PROXY_BIND_HOST, LAN_PROXY_BIND_HOST,
-    MSG17_CREDENTIAL_STORE, MSG22_CORRUPT_STATE, MSG35_EXTRA_KEY_STORE,
+    StoredCodexAccount, ToolId, DEFAULT_PROXY_BIND_HOST, LAN_PROXY_BIND_HOST, MSG22_CORRUPT_STATE,
 };
+use crate::platform;
+use crate::platform::vault::{sha256_secret, zeroize_string};
 use crate::store::{Store, StoredState};
-use crate::win_cli;
 use crate::win_lan::{format_lan_base_urls, sort_and_dedup_lan_ips};
-use crate::win_vault::{sha256_secret, zeroize_string};
 use axum::body::Bytes;
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use futures_util::StreamExt;
@@ -460,10 +459,10 @@ impl ProxyRuntimeState {
             out.push(MSG22_CORRUPT_STATE.to_string());
         }
         if flags.proxy_key_warning || flags.agy_key_warning {
-            out.push(MSG17_CREDENTIAL_STORE.to_string());
+            out.push(platform::credential_store_error_message().to_string());
         }
         if flags.extra_key_warning {
-            out.push(MSG35_EXTRA_KEY_STORE.to_string());
+            out.push(platform::extra_keys_warning_message().to_string());
         }
         for w in extra_warnings {
             if !out.contains(w) {
@@ -963,7 +962,7 @@ pub fn resolve_codex_config_dir(
                 return Ok(PathBuf::from(custom));
             }
         }
-        win_cli::default_codex_config_dir()
+        platform::cli::default_codex_config_dir()
             .map(PathBuf::from)
             .ok_or_else(|| {
                 ErrorPayload::new(
@@ -984,19 +983,11 @@ pub fn default_codex_config_path(state: &StoredState) -> Option<PathBuf> {
         .as_deref()
         .filter(|s| !s.trim().is_empty())
         .map(PathBuf::from)
-        .or_else(|| win_cli::default_codex_config_dir().map(PathBuf::from))
+        .or_else(|| platform::cli::default_codex_config_dir().map(PathBuf::from))
 }
 
 pub fn paths_refer_to_same_dir(a: &Path, b: &Path) -> bool {
-    let norm_a = a.to_string_lossy().replace('/', "\\").to_ascii_lowercase();
-    let norm_b = b.to_string_lossy().replace('/', "\\").to_ascii_lowercase();
-    if norm_a.trim_end_matches('\\') == norm_b.trim_end_matches('\\') {
-        return true;
-    }
-    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
-        (Ok(ca), Ok(cb)) => ca == cb,
-        _ => false,
-    }
+    platform::filesystem::paths_refer_to_same_dir(a, b)
 }
 
 pub fn eligible_codex_accounts(
@@ -1223,6 +1214,14 @@ pub fn build_app_snapshot(
         tool_setups: state.tool_setups.clone(),
         orphan_summary,
         warnings,
+        platform_capabilities: platform::capabilities(
+            state
+                .tool_setups
+                .codex
+                .binary_path
+                .as_deref()
+                .map(Path::new),
+        ),
     }
 }
 
@@ -1637,13 +1636,13 @@ mod tests {
             w.agy_key_warning = true;
             w.extra_key_warning = true;
         });
-        let w = rt.collect_warnings(&[MSG17_CREDENTIAL_STORE.to_string()]);
+        let w = rt.collect_warnings(&[platform::credential_store_error_message().to_string()]);
         assert_eq!(
             w,
             vec![
                 MSG22_CORRUPT_STATE.to_string(),
-                MSG17_CREDENTIAL_STORE.to_string(),
-                MSG35_EXTRA_KEY_STORE.to_string(),
+                platform::credential_store_error_message().to_string(),
+                platform::extra_keys_warning_message().to_string(),
             ]
         );
     }

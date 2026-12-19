@@ -34,17 +34,22 @@ impl TrayVisibilityState {
 }
 
 pub fn create(app: &AppHandle) -> tauri::Result<()> {
+    #[cfg(target_os = "macos")]
+    let icon = tauri::image::Image::from_bytes(include_bytes!("../icons/tray-icon-macos.png"))?;
+    #[cfg(not(target_os = "macos"))]
     let icon = tauri::image::Image::from_bytes(include_bytes!("../icons/tray-icon.png"))?;
     let menu = build_context_menu(app)?;
 
-    TrayIconBuilder::with_id(TRAY_ID)
+    let builder = TrayIconBuilder::with_id(TRAY_ID)
         .icon(icon)
         .tooltip("AI Switcher")
         .menu(&menu)
         .show_menu_on_left_click(false)
         .on_menu_event(handle_menu_event)
-        .on_tray_icon_event(handle_tray_icon_event)
-        .build(app)?;
+        .on_tray_icon_event(handle_tray_icon_event);
+    #[cfg(target_os = "macos")]
+    let builder = builder.icon_as_template(true);
+    builder.build(app)?;
     Ok(())
 }
 
@@ -174,7 +179,35 @@ pub(crate) fn show_ops_toast(app: &AppHandle, id: &str, kind: crate::models::ops
     controller.register_background_worker(worker);
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+pub(crate) fn show_ops_toast(app: &AppHandle, id: &str, kind: crate::models::ops::AlertKind) {
+    use tauri_plugin_notification::{NotificationExt, PermissionState};
+
+    if crate::models::ops::validate_ops_id(id).is_err() {
+        return;
+    }
+    let Some(controller) = app.try_state::<Arc<AppController>>() else {
+        return;
+    };
+    if *controller.runtime.subscribe_shutdown().borrow() {
+        return;
+    }
+    if !matches!(
+        app.notification().permission_state(),
+        Ok(PermissionState::Granted)
+    ) {
+        return;
+    }
+    let (title, message, hint) = crate::alerts::native_toast_copy(kind);
+    let _ = app
+        .notification()
+        .builder()
+        .title(title)
+        .body(format!("{message} — {hint}"))
+        .show();
+}
+
+#[cfg(all(not(windows), not(target_os = "macos")))]
 pub(crate) fn show_ops_toast(_app: &AppHandle, _id: &str, _kind: crate::models::ops::AlertKind) {}
 
 pub fn trigger_quit(app: &AppHandle) {
@@ -221,6 +254,39 @@ fn handle_tray_icon_event(tray_icon: &tauri::tray::TrayIcon, event: TrayIconEven
     let _ = tray_win.set_focus();
 }
 
+fn compute_popover_coords(
+    tray_rect_px: (i32, i32, i32, i32),
+    work_area_px: (i32, i32, i32, i32),
+    scale: f64,
+    pop_logical_w: f64,
+    pop_logical_h: f64,
+) -> PhysicalPosition<i32> {
+    let (tray_x, tray_y, tray_w, tray_h) = tray_rect_px;
+    let (work_x, work_y, work_w, work_h) = work_area_px;
+    let tray_cx = tray_x + tray_w / 2;
+    let tray_cy = tray_y + tray_h / 2;
+
+    let pop_w = (pop_logical_w * scale).round() as i32;
+    let pop_h = (pop_logical_h * scale).round() as i32;
+
+    let margin = (8.0 * scale).round() as i32;
+    let min_x = work_x + margin;
+    let max_x = (work_x + work_w - pop_w - margin).max(min_x);
+    let x = (tray_cx - pop_w / 2).clamp(min_x, max_x);
+
+    let min_y = work_y + margin;
+    let max_y = (work_y + work_h - pop_h - margin).max(min_y);
+    let monitor_mid_y = work_y + work_h / 2;
+    let raw_y = if tray_cy >= monitor_mid_y {
+        tray_y - pop_h - margin
+    } else {
+        tray_y + tray_h + margin
+    };
+    let y = raw_y.clamp(min_y, max_y);
+
+    PhysicalPosition::new(x, y)
+}
+
 fn compute_popover_position(
     tray_win: &tauri::WebviewWindow,
     tray_rect: &Rect,
@@ -261,35 +327,75 @@ fn compute_popover_position(
 
     let scale = monitor.scale_factor();
     let work = monitor.work_area();
-    let work_x = work.position.x;
-    let work_y = work.position.y;
-    let work_w = work.size.width as i32;
-    let work_h = work.size.height as i32;
+    Some(compute_popover_coords(
+        (tray_x, tray_y, tray_w, tray_h),
+        (
+            work.position.x,
+            work.position.y,
+            work.size.width as i32,
+            work.size.height as i32,
+        ),
+        scale,
+        POPOVER_LOGICAL_WIDTH,
+        POPOVER_LOGICAL_HEIGHT,
+    ))
+}
 
-    let pop_size = tray_win.outer_size().ok();
-    let pop_w = pop_size
-        .map(|s| s.width as i32)
-        .filter(|&w| w > 0)
-        .unwrap_or_else(|| (POPOVER_LOGICAL_WIDTH * scale).round() as i32);
-    let pop_h = pop_size
-        .map(|s| s.height as i32)
-        .filter(|&h| h > 0)
-        .unwrap_or_else(|| (POPOVER_LOGICAL_HEIGHT * scale).round() as i32);
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-    let margin = (8.0 * scale).round() as i32;
-    let min_x = work_x + margin;
-    let max_x = (work_x + work_w - pop_w - margin).max(min_x);
-    let x = (tray_cx - pop_w / 2).clamp(min_x, max_x);
+    #[test]
+    fn compute_popover_coords_places_below_macos_retina_menu_bar_and_clamps_right_edge() {
+        let scale = 2.0;
+        let pop_w = (POPOVER_LOGICAL_WIDTH * scale).round() as i32; // 632
+        let pop_h = (POPOVER_LOGICAL_HEIGHT * scale).round() as i32; // 824
+        let margin = (8.0 * scale).round() as i32; // 16
 
-    let min_y = work_y + margin;
-    let max_y = (work_y + work_h - pop_h - margin).max(min_y);
-    let monitor_mid_y = work_y + work_h / 2;
-    let raw_y = if tray_cy >= monitor_mid_y {
-        tray_y - pop_h - margin
-    } else {
-        tray_y + tray_h + margin
-    };
-    let y = raw_y.clamp(min_y, max_y);
+        // Single Retina display: work area below macOS 50px menu bar (3024x1964 physical)
+        let work = (0, 50, 3024, 1914);
+        let pos = compute_popover_coords(
+            (2920, 4, 44, 40),
+            work,
+            scale,
+            POPOVER_LOGICAL_WIDTH,
+            POPOVER_LOGICAL_HEIGHT,
+        );
+        // Should clamp below the Retina menu bar + margin and away from right screen edge.
+        assert_eq!(pos.y, work.1 + margin);
+        assert!(pos.y >= 4 + 40);
+        assert_eq!(pos.x, 3024 - pop_w - margin);
+        assert!(pos.y + pop_h <= work.1 + work.3 - margin);
+    }
 
-    Some(PhysicalPosition::new(x, y))
+    #[test]
+    fn compute_popover_coords_handles_mixed_dpi_multi_monitor_without_overflow() {
+        // Primary 1x display (0..1920), secondary 2x Retina display to the right at x=1920
+        let scale = 2.0;
+        let pop_w = (POPOVER_LOGICAL_WIDTH * scale).round() as i32;
+        let margin = (8.0 * scale).round() as i32;
+        let secondary_work = (1920, 50, 3108, 1914);
+
+        let pos = compute_popover_coords(
+            (1940, 4, 44, 40),
+            secondary_work,
+            scale,
+            POPOVER_LOGICAL_WIDTH,
+            POPOVER_LOGICAL_HEIGHT,
+        );
+        // Near left edge of secondary monitor: clamp to secondary monitor min_x (never bleed onto primary)
+        assert_eq!(pos.x, 1920 + margin);
+        assert_eq!(pos.y, secondary_work.1 + margin);
+
+        // Centered icon on secondary monitor
+        let mid_pos = compute_popover_coords(
+            (3500, 4, 44, 40),
+            secondary_work,
+            scale,
+            POPOVER_LOGICAL_WIDTH,
+            POPOVER_LOGICAL_HEIGHT,
+        );
+        assert_eq!(mid_pos.x, 3522 - pop_w / 2);
+        assert_eq!(mid_pos.y, secondary_work.1 + margin);
+    }
 }

@@ -1,15 +1,18 @@
 {
   "name": "ai-account-switcher",
   "private": true,
-  "version": "0.14.0",
+  "version": "0.15.0",
   "license": "MIT",
   "type": "module",
   "scripts": {
     "dev": "vite --host 127.0.0.1",
+    "dev:macos": "VITE_DEV_PORT=5183 vite --host 127.0.0.1",
     "build": "tsc && vite build",
     "preview": "vite preview --host 127.0.0.1",
     "test": "vitest run",
-    "tauri": "tauri"
+    "tauri": "tauri",
+    "tauri:dev:macos": "tauri dev --config src-tauri/tauri.macos.conf.json",
+    "tauri:build:macos": "tauri build --config src-tauri/tauri.macos.conf.json --target aarch64-apple-darwin --bundles app,dmg"
   },
   "dependencies": {
     "@fontsource/geist": "^5.3.1",

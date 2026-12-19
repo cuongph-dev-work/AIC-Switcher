@@ -42,6 +42,7 @@ fn main() {
             "set_proxy_extra_key_enabled",
             "rename_proxy_extra_key",
             "delete_proxy_extra_key",
+            "get_antigravity_login_status",
         ]),
     ))
     .expect("Failed to build application permissions");

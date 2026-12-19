@@ -102,6 +102,7 @@ export function CodexScreen({
   const [togglingPoolIds, setTogglingPoolIds] = useState<Set<string>>(
     () => new Set(),
   );
+  const platformOs = snapshot.platformCapabilities.os;
 
   const mountedRef = useRef(true);
   const copyKeyInFlightRef = useRef(false);
@@ -214,6 +215,7 @@ export function CodexScreen({
       onShowAlert(
         mapErrorToMessage("proxy_toggle", payload, {
           port: snapshot.proxyConfig.port,
+          platformOs,
         }),
         "error",
         true,
@@ -312,7 +314,7 @@ export function CodexScreen({
           return;
         }
         onShowAlert(
-          mapErrorToMessage("proxy_key", payload),
+          mapErrorToMessage("proxy_key", payload, { platformOs }),
           "error",
           true,
         );
@@ -354,7 +356,9 @@ export function CodexScreen({
       });
       return true;
     } catch (err: unknown) {
-      const msg = mapErrorToMessage("codex_login", extractErrorPayload(err));
+      const msg = mapErrorToMessage("codex_login", extractErrorPayload(err), {
+        platformOs,
+      });
       if (fromAddModal && mountedRef.current) {
         setModalError(msg);
       } else {
@@ -390,7 +394,9 @@ export function CodexScreen({
       }
     } catch (err: unknown) {
       if (modalSeqRef.current === seq) {
-        const msg = mapErrorToMessage("import_default", extractErrorPayload(err));
+        const msg = mapErrorToMessage("import_default", extractErrorPayload(err), {
+          platformOs,
+        });
         if (mountedRef.current) {
           setModalError(msg);
         } else {
@@ -807,6 +813,7 @@ export function CodexScreen({
           initialMode={activeModal.mode}
           initialName={activeModal.defaultName}
           hasDefaultAccount={hasDefaultAccount}
+          platformOs={snapshot.platformCapabilities?.os}
           submitting={modalBusy}
           serverError={modalError}
           returnFocusElement={activeModal.triggerEl}
@@ -1065,6 +1072,7 @@ export function CodexScreen({
 
       {activeModal?.kind === "rotate_key" ? (
         <RotateKeyModal
+          platformOs={snapshot.platformCapabilities?.os}
           submitting={modalBusy}
           serverError={modalError}
           returnFocusElement={activeModal.triggerEl}
@@ -1093,7 +1101,7 @@ export function CodexScreen({
                   onOpsUnauthorized?.();
                   return;
                 }
-                const msg = mapErrorToMessage("proxy_key", payload);
+                const msg = mapErrorToMessage("proxy_key", payload, { platformOs });
                 if (mountedRef.current) {
                   setModalError(msg);
                 } else {
@@ -1118,6 +1126,7 @@ export function CodexScreen({
       {activeModal?.kind === "proxy_keys" ? (
         <ProxyKeysModal
           proxyConfig={snapshot.proxyConfig}
+          platformOs={platformOs}
           returnFocusElement={activeModal.triggerEl}
           onCommitSnapshot={onCommitSnapshot}
           onShowAlert={onShowAlert}

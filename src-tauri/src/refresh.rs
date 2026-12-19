@@ -1,20 +1,19 @@
 use crate::models::{AppEventSink, ErrorCode, ErrorPayload};
+use crate::platform::filesystem::AuthFileLockGuard;
+use crate::platform::types::AuthFileLockError;
+use crate::platform::vault::zeroize_string;
 use crate::runtime::{
     build_no_redirect_http_client, default_codex_config_path, paths_refer_to_same_dir,
     persist_codex_needs_login, read_response_bytes_bounded, AppLocks, ProxyRuntimeState,
 };
 use crate::store::{atomic_write_bytes, read_file_bytes_retry, Store};
-use crate::win_vault::zeroize_string;
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use chrono::{DateTime, Utc};
 use serde_json::Value;
 use std::fmt;
-use std::fs::{self, File, OpenOptions};
-use std::io::ErrorKind;
-use std::os::windows::fs::OpenOptionsExt;
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
-use windows_sys::Win32::Foundation::ERROR_SHARING_VIOLATION;
 
 pub const DEFAULT_CODEX_OAUTH_ISSUER: &str = "https://auth.openai.com";
 pub const DEFAULT_CODEX_OAUTH_CLIENT_ID: &str = "app_EMoamEEZ73f0CkXaXp7hrann";
@@ -275,58 +274,7 @@ fn is_newer_last_refresh(disk: Option<&str>, known: Option<&str>) -> bool {
     }
 }
 
-enum AuthFileLockError {
-    MissingDir,
-    Io,
-}
-
-struct AuthFileLockGuard {
-    file: Option<File>,
-    path: PathBuf,
-}
-
-impl AuthFileLockGuard {
-    fn acquire_sync(config_dir: &Path) -> Result<Self, AuthFileLockError> {
-        if !config_dir.is_dir() {
-            return Err(AuthFileLockError::MissingDir);
-        }
-        let lock_path = config_dir.join("auth.json.lock");
-        for attempt in 0..40 {
-            match OpenOptions::new()
-                .read(true)
-                .write(true)
-                .create(true)
-                .truncate(false)
-                .share_mode(0)
-                .open(&lock_path)
-            {
-                Ok(file) => {
-                    return Ok(Self {
-                        file: Some(file),
-                        path: lock_path,
-                    });
-                }
-                Err(e) if e.kind() == ErrorKind::NotFound => {
-                    return Err(AuthFileLockError::MissingDir);
-                }
-                Err(e)
-                    if e.raw_os_error() == Some(ERROR_SHARING_VIOLATION as i32) && attempt < 39 =>
-                {
-                    std::thread::sleep(Duration::from_millis(25));
-                }
-                Err(_) => return Err(AuthFileLockError::Io),
-            }
-        }
-        Err(AuthFileLockError::Io)
-    }
-}
-
-impl Drop for AuthFileLockGuard {
-    fn drop(&mut self) {
-        drop(self.file.take());
-        let _ = fs::remove_file(&self.path);
-    }
-}
+// File lock moved to platform::filesystem::AuthFileLockGuard.
 
 pub async fn run_isolated_refresh(
     store: &Store,

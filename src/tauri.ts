@@ -3,6 +3,7 @@ import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import type {
   AlertActivation,
   AntigravityAccount,
+  AntigravityManualStatus,
   AppSnapshot,
   AssistancePreview,
   AssistanceQuery,
@@ -96,6 +97,7 @@ const VALID_ERROR_CODES = new Set<ErrorCode>([
   "ERR_RATE_LIMITED",
   "ERR_PAYLOAD_TOO_LARGE",
   "ERR_UNSUPPORTED_MEDIA_TYPE",
+  "UNSUPPORTED_PLATFORM",
 ]);
 
 function isValidErrorCode(val: unknown): val is ErrorCode {
@@ -261,6 +263,8 @@ const tauriApi = {
   // CMD-21
   cancelAntigravityLogin: (req: CancelLoginRequest): Promise<AppSnapshot> =>
     invokeTauri<AppSnapshot>("cancel_antigravity_login", { ...req }),
+  getAntigravityLoginStatus: (): Promise<AntigravityManualStatus> =>
+    invokeTauri<AntigravityManualStatus>("get_antigravity_login_status"),
   // CMD-22
   detectCliSetups: (): Promise<AppSnapshot> => invokeTauri<AppSnapshot>("detect_cli_setups"),
   // CMD-23
@@ -783,6 +787,17 @@ function createBrowserDevMock(): { api: ApiClient; listenEvent: ListenEventFn } 
       totalSizeLabel: "12.0 MB",
     },
     warnings: [],
+    platformCapabilities: {
+      os: "windows",
+      arch: "x64",
+      supportsCodex: true,
+      supportsAgyLogin: true,
+      supportsAgySwitch: true,
+      supportsLaunchAtLogin: true,
+      supportsNotifications: true,
+      supportsCliUpdate: { codex: true, agy: true },
+      usesNativeWindowControls: false,
+    },
   };
 
   function commitMock(next: AppSnapshot): AppSnapshot {
@@ -1428,6 +1443,38 @@ function createBrowserDevMock(): { api: ApiClient; listenEvent: ListenEventFn } 
       return mockState;
     },
 
+    async getAntigravityLoginStatus(): Promise<AntigravityManualStatus> {
+      const agy = mockState.toolSetups.antigravity;
+      if (!agy.detected || !agy.binaryPath) {
+        return {
+          installed: false,
+          version: agy.version,
+          loggedIn: false,
+          email: null,
+          message: "Chưa tìm thấy agy CLI. Kiểm tra đường dẫn trong Settings.",
+        };
+      }
+      const active = mockState.antigravityAccounts.find(
+        (a) => a.id === mockState.activeAntigravityAccountId,
+      );
+      return active
+        ? {
+            installed: true,
+            version: agy.version,
+            loggedIn: true,
+            email: active.email,
+            message: null,
+          }
+        : {
+            installed: true,
+            version: agy.version,
+            loggedIn: false,
+            email: null,
+            message:
+              "Chưa đăng nhập Antigravity CLI. Nhấn Sign in hoặc chạy `agy login`.",
+          };
+    },
+
     async detectCliSetups(): Promise<AppSnapshot> {
       return commitMock({ ...mockState });
     },
@@ -2011,7 +2058,7 @@ function getClient(): ApiClient {
 }
 
 // ---------------------------------------------------------------------------
-// Unified IPC API (41 Commands + 8 Event Channels)
+// Unified IPC API (42 Commands + 8 Event Channels)
 // ---------------------------------------------------------------------------
 
 export const api: ApiClient = {
@@ -2036,6 +2083,7 @@ export const api: ApiClient = {
   swapAntigravityAccount: (req) => getClient().swapAntigravityAccount(req),
   startAntigravityLogin: (req) => getClient().startAntigravityLogin(req),
   cancelAntigravityLogin: (req) => getClient().cancelAntigravityLogin(req),
+  getAntigravityLoginStatus: () => getClient().getAntigravityLoginStatus(),
   detectCliSetups: () => getClient().detectCliSetups(),
   updateAppSettings: (req) => getClient().updateAppSettings(req),
   scanOrphanProfileDirs: () => getClient().scanOrphanProfileDirs(),

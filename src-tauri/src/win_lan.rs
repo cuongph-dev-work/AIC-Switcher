@@ -1,17 +1,10 @@
-use std::mem::size_of;
 use std::net::{IpAddr, Ipv4Addr};
-use std::ptr;
-use windows_sys::Win32::Foundation::{ERROR_BUFFER_OVERFLOW, NO_ERROR};
-use windows_sys::Win32::NetworkManagement::IpHelper::{
-    GetAdaptersAddresses, GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_DNS_SERVER,
-    GAA_FLAG_SKIP_FRIENDLY_NAME, GAA_FLAG_SKIP_MULTICAST, IP_ADAPTER_ADDRESSES_LH,
-    IP_ADAPTER_UNICAST_ADDRESS_LH,
-};
-use windows_sys::Win32::NetworkManagement::Ndis::IfOperStatusUp;
-use windows_sys::Win32::Networking::WinSock::{AF_INET, SOCKADDR_IN};
 
+#[cfg(windows)]
 const INITIAL_ADAPTER_BUF_BYTES: usize = 16 * 1024;
+#[cfg(windows)]
 const MAX_ADAPTER_BUF_BYTES: usize = 4 * 1024 * 1024;
+#[cfg(any(windows, target_os = "macos"))]
 const MAX_WALK_NODES: usize = 4096;
 
 /// Returns `true` when `ip` falls inside an RFC 1918 private IPv4 block
@@ -62,7 +55,19 @@ pub fn format_lan_base_urls(ips: &[Ipv4Addr], port: u16) -> Vec<String> {
 
 /// Queries active (`IfOperStatusUp`) Windows network adapters for unicast RFC 1918 IPv4 addresses.
 /// Returns `Vec::new()` cleanly if OS enumeration fails.
+#[cfg(windows)]
 pub fn scan_active_lan_ipv4s() -> Vec<Ipv4Addr> {
+    use std::mem::size_of;
+    use std::ptr;
+    use windows_sys::Win32::Foundation::{ERROR_BUFFER_OVERFLOW, NO_ERROR};
+    use windows_sys::Win32::NetworkManagement::IpHelper::{
+        GetAdaptersAddresses, GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_DNS_SERVER,
+        GAA_FLAG_SKIP_FRIENDLY_NAME, GAA_FLAG_SKIP_MULTICAST, IP_ADAPTER_ADDRESSES_LH,
+        IP_ADAPTER_UNICAST_ADDRESS_LH,
+    };
+    use windows_sys::Win32::NetworkManagement::Ndis::IfOperStatusUp;
+    use windows_sys::Win32::Networking::WinSock::{AF_INET, SOCKADDR_IN};
+
     let flags = GAA_FLAG_SKIP_ANYCAST
         | GAA_FLAG_SKIP_MULTICAST
         | GAA_FLAG_SKIP_DNS_SERVER
@@ -147,6 +152,63 @@ pub fn scan_active_lan_ipv4s() -> Vec<Ipv4Addr> {
     }
 
     sort_and_dedup_lan_ips(ips)
+}
+
+/// Queries active (`IFF_UP | IFF_RUNNING`, non-loopback) macOS network interfaces
+/// for unicast RFC 1918 IPv4 addresses via `getifaddrs`.
+/// Returns `Vec::new()` cleanly if OS enumeration fails.
+#[cfg(target_os = "macos")]
+pub fn scan_active_lan_ipv4s() -> Vec<Ipv4Addr> {
+    use std::ptr;
+
+    struct IfAddrsGuard(*mut libc::ifaddrs);
+    impl Drop for IfAddrsGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    libc::freeifaddrs(self.0);
+                }
+            }
+        }
+    }
+
+    let mut head: *mut libc::ifaddrs = ptr::null_mut();
+    if unsafe { libc::getifaddrs(&mut head) } != 0 {
+        return Vec::new();
+    }
+    let _guard = IfAddrsGuard(head);
+
+    let mut ips = Vec::new();
+    let mut cur = head as *const libc::ifaddrs;
+    let mut steps = 0usize;
+
+    while !cur.is_null() && steps < MAX_WALK_NODES {
+        steps += 1;
+        // SAFETY: `getifaddrs` returned a valid linked list alive until `_guard` drops.
+        let ifa = unsafe { &*cur };
+        let flags = ifa.ifa_flags;
+        let is_up = (flags & (libc::IFF_UP as u32)) != 0;
+        let is_running = (flags & (libc::IFF_RUNNING as u32)) != 0;
+        let is_loopback = (flags & (libc::IFF_LOOPBACK as u32)) != 0;
+
+        if is_up && is_running && !is_loopback && !ifa.ifa_addr.is_null() {
+            // SAFETY: Non-null `ifa_addr` populated by `getifaddrs`.
+            let family = i32::from(unsafe { (*ifa.ifa_addr).sa_family });
+            if family == libc::AF_INET {
+                // SAFETY: Verified `sa_family == AF_INET`.
+                let sin = unsafe { ptr::read_unaligned(ifa.ifa_addr as *const libc::sockaddr_in) };
+                ips.push(Ipv4Addr::from(sin.sin_addr.s_addr.to_ne_bytes()));
+            }
+        }
+        cur = ifa.ifa_next as *const _;
+    }
+
+    sort_and_dedup_lan_ips(ips)
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+pub fn scan_active_lan_ipv4s() -> Vec<Ipv4Addr> {
+    Vec::new()
 }
 
 #[cfg(test)]

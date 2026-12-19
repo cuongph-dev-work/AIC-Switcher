@@ -19,9 +19,30 @@ use crate::models::{
     StartAgyLoginRequest, StartCodexLoginMode, StartCodexLoginRequest, StoredCodexAccount,
     SwapAntigravityRequest, SwapAntigravityResponse, ToolId, ToolSetupsSnapshot, UpdateCliRequest,
     UpdateCliResponse, UpdateSettingsRequest, WeeklyLock, WindowControlAction,
-    WindowControlRequest, LAN_PROXY_BIND_HOST, MSG17_CREDENTIAL_STORE, MSG20_NOT_FOUND,
-    MSG30_CLI_UPDATE_BUSY,
+    WindowControlRequest, LAN_PROXY_BIND_HOST, MSG20_NOT_FOUND, MSG30_CLI_UPDATE_BUSY,
 };
+#[cfg(any(windows, test))]
+use crate::models::MSG17_CREDENTIAL_STORE;
+use crate::platform::{
+    cli,
+    filesystem::{
+        canonical_path_starts_with, create_directory_junction, ensure_private_dir, is_reparse_point,
+        safe_remove_dir_tree, scan_dir_stats_no_follow,
+    },
+    startup,
+    vault::{
+        create_extra_key_tx, delete_extra_key_tx, load_extra_key_hash_locked,
+        load_keys_for_start_locked, read_proxy_key, recompute_extra_key_warning_locked,
+        reveal_extra_key_locked, rotate_primary_key_tx, sync_boot_state_and_keys_tx,
+        BootKeysSyncOutcome, CreateExtraKeyTxOutcome, DeleteExtraKeyTxOutcome,
+        RotatePrimaryKeyTxOutcome, StartProxyKeysOutcome, VaultTxFailure,
+    },
+    AntigravityManualStatus, CLI_UPDATE_TIMEOUT,
+};
+#[cfg(target_os = "macos")]
+use crate::platform::{manual_update_hint, CodexInstallSource};
+#[cfg(windows)]
+use crate::platform::vault::{load_agy_cred_dpapi, save_agy_cred_dpapi};
 use crate::prime::{run_prime_now_job, PrimeJobDeps, PrimeLockGuard, PrimeNowJob, PrimeTimingConfig};
 use crate::proxy::{ProxyRouterState, ProxyServerHandle};
 use crate::quota::{
@@ -29,24 +50,14 @@ use crate::quota::{
     QuotaTrigger, RealAgyCliBackend, SingleRefreshStatus, WorkerQuotaTickPayload,
 };
 use crate::refresh::read_codex_auth_info;
+#[cfg(windows)]
+use crate::runtime::upsert_antigravity_account;
 use crate::runtime::{
     build_app_snapshot, build_no_redirect_http_client, default_codex_config_path,
-    emit_snapshot_and_tray, resolve_codex_config_dir, sync_serving_account,
-    upsert_antigravity_account, ActiveAgyAuth, AgyAuthKind, AppLocks, ProxyRuntimeState,
+    emit_snapshot_and_tray, resolve_codex_config_dir, sync_serving_account, ActiveAgyAuth,
+    AgyAuthKind, AppLocks, ProxyRuntimeState,
 };
 use crate::store::{Store, StoredState};
-use crate::win_cli;
-use crate::win_junction::{
-    create_directory_junction, is_reparse_point, safe_remove_dir_tree, scan_dir_stats_no_follow,
-};
-use crate::win_registry;
-use crate::win_vault::{
-    create_extra_key_tx, delete_extra_key_tx, load_agy_cred_dpapi, load_extra_key_hash_locked,
-    load_keys_for_start_locked, read_proxy_key, recompute_extra_key_warning_locked,
-    reveal_extra_key_locked, rotate_primary_key_tx, save_agy_cred_dpapi,
-    sync_boot_state_and_keys_tx, BootKeysSyncOutcome, CreateExtraKeyTxOutcome,
-    DeleteExtraKeyTxOutcome, RotatePrimaryKeyTxOutcome, StartProxyKeysOutcome, VaultTxFailure,
-};
 use chrono::Utc;
 use std::collections::HashSet;
 use std::fs;
@@ -66,7 +77,7 @@ pub struct RealCliDetectBackend;
 
 impl CliDetectBackend for RealCliDetectBackend {
     fn detect(&self, existing: Option<&ToolSetupsSnapshot>) -> ToolSetupsSnapshot {
-        win_cli::detect_cli_setups(existing)
+        cli::detect_cli_setups(existing)
     }
 }
 
@@ -81,11 +92,11 @@ pub struct RealCliUpdateBackend;
 
 impl CliUpdateBackend for RealCliUpdateBackend {
     fn update_codex(&self, codex_binary_path: Option<&Path>) -> Result<(), ErrorPayload> {
-        win_cli::run_codex_npm_update(codex_binary_path, win_cli::CLI_UPDATE_TIMEOUT)
+        cli::run_codex_npm_update(codex_binary_path, CLI_UPDATE_TIMEOUT)
     }
 
     fn update_agy(&self, agy_binary_path: &Path) -> Result<(), ErrorPayload> {
-        win_cli::run_agy_cli_update(agy_binary_path, win_cli::CLI_UPDATE_TIMEOUT)
+        cli::run_agy_cli_update(agy_binary_path, CLI_UPDATE_TIMEOUT)
     }
 
     fn discover_codex_models(&self, codex_binary_path: &Path) -> Option<Vec<String>> {
@@ -161,7 +172,7 @@ pub struct RealStartupRegistryBackend;
 
 impl StartupRegistryBackend for RealStartupRegistryBackend {
     fn set_launch_on_startup(&self, enabled: bool) -> Result<(), ErrorPayload> {
-        win_registry::set_launch_on_startup(enabled)
+        startup::set_launch_on_startup(enabled)
     }
 }
 
@@ -236,19 +247,12 @@ fn is_safe_codex_junction_source(
     if !meta.is_dir() || is_reparse_point(src_sub)? {
         return Ok(false);
     }
-    let canon_src = fs::canonicalize(src_sub)?
-        .to_string_lossy()
-        .to_ascii_lowercase();
-    let canon_prep = fs::canonicalize(prep_dir)?
-        .to_string_lossy()
-        .to_ascii_lowercase();
-    let canon_accounts = fs::canonicalize(accounts_root)?
-        .to_string_lossy()
-        .to_ascii_lowercase();
-    let p_src = Path::new(&canon_src);
-    let p_prep = Path::new(&canon_prep);
-    let p_accounts = Path::new(&canon_accounts);
-    Ok(!(p_src.starts_with(p_accounts) || p_prep.starts_with(p_src) || p_src.starts_with(p_prep)))
+    let canon_src = fs::canonicalize(src_sub)?;
+    let canon_prep = fs::canonicalize(prep_dir)?;
+    let canon_accounts = fs::canonicalize(accounts_root)?;
+    Ok(!(canonical_path_starts_with(&canon_src, &canon_accounts)
+        || canonical_path_starts_with(&canon_prep, &canon_src)
+        || canonical_path_starts_with(&canon_src, &canon_prep)))
 }
 
 fn sync_runtime_config_from_state(runtime: &ProxyRuntimeState, state: &StoredState) {
@@ -290,6 +294,7 @@ pub struct AppController {
     background_workers: std::sync::Mutex<Vec<tauri::async_runtime::JoinHandle<()>>>,
     telemetry_worker: std::sync::Mutex<Option<tauri::async_runtime::JoinHandle<()>>>,
     shutdown_lock: tokio::sync::Mutex<bool>,
+    shutdown_complete: std::sync::atomic::AtomicBool,
 }
 
 impl AppController {
@@ -328,7 +333,17 @@ impl AppController {
             background_workers: std::sync::Mutex::new(Vec::new()),
             telemetry_worker: std::sync::Mutex::new(None),
             shutdown_lock: tokio::sync::Mutex::new(false),
+            shutdown_complete: std::sync::atomic::AtomicBool::new(false),
         }
+    }
+
+    pub fn with_startup_backend(mut self, backend: Arc<dyn StartupRegistryBackend>) -> Self {
+        self.startup_backend = backend;
+        self
+    }
+
+    pub fn is_shutdown_complete(&self) -> bool {
+        self.shutdown_complete.load(Ordering::Acquire)
     }
 
     pub fn register_telemetry_worker(&self, handle: tauri::async_runtime::JoinHandle<()>) {
@@ -444,14 +459,14 @@ impl AppController {
                     if !proxy_key_ok {
                         runtime.set_status(
                             ProxyServerState::Errored,
-                            Some(MSG17_CREDENTIAL_STORE.to_string()),
+                            Some(crate::platform::credential_store_error_message().to_string()),
                         );
                     }
                 } else if !proxy_key_ok && !proxy_running {
                     runtime.clear_key_ram();
                     runtime.set_status(
                         ProxyServerState::Errored,
-                        Some(MSG17_CREDENTIAL_STORE.to_string()),
+                        Some(crate::platform::credential_store_error_message().to_string()),
                     );
                 }
 
@@ -551,7 +566,9 @@ impl AppController {
                 }
             }
 
-            // Sync Antigravity active session from agy CLI if detected
+            // Sync Antigravity active session from agy CLI + Credential Manager on Windows only.
+            // On macOS Antigravity runs in manual mode without touching Keychain.
+            #[cfg(windows)]
             if state.tool_setups.antigravity.detected {
                 if let Some(ref bin) = state.tool_setups.antigravity.binary_path {
                     let bin_path = PathBuf::from(bin);
@@ -639,6 +656,8 @@ impl AppController {
                     }
                 }
             }
+            #[cfg(not(windows))]
+            let _ = &agy_backend;
 
             sync_runtime_config_from_state(&runtime, &state);
 
@@ -759,23 +778,19 @@ impl AppController {
                     "Tài khoản Machine Default (~/.codex) đã được nhập vào danh sách.",
                 ));
             }
+            let missing_default_msg = if cfg!(target_os = "macos") {
+                "Không tìm thấy tệp auth.json tại ~/.codex (trên macOS, Codex CLI có thể lưu đăng nhập trong Apple Keychain). Hãy tạo hồ sơ mới riêng trong AI Switcher."
+            } else {
+                "Không tìm thấy tệp đăng nhập mặc định tại thư mục người dùng (.codex/auth.json)."
+            };
             let default_dir = default_codex_config_path(&current).ok_or_else(|| {
-                ErrorPayload::new(
-                    ErrorCode::ErrNotFound,
-                    "Không tìm thấy tệp đăng nhập mặc định tại thư mục người dùng (.codex/auth.json).",
-                )
+                ErrorPayload::new(ErrorCode::ErrNotFound, missing_default_msg)
             })?;
             let Some(auth) = read_codex_auth_info(&default_dir) else {
-                return Err(ErrorPayload::new(
-                    ErrorCode::ErrNotFound,
-                    "Không tìm thấy tệp đăng nhập mặc định tại thư mục người dùng (.codex/auth.json).",
-                ));
+                return Err(ErrorPayload::new(ErrorCode::ErrNotFound, missing_default_msg));
             };
             if auth.access_token.is_none() {
-                return Err(ErrorPayload::new(
-                    ErrorCode::ErrNotFound,
-                    "Không tìm thấy tệp đăng nhập mặc định tại thư mục người dùng (.codex/auth.json).",
-                ));
+                return Err(ErrorPayload::new(ErrorCode::ErrNotFound, missing_default_msg));
             }
 
             store
@@ -910,24 +925,22 @@ impl AppController {
             let default_dir = default_codex_config_path(&state);
             let prep_res = tokio::task::spawn_blocking(move || -> std::io::Result<()> {
                 let res = (|| -> std::io::Result<()> {
-                    fs::create_dir_all(&prep_dir)?;
+                    ensure_private_dir(&prep_dir).map_err(std::io::Error::other)?;
+                    cli::prepare_isolated_codex_config(default_dir.as_deref(), &prep_dir)?;
                     if let Some(ref def) = default_dir {
-                        let src_toml = def.join("config.toml");
-                        if src_toml.is_file() {
-                            let _ = fs::copy(&src_toml, prep_dir.join("config.toml"));
-                        }
                         for sub in ["sessions", "skills", "rules"] {
                             let src_sub = def.join(sub);
                             let dst_sub = prep_dir.join(sub);
                             if is_safe_codex_junction_source(&src_sub, &prep_dir, &accounts_root)? {
                                 create_directory_junction(&dst_sub, &src_sub)?;
                             } else {
-                                fs::create_dir_all(&dst_sub)?;
+                                ensure_private_dir(&dst_sub).map_err(std::io::Error::other)?;
                             }
                         }
                     } else {
                         for sub in ["sessions", "skills", "rules"] {
-                            fs::create_dir_all(prep_dir.join(sub))?;
+                            ensure_private_dir(&prep_dir.join(sub))
+                                .map_err(std::io::Error::other)?;
                         }
                     }
                     Ok(())
@@ -1008,7 +1021,7 @@ impl AppController {
             Arc::clone(&active.done_notify)
         };
 
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
         wait_for_lock_release(&done_notify, deadline, || {
             self.locks
                 .codex_login_lock
@@ -1963,8 +1976,72 @@ impl AppController {
         Ok(snap)
     }
 
+    pub async fn get_antigravity_login_status(
+        &self,
+    ) -> Result<AntigravityManualStatus, ErrorPayload> {
+        let state = self.load_state_async().await?;
+        let setup = &state.tool_setups.antigravity;
+        let Some(bin_str) = setup.binary_path.as_deref().filter(|_| setup.detected) else {
+            return Ok(AntigravityManualStatus {
+                installed: false,
+                version: setup.version.clone(),
+                logged_in: false,
+                email: None,
+                message: Some(
+                    "Chưa tìm thấy agy CLI. Kiểm tra đường dẫn trong Settings.".to_string(),
+                ),
+            });
+        };
+
+        let bin_path = PathBuf::from(bin_str);
+        let version = setup.version.clone();
+        let agy_backend = Arc::clone(&self.agy_backend);
+        let status = tokio::task::spawn_blocking(move || agy_backend.login_status(&bin_path))
+            .await
+            .map_err(|e| ErrorPayload::new(ErrorCode::ErrUpstream, e.to_string()))??;
+
+        Ok(match status {
+            Some(email) => AntigravityManualStatus {
+                installed: true,
+                version,
+                logged_in: true,
+                email: Some(email),
+                message: None,
+            },
+            None => AntigravityManualStatus {
+                installed: true,
+                version,
+                logged_in: false,
+                email: None,
+                message: Some(
+                    "Chưa đăng nhập Antigravity CLI. Nhấn Sign in hoặc chạy `agy login`."
+                        .to_string(),
+                ),
+            },
+        })
+    }
     /// CMD-19: swap_antigravity_account
     pub async fn swap_antigravity_account(
+        &self,
+        req: SwapAntigravityRequest,
+    ) -> Result<SwapAntigravityResponse, ErrorPayload> {
+        #[cfg(target_os = "macos")]
+        {
+            let _ = req;
+            Err(ErrorPayload::new(
+                ErrorCode::UnsupportedPlatform,
+                "Antigravity automatic account switching is not supported on macOS.",
+            ))
+        }
+
+        #[cfg(not(target_os = "macos"))]
+        {
+            self.swap_antigravity_account_windows(req).await
+        }
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    async fn swap_antigravity_account_windows(
         &self,
         req: SwapAntigravityRequest,
     ) -> Result<SwapAntigravityResponse, ErrorPayload> {
@@ -2132,6 +2209,14 @@ impl AppController {
     ) -> Result<LoginStartedResponse, ErrorPayload> {
         let state = self.load_state_async().await?;
 
+        #[cfg(target_os = "macos")]
+        if req.mode == StartAgyLoginMode::Reauth {
+            return Err(ErrorPayload::new(
+                ErrorCode::UnsupportedPlatform,
+                "Re-authenticating saved Antigravity sessions is not supported on macOS.",
+            ));
+        }
+
         let bin_path = state
             .tool_setups
             .antigravity
@@ -2165,30 +2250,35 @@ impl AppController {
             None,
         )?;
 
-        // Auto-capture / backup active session before launching login (RAII guard releases lock on failure!)
-        let store_cap = self.store.clone();
-        let agy_backend_cap = Arc::clone(&self.agy_backend);
-        let bin_cap = bin_path.clone();
-        let previous_account_id = tokio::task::spawn_blocking(move || -> Result<Option<String>, ErrorPayload> {
-            let Ok(Some(raw_email)) = agy_backend_cap.login_status(&bin_cap) else {
-                return Ok(None);
-            };
-            let rec = agy_backend_cap.cred_read()?;
-            let now = Utc::now().to_rfc3339();
-            let prev_id = store_cap
-                .update_state(|st| {
-                    let id = upsert_antigravity_account(st, &raw_email, &now);
-                    if let Some(ref cred_rec) = rec {
-                        save_agy_cred_dpapi(&store_cap, &id, cred_rec)
-                            .map_err(|e| anyhow::anyhow!(e.message))?;
-                    }
-                    Ok(id)
-                })
-                .map_err(|e| ErrorPayload::new(ErrorCode::ErrCredentialStore, e.to_string()))?;
-            Ok(Some(prev_id))
-        })
-        .await
-        .map_err(|e| ErrorPayload::new(ErrorCode::ErrUpstream, e.to_string()))??;
+        // Auto-capture / backup active session before launching login on Windows only.
+        #[cfg(not(target_os = "macos"))]
+        let previous_account_id = {
+            let store_cap = self.store.clone();
+            let agy_backend_cap = Arc::clone(&self.agy_backend);
+            let bin_cap = bin_path.clone();
+            tokio::task::spawn_blocking(move || -> Result<Option<String>, ErrorPayload> {
+                let Ok(Some(raw_email)) = agy_backend_cap.login_status(&bin_cap) else {
+                    return Ok(None);
+                };
+                let rec = agy_backend_cap.cred_read()?;
+                let now = Utc::now().to_rfc3339();
+                let prev_id = store_cap
+                    .update_state(|st| {
+                        let id = upsert_antigravity_account(st, &raw_email, &now);
+                        if let Some(ref cred_rec) = rec {
+                            save_agy_cred_dpapi(&store_cap, &id, cred_rec)
+                                .map_err(|e| anyhow::anyhow!(e.message))?;
+                        }
+                        Ok(id)
+                    })
+                    .map_err(|e| ErrorPayload::new(ErrorCode::ErrCredentialStore, e.to_string()))?;
+                Ok(Some(prev_id))
+            })
+            .await
+            .map_err(|e| ErrorPayload::new(ErrorCode::ErrUpstream, e.to_string()))??
+        };
+        #[cfg(target_os = "macos")]
+        let previous_account_id: Option<String> = None;
 
         // Update previous_account_id inside lock entry
         if let Some(ref mut slot) = *self
@@ -2266,7 +2356,7 @@ impl AppController {
             Arc::clone(done_notify)
         };
 
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
         wait_for_lock_release(&done_notify, deadline, || {
             self.locks
                 .agy_auth_lock
@@ -2402,11 +2492,11 @@ impl AppController {
                 match patch {
                     None | Some(BinaryPathPatch::Keep) => Ok(None),
                     Some(BinaryPathPatch::Auto) => Ok(Some(ResolvedCliPatch::Auto(
-                        win_cli::detect_single_tool_auto(tool_id),
+                        cli::detect_single_tool_auto(tool_id),
                     ))),
                     Some(BinaryPathPatch::Manual { path }) => {
-                        let validated = win_cli::validate_manual_cli_path(&path)?;
-                        let version = win_cli::probe_cli_version(tool_id, &validated)?;
+                        let validated = cli::validate_manual_cli_path(&path)?;
+                        let version = cli::probe_cli_version(tool_id, &validated)?;
                         Ok(Some(ResolvedCliPatch::Manual {
                             tool_id,
                             binary_path: validated.to_string_lossy().to_string(),
@@ -2600,7 +2690,7 @@ impl AppController {
                             let default_config_dir =
                                 existing.default_config_dir.clone().or_else(|| {
                                     if tool_id == ToolId::Codex {
-                                        win_cli::default_codex_config_dir()
+                                        cli::default_codex_config_dir()
                                     } else {
                                         None
                                     }
@@ -2901,7 +2991,7 @@ impl AppController {
             }
         }
 
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
         if let Some(notify) = codex_notify {
             wait_for_lock_release(&notify, deadline, || {
                 self.locks
@@ -2977,6 +3067,7 @@ impl AppController {
             .wait_pending_usage_writes(Duration::from_secs(3))
             .await;
         *done = true;
+        self.shutdown_complete.store(true, Ordering::Release);
     }
 
     /// CMD-26: window_control (non-Tauri helper + full Tauri window dispatch in lib.rs/tray.rs)
@@ -3043,12 +3134,26 @@ impl AppController {
                 let previous_version = initial_state.tool_setups.codex.version.clone();
                 let prev_latest = initial_state.tool_setups.codex.latest_version.clone();
                 let prev_checked_at = initial_state.tool_setups.codex.version_checked_at.clone();
-                let codex_bin = initial_state
+                    let codex_bin = initial_state
                     .tool_setups
                     .codex
                     .binary_path
                     .as_deref()
                     .map(PathBuf::from);
+
+                #[cfg(target_os = "macos")]
+                {
+                    let source = cli::detect_codex_install_source(codex_bin.as_deref());
+                    if !matches!(source, CodexInstallSource::Npm) {
+                        return Err(ErrorPayload::new(
+                            ErrorCode::UnsupportedPlatform,
+                            manual_update_hint(ToolId::Codex, source).unwrap_or_else(|| {
+                                "Tự cập nhật Codex CLI không khả dụng cho phương thức cài đặt hiện tại trên macOS."
+                                    .to_string()
+                            }),
+                        ));
+                    }
+                }
 
                 let update_backend = Arc::clone(&self.cli_update_backend);
                 tokio::task::spawn_blocking(move || {
@@ -3156,70 +3261,86 @@ impl AppController {
                 })
             }
             ToolId::Antigravity => {
-                let agy_setup = &initial_state.tool_setups.antigravity;
-                let Some(bin_str) = agy_setup.binary_path.as_deref().filter(|_| agy_setup.detected) else {
-                    return Err(ErrorPayload::new(
-                        ErrorCode::ErrCliMissing,
-                        "Không tìm thấy CLI thực thi hợp lệ. Vui lòng kiểm tra đường dẫn trong Settings.",
-                    ));
-                };
+                #[cfg(target_os = "macos")]
+                {
+                    let _ = &initial_state;
+                    Err(ErrorPayload::new(
+                        ErrorCode::UnsupportedPlatform,
+                        manual_update_hint(ToolId::Antigravity, CodexInstallSource::Unknown)
+                            .unwrap_or_else(|| {
+                                "Cập nhật tự động agy CLI không được hỗ trợ trên macOS."
+                                    .to_string()
+                            }),
+                    ))
+                }
 
-                let agy_guard = AgyAuthLockGuard::try_acquire_cli_update(Arc::clone(&self.locks))?;
-                let previous_version = agy_setup.version.clone();
-                let agy_bin = PathBuf::from(bin_str);
+                #[cfg(not(target_os = "macos"))]
+                {
+                    let agy_setup = &initial_state.tool_setups.antigravity;
+                    let Some(bin_str) = agy_setup.binary_path.as_deref().filter(|_| agy_setup.detected) else {
+                        return Err(ErrorPayload::new(
+                            ErrorCode::ErrCliMissing,
+                            "Không tìm thấy CLI thực thi hợp lệ. Vui lòng kiểm tra đường dẫn trong Settings.",
+                        ));
+                    };
 
-                let update_backend = Arc::clone(&self.cli_update_backend);
-                tokio::task::spawn_blocking(move || update_backend.update_agy(&agy_bin))
+                    let agy_guard = AgyAuthLockGuard::try_acquire_cli_update(Arc::clone(&self.locks))?;
+                    let previous_version = agy_setup.version.clone();
+                    let agy_bin = PathBuf::from(bin_str);
+
+                    let update_backend = Arc::clone(&self.cli_update_backend);
+                    tokio::task::spawn_blocking(move || update_backend.update_agy(&agy_bin))
+                        .await
+                        .map_err(|e| ErrorPayload::new(ErrorCode::ErrUpstream, e.to_string()))??;
+
+                    let detect_backend = Arc::clone(&self.cli_detect_backend);
+                    let setups_snapshot = initial_state.tool_setups.clone();
+                    let re_detected = tokio::task::spawn_blocking(move || {
+                        detect_backend.detect(Some(&setups_snapshot))
+                    })
+                    .await
+                    .map_err(|e| ErrorPayload::new(ErrorCode::ErrUpstream, e.to_string()))?;
+
+                    let next_agy = re_detected.antigravity;
+                    let current_version = next_agy.version.clone();
+
+                    let store_save = self.store.clone();
+                    let updated_state = tokio::task::spawn_blocking(move || {
+                        store_save
+                            .update_state(|st| {
+                                st.tool_setups.antigravity = next_agy;
+                                Ok(st.clone())
+                            })
+                            .map_err(|e| ErrorPayload::new(ErrorCode::ErrUpstream, e.to_string()))
+                    })
                     .await
                     .map_err(|e| ErrorPayload::new(ErrorCode::ErrUpstream, e.to_string()))??;
 
-                let detect_backend = Arc::clone(&self.cli_detect_backend);
-                let setups_snapshot = initial_state.tool_setups.clone();
-                let re_detected = tokio::task::spawn_blocking(move || {
-                    detect_backend.detect(Some(&setups_snapshot))
-                })
-                .await
-                .map_err(|e| ErrorPayload::new(ErrorCode::ErrUpstream, e.to_string()))?;
+                    drop(agy_guard);
 
-                let next_agy = re_detected.antigravity;
-                let current_version = next_agy.version.clone();
+                    let updated = previous_version != current_version;
+                    let ver_label = current_version
+                        .as_deref()
+                        .and_then(extract_semver_string)
+                        .or_else(|| current_version.clone())
+                        .unwrap_or_else(|| "latest".to_string());
+                    let message = if updated {
+                        format!("Đã cập nhật Antigravity CLI thành công ({ver_label}).")
+                    } else {
+                        format!("Antigravity CLI đã ở phiên bản mới nhất ({ver_label}).")
+                    };
 
-                let store_save = self.store.clone();
-                let updated_state = tokio::task::spawn_blocking(move || {
-                    store_save
-                        .update_state(|st| {
-                            st.tool_setups.antigravity = next_agy;
-                            Ok(st.clone())
-                        })
-                        .map_err(|e| ErrorPayload::new(ErrorCode::ErrUpstream, e.to_string()))
-                })
-                .await
-                .map_err(|e| ErrorPayload::new(ErrorCode::ErrUpstream, e.to_string()))??;
-
-                drop(agy_guard);
-
-                let updated = previous_version != current_version;
-                let ver_label = current_version
-                    .as_deref()
-                    .and_then(extract_semver_string)
-                    .or_else(|| current_version.clone())
-                    .unwrap_or_else(|| "latest".to_string());
-                let message = if updated {
-                    format!("Đã cập nhật Antigravity CLI thành công ({ver_label}).")
-                } else {
-                    format!("Antigravity CLI đã ở phiên bản mới nhất ({ver_label}).")
-                };
-
-                let snap = build_app_snapshot(&updated_state, &self.runtime, Vec::new());
-                emit_snapshot_and_tray(&updated_state, &self.runtime, self.sink.as_ref());
-                Ok(UpdateCliResponse {
-                    snapshot: snap,
-                    tool_id: ToolId::Antigravity,
-                    previous_version,
-                    current_version,
-                    updated,
-                    message,
-                })
+                    let snap = build_app_snapshot(&updated_state, &self.runtime, Vec::new());
+                    emit_snapshot_and_tray(&updated_state, &self.runtime, self.sink.as_ref());
+                    Ok(UpdateCliResponse {
+                        snapshot: snap,
+                        tool_id: ToolId::Antigravity,
+                        previous_version,
+                        current_version,
+                        updated,
+                        message,
+                    })
+                }
             }
         }
     }
@@ -3228,18 +3349,28 @@ impl AppController {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::models::{AntigravityAccount, CliSetupInfo, ToolSetupsSnapshot, MSG22_CORRUPT_STATE};
-    use crate::win_vault::{dpapi_encrypt, load_or_init_proxy_key, WinCredentialRecord};
+    #[cfg(windows)]
+    use crate::models::AntigravityAccount;
+    use crate::models::{CliSetupInfo, ToolSetupsSnapshot, MSG22_CORRUPT_STATE};
+    use crate::platform::vault::{load_or_init_proxy_key, WinCredentialRecord};
+    #[cfg(windows)]
+    use crate::platform::vault::{dpapi_encrypt, save_agy_cred_dpapi};
     use std::path::Path;
-    use std::ptr;
     use std::sync::Mutex as StdMutex;
+    #[cfg(windows)]
+    use std::ptr;
+    #[cfg(windows)]
     use windows_sys::Win32::Foundation::{CloseHandle, GENERIC_READ, HANDLE, INVALID_HANDLE_VALUE};
+    #[cfg(windows)]
     use windows_sys::Win32::Security::Credentials::{CRED_PERSIST_LOCAL_MACHINE, CRED_TYPE_GENERIC};
+    #[cfg(windows)]
     use windows_sys::Win32::Storage::FileSystem::{
         CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
     };
 
+    #[cfg(windows)]
     struct HandleGuard(HANDLE);
+    #[cfg(windows)]
     impl Drop for HandleGuard {
         fn drop(&mut self) {
             if !self.0.is_null() && self.0 != INVALID_HANDLE_VALUE {
@@ -3248,6 +3379,7 @@ mod tests {
         }
     }
 
+    #[cfg(windows)]
     fn lock_file_no_delete(path: &std::path::Path) -> HandleGuard {
         use std::os::windows::ffi::OsStrExt;
         let w: Vec<u16> = path
@@ -3346,10 +3478,12 @@ mod tests {
         }
     }
 
+    #[cfg(windows)]
     struct TestRegistry {
         subkey: String,
     }
 
+    #[cfg(windows)]
     impl Drop for TestRegistry {
         fn drop(&mut self) {
             let hkcu = winreg::RegKey::predef(winreg::enums::HKEY_CURRENT_USER);
@@ -3358,12 +3492,13 @@ mod tests {
         }
     }
 
+    #[cfg(windows)]
     impl StartupRegistryBackend for TestRegistry {
         fn set_launch_on_startup(&self, enabled: bool) -> Result<(), ErrorPayload> {
             let fake_exe = PathBuf::from(r"C:\Program Files\AI Switcher\ai-switcher.exe");
-            win_registry::set_launch_on_startup_at(
+            startup::set_launch_on_startup_at(
                 &self.subkey,
-                win_registry::STARTUP_VALUE_NAME,
+                startup::STARTUP_VALUE_NAME,
                 &fake_exe,
                 enabled,
             )
@@ -3377,6 +3512,7 @@ mod tests {
         }
     }
 
+    #[cfg(windows)]
     #[tokio::test]
     async fn cmd01_corrupt_proxy_key_degrades_gracefully_without_blocking_app() {
         let dir = std::env::temp_dir().join(format!("aisw-cmd01-corrupt-{}", Uuid::new_v4()));
@@ -3498,6 +3634,7 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    #[cfg(windows)]
     #[tokio::test]
     async fn cmd18_rotate_key_rolls_back_proxy_key_when_state_write_fails() {
         let dir = std::env::temp_dir().join(format!("aisw-cmd18-rb-{}", Uuid::new_v4()));
@@ -3526,6 +3663,7 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    #[cfg(windows)]
     #[tokio::test]
     async fn cmd19_swap_antigravity_rolls_back_cred_when_status_verify_fails() {
         let dir = std::env::temp_dir().join(format!("aisw-cmd19-rb-{}", Uuid::new_v4()));
@@ -3638,6 +3776,7 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    #[cfg(windows)]
     #[tokio::test]
     async fn cmd19_swap_antigravity_fails_closed_when_login_status_errors() {
         let dir = std::env::temp_dir().join(format!("aisw-cmd19-fc-{}", Uuid::new_v4()));
@@ -3727,6 +3866,7 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    #[cfg(windows)]
     #[tokio::test]
     async fn cmd19_swap_antigravity_aborts_without_cred_write_when_backup_fails() {
         let dir = std::env::temp_dir().join(format!("aisw-cmd19-bkfail-{}", Uuid::new_v4()));
@@ -3834,6 +3974,7 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    #[cfg(windows)]
     #[tokio::test]
     async fn cmd23_update_settings_rolls_back_port_and_registry_when_state_write_fails() {
         let dir = std::env::temp_dir().join(format!("aisw-cmd23-rb-{}", Uuid::new_v4()));
@@ -3880,9 +4021,9 @@ mod tests {
         // Both port1 (proxy still running on port1) AND Registry (still disabled) must be rolled back!
         assert_eq!(ctrl.runtime.current_port(), port1);
         assert!(
-            !win_registry::is_launch_on_startup_enabled_at(
+            !startup::is_launch_on_startup_enabled_at(
                 &test_subkey,
-                win_registry::STARTUP_VALUE_NAME
+                startup::STARTUP_VALUE_NAME
             )
             .unwrap()
         );
@@ -4019,6 +4160,7 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    #[cfg(windows)]
     #[tokio::test]
     async fn cmd19_swap_antigravity_fails_closed_when_login_status_some_but_cred_read_none() {
         let dir = std::env::temp_dir().join(format!("aisw-cmd19-emptycred-{}", Uuid::new_v4()));
@@ -4181,6 +4323,7 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    #[cfg(windows)]
     #[tokio::test]
     async fn cmd27_update_cli_tool_updates_codex_models_and_guards_conflicts() {
         use axum::{routing::get, Json, Router};
@@ -4570,6 +4713,7 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    #[cfg(windows)]
     #[tokio::test]
     async fn cmd01_reload_while_running_is_idempotent_and_isolates_provider_warning() {
         let dir = std::env::temp_dir().join(format!("aisw-cmd01-reload-{}", Uuid::new_v4()));
@@ -4671,24 +4815,27 @@ mod tests {
             .owns_listener(port1, true));
 
         // Lock state.json -> toggling allowLan back to false fails cleanly with MSG40 and restores 0.0.0.0 listener!
-        let lock_state = lock_file_no_delete(&store.state_path());
-        let err = ctrl
-            .update_app_settings(UpdateSettingsRequest {
-                allow_lan: Some(false),
-                ..Default::default()
-            })
-            .await
-            .unwrap_err();
-        assert_eq!(err.code, ErrorCode::ErrUpstream);
-        assert!(err.message.contains("hoàn tác"));
-        drop(lock_state);
-        assert!(ctrl
-            .proxy_handle
-            .read()
-            .await
-            .as_ref()
-            .unwrap()
-            .owns_listener(port1, true));
+        #[cfg(windows)]
+        {
+            let lock_state = lock_file_no_delete(&store.state_path());
+            let err = ctrl
+                .update_app_settings(UpdateSettingsRequest {
+                    allow_lan: Some(false),
+                    ..Default::default()
+                })
+                .await
+                .unwrap_err();
+            assert_eq!(err.code, ErrorCode::ErrUpstream);
+            assert!(err.message.contains("hoàn tác"));
+            drop(lock_state);
+            assert!(ctrl
+                .proxy_handle
+                .read()
+                .await
+                .as_ref()
+                .unwrap()
+                .owns_listener(port1, true));
+        }
 
         // CMD-37..41 multi-key lifecycle while proxy is running
         let created = ctrl
@@ -4797,6 +4944,145 @@ mod tests {
         let final_state = store.load_state_resilient().unwrap().state;
         assert!(final_state.proxy_config.extra_keys.is_empty());
         assert!(ctrl.runtime.read_primary_secret_for_diagnostics().is_empty());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(target_os = "macos")]
+    struct ImmutableFileGuard(PathBuf);
+
+    #[cfg(target_os = "macos")]
+    impl ImmutableFileGuard {
+        fn lock(file_path: &Path) -> Self {
+            use std::ffi::CString;
+            use std::os::unix::ffi::OsStrExt;
+            let c_path = CString::new(file_path.as_os_str().as_bytes()).unwrap();
+            let rc = unsafe { libc::chflags(c_path.as_ptr(), libc::UF_IMMUTABLE) };
+            assert_eq!(rc, 0, "chflags(UF_IMMUTABLE) failed");
+            Self(file_path.to_path_buf())
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    impl Drop for ImmutableFileGuard {
+        fn drop(&mut self) {
+            use std::ffi::CString;
+            use std::os::unix::ffi::OsStrExt;
+            if let Ok(c_path) = CString::new(self.0.as_os_str().as_bytes()) {
+                unsafe {
+                    libc::chflags(c_path.as_ptr(), 0);
+                }
+            }
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn cmd01_locked_keychain_degrades_gracefully_without_blocking_app() {
+        let dir = std::env::temp_dir().join(format!("aisw-mac-kc-lock-{}", Uuid::new_v4()));
+        let store = Store::for_test(dir.clone()).unwrap();
+        let mut state = StoredState::default();
+        state.settings.auto_start_proxy = true;
+        store.save_state(&state).unwrap();
+
+        crate::platform::vault::set_test_keychain_locked(&store, true);
+
+        let sink = Arc::new(TestSink::default());
+        let mut ctrl = AppController::new(store.clone(), sink);
+        ctrl.agy_backend = Arc::new(MockAgy::with_emails(vec![], None));
+        ctrl.cli_detect_backend = Arc::new(MockCliDetect);
+
+        let snap = ctrl.load_snapshot().await.unwrap();
+        assert_eq!(snap.proxy_status.state, ProxyServerState::Errored);
+        assert!(snap
+            .warnings
+            .iter()
+            .any(|w| w == crate::platform::types::MSG_MACOS_KEYCHAIN_ERR));
+        assert!(
+            !store.proxy_key_path().exists(),
+            "macOS Keychain failure must NEVER fall back to plaintext key file on disk"
+        );
+
+        crate::platform::vault::set_test_keychain_locked(&store, false);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn cmd18_macos_rotate_key_rolls_back_keychain_when_state_write_fails() {
+        let dir = std::env::temp_dir().join(format!("aisw-mac-cmd18-rb-{}", Uuid::new_v4()));
+        let store = Store::for_test(dir.clone()).unwrap();
+        let init = load_or_init_proxy_key(&store).unwrap();
+        let mut state = StoredState::default();
+        state.proxy_config.key_last4 = init.key_last4.clone();
+        state.proxy_config.key_prefix = init.key_prefix.clone();
+        store.save_state(&state).unwrap();
+
+        let sink = Arc::new(TestSink::default());
+        let ctrl = AppController::new(store.clone(), sink);
+        ctrl.runtime.set_api_key_secret_for_test(init.secret.clone());
+
+        let ro_guard = ImmutableFileGuard::lock(&store.state_path());
+        let err = ctrl.rotate_proxy_api_key().await.unwrap_err();
+        drop(ro_guard);
+        assert_eq!(err.code, ErrorCode::ErrUpstream);
+
+        assert_eq!(read_proxy_key(&store).unwrap(), init.secret);
+        assert_eq!(
+            ctrl.runtime.read_primary_secret_for_diagnostics(),
+            init.secret
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn cmd19_cmd20_macos_unsupported_platform_and_manual_status_tests() {
+        let dir = std::env::temp_dir().join(format!("aisw-mac-agy-{}", Uuid::new_v4()));
+        let store = Store::for_test(dir.clone()).unwrap();
+        let mut state = StoredState::default();
+        state.settings.auto_start_proxy = false;
+        state.tool_setups.antigravity = CliSetupInfo {
+            tool_id: ToolId::Antigravity,
+            binary_path: Some("/usr/local/bin/agy".into()),
+            default_config_dir: None,
+            detected: true,
+            version: Some("1.5.30".into()),
+            source: CliSetupSource::Default,
+            ..CliSetupInfo::empty(ToolId::Antigravity)
+        };
+        store.save_state(&state).unwrap();
+
+        let sink = Arc::new(TestSink::default());
+        let mut ctrl = AppController::new(store.clone(), sink);
+        ctrl.agy_backend = Arc::new(MockAgy::with_emails(
+            vec![Some("mac.user@example.com".into())],
+            None,
+        ));
+
+        let status = ctrl.get_antigravity_login_status().await.unwrap();
+        assert!(status.installed);
+        assert!(status.logged_in);
+        assert_eq!(status.email.as_deref(), Some("mac.user@example.com"));
+        assert_eq!(status.version.as_deref(), Some("1.5.30"));
+
+        let swap_err = ctrl
+            .swap_antigravity_account(SwapAntigravityRequest {
+                account_id: "agy_any".into(),
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(swap_err.code, ErrorCode::UnsupportedPlatform);
+
+        let reauth_err = ctrl
+            .start_antigravity_login(StartAgyLoginRequest {
+                mode: StartAgyLoginMode::Reauth,
+                account_id: Some("agy_any".into()),
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(reauth_err.code, ErrorCode::UnsupportedPlatform);
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -4940,6 +5226,196 @@ mod tests {
         assert!(snap2.tool_setups.codex.update_available);
 
         ctrl.shutdown_gracefully().await;
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn cmd23_macos_update_settings_rolls_back_port_and_launchagent_when_state_write_fails() {
+        struct MockStartup(Arc<std::sync::atomic::AtomicBool>);
+        impl StartupRegistryBackend for MockStartup {
+            fn set_launch_on_startup(&self, enabled: bool) -> Result<(), ErrorPayload> {
+                self.0.store(enabled, Ordering::Release);
+                Ok(())
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!("aisw-mac-cmd23-rb-{}", Uuid::new_v4()));
+        let store = Store::for_test(dir.clone()).unwrap();
+        let _init = load_or_init_proxy_key(&store).unwrap();
+
+        let p1 = ProxyServerHandle::bind_loopback(0).await.unwrap();
+        let port1 = p1.local_addr().unwrap().port();
+        drop(p1);
+        let p2 = ProxyServerHandle::bind_loopback(0).await.unwrap();
+        let port2 = p2.local_addr().unwrap().port();
+        drop(p2);
+
+        let mut state = StoredState::default();
+        state.proxy_config.port = port1;
+        state.settings.launch_on_startup = false;
+        store.save_state(&state).unwrap();
+
+        let launch_state = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let sink = Arc::new(TestSink::default());
+        let ctrl = AppController::new(store.clone(), sink)
+            .with_startup_backend(Arc::new(MockStartup(Arc::clone(&launch_state))));
+
+        ctrl.start_codex_proxy().await.unwrap();
+        assert_eq!(ctrl.runtime.current_port(), port1);
+
+        let ro_guard = ImmutableFileGuard::lock(&store.state_path());
+        let err = ctrl
+            .update_app_settings(UpdateSettingsRequest {
+                proxy_port: Some(port2),
+                launch_on_startup: Some(true),
+                ..Default::default()
+            })
+            .await
+            .unwrap_err();
+        drop(ro_guard);
+        assert_eq!(err.code, ErrorCode::ErrUpstream);
+
+        assert_eq!(ctrl.runtime.current_port(), port1);
+        assert!(!launch_state.load(Ordering::Acquire));
+        assert!(ProxyServerHandle::bind_loopback(port2).await.is_ok());
+
+        ctrl.shutdown_gracefully().await;
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn cmd27_macos_update_cli_tool_allows_npm_codex_and_blocks_non_npm_and_agy() {
+        use axum::{routing::get, Json, Router};
+        use std::os::unix::fs::PermissionsExt;
+        use tokio::net::TcpListener;
+
+        let dir = std::env::temp_dir().join(format!("aisw-mac-cmd27-{}", Uuid::new_v4()));
+        let store = Store::for_test(dir.clone()).unwrap();
+
+        let mock_app = Router::new().route(
+            "/@openai/codex/latest",
+            get(|| async {
+                Json(serde_json::json!({
+                    "name": "@openai/codex",
+                    "version": "0.178.0"
+                }))
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, mock_app).await;
+        });
+
+        let npm_root = dir.join("lib/node_modules/@openai/codex/bin");
+        let npm_bin_dir = dir.join("bin");
+        fs::create_dir_all(&npm_root).unwrap();
+        fs::create_dir_all(&npm_bin_dir).unwrap();
+        let codex_target = npm_root.join("codex");
+        let npm_cli = npm_bin_dir.join("npm");
+        fs::write(&codex_target, "#!/bin/sh\necho codex-cli 0.175.0\n").unwrap();
+        fs::write(&npm_cli, "#!/bin/sh\nexit 0\n").unwrap();
+        for p in [&codex_target, &npm_cli] {
+            let mut perms = fs::metadata(p).unwrap().permissions();
+            perms.set_mode(0o755);
+            fs::set_permissions(p, perms).unwrap();
+        }
+        let npm_codex_symlink = npm_bin_dir.join("codex");
+        std::os::unix::fs::symlink(&codex_target, &npm_codex_symlink).unwrap();
+
+        let mut init_state = StoredState::default();
+        init_state.tool_setups.codex = CliSetupInfo {
+            tool_id: ToolId::Codex,
+            binary_path: Some(npm_codex_symlink.to_string_lossy().to_string()),
+            default_config_dir: None,
+            detected: true,
+            version: Some("codex-cli 0.175.0".into()),
+            source: CliSetupSource::Default,
+            latest_version: Some("0.178.0".into()),
+            update_available: true,
+            version_checked_at: None,
+        };
+        init_state.tool_setups.antigravity = CliSetupInfo {
+            tool_id: ToolId::Antigravity,
+            binary_path: Some("/usr/local/bin/agy".into()),
+            default_config_dir: None,
+            detected: true,
+            version: Some("1.5.30".into()),
+            source: CliSetupSource::Default,
+            ..CliSetupInfo::empty(ToolId::Antigravity)
+        };
+        store.save_state(&init_state).unwrap();
+
+        struct MockDetect(Arc<std::sync::atomic::AtomicBool>);
+        impl CliDetectBackend for MockDetect {
+            fn detect(&self, existing: Option<&ToolSetupsSnapshot>) -> ToolSetupsSnapshot {
+                let mut next = existing.cloned().unwrap_or_default();
+                if self.0.load(Ordering::Acquire) {
+                    next.codex.version = Some("codex-cli 0.178.0".into());
+                }
+                next
+            }
+        }
+        struct MockUpdate(Arc<std::sync::atomic::AtomicBool>);
+        impl CliUpdateBackend for MockUpdate {
+            fn update_codex(&self, _bin: Option<&Path>) -> Result<(), ErrorPayload> {
+                self.0.store(true, Ordering::Release);
+                Ok(())
+            }
+            fn update_agy(&self, _bin: &Path) -> Result<(), ErrorPayload> {
+                unreachable!("Antigravity update must be rejected before backend call on macOS")
+            }
+            fn discover_codex_models(&self, _bin: &Path) -> Option<Vec<String>> {
+                Some(vec!["gpt-6.3-astra".into()])
+            }
+        }
+
+        let upgraded = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut ctrl = AppController::new(store.clone(), Arc::new(TestSink::default()));
+        ctrl.cli_detect_backend = Arc::new(MockDetect(Arc::clone(&upgraded)));
+        ctrl.cli_update_backend = Arc::new(MockUpdate(Arc::clone(&upgraded)));
+        Arc::get_mut(&mut ctrl.runtime)
+            .unwrap()
+            .endpoints
+            .codex_npm_latest_url = format!("http://127.0.0.1:{port}/@openai/codex/latest");
+
+        let ok = ctrl
+            .update_cli_tool(UpdateCliRequest {
+                tool_id: ToolId::Codex,
+            })
+            .await
+            .unwrap();
+        assert!(ok.updated);
+        assert_eq!(ok.current_version.as_deref(), Some("codex-cli 0.178.0"));
+
+        // Non-npm Codex (e.g. Homebrew) -> UnsupportedPlatform with manual hint
+        store
+            .update_state(|st| {
+                st.tool_setups.codex.binary_path = Some("/opt/homebrew/bin/codex".into());
+                Ok(())
+            })
+            .unwrap();
+        let hb_err = ctrl
+            .update_cli_tool(UpdateCliRequest {
+                tool_id: ToolId::Codex,
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(hb_err.code, ErrorCode::UnsupportedPlatform);
+        assert!(hb_err.message.contains("brew upgrade codex"));
+
+        // Antigravity -> UnsupportedPlatform on macOS
+        let agy_err = ctrl
+            .update_cli_tool(UpdateCliRequest {
+                tool_id: ToolId::Antigravity,
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(agy_err.code, ErrorCode::UnsupportedPlatform);
+
+        srv.abort();
         let _ = fs::remove_dir_all(&dir);
     }
 }

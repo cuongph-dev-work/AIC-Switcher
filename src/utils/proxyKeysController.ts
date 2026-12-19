@@ -209,6 +209,7 @@ export async function executeSessionGuardedReveal(params: {
   onUnauthorized?: () => void;
   extractPayload: (err: unknown) => ErrorPayload;
   errorContext: "proxy_key" | "proxy_key_reveal";
+  platformOs?: "windows" | "macos";
 }): Promise<void> {
   const isSessionAlive = () =>
     params.isMounted() && params.getCurrentSessionId() === params.sessionId;
@@ -233,7 +234,11 @@ export async function executeSessionGuardedReveal(params: {
       params.onUnauthorized?.();
       return;
     }
-    params.onErrorAlert(mapErrorToMessage(params.errorContext, payload));
+    params.onErrorAlert(
+      mapErrorToMessage(params.errorContext, payload, {
+        platformOs: params.platformOs,
+      }),
+    );
     return;
   }
 
@@ -269,8 +274,9 @@ export function decideRenameErrorOutcome(
   payload: ErrorPayload,
   keyId: string,
   extraKeys: readonly ProxyApiKeyMeta[],
+  platformOs?: "windows" | "macos",
 ): { keepInline: boolean; alertMessage: string; focusSelector: string } {
-  const alertMessage = mapErrorToMessage("proxy_key_rename", payload);
+  const alertMessage = mapErrorToMessage("proxy_key_rename", payload, { platformOs });
   const existsInSnapshot = extraKeys.some((k) => k.id === keyId);
   if (!existsInSnapshot) {
     return {
@@ -297,8 +303,9 @@ export function decideDeleteErrorOutcome(
   payload: ErrorPayload,
   keyId: string,
   extraKeys: readonly ProxyApiKeyMeta[],
+  platformOs?: "windows" | "macos",
 ): { keepInline: boolean; alertMessage: string; focusSelector: string } {
-  const alertMessage = mapErrorToMessage("proxy_key_delete", payload);
+  const alertMessage = mapErrorToMessage("proxy_key_delete", payload, { platformOs });
   const existsInSnapshot = extraKeys.some((k) => k.id === keyId);
   if (!existsInSnapshot) {
     return {

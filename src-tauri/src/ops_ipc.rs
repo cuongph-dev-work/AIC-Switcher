@@ -23,7 +23,7 @@ fn allowed_source(label: &str, window: &str, url: &Url, allow_dev: bool) -> bool
     match (url.scheme(), url.host_str(), url.port()) {
         ("tauri", Some("localhost"), None) => true,
         ("http" | "https", Some("tauri.localhost"), None) => true,
-        ("http", Some("127.0.0.1"), Some(5173)) => allow_dev,
+        ("http", Some("127.0.0.1"), Some(5173 | 5183)) => allow_dev,
         _ => false,
     }
 }
@@ -103,6 +103,15 @@ ops_command!(set_proxy_extra_key_enabled, SetProxyKeyEnabledRequest, AppSnapshot
 ops_command!(rename_proxy_extra_key, RenameProxyKeyRequest, AppSnapshot);
 ops_command!(delete_proxy_extra_key, ProxyKeyIdRequest, AppSnapshot);
 
+#[tauri::command]
+pub async fn get_antigravity_login_status(
+    webview: Webview,
+    ctrl: State<'_, Arc<AppController>>,
+) -> Result<crate::platform::AntigravityManualStatus, ErrorPayload> {
+    authorize(&webview)?;
+    ctrl.get_antigravity_login_status().await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -127,9 +136,11 @@ mod tests {
                 true
             ));
         }
-        let dev = Url::parse("http://127.0.0.1:5173/").unwrap();
-        assert!(allowed_source("main", "main", &dev, true));
-        assert!(!allowed_source("main", "main", &dev, false));
+        for port in [5173, 5183] {
+            let dev = Url::parse(&format!("http://127.0.0.1:{port}/")).unwrap();
+            assert!(allowed_source("main", "main", &dev, true));
+            assert!(!allowed_source("main", "main", &dev, false));
+        }
         assert_eq!(unauthorized().code, ErrorCode::ErrUnauthorized);
     }
 

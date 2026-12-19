@@ -20,5 +20,6 @@ commands.allow = [
   "get_switch_detail", "clear_telemetry", "export_usage", "retry_wakeup",
   "reveal_proxy_api_key", "rotate_proxy_api_key", "update_app_settings",
   "create_proxy_api_key", "reveal_proxy_extra_key", "set_proxy_extra_key_enabled",
-  "rename_proxy_extra_key", "delete_proxy_extra_key"
+  "rename_proxy_extra_key", "delete_proxy_extra_key",
+  "get_antigravity_login_status"
 ]

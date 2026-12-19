@@ -108,6 +108,19 @@ export interface MessageParams {
   detail?: string;
   toolName?: string;
   version?: string;
+  platformOs?: "windows" | "macos";
+}
+
+const MACOS_KEYCHAIN_ERR_MESSAGE =
+  "Không thể đọc/ghi Apple Keychain cho Proxy API Key. Vui lòng kiểm tra trạng thái mở khóa Keychain và quyền truy cập của ứng dụng.";
+const UNSUPPORTED_PLATFORM_FALLBACK =
+  "Tính năng này chưa được hỗ trợ trên nền tảng hiện tại.";
+
+function credentialStoreMessage(safeMessage: string, params?: MessageParams): string {
+  if (params?.platformOs === "macos" || safeMessage.includes("Apple Keychain")) {
+    return safeMessage || MACOS_KEYCHAIN_ERR_MESSAGE;
+  }
+  return MESSAGES.MSG17;
 }
 
 const PRIME_ERROR_PREFIX = "Không thể Prime now:";
@@ -199,6 +212,11 @@ export function mapErrorToMessage(
 ): string {
   const safeMessage = redactSensitiveUiText(err.message).trim();
   const detail = buildDetail(err, params, safeMessage);
+  const credMsg = credentialStoreMessage(safeMessage, params);
+
+  if (err.code === "UNSUPPORTED_PLATFORM") {
+    return safeMessage || UNSUPPORTED_PLATFORM_FALLBACK;
+  }
 
   switch (context) {
     case "refresh_all":
@@ -215,7 +233,11 @@ export function mapErrorToMessage(
 
     case "import_default":
       if (err.code === "ERR_VALIDATION") return MESSAGES.MSG01;
-      if (err.code === "ERR_NOT_FOUND") return MESSAGES.MSG24;
+      if (err.code === "ERR_NOT_FOUND") {
+        return params?.platformOs === "macos" && safeMessage
+          ? safeMessage
+          : MESSAGES.MSG24;
+      }
       if (err.code === "ERR_CONFLICT") return MESSAGES.MSG25;
       break;
 
@@ -231,7 +253,7 @@ export function mapErrorToMessage(
 
     case "codex_login_done":
       if (err.code === "ERR_CLI_MISSING") return MESSAGES.MSG11;
-      if (err.code === "ERR_CREDENTIAL_STORE") return MESSAGES.MSG17;
+      if (err.code === "ERR_CREDENTIAL_STORE") return credMsg;
       if (err.code === "ERR_NOT_FOUND") return MESSAGES.MSG20;
       if (err.code === "ERR_CONFLICT") return MESSAGES.MSG21;
       if (err.code === "ERR_VALIDATION") return MESSAGES.MSG01;
@@ -282,7 +304,7 @@ export function mapErrorToMessage(
       if (err.code === "ERR_CONFLICT") {
         return formatMsg("MSG07", { port: params?.port ?? DEFAULT_PROXY_PORT });
       }
-      if (err.code === "ERR_CREDENTIAL_STORE") return MESSAGES.MSG17;
+      if (err.code === "ERR_CREDENTIAL_STORE") return credMsg;
       break;
 
     case "proxy_failover":
@@ -291,25 +313,25 @@ export function mapErrorToMessage(
 
     case "proxy_key":
       if (err.code === "ERR_NOT_FOUND") return MESSAGES.MSG20;
-      if (err.code === "ERR_CREDENTIAL_STORE") return MESSAGES.MSG17;
+      if (err.code === "ERR_CREDENTIAL_STORE") return credMsg;
       if (err.code === "ERR_UPSTREAM") return formatLocalConfigUpstreamError(err.message);
       break;
 
     case "proxy_key_create":
       if (err.code === "ERR_VALIDATION") return MESSAGES.MSG33;
       if (err.code === "ERR_CONFLICT") return MESSAGES.MSG34;
-      if (err.code === "ERR_CREDENTIAL_STORE") return MESSAGES.MSG17;
+      if (err.code === "ERR_CREDENTIAL_STORE") return credMsg;
       if (err.code === "ERR_UPSTREAM") return formatLocalConfigUpstreamError(err.message);
       break;
 
     case "proxy_key_reveal":
       if (err.code === "ERR_NOT_FOUND" || err.code === "ERR_VALIDATION") return MESSAGES.MSG20;
-      if (err.code === "ERR_CREDENTIAL_STORE") return MESSAGES.MSG17;
+      if (err.code === "ERR_CREDENTIAL_STORE") return credMsg;
       break;
 
     case "proxy_key_toggle":
       if (err.code === "ERR_NOT_FOUND" || err.code === "ERR_VALIDATION") return MESSAGES.MSG20;
-      if (err.code === "ERR_CREDENTIAL_STORE") return MESSAGES.MSG17;
+      if (err.code === "ERR_CREDENTIAL_STORE") return credMsg;
       if (err.code === "ERR_UPSTREAM") return formatLocalConfigUpstreamError(err.message);
       break;
 
@@ -323,28 +345,28 @@ export function mapErrorToMessage(
 
     case "proxy_key_delete":
       if (err.code === "ERR_NOT_FOUND" || err.code === "ERR_VALIDATION") return MESSAGES.MSG20;
-      if (err.code === "ERR_CREDENTIAL_STORE") return MESSAGES.MSG17;
+      if (err.code === "ERR_CREDENTIAL_STORE") return credMsg;
       if (err.code === "ERR_UPSTREAM") return formatLocalConfigUpstreamError(err.message);
       break;
 
     case "agy_swap":
       if (err.code === "ERR_INVALID_STATE") return MESSAGES.MSG10;
       if (err.code === "ERR_CONFLICT") return MESSAGES.MSG18;
-      if (err.code === "ERR_CREDENTIAL_STORE") return MESSAGES.MSG17;
+      if (err.code === "ERR_CREDENTIAL_STORE") return credMsg;
       if (err.code === "ERR_CLI_MISSING") return MESSAGES.MSG11;
       if (err.code === "ERR_NOT_FOUND") return MESSAGES.MSG20;
       break;
 
     case "agy_login":
       if (err.code === "ERR_CLI_MISSING") return MESSAGES.MSG11;
-      if (err.code === "ERR_CREDENTIAL_STORE") return MESSAGES.MSG17;
+      if (err.code === "ERR_CREDENTIAL_STORE") return credMsg;
       if (err.code === "ERR_CONFLICT") return MESSAGES.MSG18;
       if (err.code === "ERR_NOT_FOUND") return MESSAGES.MSG20;
       break;
 
     case "agy_login_done":
       if (err.code === "ERR_CONFLICT") return MESSAGES.MSG28;
-      if (err.code === "ERR_CREDENTIAL_STORE") return MESSAGES.MSG17;
+      if (err.code === "ERR_CREDENTIAL_STORE") return credMsg;
       if (err.code === "ERR_CLI_MISSING") return MESSAGES.MSG11;
       return formatMsg("MSG19", { detail });
 
@@ -416,7 +438,7 @@ export function mapErrorToMessage(
 
   switch (err.code) {
     case "ERR_CREDENTIAL_STORE":
-      return MESSAGES.MSG17;
+      return credMsg;
     case "ERR_CLI_MISSING":
       return MESSAGES.MSG11;
     case "ERR_NOT_FOUND":

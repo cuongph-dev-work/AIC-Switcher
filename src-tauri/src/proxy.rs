@@ -19,7 +19,7 @@ use crate::runtime::{
 };
 use crate::store::{Store, StoredState};
 use crate::win_lan::{is_rfc1918_ipv4, scan_active_lan_ipv4s, unwrap_ipv4_peer};
-use crate::win_vault::sha256_secret;
+use crate::platform::vault::sha256_secret;
 use axum::body::{Body, Bytes};
 use axum::extract::{ConnectInfo, DefaultBodyLimit, Request, State};
 use axum::http::{header, HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
@@ -1275,10 +1275,10 @@ pub fn sanitize_codex_body(body: &mut Value) {
     if let Some(object) = body.as_object_mut() {
         object.insert("store".to_string(), Value::Bool(false));
         object.insert("stream".to_string(), Value::Bool(true));
-        if !object
+        if object
             .get("instructions")
             .and_then(Value::as_str)
-            .is_some_and(|s| !s.trim().is_empty())
+            .is_none_or(|s| s.trim().is_empty())
         {
             object.insert(
                 "instructions".to_string(),
@@ -4774,13 +4774,17 @@ mod tests {
     #[tokio::test]
     async fn bind_for_mode_enforces_exclusive_port_ownership_between_lan_and_loopback() {
         // 1. Hold 0.0.0.0:{port} via bind_for_mode -> foreign 127.0.0.1:{port} bind must fail on Windows.
-        let lan_listener = ProxyServerHandle::bind_for_mode(0, true).await.unwrap();
-        let lan_port = lan_listener.local_addr().unwrap().port();
-        assert!(
-            std::net::TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], lan_port))).is_err(),
-            "SO_EXCLUSIVEADDRUSE on 0.0.0.0:{lan_port} must block co-binding 127.0.0.1:{lan_port}"
-        );
-        drop(lan_listener);
+        // Unix std::net::TcpListener::bind sets SO_REUSEADDR, allowing more-specific 127.0.0.1 beside 0.0.0.0 on Darwin.
+        #[cfg(windows)]
+        {
+            let lan_listener = ProxyServerHandle::bind_for_mode(0, true).await.unwrap();
+            let lan_port = lan_listener.local_addr().unwrap().port();
+            assert!(
+                std::net::TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], lan_port))).is_err(),
+                "SO_EXCLUSIVEADDRUSE on 0.0.0.0:{lan_port} must block co-binding 127.0.0.1:{lan_port}"
+            );
+            drop(lan_listener);
+        }
 
         // 2. Hold 127.0.0.1:{port} via bind_for_mode -> foreign 127.0.0.1:{port} and exclusive 0.0.0.0:{port} must fail.
         let lb_listener = ProxyServerHandle::bind_for_mode(0, false).await.unwrap();

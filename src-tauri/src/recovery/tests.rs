@@ -124,10 +124,10 @@ impl crate::app_state::ProxyKeyVaultBackend for FakeVault {
         _: &Store,
         _: bool,
         _: &[crate::models::ProxyApiKeyMeta],
-    ) -> Result<crate::win_vault::StartProxyKeysOutcome, ErrorPayload> {
-        Ok(crate::win_vault::StartProxyKeysOutcome {
+    ) -> Result<crate::platform::vault::StartProxyKeysOutcome, ErrorPayload> {
+        Ok(crate::platform::vault::StartProxyKeysOutcome {
             primary_secret: "synthetic-key".into(),
-            primary_hash: crate::win_vault::sha256_secret("synthetic-key"),
+            primary_hash: crate::platform::vault::sha256_secret("synthetic-key"),
             primary_key_prefix: "synthetic".into(),
             primary_key_last4: "-key".into(),
             extra_hashes: Vec::new(),
@@ -346,7 +346,7 @@ async fn latest_stop_wins_while_recovery_is_waiting_for_the_vault() {
             store: &Store,
             allow_init_primary: bool,
             extra_keys: &[crate::models::ProxyApiKeyMeta],
-        ) -> Result<crate::win_vault::StartProxyKeysOutcome, ErrorPayload> {
+        ) -> Result<crate::platform::vault::StartProxyKeysOutcome, ErrorPayload> {
             self.entered.notify_one();
             let (lock, wake) = &*self.release;
             let guard = lock.lock().unwrap();
