@@ -4105,6 +4105,86 @@ describe("message catalog, error mapping, and edge helpers", () => {
         "a='line1\n{}' \"token\": '[REDACTED]'s1 's2'",
         ['"token": \' \''],
       ],
+      [
+        "a='line1\n{}' token\\\\t: ' cookie: 's1' s2",
+        "a='line1\n{}' token\\\\t: ' cookie: [REDACTED]",
+        ["s1", "s2"],
+      ],
+      [
+        "a='line1\n{}' cookie\\\\t: a= ' cookie: 's1' s2",
+        "a='line1\n{}' cookie\\\\t: a= ' cookie: [REDACTED]",
+        ["s1", "s2"],
+      ],
+      [
+        "a='line1\n{}' password=\"cookie:x=1\" foo= ' cookie: 's1' s2",
+        "a='line1\n{}' password=\"[REDACTED]\" foo= ' cookie: [REDACTED]",
+        ["cookie:x=1", "s1", "s2"],
+      ],
+      [
+        "a='line1\n{}' key=\"cookie:x=1\" foo= ' cookie: 's1' s2",
+        "a='line1\n{}' key=\"[REDACTED]\" foo= ' cookie: [REDACTED]",
+        ["cookie:x=1", "s1", "s2"],
+      ],
+      [
+        "a='line1\n{}' password=cookie:x=1 foo= ' cookie: 's1' s2",
+        "a='line1\n{}' password=[REDACTED] foo= ' cookie: [REDACTED]",
+        ["cookie:x=1", "s1", "s2"],
+      ],
+      [
+        "a='line1\n{}' password=[\"a\", \"cookie: x=1\"] foo= ' cookie: 's1' s2",
+        "a='line1\n{}' password=[REDACTED] foo= ' cookie: [REDACTED]",
+        ["cookie: x=1", "s1", "s2"],
+      ],
+      [
+        "a='line1\n{}' Bearer cookie: foo= ' cookie: 's1' s2",
+        "a='line1\n{}' Bearer [REDACTED] foo= ' cookie: [REDACTED]",
+        ["s1", "s2"],
+      ],
+      [
+        "a='line1\n{}' authorization: Bearer cookie: foo= ' cookie: 's1' s2",
+        "a='line1\n{}' authorization: [REDACTED] foo= ' cookie: [REDACTED]",
+        ["s1", "s2"],
+      ],
+      [
+        "a='line1\n{}' \"token:ns\": ' 's1 's2'",
+        "a='line1\n{}' \"token:ns\": '[REDACTED]'s1 's2'",
+        ['"token:ns": \' \''],
+      ],
+      [
+        "a='line1\n{}' \"a.b.token\": ' 's1 's2'",
+        "a='line1\n{}' \"a.b.token\": '[REDACTED]'s1 's2'",
+        ['"a.b.token": \' \''],
+      ],
+      [
+        "a='line1\n{}' \\\"token\\\": ' 's1 's2'",
+        "a='line1\n{}' \\\"token\\\": '[REDACTED]'s1 's2'",
+        ['\\"token\\": \' \''],
+      ],
+      [
+        "a='line1\n{}' \"cookie\": \"x\" foo= ' cookie: 's1' s2",
+        "a='line1\n{}' \"cookie\": \"[REDACTED]\" foo= ' cookie: [REDACTED]",
+        ["s1", "s2"],
+      ],
+      [
+        "a='line1\n{}' \\non_secret: ' cookie: 's1' s2",
+        "a='line1\n{}' \\non_secret: ' cookie: [REDACTED]",
+        ["s1", "s2"],
+      ],
+      [
+        "a='line1\n{}' \"\" \\\"token\": \" \\\" ' cookie: 's1' s2",
+        "a='line1\n{}' \"\" \\\"token\": \" \\\" ' cookie: [REDACTED]",
+        ["s1", "s2"],
+      ],
+      [
+        "a='line1\n{}' \"\" \"token\\\": \" ' cookie: 's1' s2",
+        "a='line1\n{}' \"\" \"token\\\": \" ' cookie: [REDACTED]",
+        ["s1", "s2"],
+      ],
+      [
+        "a='line1\n{}' `` `token\\`: ` ' cookie: 's1' s2",
+        "a='line1\n{}' `` `token\\`: ` ' cookie: [REDACTED]",
+        ["s1", "s2"],
+      ],
     ];
     for (const [input, expected, forbidden] of decodedRegressionCases) {
       const out = redactSensitiveUiText(input);

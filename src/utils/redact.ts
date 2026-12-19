@@ -2586,15 +2586,21 @@ function stripOneTrailingEscapedWsEnd(
   slice: string,
   end: number,
   escapedLetters: ReadonlySet<string> = ALL_ESCAPED_WS_LETTERS,
+  minStart = 0,
 ): number | null {
-  if (end < 2) {
+  if (end - minStart < 2) {
     return null;
   }
   const last = slice[end - 1];
   if (!escapedLetters.has(last)) {
     return null;
   }
-  const bs = countTrailingBackslashes(slice, end - 1);
+  let bs = 0;
+  let k = end - 1;
+  while (k > minStart && slice[k - 1] === BACKSLASH_CHAR) {
+    bs += 1;
+    k -= 1;
+  }
   return bs >= 1 ? end - 1 - bs : null;
 }
 
@@ -2603,14 +2609,20 @@ function trimTrailingWithEscapedWsEnd(
   endLimit: number,
   charPred: (ch: string) => boolean,
   escapedLetters: ReadonlySet<string> = ALL_ESCAPED_WS_LETTERS,
+  minStart = 0,
 ): number {
   let end = endLimit;
-  while (end > 0) {
+  while (end > minStart) {
     if (charPred(s[end - 1])) {
       end -= 1;
       continue;
     }
-    const nextEnd = stripOneTrailingEscapedWsEnd(s, end, escapedLetters);
+    const nextEnd = stripOneTrailingEscapedWsEnd(
+      s,
+      end,
+      escapedLetters,
+      minStart,
+    );
     if (nextEnd === null) {
       break;
     }
@@ -4930,6 +4942,13 @@ function tryRedactKeyValue(
   return { ...step, popKeyQuote: true };
 }
 
+function isCookieSecretKey(
+  fullKey: string,
+  keyKind: SensitiveKeyKind,
+): boolean {
+  return keyKind === "secret" && fullKey.toLowerCase().endsWith("cookie");
+}
+
 function tryRedactKeyValueBody(
   input: string,
   i: number,
@@ -4951,8 +4970,7 @@ function tryRedactKeyValueBody(
   const enclosingForAny = hasNewlineWs ? [] : enclosingQuotes;
   const containerForAny = hasNewlineWs ? [] : containerStack;
 
-  const isCookieKey =
-    keyKind === "secret" && fullKey.toLowerCase().endsWith("cookie");
+  const isCookieKey = isCookieSecretKey(fullKey, keyKind);
 
   // Branch A: unquoted Cookie / Set-Cookie header line, HTTP obs-fold continuations, or structured arrays/objects
   if (isCookieKey && !keyWasQuoted) {
@@ -5228,17 +5246,21 @@ function lookupSqDecision(
   return null;
 }
 
-interface MatchedSensitiveKey {
-  readonly fullKey: string;
-  readonly kind: Exclude<SensitiveKeyKind, "none">;
-  readonly keyWasQuoted: boolean;
-}
-
 interface SqQuoteInfo {
   readonly pos: number;
   readonly alnumPrev: boolean;
   readonly closingAfterWs: boolean;
   readonly sensitiveKvOpener: boolean;
+}
+
+interface LineValueSkip {
+  readonly kind: "skip" | "pendingSq";
+  readonly pos: number;
+}
+
+interface SqLineScan {
+  readonly lineEnd: number;
+  readonly quotes: SqQuoteInfo[];
 }
 
 interface SqDpScore {
@@ -5248,110 +5270,281 @@ interface SqDpScore {
   readonly firstBadPos: number;
 }
 
-// Extracts a sensitive key immediately preceding the `:`/`=` delimiter at `delimPos`,
-// staying within `[minStart, delimPos)` and matching `tryRedactKeyValue` boundaries.
-function sensitiveKeyBeforeKvDelim(
-  input: string,
-  minStart: number,
-  delimPos: number,
-): MatchedSensitiveKey | null {
-  let keyEnd = trimTrailingWithEscapedWsEnd(
-    input,
-    delimPos,
-    isInlineWsChar,
-    ESCAPED_TAB_LETTERS,
-  );
-  if (keyEnd <= minStart) {
-    return null;
+function findLineEnd(input: string, start: number): number {
+  let end = start;
+  while (end < input.length && !LINE_BREAK_CHARS.has(input[end])) {
+    end += 1;
   }
-  let keyWasQuoted = false;
-  let closingQuote = "";
-  if (PLAIN_QUOTE_CHARS.has(input[keyEnd - 1])) {
-    keyWasQuoted = true;
-    closingQuote = input[keyEnd - 1];
-    keyEnd -= 1;
-    while (keyEnd > minStart && input[keyEnd - 1] === BACKSLASH_CHAR) {
-      keyEnd -= 1;
-    }
-  }
-  let keyStart = keyEnd;
-  while (keyStart > minStart && !isKeyBoundaryChar(input[keyStart - 1])) {
-    keyStart -= 1;
-  }
-  if (
-    keyStart < keyEnd &&
-    keyStart > minStart &&
-    input[keyStart - 1] === BACKSLASH_CHAR &&
-    ALL_ESCAPED_WS_LETTERS.has(input[keyStart])
-  ) {
-    keyStart += 1;
-  }
-  if (keyStart >= keyEnd || isEscapedWsNonSecretKey(input, keyStart, keyEnd)) {
-    return null;
-  }
-  if (keyWasQuoted) {
-    let qPos = keyStart;
-    const nsFloor = Math.max(minStart, keyStart - MAX_KEY_NAMESPACE_SCAN_LEN);
-    while (qPos > nsFloor && isKeyNamespaceChar(input[qPos - 1])) {
-      qPos -= 1;
-    }
-    if (qPos <= minStart || input[qPos - 1] !== closingQuote) {
-      return null;
-    }
-  }
-  const fullKey = input.slice(keyStart, keyEnd);
-  const kind = classifySensitiveKey(fullKey);
-  if (kind === "none") {
-    return null;
-  }
-  return { fullKey, kind, keyWasQuoted };
+  return end;
 }
 
-// Finds the earliest unquoted `cookie` / `set-cookie` KV delimiter on `[start, lineEnd)`.
-function findFirstCookieDelimOnLine(
+function isCookieInnerOpenerAt(
   input: string,
-  start: number,
-  lineEnd: number,
-): number | null {
-  for (let p = start; p < lineEnd; p += 1) {
-    if (!KEY_VALUE_SEPARATORS.has(input[p])) {
-      continue;
-    }
-    const matched = sensitiveKeyBeforeKvDelim(input, start, p);
-    if (
-      matched !== null &&
-      !matched.keyWasQuoted &&
-      matched.kind === "secret" &&
-      matched.fullKey.toLowerCase().endsWith("cookie")
-    ) {
-      return p;
-    }
-  }
-  return null;
-}
-
-// Returns true when `'` at `p` follows `:`/`=` (after optional inline whitespace or escaped `\t`)
-// owned by a sensitive key or an inner assignment inside an unquoted cookie header.
-function isSensitiveKvOpenerAt(
-  input: string,
-  minStart: number,
+  cookieValStart: number,
   p: number,
-  cookieDelimPos: number | null,
 ): boolean {
   const j = trimTrailingWithEscapedWsEnd(
     input,
     p,
     isInlineWsChar,
     ESCAPED_TAB_LETTERS,
+    cookieValStart,
   );
-  if (j <= minStart || !KEY_VALUE_SEPARATORS.has(input[j - 1])) {
-    return false;
+  return j > cookieValStart && KEY_VALUE_SEPARATORS.has(input[j - 1]);
+}
+
+function openQuoteAfterSkip(
+  input: string,
+  pos: number,
+  lineEnd: number,
+): QuoteState | null {
+  if (pos < lineEnd && !isKeyBoundaryChar(input[pos])) {
+    return classifyQuoteEndingAt(input, pos - 1);
   }
-  const delimPos = j - 1;
-  if (cookieDelimPos !== null && cookieDelimPos < delimPos) {
-    return true;
+  return null;
+}
+
+// Scans one redacted value span within `[valPos, lineEnd)` using the same
+// quote/container/token/auth parsers as `tryRedactKeyValueBody` and `tryRedactStandaloneAuth`.
+function scanSingleLineRedactedValueEnd(
+  lineInput: string,
+  valPos: number,
+  lineEnd: number,
+  isAuthHeader: boolean,
+  allowAuthExtend: boolean,
+  quotedOnly: boolean,
+  failBudget: { remaining: number },
+): LineValueSkip | null {
+  if (valPos >= lineEnd) {
+    return null;
   }
-  return sensitiveKeyBeforeKvDelim(input, minStart, delimPos) !== null;
+  const ch = lineInput[valPos];
+  if (ch === "'") {
+    return { kind: "pendingSq", pos: valPos };
+  }
+  if (ch === '"' || ch === "`" || ch === BACKSLASH_CHAR) {
+    if (failBudget.remaining > 0) {
+      const span = parseQuotedOrEscapedOuterSpan(lineInput, valPos, [], []);
+      if (span !== null) {
+        return { kind: "skip", pos: span.nextI };
+      }
+      failBudget.remaining = Math.max(
+        0,
+        failBudget.remaining - (lineEnd - valPos),
+      );
+    }
+    return null;
+  }
+  if (quotedOnly) {
+    return null;
+  }
+  if (
+    (ch === "{" || ch === "[") &&
+    matchPreservedMarker(lineInput, valPos) === null
+  ) {
+    if (failBudget.remaining === 0) {
+      return null;
+    }
+    const container = scanContainerEnd(lineInput, valPos, [], false, lineEnd);
+    if (container.end > valPos) {
+      return { kind: "skip", pos: container.end };
+    }
+    failBudget.remaining = Math.max(
+      0,
+      failBudget.remaining - (lineEnd - valPos),
+    );
+    return null;
+  }
+  const rawEnd = scanUnquotedTokenEnd(lineInput, valPos, [], isAuthHeader);
+  if (rawEnd <= valPos) {
+    return null;
+  }
+  if (!allowAuthExtend) {
+    return { kind: "skip", pos: rawEnd };
+  }
+  const rawTok = lineInput.slice(valPos, rawEnd);
+  if (PRESERVED_MARKER_SET.has(rawTok)) {
+    return { kind: "skip", pos: rawEnd };
+  }
+  const authCandidate = rawTok.endsWith(":") ? rawTok.slice(0, -1) : rawTok;
+  if (!isAuthSchemeWord(authCandidate, isAuthHeader)) {
+    return { kind: "skip", pos: rawEnd };
+  }
+  const ws = skipWsAndEscapedTabs(lineInput, rawEnd, false, true);
+  if (ws > rawEnd && ws < lineEnd) {
+    const argSkip = scanSingleLineRedactedValueEnd(
+      lineInput,
+      ws,
+      lineEnd,
+      false,
+      false,
+      false,
+      failBudget,
+    );
+    if (argSkip !== null) {
+      return argSkip;
+    }
+  }
+  return { kind: "skip", pos: rawEnd };
+}
+
+// Single-pass forward scan of `[i + 1, lineEnd)` collecting depth-0 single quotes
+// while reusing the real KV and standalone-auth parsers to skip redacted non-`'` values.
+function collectSqLineQuotes(
+  input: string,
+  i: number,
+  stackHasEscaped: boolean,
+): SqLineScan {
+  const lineEnd = findLineEnd(input, i + 1);
+  const lineInput = input.slice(0, lineEnd);
+  const quotes: SqQuoteInfo[] = [
+    {
+      pos: i,
+      alnumPrev: false,
+      closingAfterWs: true,
+      sensitiveKvOpener: false,
+    },
+  ];
+  let bs = 0;
+  let openQuote: QuoteState | null = null;
+  let cookieValStart: number | null = null;
+  let pendingSensitiveValPos: number | null = null;
+  const failBudget = { remaining: (lineEnd - i) * 2 };
+  let p = i + 1;
+  while (p < lineEnd) {
+    const ch = lineInput[p];
+    if (ch === BACKSLASH_CHAR) {
+      bs += 1;
+      openQuote = null;
+      p += 1;
+      continue;
+    }
+    const curBs = bs;
+    bs = 0;
+    if (PLAIN_QUOTE_CHARS.has(ch)) {
+      const qDepth = quoteDepthFromBackslashes(ch, curBs);
+      if (ch === "'" && qDepth === 0) {
+        const alnumPrev = curBs === 0 && p > 0 && isAsciiAlnumChar(lineInput[p - 1]);
+        const closingAfterWs = isClosingQuoteAfterWs(input, p + 1);
+        const isPending = pendingSensitiveValPos === p;
+        if (isPending) {
+          pendingSensitiveValPos = null;
+        }
+        const sensitiveKvOpener =
+          isPending ||
+          (cookieValStart !== null &&
+            isCookieInnerOpenerAt(input, cookieValStart, p));
+        quotes.push({ pos: p, alnumPrev, closingAfterWs, sensitiveKvOpener });
+      }
+      if (qDepth !== null) {
+        openQuote = {
+          q: ch,
+          escapeLen: ESCAPABLE_QUOTE_CHARS.has(ch) ? curBs : 0,
+          stackDepth: qDepth,
+        };
+      } else {
+        openQuote = null;
+      }
+      p += 1;
+      continue;
+    }
+    const canStartTok =
+      p === i + 1 ||
+      isKeyBoundaryChar(lineInput[p - 1]) ||
+      hasAnyEscapedWsBefore(lineInput, p);
+    if (canStartTok) {
+      const tokStart = findStandaloneAuthTokStart(lineInput, p);
+      if (tokStart >= 0) {
+        const skip = scanSingleLineRedactedValueEnd(
+          lineInput,
+          tokStart,
+          lineEnd,
+          false,
+          false,
+          false,
+          failBudget,
+        );
+        if (skip !== null) {
+          if (skip.kind === "pendingSq") {
+            pendingSensitiveValPos = skip.pos;
+            p = skip.pos;
+            openQuote = null;
+            continue;
+          }
+          if (skip.pos > p) {
+            p = skip.pos;
+            openQuote = openQuoteAfterSkip(input, p, lineEnd);
+            continue;
+          }
+        }
+      }
+    }
+    if (canStartTok && !isKeyBoundaryChar(ch)) {
+      let keyEnd = p;
+      while (keyEnd < lineEnd && !isKeyBoundaryChar(lineInput[keyEnd])) {
+        keyEnd += 1;
+      }
+      if (keyEnd > p && !isEscapedWsNonSecretKey(lineInput, p, keyEnd)) {
+        const fullKey = lineInput.slice(p, keyEnd);
+        const keyKind = classifySensitiveKey(fullKey);
+        if (keyKind !== "none") {
+          const isAuthHeader = fullKey.toLowerCase().endsWith(AUTHORIZATION_SUFFIX);
+          const resolved = resolveKeyQuoteAndDelimPos(
+            lineInput,
+            keyEnd,
+            openQuote,
+            stackHasEscaped,
+          );
+          if (resolved !== null) {
+            const valPos = resolveKvInlineValuePos(
+              lineInput,
+              resolved.delimPos + 1,
+              isAuthHeader,
+              resolved.allowEvenTab,
+            );
+            const isUnquotedCookie =
+              isCookieSecretKey(fullKey, keyKind) && !resolved.keyWasQuoted;
+            if (isUnquotedCookie && cookieValStart === null) {
+              cookieValStart = valPos;
+            }
+            const anyWsPos = skipAllWs(lineInput, valPos);
+            if (anyWsPos < lineEnd && lineInput[anyWsPos] === "'") {
+              pendingSensitiveValPos = anyWsPos;
+            } else if (!isUnquotedCookie && anyWsPos === valPos) {
+              const quotedOnly = keyKind === "quoted_only";
+              const skip = scanSingleLineRedactedValueEnd(
+                lineInput,
+                valPos,
+                lineEnd,
+                isAuthHeader,
+                !quotedOnly,
+                quotedOnly,
+                failBudget,
+              );
+              if (skip !== null) {
+                if (skip.kind === "pendingSq") {
+                  pendingSensitiveValPos = skip.pos;
+                  p = skip.pos;
+                  openQuote = null;
+                  continue;
+                }
+                if (skip.pos > p) {
+                  p = skip.pos;
+                  openQuote = openQuoteAfterSkip(input, p, lineEnd);
+                  continue;
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+    if (!isKeyNamespaceChar(ch)) {
+      openQuote = null;
+    }
+    p += 1;
+  }
+  return { lineEnd, quotes };
 }
 
 // Minimize `(sensitiveBadCloses asc, badCloses asc, endOpen asc, firstBadPos desc)`; exact ties return true (fail-closed).
@@ -5380,40 +5573,8 @@ function shouldSuppressStraySingleQuote(
       return found;
     }
   }
-  const rawQuotes: Array<{ readonly pos: number; readonly curBs: number }> = [];
-  const lineEnd = forEachQuoteOnLine(
-    input,
-    i + 1,
-    input.length,
-    "'",
-    0,
-    (p, curBs) => {
-      rawQuotes.push({ pos: p, curBs });
-    },
-  );
-  const cookieDelimPos =
-    rawQuotes.length > 0
-      ? findFirstCookieDelimOnLine(input, i + 1, lineEnd)
-      : null;
-  const quotes: SqQuoteInfo[] = [
-    {
-      pos: i,
-      alnumPrev: false,
-      closingAfterWs: true,
-      sensitiveKvOpener: false,
-    },
-  ];
-  for (const { pos: p, curBs } of rawQuotes) {
-    const alnumPrev = curBs === 0 && p > 0 && isAsciiAlnumChar(input[p - 1]);
-    const closingAfterWs = isClosingQuoteAfterWs(input, p + 1);
-    const sensitiveKvOpener = isSensitiveKvOpenerAt(
-      input,
-      i + 1,
-      p,
-      cookieDelimPos,
-    );
-    quotes.push({ pos: p, alnumPrev, closingAfterWs, sensitiveKvOpener });
-  }
+  const stackHasEscaped = ctx.quoteStack.some((item) => item.depth > 0);
+  const { lineEnd, quotes } = collectSqLineQuotes(input, i, stackHasEscaped);
   const decisions = new Array<SqLineDecision>(quotes.length);
   let closedScore: SqDpScore = {
     sensitiveBadCloses: 0,
