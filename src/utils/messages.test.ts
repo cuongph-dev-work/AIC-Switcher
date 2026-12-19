@@ -4820,7 +4820,52 @@ describe("message catalog, error mapping, and edge helpers", () => {
       ],
       [
         "\\\\srv\\share\\foo\\\\nhttps://api.example.com/users/123",
-        "\\\\srv\\share\\foo\\\\nhttps://api.example.com/users/123",
+        "[REDACTED]",
+      ],
+      ["C:\\Users\\Alice\\file.json\nC://Users/Bob/state.json", "[REDACTED]\n[REDACTED]"],
+      ["C://Users/Alice/state.json", "[REDACTED]"],
+      ['{"p":"foo\\\\\\\\nC://Users/Alice/state.json"}', '{"p":"foo\\\\\\\\n[REDACTED]"}'],
+      ["C:\\dir\\foo\\n://x/Users/Alice/a.json", "[REDACTED]"],
+      ["C:\\dir\\foo\\n123://x/Users/Alice/a.json", "[REDACTED]"],
+      ["C:\\dir\\foo\\n+http://x/Users/Alice/a.json", "[REDACTED]"],
+      ["C:\\dir\\foo\\n-http://x/Users/Alice/a.json", "[REDACTED]"],
+      ["C:\\dir\\foo\\n.http://x/Users/Alice/a.json", "[REDACTED]"],
+      ["\\\\srv\\share\\foo\\n://Users/Alice/state.json", "[REDACTED]"],
+      ["\\\\srv\\share\\foo\\n123://Users/Alice/state.json", "[REDACTED]"],
+      ["\\\\srv\\share\\foo\\n.a://Users/Alice/state.json", "[REDACTED]"],
+      ["C:\\dir\\foo\\nhttps://example.com/Users/Alice/state.json", "[REDACTED]"],
+      ["C:\\dir\\foo\\r\\nhttps://example.com/Users/Alice/state.json", "[REDACTED]"],
+      ["C:\\nhttps://example.com/Users/Alice/state.json", "[REDACTED]"],
+      ["\\\\srv\\share\\foo\\nhttps://example.com/Users/Alice/state.json", "[REDACTED]"],
+      ["\\\\?\\UNC\\srv\\share\\foo\\nhttp://x/Users/Alice/a.json", "[REDACTED]"],
+      ["\\\\?\\C:\\dir\\nfile://host/Users/Alice/state.json", "[REDACTED]"],
+      ['{"p":"C:\\\\dir\\\\foo\\\\nhttps://api.example.com/Users/Alice/state.json"}', '{"p":"[REDACTED]"}'],
+      ['{"p":"C:\\\\dir\\\\foo\\\\\\\\nhttps://example.com/Users/Alice/state.json"}', '{"p":"[REDACTED]"}'],
+      [
+        "openC:\\dir\\foo\\nhttps://example.com/Users/Alice/state.json",
+        "openC:\\dir\\foo\\nhttps://example.com/[REDACTED]",
+      ],
+      ["\\\\srv\\share\\foo\\nhttp://x\\Users\\Alice\\state.json", "[REDACTED]"],
+      ["C:\\dir\\foo\\nhttp://x\\Users\\Alice\\state.json", "[REDACTED]"],
+      ["C:\\dir\\foo\\nhttps://example.com/users/123\\Users\\Alice\\state.json", "[REDACTED]"],
+      ["C:\\dir\\foo\\nC://Users/Alice/state.json", "C:\\dir\\foo\\n[REDACTED]"],
+      ["C:\\dir\\(https://example.com/Users/Alice/state.json)", "[REDACTED])"],
+      ["C:\\dir\\((https://example.com/Users/Alice/state.json))", "[REDACTED]))"],
+      ["path:\\\\srv\\share\\(https://example.com/Users/Alice/state.json)", "path:[REDACTED])"],
+      ["(https://api.example.com/users/123)", "(https://api.example.com/users/123)"],
+      ["see ((https://api.example.com/users/123))", "see ((https://api.example.com/users/123))"],
+      [
+        '{"p":"line1\\\\n(https://api.example.com/users/123)"}',
+        '{"p":"line1\\\\n(https://api.example.com/users/123)"}',
+      ],
+      [
+        '{"p":"foo\\\\r\\\\nhttps://api.example.com/users/123"}',
+        '{"p":"foo\\\\r\\\\nhttps://api.example.com/users/123"}',
+      ],
+      ["Done.\\nhttps://api.example.com/users/123", "Done.\\nhttps://api.example.com/users/123"],
+      [
+        "\\\\srv\\share\\foo\nhttps://api.example.com/users/123",
+        "\\\\srv\\share\\foo\nhttps://api.example.com/users/123",
       ],
       ["\\\\srv\\share\\a b\\http://x\\Users\\Alice\\a.json", "[REDACTED]"],
       ["\\\\srv\\share\\a b\\http://x/Users/Alice/a.json", "[REDACTED]"],
@@ -4879,6 +4924,16 @@ describe("message catalog, error mapping, and edge helpers", () => {
     expect(redactSensitiveUiText(noDotSpacesPath)).toBe("[REDACTED]");
     expect(performance.now() - pathStressStart).toBeLessThan(STRESS_BUDGET_MS);
     expect(performance.now() - linearNoSepStart).toBeLessThan(STRESS_BUDGET_MS);
+
+    const openParenUrlStart = performance.now();
+    const openParenUrlInput = `${"(".repeat(20_000)}https://example.com/users/123`;
+    expect(redactSensitiveUiText(openParenUrlInput)).toBe(openParenUrlInput);
+    expect(performance.now() - openParenUrlStart).toBeLessThan(STRESS_BUDGET_MS);
+
+    const escNlUrlStart = performance.now();
+    const escNlUrlInput = `${"\\n".repeat(10_000)}https://example.com/users/123`;
+    expect(redactSensitiveUiText(escNlUrlInput)).toBe(escNlUrlInput);
+    expect(performance.now() - escNlUrlStart).toBeLessThan(STRESS_BUDGET_MS);
 
     expect(
       mapErrorToMessage("proxy_key_create", { code: "ERR_CONFLICT", message: "cap" }),

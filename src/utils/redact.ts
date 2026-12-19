@@ -6723,10 +6723,6 @@ function hasRawOuterBoundary(
   return pos <= floor || isWindowsUsersBoundaryBefore(input[pos - 1]);
 }
 
-function isUrlSchemeChar(ch: string): boolean {
-  return isAsciiAlnumChar(ch) || ch === "+" || ch === "-" || ch === ".";
-}
-
 function isSoftWindowsDelimiter(ch: string): boolean {
   return (
     ch === ":" ||
@@ -6759,6 +6755,7 @@ function resolveWindowsUsersPathStart(
     prevCh !== BACKSLASH_CHAR && prevCh !== "/" ? matchStart : null;
   let candidateIsWeak = prevCh === "_";
   let fallbackSlashStart = matchStart - 1;
+  let skippedUrlSchemeStart = -1;
   let p = matchStart - 1;
   while (p >= floor) {
     const ch = input[p];
@@ -6799,6 +6796,15 @@ function resolveWindowsUsersPathStart(
           candidateStart = matchStart;
           candidateIsWeak = false;
         }
+      }
+      const isEscWsBeforeUrl =
+        skippedUrlSchemeStart >= 0 &&
+        p + 2 === skippedUrlSchemeStart &&
+        ALL_ESCAPED_WS_LETTERS.has(input[p + 1]);
+      if (isEscWsBeforeUrl) {
+        skippedUrlSchemeStart = runStart;
+        p = runStart - 1;
+        continue;
       }
       if (
         (runLen === 1 || doubledBsAfter) &&
@@ -6867,25 +6873,41 @@ function resolveWindowsUsersPathStart(
         while (
           schemeStart > floor &&
           !hasAnyEscapedWsBefore(input, schemeStart) &&
-          isUrlSchemeChar(input[schemeStart - 1])
+          isUriSchemeChar(input[schemeStart - 1])
         ) {
           schemeStart -= 1;
         }
-        const standaloneUrl =
-          hasRawOuterBoundary(input, schemeStart, floor) ||
-          hasAnyEscapedWsBefore(input, schemeStart);
-        if (!hasBackslashAfter && candidateIsWeak) {
-          candidateStart = null;
-          candidateIsWeak = false;
-        } else if (hasBackslashAfter && candidateStart === null) {
-          candidateStart = matchStart;
-          candidateIsWeak = false;
+        const schemeLen = p - 1 - schemeStart;
+        const startsAlpha =
+          schemeLen >= 1 && isAsciiAlphaCode(input.charCodeAt(schemeStart));
+        const isDriveDoubleSlash =
+          schemeLen === 1 && startsAlpha && p + 2 === matchStart;
+        if (startsAlpha && !isDriveDoubleSlash) {
+          let openParenStart = schemeStart;
+          while (openParenStart > floor && input[openParenStart - 1] === "(") {
+            openParenStart -= 1;
+          }
+          const rawUrlBoundary =
+            openParenStart <= floor ||
+            isWindowsUsersBoundaryBefore(input[openParenStart - 1]);
+          if (!hasBackslashAfter && candidateIsWeak) {
+            candidateStart = null;
+            candidateIsWeak = false;
+          } else if (hasBackslashAfter && candidateStart === null) {
+            candidateStart = matchStart;
+            candidateIsWeak = false;
+          }
+          if (rawUrlBoundary) {
+            break;
+          }
+          skippedUrlSchemeStart = openParenStart;
+          p = openParenStart - 1;
+          continue;
         }
-        if (standaloneUrl) {
-          break;
+        if (!isDriveDoubleSlash) {
+          p = schemeStart - 1;
+          continue;
         }
-        p = schemeStart - 1;
-        continue;
       }
       if (
         p >= floor + 2 &&
