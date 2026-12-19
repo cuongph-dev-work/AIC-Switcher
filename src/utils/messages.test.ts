@@ -4385,6 +4385,56 @@ describe("message catalog, error mapping, and edge helpers", () => {
         "a='line1\n{}' [REDACTED]'x cookie: [REDACTED]",
         ["a0AfH6SMBx1234567890", "s1", "s2"],
       ],
+      [
+        "a='line1\n{}' Cookie: x=\" ' \" ; sid=TOPSECRET123",
+        "a='line1\n{}' Cookie: [REDACTED]",
+        ["TOPSECRET123"],
+      ],
+      [
+        "a='line1\n{}' Cookie: a=1 ' b=2; sid=TOPSECRET123",
+        "a='line1\n{}' Cookie: [REDACTED]",
+        ["TOPSECRET123"],
+      ],
+      [
+        "a='line1\n{}' Cookie: {\"a\":\"1\"} ' b; sid=TOPSECRET123",
+        "a='line1\n{}' Cookie: [REDACTED]",
+        ["TOPSECRET123"],
+      ],
+      [
+        "a='line1\n{}' cookie: x=\" ' \"\n  sid=TOPSECRET123",
+        "a='line1\n{}' cookie: [REDACTED]",
+        ["TOPSECRET123"],
+      ],
+      [
+        "a='line1\n{}' cookie: \"a ' TOPSECRET123",
+        "a='line1\n{}' cookie: [REDACTED]",
+        ["TOPSECRET123"],
+      ],
+      [
+        "a='line1\n{}' Set-Cookie: s=1; attr=\"foo ' bar\"; sid=TOPSECRET123",
+        "a='line1\n{}' Set-Cookie: [REDACTED]",
+        ["TOPSECRET123"],
+      ],
+      [
+        "a=`line1\n{}` Cookie: x=' ` '; sid=TOPSECRET123",
+        "a=`line1\n{}` Cookie: [REDACTED]",
+        ["TOPSECRET123"],
+      ],
+      [
+        "a=`line1\n{}` Cookie: a=` TOPSECRET123",
+        "a=`line1\n{}` Cookie: [REDACTED]",
+        ["TOPSECRET123"],
+      ],
+      [
+        "a=\\\"line1\n{}\\\" Cookie: x=' \\\" '; sid=TOPSECRET123",
+        "a=\\\"line1\n{}\\\" Cookie: [REDACTED]",
+        ["TOPSECRET123"],
+      ],
+      [
+        "a=\"line1\n{}\" \"Cookie: a=1; b=2\" safe=\"ok\"",
+        "a=\"line1\n{}\" \"Cookie: [REDACTED]\" safe=\"ok\"",
+        ["a=1"],
+      ],
     ];
     for (const [input, expected, forbidden] of decodedRegressionCases) {
       const out = redactSensitiveUiText(input);
@@ -4555,6 +4605,34 @@ describe("message catalog, error mapping, and edge helpers", () => {
       expect(sqCookieOut).toBe(expectedOut);
       expect(redactSensitiveUiText(sqCookieOut)).toBe(sqCookieOut);
     }
+
+    const btCookieStress = `a=\`line1\n{}\` ${"Cookie: a=` x ".repeat(4_000)}`;
+    const btCookieStart = performance.now();
+    const btCookieOut = redactSensitiveUiText(btCookieStress);
+    expect(performance.now() - btCookieStart).toBeLessThan(STRESS_BUDGET_MS);
+    expect(btCookieOut).toBe("a=`line1\n{}` Cookie: [REDACTED] ");
+    expect(redactSensitiveUiText(btCookieOut)).toBe(btCookieOut);
+
+    expect(redactSensitiveUiText("Users\\Alice\\AppData\\state.json")).toBe(
+      "[REDACTED]",
+    );
+    expect(redactSensitiveUiText("\\\\fileserver\\Users\\Alice\\state.json")).toBe(
+      "[REDACTED]",
+    );
+    expect(
+      redactSensitiveUiText(
+        "\\\\?\\UNC\\fileserver\\share\\Users\\Alice\\state.json",
+      ),
+    ).toBe("[REDACTED]");
+    expect(redactSensitiveUiText("https://api.example.com/users/123")).toBe(
+      "https://api.example.com/users/123",
+    );
+    expect(redactSensitiveUiText("C:\\Tools\\codex.cmd")).toBe(
+      "C:\\Tools\\codex.cmd",
+    );
+    expect(redactSensitiveUiText("\\\\non_secret=false")).toBe(
+      "\\\\non_secret=false",
+    );
 
     expect(
       redactSensitiveUiText(
