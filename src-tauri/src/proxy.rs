@@ -669,7 +669,7 @@ async fn proxy_security_gate_middleware(
     req: Request,
     next: Next,
 ) -> Response {
-    if let Some(rejection) = enforce_proxy_security_gate(
+    if let Some(mut rejection) = enforce_proxy_security_gate(
         peer_addr,
         &state,
         req.method(),
@@ -678,6 +678,9 @@ async fn proxy_security_gate_middleware(
     )
     .await
     {
+        rejection
+            .headers_mut()
+            .insert(header::CONNECTION, HeaderValue::from_static("close"));
         return rejection;
     }
 
@@ -4896,6 +4899,135 @@ mod tests {
         assert_eq!(eof_res.unwrap(), 0);
 
         handle.stop().await;
+        let _ = std::fs::remove_dir_all(&store_dir);
+    }
+
+    #[tokio::test]
+    async fn lan_security_gate_rejections_send_connection_close_and_atomic_burst_rate_limit() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let store_dir =
+            std::env::temp_dir().join(format!("aisw-conn-close-burst-{}", Uuid::new_v4()));
+        let store = Store::for_test(store_dir.clone()).unwrap();
+        let mut st = StoredState::default();
+        let listener = ProxyServerHandle::bind_loopback(0).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        st.proxy_config.port = port;
+        let runtime = Arc::new(ProxyRuntimeState::from_stored(&st, "aisw_valid".into()));
+        runtime.set_running_keys("aisw_valid".into(), sha256_secret("aisw_valid"), vec![]);
+        let lan_host_ip: Ipv4Addr = "192.168.100.1".parse().unwrap();
+        runtime.set_lan_state_force(true, port, vec![lan_host_ip], None);
+        runtime.set_status(ProxyServerState::Running, None);
+        let router_state = ProxyRouterState::new(
+            store,
+            Arc::clone(&runtime),
+            Arc::new(AppLocks::default()),
+            Arc::new(crate::models::NoopEventSink),
+        )
+        .unwrap();
+        let router = build_router(router_state.clone());
+
+        // 1. Live HTTP/1 401 rejection sends `Connection: close` and closes socket immediately.
+        let mut handle = ProxyServerHandle::spawn_with_listener_limits(
+            listener,
+            router_state,
+            ProxyServerLimits {
+                max_loopback: 16,
+                max_non_loopback: 64,
+                max_non_loopback_per_ip: MAX_NON_LOOPBACK_PER_IP_CONNECTIONS,
+                header_read_timeout: Duration::from_secs(10),
+            },
+        );
+        let mut sock = tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .unwrap();
+        let req_raw = format!(
+            "GET /v1/models HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer invalid\r\n\r\n"
+        );
+        sock.write_all(req_raw.as_bytes()).await.unwrap();
+        let mut resp_bytes = Vec::new();
+        let read_res = tokio::time::timeout(Duration::from_secs(2), sock.read_to_end(&mut resp_bytes))
+            .await
+            .expect("401 rejection must close TCP connection without waiting for header timeout");
+        assert!(read_res.is_ok());
+        let resp_text = String::from_utf8_lossy(&resp_bytes);
+        assert!(resp_text.starts_with("HTTP/1.1 401 "), "got: {resp_text}");
+        assert!(
+            resp_text.to_ascii_lowercase().contains("\r\nconnection: close\r\n"),
+            "missing Connection: close on 401 response: {resp_text}"
+        );
+        handle.stop().await;
+
+        // 2. Bounded-pool concurrent burst (40 bad requests, <= 4 concurrent <= 8 per-IP cap) yields <= 30x401 and >= 10x429, all with Connection: close.
+        let lan_peer: SocketAddr = "192.168.100.50:40000".parse().unwrap();
+        let sem = Arc::new(tokio::sync::Semaphore::new(4));
+        let mut tasks = tokio::task::JoinSet::new();
+        for _ in 0..40 {
+            let r = router.clone();
+            let s = Arc::clone(&sem);
+            tasks.spawn(async move {
+                let _permit = s.acquire_owned().await.unwrap();
+                let mut req = axum::http::Request::builder()
+                    .method("GET")
+                    .uri("/v1/models")
+                    .header(header::HOST, format!("{lan_host_ip}:{port}"))
+                    .header(header::AUTHORIZATION, "Bearer invalid")
+                    .body(Body::empty())
+                    .unwrap();
+                req.extensions_mut().insert(ConnectInfo(lan_peer));
+                r.oneshot(req).await.unwrap()
+            });
+        }
+        let mut count_401 = 0usize;
+        let mut count_429 = 0usize;
+        while let Some(res) = tasks.join_next().await {
+            let resp = res.unwrap();
+            assert_eq!(
+                resp.headers()
+                    .get(header::CONNECTION)
+                    .and_then(|v| v.to_str().ok()),
+                Some("close"),
+                "security gate rejection must carry Connection: close"
+            );
+            match resp.status() {
+                StatusCode::UNAUTHORIZED => count_401 += 1,
+                StatusCode::TOO_MANY_REQUESTS => {
+                    let retry_after: u64 = resp
+                        .headers()
+                        .get(header::RETRY_AFTER)
+                        .and_then(|v| v.to_str().ok())
+                        .and_then(|s| s.parse().ok())
+                        .unwrap_or(0);
+                    assert!((1..=60).contains(&retry_after));
+                    count_429 += 1;
+                }
+                other => panic!("unexpected status in burst test: {other}"),
+            }
+        }
+        assert!(count_401 <= 30, "expected <= 30x401, got {count_401}");
+        assert!(count_429 >= 10, "expected >= 10x429, got {count_429}");
+        assert_eq!(count_401 + count_429, 40);
+
+        // 3. Per-IP Slowloris cap drops the 9th concurrent socket while loopback stays unaffected.
+        let limiter = ConnectionLimiter::new(ProxyServerLimits::default());
+        let mut permits = Vec::new();
+        for i in 0..MAX_NON_LOOPBACK_PER_IP_CONNECTIONS {
+            let peer: SocketAddr = format!("192.168.100.60:{}", 50_000 + i).parse().unwrap();
+            permits.push(limiter.try_acquire(peer).expect("within per-IP cap"));
+        }
+        assert!(
+            limiter
+                .try_acquire("192.168.100.60:59999".parse().unwrap())
+                .is_none(),
+            "9th concurrent socket from same LAN IP must be rejected"
+        );
+        assert!(
+            limiter
+                .try_acquire("127.0.0.1:59999".parse().unwrap())
+                .is_some(),
+            "loopback must stay unaffected when a LAN IP hits its cap"
+        );
+        drop(permits);
         let _ = std::fs::remove_dir_all(&store_dir);
     }
 }

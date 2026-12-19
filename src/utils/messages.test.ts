@@ -4315,6 +4315,76 @@ describe("message catalog, error mapping, and edge helpers", () => {
         "a='line1\n{}' password=\"[REDACTED]\"token\": '[REDACTED]'s1 's2'",
         ['token": \' \''],
       ],
+      [
+        "a='line1\n{}' \"cookie: \"a ' b\" cookie: x= 's1's2",
+        "a='line1\n{}' \"cookie: \"[REDACTED]\" cookie: [REDACTED]",
+        ["s1", "s2"],
+      ],
+      [
+        "a='line1\n{}' \"set-cookie: \"a ' b\" cookie: x= ' s1's2",
+        "a='line1\n{}' \"set-cookie: \"[REDACTED]\" cookie: [REDACTED]",
+        ["s1", "s2"],
+      ],
+      [
+        "a='line1\n{}' \"cookie: {\"a\":\" ' b\"}\" cookie: x= ' s1's2",
+        "a='line1\n{}' \"cookie: [REDACTED]\" cookie: [REDACTED]",
+        ["s1", "s2"],
+      ],
+      [
+        "a='line1\n{}' \"cookie: {\"a\":\" ' b\"} cookie: x= ' s1's2",
+        "a='line1\n{}' \"cookie: [REDACTED]",
+        ["s1", "s2"],
+      ],
+      [
+        "a='line1\n{}' \"cookie: [\" ' b\"]\" cookie: x= ' s1's2",
+        "a='line1\n{}' \"cookie: [REDACTED]\" cookie: [REDACTED]",
+        ["s1", "s2"],
+      ],
+      [
+        "a='line1\n{}' cookie: { a= ' s1's2",
+        "a='line1\n{}' cookie: [REDACTED]",
+        ["s1", "s2"],
+      ],
+      [
+        "a='\"line1\n{}' x\" cookie: a=1 \" b= ' s1's2\"",
+        "a='\"line1\n{}' x\" cookie: [REDACTED]",
+        ["s1", "s2"],
+      ],
+      [
+        "a='`line1\n{}' x` cookie: a=1 ` b= ' s1's2`",
+        "a='`line1\n{}' x` cookie: [REDACTED]",
+        ["s1", "s2"],
+      ],
+      [
+        "a='\\\"line1\n{}' x\\\" cookie: a=1 \\\" b= ' s1's2\\\"",
+        "a='\\\"line1\n{}' x\\\" cookie: [REDACTED]",
+        ["s1", "s2"],
+      ],
+      [
+        "a='line1\n{}' aisw_1234567890abcdef1234567890abcdef'x cookie: a= ' s1's2",
+        "a='line1\n{}' [REDACTED_KEY]'x cookie: [REDACTED]",
+        ["1234567890abcdef1234567890abcdef", "s1", "s2"],
+      ],
+      [
+        "a='line1\n{}' eyJhbGciOiJ.eyJzdWIiOiJ.sig123'x cookie: a= ' s1's2",
+        "a='line1\n{}' [REDACTED]'x cookie: [REDACTED]",
+        ["sig123", "s1", "s2"],
+      ],
+      [
+        "a='line1\n{}' sk-proj1234567890abcdef1234'x cookie: a= ' s1's2",
+        "a='line1\n{}' [REDACTED]'x cookie: [REDACTED]",
+        ["proj1234567890abcdef1234", "s1", "s2"],
+      ],
+      [
+        "a='line1\n{}' ghp_1234567890abcdef1234567890'x cookie: a= ' s1's2",
+        "a='line1\n{}' [REDACTED]'x cookie: [REDACTED]",
+        ["1234567890abcdef1234567890", "s1", "s2"],
+      ],
+      [
+        "a='line1\n{}' ya29.a0AfH6SMBx1234567890'x cookie: a= ' s1's2",
+        "a='line1\n{}' [REDACTED]'x cookie: [REDACTED]",
+        ["a0AfH6SMBx1234567890", "s1", "s2"],
+      ],
     ];
     for (const [input, expected, forbidden] of decodedRegressionCases) {
       const out = redactSensitiveUiText(input);
@@ -4473,6 +4543,18 @@ describe("message catalog, error mapping, and edge helpers", () => {
     expect(redactSensitiveUiText(singleEmptyCookieOut)).toBe(
       singleEmptyCookieOut,
     );
+
+    for (const [pat, expectedOut] of [
+      ["cookie: x ", "a='line1\n{}' cookie: [REDACTED] "],
+      ["cookie: { ", "a='line1\n{}' cookie: [REDACTED]"],
+    ] as const) {
+      const sqCookieStress = `a='line1\n{}' ${pat.repeat(4_000)}`;
+      const sqCookieStart = performance.now();
+      const sqCookieOut = redactSensitiveUiText(sqCookieStress);
+      expect(performance.now() - sqCookieStart).toBeLessThan(STRESS_BUDGET_MS);
+      expect(sqCookieOut).toBe(expectedOut);
+      expect(redactSensitiveUiText(sqCookieOut)).toBe(sqCookieOut);
+    }
 
     expect(
       redactSensitiveUiText(
