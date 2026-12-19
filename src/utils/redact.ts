@@ -6692,6 +6692,47 @@ function isWindowsUsersBoundaryBefore(ch: string): boolean {
   );
 }
 
+function findExtendedPrefixStart(
+  input: string,
+  pos: number,
+  floor: number,
+): number | null {
+  let bsEnd = pos;
+  while (bsEnd > floor && input[bsEnd - 1] === BACKSLASH_CHAR) {
+    bsEnd -= 1;
+  }
+  if (
+    bsEnd === pos ||
+    bsEnd <= floor ||
+    (input[bsEnd - 1] !== "?" && input[bsEnd - 1] !== ".")
+  ) {
+    return null;
+  }
+  let extStart = bsEnd - 1;
+  while (extStart > floor && input[extStart - 1] === BACKSLASH_CHAR) {
+    extStart -= 1;
+  }
+  return bsEnd - 1 - extStart >= 2 ? extStart : null;
+}
+
+function isWindowsPrefixStartBoundary(
+  input: string,
+  pos: number,
+  floor: number,
+): boolean {
+  if (pos <= floor) {
+    return true;
+  }
+  const prev = input[pos - 1];
+  return (
+    isWindowsUsersBoundaryBefore(prev) ||
+    prev === ":" ||
+    prev === "[" ||
+    prev === "{" ||
+    hasAnyEscapedWsBefore(input, pos)
+  );
+}
+
 function resolveWindowsUsersPathStart(
   input: string,
   matchStart: number,
@@ -6701,13 +6742,6 @@ function resolveWindowsUsersPathStart(
   prevScanFloor: number,
 ): number | null {
   const prevCh = matchStart > 0 ? input[matchStart - 1] : "";
-  if (
-    matchStart > 0 &&
-    isAsciiAlnumChar(prevCh) &&
-    !hasAnyEscapedWsBefore(input, matchStart)
-  ) {
-    return null;
-  }
   if (matchStart === 0 || (prevCh !== BACKSLASH_CHAR && prevCh !== "/")) {
     return matchStart;
   }
@@ -6719,14 +6753,6 @@ function resolveWindowsUsersPathStart(
     if (WINDOWS_USERS_BACK_STOP_CHARS.has(ch)) {
       break;
     }
-    if (
-      ch === ":" &&
-      p + 2 < matchStart &&
-      input[p + 1] === "/" &&
-      input[p + 2] === "/"
-    ) {
-      return hasBackslashAfter ? matchStart - 1 : null;
-    }
     if (ch === BACKSLASH_CHAR) {
       let runStart = p;
       while (runStart > floor && input[runStart - 1] === BACKSLASH_CHAR) {
@@ -6736,17 +6762,9 @@ function resolveWindowsUsersPathStart(
         fallbackSlashStart = runStart;
       }
       const runLen = p - runStart + 1;
-      if (
-        runStart > floor &&
-        (input[runStart - 1] === "?" || input[runStart - 1] === ".")
-      ) {
-        let extStart = runStart - 1;
-        while (extStart > floor && input[extStart - 1] === BACKSLASH_CHAR) {
-          extStart -= 1;
-        }
-        if (runStart - 1 - extStart >= 2) {
-          return extStart;
-        }
+      const extStart = findExtendedPrefixStart(input, p + 1, floor);
+      if (extStart !== null) {
+        return extStart;
       }
       if (
         runStart >= floor + 2 &&
@@ -6754,28 +6772,22 @@ function resolveWindowsUsersPathStart(
         isAsciiAlphaCode(input.charCodeAt(runStart - 2))
       ) {
         const drivePos = runStart - 2;
-        if (
-          drivePos >= floor + 4 &&
-          (input.startsWith("\\\\?\\", drivePos - 4) ||
-            input.startsWith("\\\\.\\", drivePos - 4))
-        ) {
-          return drivePos - 4;
+        const driveExt = findExtendedPrefixStart(input, drivePos, floor);
+        if (driveExt !== null) {
+          return driveExt;
         }
         if (
-          drivePos > 0 &&
-          isAsciiAlnumChar(input[drivePos - 1]) &&
-          !hasAnyEscapedWsBefore(input, drivePos)
+          drivePos === 0 ||
+          !isAsciiAlnumChar(input[drivePos - 1]) ||
+          hasAnyEscapedWsBefore(input, drivePos)
         ) {
-          return null;
+          return drivePos;
         }
-        return drivePos;
       }
       if (runLen >= 2) {
-        const prevBeforeRun = runStart > floor ? input[runStart - 1] : "";
         if (
           !doubledBsAfter ||
-          runStart === floor ||
-          isWindowsUsersBoundaryBefore(prevBeforeRun)
+          isWindowsPrefixStartBoundary(input, runStart, floor)
         ) {
           return runStart;
         }
@@ -6784,10 +6796,7 @@ function resolveWindowsUsersPathStart(
           runStart >= floor + 2 && input[runStart - 2] === "."
             ? runStart - 2
             : runStart - 1;
-        if (
-          dotStart === floor ||
-          isWindowsUsersBoundaryBefore(input[dotStart - 1])
-        ) {
+        if (isWindowsPrefixStartBoundary(input, dotStart, floor)) {
           return dotStart;
         }
       } else if (
@@ -6801,34 +6810,35 @@ function resolveWindowsUsersPathStart(
     }
     if (ch === "/") {
       if (
+        p > floor &&
+        input[p - 1] === ":" &&
+        p + 1 < matchStart &&
+        input[p + 1] === "/"
+      ) {
+        return hasBackslashAfter ? matchStart : null;
+      }
+      if (
         p >= floor + 2 &&
         input[p - 1] === ":" &&
         isAsciiAlphaCode(input.charCodeAt(p - 2))
       ) {
         const drivePos = p - 2;
-        if (
-          drivePos >= floor + 4 &&
-          (input.startsWith("\\\\?\\", drivePos - 4) ||
-            input.startsWith("\\\\.\\", drivePos - 4))
-        ) {
-          return drivePos - 4;
+        const driveExt = findExtendedPrefixStart(input, drivePos, floor);
+        if (driveExt !== null) {
+          return driveExt;
         }
         if (
-          drivePos > 0 &&
-          isAsciiAlnumChar(input[drivePos - 1]) &&
-          !hasAnyEscapedWsBefore(input, drivePos)
+          drivePos === 0 ||
+          !isAsciiAlnumChar(input[drivePos - 1]) ||
+          hasAnyEscapedWsBefore(input, drivePos)
         ) {
-          return null;
+          return drivePos;
         }
-        return drivePos;
       }
       if (p > floor && input[p - 1] === ".") {
         const dotStart =
           p >= floor + 2 && input[p - 2] === "." ? p - 2 : p - 1;
-        if (
-          dotStart === floor ||
-          isWindowsUsersBoundaryBefore(input[dotStart - 1])
-        ) {
+        if (isWindowsPrefixStartBoundary(input, dotStart, floor)) {
           return dotStart;
         }
       }
@@ -6838,7 +6848,17 @@ function resolveWindowsUsersPathStart(
     }
     p -= 1;
   }
-  return hasBackslashAfter ? fallbackSlashStart : null;
+  if (!hasBackslashAfter) {
+    return null;
+  }
+  if (
+    fallbackSlashStart === floor ||
+    isWindowsUsersBoundaryBefore(input[fallbackSlashStart - 1]) ||
+    hasAnyEscapedWsBefore(input, fallbackSlashStart)
+  ) {
+    return fallbackSlashStart;
+  }
+  return matchStart;
 }
 
 function collectWindowsPathSpans(input: string): RedactSpan[] {
@@ -6851,6 +6871,16 @@ function collectWindowsPathSpans(input: string): RedactSpan[] {
     const matchStart = match.index;
     const bodyStart = matchStart + match[0].length;
     if (matchStart < cursor) {
+      continue;
+    }
+    const prevCh = matchStart > 0 ? input[matchStart - 1] : "";
+    if (
+      matchStart > 0 &&
+      (isAsciiAlnumChar(prevCh) || prevCh === "_") &&
+      !hasAnyEscapedWsBefore(input, matchStart)
+    ) {
+      // Early O(1) reject (e.g. `myusers\`, `old_users\`): no backward scan ran,
+      // so do NOT advance `prevScanFloor` (preserves enclosing UNC/drive root).
       continue;
     }
     const delim = match[0].slice(5);

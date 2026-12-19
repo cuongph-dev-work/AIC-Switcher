@@ -880,7 +880,7 @@ describe("message catalog, error mapping, and edge helpers", () => {
     );
 
     const noEscPath = "openC:\\Users\\Alice\\state.json";
-    expect(redactSensitiveUiText(noEscPath)).toBe(noEscPath);
+    expect(redactSensitiveUiText(noEscPath)).toBe("openC:\\[REDACTED]");
     const noEscJwt = "errneyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjMifQ.sig1234";
     expect(redactSensitiveUiText(noEscJwt)).toBe(noEscJwt);
     expect(redactSensitiveUiText("\\\\non_secret=false")).toBe(
@@ -4695,7 +4695,36 @@ describe("message catalog, error mapping, and edge helpers", () => {
       ],
       ["\\\\?\\UNC\\Users\\Alice\\state.json", "[REDACTED]"],
       ["foo\\\\server\\Users\\Alice\\state.json", "foo[REDACTED]"],
-      ["openC:\\Users\\Alice\\state.json", "openC:\\Users\\Alice\\state.json"],
+      ["openC:\\Users\\Alice\\state.json", "openC:\\[REDACTED]"],
+      ["error:\\\\fileserver\\Users\\Alice\\state.json", "error:[REDACTED]"],
+      ["key:\\\\fileserver\\Users\\Alice\\state.json", "key:[REDACTED]"],
+      ["path:\\\\fileserver\\Users\\Alice\\a.json", "path:[REDACTED]"],
+      ["file:\\\\\\\\server\\\\share\\\\Users\\\\Alice\\\\a.json", "file:[REDACTED]"],
+      ['{"p":"path:\\\\\\\\fileserver\\\\Users\\\\Alice\\\\a.json"}', '{"p":"path:[REDACTED]"}'],
+      ["path:\\Users\\Alice\\state.json", "path:\\[REDACTED]"],
+      ["error:\\Users\\Alice\\state.json", "error:\\[REDACTED]"],
+      ['foo"path:\\Users\\Alice\\a.json"', 'foo"path:\\[REDACTED]"'],
+      ['("path:\\\\fileserver\\Users\\Alice\\a.json")', '("path:[REDACTED]")'],
+      ["\\\\host\\path:\\Users\\Alice\\a.json", "[REDACTED]"],
+      ["\\\\fileserver\\myusers\\Users\\Alice\\a.json", "[REDACTED]"],
+      ["\\\\fileserver\\old_users\\Users\\Alice\\a.json", "[REDACTED]"],
+      ["\\\\?\\UNC\\srv\\myusers\\Users\\Alice\\a.json", "[REDACTED]"],
+      ["\\\\?\\UNC\\srv\\old_users\\Users\\Alice\\a.json", "[REDACTED]"],
+      ["C:\\foo\\myusers\\Users\\Alice\\a.json", "[REDACTED]"],
+      ["https://api.example.com/users\\Alice", "https://api.example.com/[REDACTED]"],
+      ["a://host/Users\\Alice", "a://host/[REDACTED]"],
+      ["a://host/users/123", "a://host/users/123"],
+      ["foo\n./Users/Alice/a.json", "foo\n[REDACTED]"],
+      ["foo\t./Users/Alice/a.json", "foo\t[REDACTED]"],
+      ["foo\r../Users/Alice/a.json", "foo\r[REDACTED]"],
+      ['{"p":"line1\\\\t./Users/Alice/a.json"}', '{"p":"line1\\\\t[REDACTED]"}'],
+      ["foo:./Users/Alice/a.json", "foo:[REDACTED]"],
+      ["[./Users/Alice/a.json]", "[[REDACTED]]"],
+      ["{./Users/Alice/a.json}", "{[REDACTED]}"],
+      ["dir/./Users/Alice/a.json", "dir/./Users/Alice/a.json"],
+      ["foo\\\\n\\\\\\\\fileserver\\\\Users\\\\Alice\\\\a.json", "foo\\\\n[REDACTED]"],
+      ['{"p":"\\\\\\\\?\\\\C:\\\\Users\\\\Alice\\\\a.json"}', '{"p":"[REDACTED]"}'],
+      ['{"p":"\\\\\\\\.\\\\C:\\\\Users\\\\Alice\\\\a.json"}', '{"p":"[REDACTED]"}'],
       [
         "https://api.example.com/users/123",
         "https://api.example.com/users/123",
@@ -4718,6 +4747,12 @@ describe("message catalog, error mapping, and edge helpers", () => {
     const uncRepeatOut = redactSensitiveUiText(uncRepeatInput);
     expect(performance.now() - uncRepeatStart).toBeLessThan(STRESS_BUDGET_MS);
     expect(uncRepeatOut).toBe("[REDACTED]".repeat(2_000));
+
+    const myUsersStressStart = performance.now();
+    const myUsersStressInput = `${"myusers\\".repeat(20_000)}\\Users\\Alice`;
+    const myUsersStressOut = redactSensitiveUiText(myUsersStressInput);
+    expect(performance.now() - myUsersStressStart).toBeLessThan(STRESS_BUDGET_MS);
+    expect(myUsersStressOut).toBe(`${"myusers\\".repeat(19_999)}myusers[REDACTED]`);
 
     expect(
       redactSensitiveUiText(
