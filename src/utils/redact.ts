@@ -6768,6 +6768,18 @@ function isSoftWindowsDelimiter(ch: string): boolean {
   );
 }
 
+function isConsumedColonPrefixAtFloor(
+  input: string,
+  floor: number,
+  cursor: number,
+): boolean {
+  if (floor !== cursor || floor <= 0 || input[floor] !== ":") {
+    return false;
+  }
+  const prev = input[floor - 1];
+  return isUriSchemeChar(prev) || prev === "_";
+}
+
 function resolveWindowsUsersPathStart(
   input: string,
   matchStart: number,
@@ -6825,20 +6837,27 @@ function resolveWindowsUsersPathStart(
           !isAsciiAlnumChar(input[drivePos - 1]) ||
           hasAnyEscapedWsBefore(input, drivePos)
         ) {
+          if (drivePos > floor && input[drivePos - 1] === BACKSLASH_CHAR) {
+            candidateStart = drivePos;
+            candidateIsWeak = false;
+            p = drivePos - 1;
+            continue;
+          }
           return drivePos;
         }
-        if (candidateStart === null || candidateIsWeak) {
+        if (
+          (candidateStart === null || candidateIsWeak) &&
+          !(skippedUrlSchemeStart >= 0 && matchPreservedMarker(input, p + 1) !== null)
+        ) {
           candidateStart = matchStart;
           candidateIsWeak = false;
         }
       }
       if (
         runStart === floor + 1 &&
-        input[floor] === ":" &&
-        floor === cursor &&
-        floor > 0 &&
-        isAsciiAlphaCode(input.charCodeAt(floor - 1)) &&
-        (candidateStart === null || candidateIsWeak)
+        isConsumedColonPrefixAtFloor(input, floor, cursor) &&
+        (candidateStart === null || candidateIsWeak) &&
+        !(skippedUrlSchemeStart >= 0 && matchPreservedMarker(input, p + 1) !== null)
       ) {
         candidateStart = matchStart;
         candidateIsWeak = false;
@@ -6972,6 +6991,17 @@ function resolveWindowsUsersPathStart(
           p = openParenStart - 1;
           continue;
         }
+        if (
+          p === floor + 1 &&
+          isConsumedColonPrefixAtFloor(input, floor, cursor) &&
+          (afterSlashes === matchStart || sawBackslashSinceMatch)
+        ) {
+          if (candidateStart === null || candidateIsWeak) {
+            candidateStart = matchStart;
+            candidateIsWeak = false;
+          }
+          break;
+        }
         if (!isDriveDoubleSlash) {
           p = schemeStart - 1;
           continue;
@@ -6992,11 +7022,17 @@ function resolveWindowsUsersPathStart(
           !isAsciiAlnumChar(input[drivePos - 1]) ||
           hasAnyEscapedWsBefore(input, drivePos)
         ) {
+          if (drivePos > floor && input[drivePos - 1] === BACKSLASH_CHAR) {
+            candidateStart = drivePos;
+            candidateIsWeak = false;
+            p = drivePos - 1;
+            continue;
+          }
           return drivePos;
         }
         if (
           (candidateStart === null || candidateIsWeak) &&
-          !(skippedUrlSchemeStart >= 0 && input.startsWith(REDACT_MARKER, p + 1))
+          !(skippedUrlSchemeStart >= 0 && matchPreservedMarker(input, p + 1) !== null)
         ) {
           candidateStart = matchStart;
           candidateIsWeak = false;
@@ -7004,11 +7040,9 @@ function resolveWindowsUsersPathStart(
       }
       if (
         p === floor + 1 &&
-        input[floor] === ":" &&
-        floor === cursor &&
-        floor > 0 &&
-        isAsciiAlphaCode(input.charCodeAt(floor - 1)) &&
-        (candidateStart === null || candidateIsWeak)
+        isConsumedColonPrefixAtFloor(input, floor, cursor) &&
+        (candidateStart === null || candidateIsWeak) &&
+        !(skippedUrlSchemeStart >= 0 && matchPreservedMarker(input, p + 1) !== null)
       ) {
         candidateStart = matchStart;
         candidateIsWeak = false;
