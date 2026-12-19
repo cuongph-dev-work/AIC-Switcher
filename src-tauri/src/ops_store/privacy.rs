@@ -2,8 +2,14 @@ use std::io;
 use std::path::Path;
 
 /// Keep journals private before SQLite can put telemetry in them.
-pub(super) fn prepare_private_file(path: &Path) -> io::Result<()> {
+pub(crate) fn prepare_private_file(path: &Path) -> io::Result<()> {
     crate::platform::filesystem::prepare_private_file(path)
+}
+
+/// Atomically creates a brand-new private regular file and returns its open `File` handle.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn create_private_new_file(path: &Path) -> io::Result<std::fs::File> {
+    crate::platform::filesystem::create_private_new_file(path)
 }
 
 #[cfg(all(test, windows))]
@@ -77,6 +83,18 @@ mod tests {
             assert_eq!(aces, "A;;FA;;;OW)(A;;FA;;;SY)");
             drop(output_guard);
         }
+
+        // Verify create_private_new_file enforces CREATE_NEW and writes via the single protected handle.
+        use std::io::Write;
+        let new_path = root.join("private-new.tmp");
+        let mut f = create_private_new_file(&new_path).unwrap();
+        f.write_all(b"secret-payload").unwrap();
+        f.sync_all().unwrap();
+        drop(f);
+        assert_eq!(std::fs::read(&new_path).unwrap(), b"secret-payload");
+        let second_err = create_private_new_file(&new_path).unwrap_err();
+        assert_eq!(second_err.kind(), io::ErrorKind::AlreadyExists);
+
         std::fs::remove_dir_all(root).unwrap();
     }
 }
@@ -104,6 +122,20 @@ mod macos_tests {
         symlink(&target, &sym).unwrap();
         let err = prepare_private_file(&sym).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+
+        use std::io::Write;
+        let new_path = root.join("private-new.tmp");
+        let mut f = create_private_new_file(&new_path).unwrap();
+        f.write_all(b"secret-payload").unwrap();
+        f.sync_all().unwrap();
+        drop(f);
+        assert_eq!(
+            std::fs::metadata(&new_path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        let second_err = create_private_new_file(&new_path).unwrap_err();
+        assert_eq!(second_err.kind(), io::ErrorKind::AlreadyExists);
+
         std::fs::remove_dir_all(root).unwrap();
     }
 }

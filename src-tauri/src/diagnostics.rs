@@ -11,7 +11,6 @@ use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
-use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -52,6 +51,7 @@ impl ProbeResult {
 
 pub struct LoopbackProbe {
     pub port: u16,
+    pub allow_lan: bool,
     pub owned: bool,
     pub models: bool,
     pub secret: String,
@@ -173,7 +173,7 @@ impl DiagnosticBackend for RealDiagnosticBackend {
                 return tokio::select! {
                     biased;
                     _=shutdown.changed()=>ProbeResult::fail(DiagnosticCode::Stopped),
-                    result=probe_loopback(probe)=>result,
+                    result=probe_loopback(&probe)=>result,
                 };
             }
             // Hold the read lock across the loopback request when sending the internal bearer key
@@ -181,22 +181,36 @@ impl DiagnosticBackend for RealDiagnosticBackend {
             let guard = handle.read().await;
             probe.owned = guard
                 .as_ref()
-                .is_some_and(|handle| handle.owns_loopback(probe.port))
+                .is_some_and(|handle| handle.owns_listener(probe.port, probe.allow_lan))
                 && runtime.is_running();
             if !probe.owned {
                 drop(guard);
                 return ProbeResult::fail(DiagnosticCode::Stopped);
             }
-            tokio::select! {
+            let result = tokio::select! {
                 biased;
-                _=shutdown.changed()=>ProbeResult::fail(DiagnosticCode::Stopped),
-                result=probe_loopback(probe)=>result,
+                _=shutdown.changed()=>return ProbeResult::fail(DiagnosticCode::Stopped),
+                result=probe_loopback(&probe)=>result,
+            };
+            if probe.models && result.code == Some(DiagnosticCode::Unauthorized) {
+                let mut latest = runtime.read_primary_secret_for_diagnostics();
+                if !latest.is_empty() && latest != probe.secret {
+                    crate::platform::vault::zeroize_string(&mut probe.secret);
+                    probe.secret = latest;
+                    return tokio::select! {
+                        biased;
+                        _=shutdown.changed()=>ProbeResult::fail(DiagnosticCode::Stopped),
+                        retry=probe_loopback(&probe)=>retry,
+                    };
+                }
+                crate::platform::vault::zeroize_string(&mut latest);
             }
+            result
         })
     }
 }
 
-async fn probe_loopback(probe: LoopbackProbe) -> ProbeResult {
+async fn probe_loopback(probe: &LoopbackProbe) -> ProbeResult {
     if !probe.owned {
         if probe.models {
             return ProbeResult::fail(DiagnosticCode::Stopped);
@@ -278,6 +292,7 @@ pub struct DiagnosticContext {
     pub setup: CliSetupInfo,
     pub profile: Option<PathBuf>,
     pub port: u16,
+    pub allow_lan: bool,
     pub owned: bool,
     pub secret: String,
     pub keychain_unauthorized: bool,
@@ -357,6 +372,7 @@ impl Diagnostics {
             DiagnosticKey::Proxy,
             backend.loopback(LoopbackProbe {
                 port: context.port,
+                allow_lan: context.allow_lan,
                 owned: context.owned,
                 models: false,
                 secret: String::new(),
@@ -369,6 +385,7 @@ impl Diagnostics {
                 DiagnosticKey::Models,
                 backend.loopback(LoopbackProbe {
                     port: context.port,
+                    allow_lan: context.allow_lan,
                     owned: true,
                     models: true,
                     secret: context.secret.clone(),
@@ -510,17 +527,13 @@ impl AppController {
             .as_ref()
             .and_then(|a| resolve_codex_config_dir(&self.store, &state, a).ok());
         let handle = self.proxy_handle.read().await;
-        let port = self.runtime.port.load(Ordering::Acquire);
+        let (allow_lan, port) = self.runtime.current_lan_target();
         let owned = handle
             .as_ref()
-            .is_some_and(|handle| handle.owns_loopback(port))
+            .is_some_and(|handle| handle.owns_listener(port, allow_lan))
             && self.runtime.is_running();
         let secret = if owned {
-            self.runtime
-                .api_key_secret
-                .read()
-                .unwrap_or_else(|e| e.into_inner())
-                .clone()
+            self.runtime.read_primary_secret_for_diagnostics()
         } else {
             String::new()
         };
@@ -549,6 +562,7 @@ impl AppController {
             setup: state.tool_setups.codex,
             profile,
             port,
+            allow_lan,
             owned,
             secret,
             keychain_unauthorized,
@@ -578,7 +592,7 @@ impl AppController {
         self.diagnostics.prepare(
             query.kind,
             account.as_ref().map(|a| a.id.as_str()),
-            self.runtime.port.load(Ordering::Acquire),
+            self.runtime.current_port(),
             Utc::now(),
         )
     }
@@ -589,6 +603,7 @@ mod tests {
     use super::*;
     use crate::models::ToolId;
     use chrono::TimeZone;
+    use std::sync::atomic::Ordering;
 
     #[tokio::test]
     async fn diagnostics_loopback_checks_are_bounded_and_never_send_keys_without_ownership() {
@@ -628,24 +643,27 @@ mod tests {
         let server = tokio::spawn(async move {
             axum::serve(listener, router).await.unwrap();
         });
-        let invalid = probe_loopback(LoopbackProbe {
+        let invalid = probe_loopback(&LoopbackProbe {
             port,
+            allow_lan: false,
             owned: true,
             models: false,
             secret: String::new(),
         })
         .await;
         assert_eq!(invalid.code, Some(DiagnosticCode::Invalid));
-        let failure = probe_loopback(LoopbackProbe {
+        let failure = probe_loopback(&LoopbackProbe {
             port,
+            allow_lan: false,
             owned: true,
             models: true,
             secret: "CANARY_LOCAL_KEY".into(),
         })
         .await;
         assert_eq!(failure.code, Some(DiagnosticCode::Unreachable));
-        let blocked = probe_loopback(LoopbackProbe {
+        let blocked = probe_loopback(&LoopbackProbe {
             port,
+            allow_lan: false,
             owned: false,
             models: true,
             secret: "CANARY_LOCAL_KEY".into(),
@@ -662,6 +680,7 @@ mod tests {
         let rejected = guarded
             .loopback(LoopbackProbe {
                 port,
+                allow_lan: false,
                 owned: true,
                 models: true,
                 secret: "CANARY_LOCAL_KEY".into(),
@@ -735,6 +754,7 @@ mod tests {
             setup: CliSetupInfo::empty(ToolId::Codex),
             profile: None,
             port: 8783,
+            allow_lan: false,
             owned: true,
             secret: "CANARY_SECRET".into(),
             keychain_unauthorized: false,
@@ -756,6 +776,7 @@ mod tests {
             setup: CliSetupInfo::empty(ToolId::Codex),
             profile: None,
             port: 8783,
+            allow_lan: false,
             owned: false,
             secret: String::new(),
             keychain_unauthorized: false,
@@ -856,36 +877,76 @@ mod tests {
             .contains("No fresh"));
     }
 
+    #[tokio::test]
+    async fn diagnostics_retries_models_once_when_primary_key_rotates_in_ram() {
+        let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let mut st = crate::store::StoredState::default();
+        st.proxy_config.port = port;
+        let runtime = Arc::new(crate::runtime::ProxyRuntimeState::from_stored(
+            &st,
+            "CANARY_NEW_KEY".into(),
+        ));
+        runtime.set_lan_state_force(false, port, Vec::new(), None);
+        runtime.set_status(crate::models::ProxyServerState::Running, None);
+        let temp_dir = std::env::temp_dir().join(format!("aisw-diag-retry-{}", uuid::Uuid::new_v4()));
+        let handle = crate::proxy::ProxyServerHandle::spawn_with_listener(
+            listener,
+            crate::proxy::ProxyRouterState::new(
+                crate::store::Store::for_test(temp_dir.clone()).unwrap(),
+                Arc::clone(&runtime),
+                Arc::new(crate::runtime::AppLocks::default()),
+                Arc::new(crate::models::NoopEventSink),
+            )
+            .unwrap(),
+        );
+        let handle_lock = Arc::new(tokio::sync::RwLock::new(Some(handle)));
+        let backend = RealDiagnosticBackend::new(Arc::clone(&handle_lock), runtime);
+        let res = backend
+            .loopback(LoopbackProbe {
+                port,
+                allow_lan: false,
+                owned: true,
+                models: true,
+                secret: "CANARY_OLD_KEY".into(),
+            })
+            .await;
+        assert_eq!(res.status, DiagnosticStatus::Pass);
+        let stopped = handle_lock.write().await.take();
+        if let Some(mut h) = stopped {
+            h.stop().await;
+        }
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
     #[cfg(target_os = "macos")]
     #[tokio::test]
     async fn diagnostics_models_step_reports_unauthorized_when_keychain_locked() {
         use crate::app_state::ProxyKeyVaultBackend;
-        use crate::models::{ErrorCode, ErrorPayload};
-        use crate::platform::vault::{ProxyKeyLoaded, RotatedProxyKey};
+        use crate::models::{ErrorCode, ErrorPayload, ProxyApiKeyMeta};
+        use crate::platform::vault::StartProxyKeysOutcome;
         use crate::store::Store;
 
         struct LockedVault;
         impl ProxyKeyVaultBackend for LockedVault {
-            fn load_or_init(&self, _store: &Store) -> Result<ProxyKeyLoaded, ErrorPayload> {
-                Err(ErrorPayload::new(
-                    ErrorCode::ErrCredentialStore,
-                    "Apple Keychain is locked",
-                ))
-            }
             fn read(&self, _store: &Store) -> Result<String, ErrorPayload> {
                 Err(ErrorPayload::new(
                     ErrorCode::ErrCredentialStore,
                     "Apple Keychain is locked",
                 ))
             }
-            fn rotate(&self, _store: &Store) -> Result<RotatedProxyKey, ErrorPayload> {
+            fn load_keys_for_start(
+                &self,
+                _store: &Store,
+                _allow_init_primary: bool,
+                _configured_extra_keys: &[ProxyApiKeyMeta],
+            ) -> Result<StartProxyKeysOutcome, ErrorPayload> {
                 Err(ErrorPayload::new(
                     ErrorCode::ErrCredentialStore,
                     "Apple Keychain is locked",
                 ))
-            }
-            fn restore(&self, _store: &Store, _prev: Option<&[u8]>) -> Result<(), ErrorPayload> {
-                Ok(())
             }
         }
 
@@ -897,6 +958,7 @@ mod tests {
                     setup: CliSetupInfo::empty(ToolId::Codex),
                     profile: None,
                     port: 8783,
+                    allow_lan: false,
                     owned: false,
                     secret: String::new(),
                     keychain_unauthorized: true,

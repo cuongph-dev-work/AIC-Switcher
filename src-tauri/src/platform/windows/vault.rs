@@ -1,17 +1,25 @@
-use crate::models::{ErrorCode, ErrorPayload, DEFAULT_KEY_PREFIX, MSG20_NOT_FOUND};
+use crate::models::{ErrorPayload, ProxyApiKeyMeta};
+pub use crate::platform::proxy_vault::{
+    generate_proxy_key_id, generate_strict_proxy_secret, sha256_secret, BootKeysSyncOutcome,
+    CreateExtraKeyTxOutcome, DeleteExtraKeyTxOutcome, ExtraKeyStoreFile,
+    RotatePrimaryKeyTxOutcome, StartProxyKeysOutcome, VaultTxFailure,
+};
+use crate::platform::proxy_vault::{
+    create_extra_key_tx_default, delete_extra_key_tx_default, load_extra_key_hash_locked_with,
+    load_keys_for_start_locked_with, read_extra_keys_store_strict_with, read_proxy_key_with,
+    recompute_extra_key_warning_locked_with, reveal_extra_key_locked_with,
+    rotate_primary_key_tx_default, sync_boot_state_and_keys_tx_with, ProxyKeyBackend,
+};
 pub use crate::platform::types::{
     zeroize_bytes, zeroize_string, zeroize_vec, ProxyKeyLoaded, RotatedProxyKey,
     WinCredentialRecord,
 };
-use crate::platform::types::{
-    cred_err, extract_key_last4, generate_proxy_secret, is_valid_proxy_secret,
-    ANTIGRAVITY_CRED_TARGET,
-};
-use crate::store::{atomic_write_bytes, read_file_bytes_retry, Store};
+use crate::platform::types::{cred_err, ANTIGRAVITY_CRED_TARGET};
+use crate::store::{atomic_write_bytes, atomic_write_private_bytes, read_file_bytes_retry, Store};
 use std::fs;
 use std::io::ErrorKind;
+use std::path::Path;
 use std::ptr;
-use std::sync::Mutex;
 use windows_sys::Win32::Foundation::{GetLastError, LocalFree, ERROR_NOT_FOUND, FILETIME, HLOCAL};
 use windows_sys::Win32::Security::Credentials::{
     CredDeleteW, CredFree, CredReadW, CredWriteW, CREDENTIALW, CRED_PERSIST_LOCAL_MACHINE,
@@ -20,8 +28,6 @@ use windows_sys::Win32::Security::Credentials::{
 use windows_sys::Win32::Security::Cryptography::{
     CryptProtectData, CryptUnprotectData, CRYPTPROTECT_UI_FORBIDDEN, CRYPT_INTEGER_BLOB,
 };
-
-static PROXY_KEY_LOCK: Mutex<()> = Mutex::new(());
 
 struct LocalFreeGuard {
     ptr: *mut u8,
@@ -154,97 +160,139 @@ pub fn dpapi_decrypt(cipher: &[u8]) -> Result<Vec<u8>, ErrorPayload> {
     Ok(plain)
 }
 
-fn decrypt_proxy_secret_bytes(cipher: &[u8]) -> Result<String, ErrorPayload> {
-    let mut plain = dpapi_decrypt(cipher)?;
-    let utf8_res = std::str::from_utf8(&plain)
-        .map(str::to_string)
-        .map_err(|_| cred_err());
-    zeroize_vec(&mut plain);
-    let mut secret = utf8_res?;
-    if !is_valid_proxy_secret(&secret) {
-        zeroize_string(&mut secret);
-        return Err(cred_err());
+fn restore_dpapi_file_bytes(path: &Path, previous_cipher: Option<&[u8]>) -> Result<(), ErrorPayload> {
+    match previous_cipher {
+        Some(bytes) => atomic_write_private_bytes(path, bytes).map_err(|_| cred_err()),
+        None => match fs::remove_file(path) {
+            Ok(()) => Ok(()),
+            Err(err) if err.kind() == ErrorKind::NotFound => Ok(()),
+            Err(_) => Err(cred_err()),
+        },
     }
-    Ok(secret)
 }
 
+struct WinDpapiBackend;
+
+impl ProxyKeyBackend for WinDpapiBackend {
+    fn read_primary_raw(&self, store: &Store) -> Result<Option<Vec<u8>>, ErrorPayload> {
+        read_file_bytes_retry(&store.proxy_key_path()).map_err(|_| cred_err())
+    }
+
+    fn write_primary_plain(&self, store: &Store, plain: &[u8]) -> Result<(), ErrorPayload> {
+        let cipher = dpapi_encrypt(plain)?;
+        atomic_write_private_bytes(&store.proxy_key_path(), &cipher).map_err(|_| cred_err())
+    }
+
+    fn decrypt_primary_raw(&self, raw: &[u8]) -> Result<Vec<u8>, ErrorPayload> {
+        dpapi_decrypt(raw)
+    }
+
+    fn restore_primary_raw(&self, store: &Store, prev: Option<&[u8]>) -> Result<(), ErrorPayload> {
+        restore_dpapi_file_bytes(&store.proxy_key_path(), prev)
+    }
+
+    fn read_extra_raw(&self, store: &Store) -> Result<Option<Vec<u8>>, ErrorPayload> {
+        read_file_bytes_retry(&store.proxy_keys_path()).map_err(|_| cred_err())
+    }
+
+    fn write_extra_plain(&self, store: &Store, plain: &[u8]) -> Result<(), ErrorPayload> {
+        let cipher = dpapi_encrypt(plain)?;
+        atomic_write_private_bytes(&store.proxy_keys_path(), &cipher).map_err(|_| cred_err())
+    }
+
+    fn decrypt_extra_raw(&self, raw: &[u8]) -> Result<Vec<u8>, ErrorPayload> {
+        dpapi_decrypt(raw)
+    }
+
+    fn restore_extra_raw(&self, store: &Store, prev: Option<&[u8]>) -> Result<(), ErrorPayload> {
+        restore_dpapi_file_bytes(&store.proxy_keys_path(), prev)
+    }
+}
+
+pub fn read_extra_keys_store_strict(cipher: &[u8]) -> Result<ExtraKeyStoreFile, ErrorPayload> {
+    read_extra_keys_store_strict_with(&WinDpapiBackend, cipher)
+}
+
+#[cfg(test)]
 pub fn load_or_init_proxy_key(store: &Store) -> Result<ProxyKeyLoaded, ErrorPayload> {
-    let _guard = PROXY_KEY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let path = store.proxy_key_path();
-    let secret = match read_file_bytes_retry(&path).map_err(|_| cred_err())? {
-        Some(cipher) => decrypt_proxy_secret_bytes(&cipher)?,
-        None => {
-            let mut secret = generate_proxy_secret();
-            let cipher = match dpapi_encrypt(secret.as_bytes()) {
-                Ok(c) => c,
-                Err(err) => {
-                    zeroize_string(&mut secret);
-                    return Err(err);
-                }
-            };
-            if atomic_write_bytes(&path, &cipher).is_err() {
-                zeroize_string(&mut secret);
-                return Err(cred_err());
-            }
-            secret
-        }
-    };
-    Ok(ProxyKeyLoaded {
-        key_last4: extract_key_last4(&secret),
-        key_prefix: DEFAULT_KEY_PREFIX.to_string(),
-        secret,
-    })
+    crate::platform::proxy_vault::load_or_init_proxy_key_with(&WinDpapiBackend, store)
+}
+
+pub fn sync_boot_state_and_keys_tx(
+    store: &Store,
+    allow_create_primary: bool,
+) -> Result<BootKeysSyncOutcome, ErrorPayload> {
+    sync_boot_state_and_keys_tx_with(&WinDpapiBackend, store, allow_create_primary)
+}
+
+pub fn load_keys_for_start_locked(
+    store: &Store,
+    allow_init_primary: bool,
+    configured_extra_keys: &[ProxyApiKeyMeta],
+) -> Result<StartProxyKeysOutcome, ErrorPayload> {
+    load_keys_for_start_locked_with(
+        &WinDpapiBackend,
+        store,
+        allow_init_primary,
+        configured_extra_keys,
+    )
+}
+
+pub fn recompute_extra_key_warning_locked(
+    store: &Store,
+    configured_extra_keys: &[ProxyApiKeyMeta],
+) -> bool {
+    recompute_extra_key_warning_locked_with(&WinDpapiBackend, store, configured_extra_keys)
 }
 
 pub fn read_proxy_key(store: &Store) -> Result<String, ErrorPayload> {
-    let _guard = PROXY_KEY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let path = store.proxy_key_path();
-    match read_file_bytes_retry(&path).map_err(|_| cred_err())? {
-        Some(cipher) => decrypt_proxy_secret_bytes(&cipher),
-        None => Err(ErrorPayload::new(ErrorCode::ErrNotFound, MSG20_NOT_FOUND)),
-    }
+    read_proxy_key_with(&WinDpapiBackend, store)
 }
 
+#[cfg(test)]
 pub fn rotate_proxy_key(store: &Store) -> Result<RotatedProxyKey, ErrorPayload> {
-    let _guard = PROXY_KEY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let path = store.proxy_key_path();
-    let previous_cipher_bytes = read_file_bytes_retry(&path).map_err(|_| cred_err())?;
-
-    let mut secret = generate_proxy_secret();
-    let cipher = match dpapi_encrypt(secret.as_bytes()) {
-        Ok(c) => c,
-        Err(err) => {
-            zeroize_string(&mut secret);
-            return Err(err);
-        }
-    };
-    if atomic_write_bytes(&path, &cipher).is_err() {
-        zeroize_string(&mut secret);
-        return Err(cred_err());
-    }
-
-    Ok(RotatedProxyKey {
-        key_last4: extract_key_last4(&secret),
-        key_prefix: DEFAULT_KEY_PREFIX.to_string(),
-        secret,
-        previous_cipher_bytes,
-    })
+    crate::platform::proxy_vault::rotate_proxy_key_with(&WinDpapiBackend, store)
 }
 
+#[cfg(test)]
 pub fn restore_proxy_key_bytes(
     store: &Store,
     previous_cipher_bytes: Option<&[u8]>,
 ) -> Result<(), ErrorPayload> {
-    let _guard = PROXY_KEY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let path = store.proxy_key_path();
-    match previous_cipher_bytes {
-        Some(bytes) => atomic_write_bytes(&path, bytes).map_err(|_| cred_err()),
-        None => match fs::remove_file(&path) {
-            Ok(()) => Ok(()),
-            Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
-            Err(_) => Err(cred_err()),
-        },
-    }
+    crate::platform::proxy_vault::restore_proxy_key_bytes_with(
+        &WinDpapiBackend,
+        store,
+        previous_cipher_bytes,
+    )
+}
+
+pub fn rotate_primary_key_tx(store: &Store) -> Result<RotatePrimaryKeyTxOutcome, VaultTxFailure> {
+    rotate_primary_key_tx_default(&WinDpapiBackend, store)
+}
+
+pub fn create_extra_key_tx(
+    store: &Store,
+    clean_name: &str,
+) -> Result<CreateExtraKeyTxOutcome, VaultTxFailure> {
+    create_extra_key_tx_default(&WinDpapiBackend, store, clean_name)
+}
+
+pub fn delete_extra_key_tx(
+    store: &Store,
+    key_id: &str,
+) -> Result<DeleteExtraKeyTxOutcome, VaultTxFailure> {
+    delete_extra_key_tx_default(&WinDpapiBackend, store, key_id)
+}
+
+pub fn reveal_extra_key_locked(store: &Store, key_id: &str) -> Result<String, ErrorPayload> {
+    reveal_extra_key_locked_with(&WinDpapiBackend, store, key_id)
+}
+
+pub fn load_extra_key_hash_locked(
+    store: &Store,
+    key_id: &str,
+) -> Result<[u8; 32], ErrorPayload> {
+    load_extra_key_hash_locked_with(&WinDpapiBackend, store, key_id)
 }
 
 fn cred_read_target(target: &str) -> Result<Option<WinCredentialRecord>, ErrorPayload> {
@@ -284,6 +332,7 @@ fn cred_read_target(target: &str) -> Result<Option<WinCredentialRecord>, ErrorPa
 }
 
 fn cred_write_target(target: &str, record: &WinCredentialRecord) -> Result<(), ErrorPayload> {
+    // Always enforce the caller-supplied target and CRED_TYPE_GENERIC regardless of record metadata.
     let target_w = str_to_wide_null(target);
     let user_w = record.user_name.as_deref().map(str_to_wide_null);
     let blob_size = u32::try_from(record.credential_blob.len()).map_err(|_| cred_err())?;
@@ -377,8 +426,23 @@ pub fn load_agy_cred_dpapi(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::models::{
+        is_valid_strict_proxy_secret, ErrorCode, MAX_PROXY_EXTRA_KEYS, MSG17_CREDENTIAL_STORE,
+        MSG34_MAX_PROXY_EXTRA_KEYS,
+    };
+    use crate::platform::proxy_vault::{
+        create_extra_key_tx_with, rotate_primary_key_tx_with, CreateStateErr,
+    };
+    use std::collections::HashMap;
     use std::path::PathBuf;
     use uuid::Uuid;
+
+    fn encrypt_extra_keys_store(store_file: &ExtraKeyStoreFile) -> Result<Vec<u8>, ErrorPayload> {
+        let mut plain = serde_json::to_vec(store_file).map_err(|_| cred_err())?;
+        let encrypted = dpapi_encrypt(&plain);
+        zeroize_vec(&mut plain);
+        encrypted
+    }
 
     fn temp_store(tag: &str) -> (PathBuf, Store) {
         let dir = std::env::temp_dir().join(format!("aisw-vault-{tag}-{}", Uuid::new_v4()));
@@ -438,6 +502,7 @@ mod tests {
         restore_proxy_key_bytes(&store, rotated.previous_cipher_bytes.as_deref()).unwrap();
         assert_eq!(read_proxy_key(&store).unwrap(), init.secret);
 
+        // Corrupt proxy-key.dpapi must still allow rotate_proxy_key to recover.
         fs::write(store.proxy_key_path(), b"corrupt-bytes").unwrap();
         assert_eq!(
             load_or_init_proxy_key(&store).unwrap_err().code,
@@ -463,9 +528,11 @@ mod tests {
         let loaded = load_agy_cred_dpapi(&store, "agy_deadbeef").unwrap();
         assert_eq!(loaded, rec);
 
+        // Path traversal in account_id must be rejected.
         let bad = save_agy_cred_dpapi(&store, "../evil", &rec).unwrap_err();
         assert_eq!(bad.code, ErrorCode::ErrValidation);
 
+        // Win32 Credential Manager roundtrip on isolated test target.
         let test_target = format!("aisw-test:cred-{}", Uuid::new_v4());
         assert!(cred_read_target(&test_target).unwrap().is_none());
         let win_rec = WinCredentialRecord {
@@ -480,6 +547,7 @@ mod tests {
         assert_eq!(read_back, win_rec);
         cred_delete_target(&test_target).unwrap();
         assert!(cred_read_target(&test_target).unwrap().is_none());
+        // Deleting missing target is idempotent.
         cred_delete_target(&test_target).unwrap();
 
         let _ = fs::remove_dir_all(&dir);
@@ -495,6 +563,7 @@ mod tests {
         let loaded_dbg = format!("{loaded:?}");
         assert!(loaded_dbg.contains("[REDACTED]"));
         assert!(!loaded_dbg.contains("VerySecretTokenValue"));
+        assert!(!loaded_dbg.contains("7890"));
 
         let rotated = RotatedProxyKey {
             secret: "aisw_RotatedSecretTokenValue987654".into(),
@@ -517,6 +586,7 @@ mod tests {
         assert!(cred_dbg.contains("[REDACTED]"));
         assert!(!cred_dbg.contains("115, 117, 112"));
 
+        // Forged target_name / cred_type inside record must be ignored by cred_write_target.
         let real_target = format!("aisw-test:enforced-{}", Uuid::new_v4());
         let forged_target = format!("aisw-test:forged-{}", Uuid::new_v4());
         struct CredCleanup(String);
@@ -542,6 +612,7 @@ mod tests {
         assert_eq!(stored.cred_type, CRED_TYPE_GENERIC);
         assert_eq!(stored.credential_blob, b"opaque-payload");
 
+        // Whitespace or control characters inside decrypted proxy secret must be rejected.
         let (dir, store) = temp_store("bad-secret-ws");
         for bad_secret in ["aisw_abcd efgh1234", "aisw_abcd\nefgh1234", "aisw_abcd\x1b[31m"] {
             let cipher = dpapi_encrypt(bad_secret.as_bytes()).unwrap();
@@ -550,6 +621,7 @@ mod tests {
             assert_eq!(err.code, ErrorCode::ErrCredentialStore);
         }
 
+        // rotate_proxy_key must propagate non-NotFound fs::read errors rather than swallowing them.
         let _ = fs::remove_file(store.proxy_key_path());
         fs::create_dir_all(store.proxy_key_path()).unwrap();
         let rot_err = rotate_proxy_key(&store).unwrap_err();
@@ -605,6 +677,227 @@ mod tests {
         }
         let final_key = read_proxy_key(&store).unwrap();
         assert!(final_key.starts_with("aisw_"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn extra_key_store_strict_parsing_create_reveal_delete_and_orphan_rules() {
+        let (dir, store) = temp_store("extra-keys-crud");
+
+        let boot_fresh = sync_boot_state_and_keys_tx(&store, true).unwrap();
+        assert!(boot_fresh.proxy_key_ok);
+        assert!(!boot_fresh.proxy_key_warning);
+        assert!(!boot_fresh.extra_key_warning);
+
+        let created = create_extra_key_tx(&store, "MacBook Pro").unwrap();
+        assert!(is_valid_strict_proxy_secret(&created.secret));
+        assert_eq!(created.key.name, "MacBook Pro");
+        assert!(created.key.enabled);
+        assert!(!created.extra_key_warning);
+        assert_eq!(created.key_hash, sha256_secret(&created.secret));
+
+        let revealed = reveal_extra_key_locked(&store, &created.key.id).unwrap();
+        assert_eq!(revealed, created.secret);
+        let hash = load_extra_key_hash_locked(&store, &created.key.id).unwrap();
+        assert_eq!(hash, created.key_hash);
+
+        let started = load_keys_for_start_locked(
+            &store,
+            false,
+            &created.snapshot_state.proxy_config.extra_keys,
+        )
+        .unwrap();
+        assert!(!started.extra_key_warning);
+        assert_eq!(started.extra_hashes.len(), 1);
+        assert_eq!(started.extra_hashes[0].0, created.key.id);
+
+        for bad_json in [
+            r#"{"version":1,"secrets":{},"unknown":1}"#,
+            r#"{"secrets":{}}"#,
+            r#"{"version":1}"#,
+            r#"{"version":2,"secrets":{}}"#,
+            r#"{"version":1,"secrets":{"not_pkey":"aisw_12345678901234567890123456789012"}}"#,
+            r#"{"version":1,"secrets":{"pkey_0123abcd":123}}"#,
+        ] {
+            let cipher = dpapi_encrypt(bad_json.as_bytes()).unwrap();
+            assert_eq!(
+                read_extra_keys_store_strict(&cipher).unwrap_err().code,
+                ErrorCode::ErrCredentialStore
+            );
+        }
+
+        let deleted = delete_extra_key_tx(&store, &created.key.id).unwrap();
+        assert!(deleted.snapshot_state.proxy_config.extra_keys.is_empty());
+        assert!(!deleted.extra_key_warning);
+        assert_eq!(
+            reveal_extra_key_locked(&store, &created.key.id)
+                .unwrap_err()
+                .code,
+            ErrorCode::ErrNotFound
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn extra_key_store_handles_corrupt_entries_orphans_cap_and_rollbacks() {
+        let (dir, store) = temp_store("extra-keys-edge");
+        let valid_secret = format!("aisw_{}", "Ab12Cd34Ef56Gh78Ij90Kl12Mn34Op56");
+
+        // Corrupt existing DPAPI store blocks CMD-37 overwrite.
+        atomic_write_private_bytes(&store.proxy_keys_path(), b"corrupt-bytes").unwrap();
+        let create_corrupt = create_extra_key_tx(&store, "Blocked").unwrap_err();
+        assert_eq!(create_corrupt.error.code, ErrorCode::ErrCredentialStore);
+        assert!(!create_corrupt.double_fault);
+        assert_eq!(fs::read(store.proxy_keys_path()).unwrap(), b"corrupt-bytes");
+
+        // Orphan entry with bad secret is ignored by read path (no MSG35), yet blocks CMD-37 write.
+        let store_with_orphan = ExtraKeyStoreFile {
+            version: 1,
+            secrets: HashMap::from([("pkey_deadbeef".to_string(), "aisw_short".to_string())]),
+        };
+        let cipher_orphan = encrypt_extra_keys_store(&store_with_orphan).unwrap();
+        atomic_write_private_bytes(&store.proxy_keys_path(), &cipher_orphan).unwrap();
+        assert!(!recompute_extra_key_warning_locked(&store, &[]));
+        let create_bad_existing = create_extra_key_tx(&store, "StillBlocked").unwrap_err();
+        assert_eq!(create_bad_existing.error.code, ErrorCode::ErrCredentialStore);
+
+        // Clean store: test CMD-41 deleting a bad target key when another remaining key is valid.
+        let clean_id = "pkey_11112222".to_string();
+        let bad_target_id = "pkey_33334444".to_string();
+        store
+            .update_state(|st| {
+                st.proxy_config.extra_keys = vec![
+                    ProxyApiKeyMeta {
+                        id: clean_id.clone(),
+                        name: "Clean".into(),
+                        key_prefix: "aisw_".into(),
+                        key_last4: "Op56".into(),
+                        enabled: true,
+                        created_at: "2026-12-18T00:00:00+00:00".into(),
+                        last_used_at: None,
+                    },
+                    ProxyApiKeyMeta {
+                        id: bad_target_id.clone(),
+                        name: "CorruptSecret".into(),
+                        key_prefix: "aisw_".into(),
+                        key_last4: "1234".into(),
+                        enabled: true,
+                        created_at: "2026-12-18T00:00:00+00:00".into(),
+                        last_used_at: None,
+                    },
+                ];
+                Ok(())
+            })
+            .unwrap();
+        let store_mixed = ExtraKeyStoreFile {
+            version: 1,
+            secrets: HashMap::from([
+                (clean_id.clone(), valid_secret.clone()),
+                (bad_target_id.clone(), "bad-format".to_string()),
+            ]),
+        };
+        let cipher_mixed = encrypt_extra_keys_store(&store_mixed).unwrap();
+        atomic_write_private_bytes(&store.proxy_keys_path(), &cipher_mixed).unwrap();
+
+        let boot = sync_boot_state_and_keys_tx(&store, true).unwrap();
+        assert!(boot.extra_key_warning);
+        let del_bad = delete_extra_key_tx(&store, &bad_target_id).unwrap();
+        assert!(!del_bad.extra_key_warning);
+        assert_eq!(del_bad.snapshot_state.proxy_config.extra_keys.len(), 1);
+
+        // State write rollback test for create_extra_key_tx (clean MSG40 rollback).
+        let before_bytes = fs::read(store.proxy_keys_path()).unwrap();
+        let rollback_err =
+            create_extra_key_tx_with(&WinDpapiBackend, &store, "RollbackMe", &|_, _| {
+                Err(CreateStateErr::Io(
+                    r"C:\Users\Alice\state.json: Access denied".into(),
+                ))
+            })
+            .unwrap_err();
+        assert!(!rollback_err.double_fault);
+        assert_eq!(rollback_err.error.code, ErrorCode::ErrUpstream);
+        assert!(!rollback_err.error.message.contains("Alice"));
+        assert_eq!(fs::read(store.proxy_keys_path()).unwrap(), before_bytes);
+
+        // State write HitCap rollback test -> ERR_CONFLICT MSG34.
+        let cap_err = create_extra_key_tx_with(&WinDpapiBackend, &store, "AtCap", &|_, _| {
+            Err(CreateStateErr::HitCap)
+        })
+        .unwrap_err();
+        assert!(!cap_err.double_fault);
+        assert_eq!(cap_err.error.code, ErrorCode::ErrConflict);
+        assert_eq!(cap_err.error.message, MSG34_MAX_PROXY_EXTRA_KEYS);
+        assert_eq!(fs::read(store.proxy_keys_path()).unwrap(), before_bytes);
+
+        // State.json already containing 20 extraKeys rejects create_extra_key_tx cleanly before touching DPAPI.
+        let cap_dir = dir.join("cap-20");
+        let cap_store = Store::for_test(cap_dir).unwrap();
+        cap_store
+            .update_state(|st| {
+                st.proxy_config.extra_keys = (0..MAX_PROXY_EXTRA_KEYS)
+                    .map(|i| ProxyApiKeyMeta {
+                        id: format!("pkey_{i:08x}"),
+                        name: format!("Key {i}"),
+                        key_prefix: "aisw_".into(),
+                        key_last4: "Ab12".into(),
+                        enabled: true,
+                        created_at: "2026-12-18T00:00:00+00:00".into(),
+                        last_used_at: None,
+                    })
+                    .collect();
+                Ok(())
+            })
+            .unwrap();
+        let cap_real_err = create_extra_key_tx(&cap_store, "Key 21").unwrap_err();
+        assert!(!cap_real_err.double_fault);
+        assert_eq!(cap_real_err.error.code, ErrorCode::ErrConflict);
+        assert_eq!(cap_real_err.error.message, MSG34_MAX_PROXY_EXTRA_KEYS);
+        assert!(!cap_store.proxy_keys_path().exists());
+
+        // Rotate primary key TX clean rollback vs corrupt pre-existing file recovery.
+        atomic_write_private_bytes(&store.proxy_key_path(), b"corrupt-primary").unwrap();
+        let rot_fail = rotate_primary_key_tx_with(&WinDpapiBackend, &store, &|_, _, _| {
+            Err(r"C:\Users\Alice\state.json: failed".into())
+        })
+        .unwrap_err();
+        assert!(!rot_fail.double_fault);
+        assert_eq!(rot_fail.error.code, ErrorCode::ErrUpstream);
+        assert_eq!(fs::read(store.proxy_key_path()).unwrap(), b"corrupt-primary");
+
+        // Double-fault when DPAPI file path cannot be restored.
+        let df_dir = dir.join("df");
+        let df_store = Store::for_test(df_dir.clone()).unwrap();
+        let rot_df = rotate_primary_key_tx_with(&WinDpapiBackend, &df_store, &|st, _, _| {
+            let _ = fs::remove_file(st.proxy_key_path());
+            let _ = fs::create_dir_all(st.proxy_key_path());
+            Err("disk error".into())
+        })
+        .unwrap_err();
+        assert!(rot_df.double_fault);
+        assert_eq!(rot_df.error.code, ErrorCode::ErrCredentialStore);
+        assert_eq!(rot_df.error.message, MSG17_CREDENTIAL_STORE);
+
+        // Reload after removing primary key with allow_create=false keeps warning=true & does not regenerate.
+        let no_regen_store_dir = dir.join("no-regen");
+        let no_regen_store = Store::for_test(no_regen_store_dir).unwrap();
+        let no_regen = sync_boot_state_and_keys_tx(&no_regen_store, false).unwrap();
+        assert!(!no_regen.proxy_key_ok);
+        assert!(no_regen.proxy_key_warning);
+        assert!(!no_regen_store.proxy_key_path().exists());
+
+        // Initializing primary key via load_keys_for_start_locked(..., true, ...) syncs keyPrefix/keyLast4 to state.json.
+        let start_sync = load_keys_for_start_locked(&no_regen_store, true, &[]).unwrap();
+        let synced_state = no_regen_store.load_state_resilient().unwrap().state;
+        assert_eq!(
+            synced_state.proxy_config.key_prefix,
+            start_sync.primary_key_prefix
+        );
+        assert_eq!(
+            synced_state.proxy_config.key_last4,
+            start_sync.primary_key_last4
+        );
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

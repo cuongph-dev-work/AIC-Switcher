@@ -112,6 +112,41 @@ pub fn prepare_private_file(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
+pub fn create_private_new_file(path: &Path) -> io::Result<File> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() && !parent.exists() {
+            ensure_private_dir(parent)?;
+        }
+    }
+    let file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(path)
+        .map_err(map_symlink_io_error)?;
+
+    let fd = file.as_raw_fd();
+    let mut stat: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstat(fd, &mut stat) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if (stat.st_mode & libc::S_IFMT) != libc::S_IFREG {
+        return Err(io::Error::new(
+            ErrorKind::PermissionDenied,
+            "Invalid private file type",
+        ));
+    }
+    if unsafe { libc::fchmod(fd, 0o600) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(file)
+}
+
+pub fn atomic_write_private_bytes(path: &Path, bytes: &[u8]) -> Result<()> {
+    atomic_write_bytes(path, bytes)
+}
+
 pub fn open_private_append_file(path: &Path) -> io::Result<File> {
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {

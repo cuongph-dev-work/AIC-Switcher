@@ -1,5 +1,5 @@
 #[cfg(not(target_os = "macos"))]
-use crate::models::MSG17_CREDENTIAL_STORE;
+use crate::models::{MSG17_CREDENTIAL_STORE, MSG35_EXTRA_KEY_STORE};
 use crate::models::{ErrorCode, ErrorPayload, ToolId, DEFAULT_KEY_PREFIX};
 use crate::redact::redact_and_truncate;
 use rand::distributions::{Alphanumeric, DistString};
@@ -16,6 +16,7 @@ use std::time::{Duration, SystemTime};
 pub const ANTIGRAVITY_CRED_TARGET: &str = "gemini:antigravity-unified";
 pub const KEYCHAIN_SERVICE: &str = "dev.hoangphan.ai-account-switcher";
 pub const KEYCHAIN_PROXY_KEY_ACCOUNT: &str = "proxy-api-key";
+pub const KEYCHAIN_PROXY_EXTRA_KEYS_ACCOUNT: &str = "proxy-extra-keys";
 pub const ORPHAN_IN_USE_WINDOW: Duration = Duration::from_secs(15 * 60);
 
 pub const CLI_FAST_TIMEOUT: Duration = Duration::from_secs(5);
@@ -25,6 +26,8 @@ pub const MAX_CLI_OUTPUT_BYTES: usize = 4 * 1024 * 1024;
 
 pub const MSG_MACOS_KEYCHAIN_ERR: &str =
     "Không thể đọc/ghi Apple Keychain cho Proxy API Key. Vui lòng kiểm tra trạng thái mở khóa Keychain và quyền truy cập của ứng dụng.";
+pub const MSG_MACOS_EXTRA_KEYS_ERR: &str =
+    "Không thể đọc kho khóa phụ trong Apple Keychain. Key chính vẫn hoạt động; hãy kiểm tra trạng thái mở khóa Keychain, xóa mục key thiếu trong hộp thoại Keys nếu có, hoặc khởi động lại ứng dụng.";
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -283,7 +286,7 @@ impl fmt::Debug for ProxyKeyLoaded {
         f.debug_struct("ProxyKeyLoaded")
             .field("secret", &"[REDACTED]")
             .field("key_prefix", &self.key_prefix)
-            .field("key_last4", &self.key_last4)
+            .field("key_last4", &"[REDACTED]")
             .finish()
     }
 }
@@ -393,6 +396,17 @@ pub fn credential_store_error_message() -> &'static str {
     #[cfg(not(target_os = "macos"))]
     {
         MSG17_CREDENTIAL_STORE
+    }
+}
+
+pub fn extra_keys_warning_message() -> &'static str {
+    #[cfg(target_os = "macos")]
+    {
+        MSG_MACOS_EXTRA_KEYS_ERR
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        MSG35_EXTRA_KEY_STORE
     }
 }
 

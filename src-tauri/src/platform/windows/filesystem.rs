@@ -5,8 +5,8 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, ErrorKind, Read, Write};
 use std::mem::size_of;
 use std::os::windows::ffi::OsStrExt;
-use std::os::windows::fs::OpenOptionsExt;
-use std::os::windows::io::AsRawHandle;
+use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+use std::os::windows::io::{AsRawHandle, FromRawHandle, RawHandle};
 use std::path::{Component, Path, PathBuf};
 use std::ptr;
 use std::time::{Duration, SystemTime};
@@ -25,7 +25,7 @@ use windows_sys::Win32::Security::{
 };
 use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, FileAttributeTagInfo, GetFileInformationByHandle, GetFileInformationByHandleEx,
-    MoveFileExW, RemoveDirectoryW, SetFileAttributesW, BY_HANDLE_FILE_INFORMATION,
+    MoveFileExW, RemoveDirectoryW, SetFileAttributesW, BY_HANDLE_FILE_INFORMATION, CREATE_NEW,
     FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_READONLY,
     FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_TAG_INFO, FILE_FLAG_BACKUP_SEMANTICS,
     FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ,
@@ -235,6 +235,14 @@ pub fn canonical_path_starts_with(path: &Path, prefix: &Path) -> bool {
 }
 
 struct HandleGuard(HANDLE);
+
+impl HandleGuard {
+    fn into_raw(self) -> HANDLE {
+        let raw = self.0;
+        std::mem::forget(self);
+        raw
+    }
+}
 
 impl Drop for HandleGuard {
     fn drop(&mut self) {
@@ -783,18 +791,25 @@ impl Drop for Descriptor {
     }
 }
 
-pub fn prepare_private_file(path: &Path) -> io::Result<()> {
-    match is_reparse_point(path) {
-        Ok(false) => {}
-        Err(e) if e.kind() == ErrorKind::NotFound => {}
-        Err(e) => return Err(e),
-        Ok(true) => {
-            return Err(io::Error::new(
-                ErrorKind::PermissionDenied,
-                "Invalid telemetry file",
-            ))
+fn open_and_protect_private_handle(
+    path: &Path,
+    creation_disposition: u32,
+    share_mode: u32,
+) -> io::Result<HandleGuard> {
+    if creation_disposition == OPEN_ALWAYS {
+        match is_reparse_point(path) {
+            Ok(false) => {}
+            Err(e) if e.kind() == ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+            Ok(true) => {
+                return Err(io::Error::new(
+                    ErrorKind::PermissionDenied,
+                    "Invalid private file",
+                ))
+            }
         }
     }
+    // OW is the object's owner; SYSTEM retains access for OS maintenance.
     let sddl: Vec<u16> = "D:P(A;;FA;;;OW)(A;;FA;;;SY)"
         .encode_utf16()
         .chain(Some(0))
@@ -821,9 +836,9 @@ pub fn prepare_private_file(path: &Path) -> io::Result<()> {
         CreateFileW(
             wide.as_ptr(),
             GENERIC_READ | GENERIC_WRITE | WRITE_DAC,
-            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            share_mode,
             &attributes,
-            OPEN_ALWAYS,
+            creation_disposition,
             FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT,
             ptr::null_mut(),
         )
@@ -847,7 +862,7 @@ pub fn prepare_private_file(path: &Path) -> io::Result<()> {
     if tag.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
         return Err(io::Error::new(
             ErrorKind::PermissionDenied,
-            "Invalid telemetry file",
+            "Invalid private file",
         ));
     }
     let (mut present, mut defaulted, mut dacl) = (0, 0, ptr::null_mut());
@@ -872,7 +887,84 @@ pub fn prepare_private_file(path: &Path) -> io::Result<()> {
     if result != 0 {
         return Err(io::Error::from_raw_os_error(result as i32));
     }
-    Ok(())
+    Ok(handle)
+}
+
+pub fn prepare_private_file(path: &Path) -> io::Result<()> {
+    open_and_protect_private_handle(
+        path,
+        OPEN_ALWAYS,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+    )
+    .map(|_| ())
+}
+
+/// Atomically creates a brand-new private-ACL regular file (`CREATE_NEW | FILE_FLAG_OPEN_REPARSE_POINT`)
+/// and returns its already-open `File` handle so callers write without a reopen TOCTOU gap.
+pub fn create_private_new_file(path: &Path) -> io::Result<File> {
+    let handle = open_and_protect_private_handle(path, CREATE_NEW, 0)?;
+    Ok(unsafe { File::from_raw_handle(handle.into_raw() as RawHandle) })
+}
+
+/// Atomically writes secret bytes via a private-ACL temp file created once with
+/// `CREATE_NEW | FILE_FLAG_OPEN_REPARSE_POINT` (`create_private_new_file`), eliminating
+/// reopen TOCTOU while guarding both parent and destination against reparse points.
+pub fn atomic_write_private_bytes(path: &Path, bytes: &[u8]) -> Result<()> {
+    let parent = path
+        .parent()
+        .context("Target path has no parent directory")?;
+    match fs::symlink_metadata(parent) {
+        Ok(parent_meta) => {
+            if !parent_meta.file_type().is_dir()
+                || (parent_meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+            {
+                anyhow::bail!("Refusing private write under non-directory or reparse-point parent");
+            }
+        }
+        Err(err) if err.kind() == ErrorKind::NotFound => {
+            fs::create_dir_all(parent)?;
+            let parent_meta = fs::symlink_metadata(parent)?;
+            if !parent_meta.file_type().is_dir()
+                || (parent_meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+            {
+                anyhow::bail!("Refusing private write under non-directory or reparse-point parent");
+            }
+        }
+        Err(err) => return Err(err.into()),
+    }
+
+    match fs::symlink_metadata(path) {
+        Ok(dest_meta) => {
+            if !dest_meta.file_type().is_file()
+                || (dest_meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+            {
+                anyhow::bail!("Refusing to overwrite non-file or reparse-point destination");
+            }
+        }
+        Err(err) if err.kind() == ErrorKind::NotFound => {}
+        Err(err) => return Err(err.into()),
+    }
+
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("private");
+    let tmp_path = parent.join(format!("{file_name}.{}.tmp", Uuid::new_v4()));
+
+    let write_result = (|| -> Result<()> {
+        let mut file = create_private_new_file(&tmp_path)
+            .context("Failed to create private-ACL temporary file")?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        drop(file);
+        atomic_move_file(&tmp_path, path)?;
+        Ok(())
+    })();
+
+    if write_result.is_err() {
+        let _ = fs::remove_file(&tmp_path);
+    }
+    write_result
 }
 
 #[cfg(test)]

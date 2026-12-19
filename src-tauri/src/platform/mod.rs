@@ -1,3 +1,4 @@
+pub mod proxy_vault;
 pub mod types;
 pub use types::*;
 

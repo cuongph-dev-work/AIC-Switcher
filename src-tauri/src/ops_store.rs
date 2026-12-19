@@ -1,6 +1,6 @@
 mod maintenance;
 mod alerts;
-mod privacy;
+pub(crate) mod privacy;
 mod telemetry;
 mod wakeups;
 pub use telemetry::*;

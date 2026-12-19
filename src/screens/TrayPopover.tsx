@@ -14,8 +14,11 @@ import { api, extractErrorPayload, listenEvent } from "../tauri";
 import type { AppSnapshot, WindowControlRequest } from "../types";
 import {
   MESSAGES,
+  collectDismissedOnAlertClose,
+  filterVisibleWarnings,
   getProxyStatusMeta,
   mapErrorToMessage,
+  reconcileDismissedWarnings,
   redactSensitiveUiText,
   shouldShowProxyStartButton,
 } from "../utils/messages";
@@ -94,6 +97,9 @@ export function TrayPopover({
 } = {}) {
   const [snapshot, setSnapshot] = useState<AppSnapshot | null>(initialSnapshot);
   const [alertText, setAlertText] = useState<string | null>(null);
+  const [dismissedWarnings, setDismissedWarnings] = useState<Set<string>>(
+    () => new Set(),
+  );
   const [swappingId, setSwappingId] = useState<string | null>(null);
   const [togglingProxy, setTogglingProxy] = useState(false);
   const [refreshingAll, setRefreshingAll] = useState(false);
@@ -209,6 +215,12 @@ export function TrayPopover({
       scheduleFocusDefaultItem();
     }
   }, [hasSnapshot, scheduleFocusDefaultItem]);
+
+  useEffect(() => {
+    setDismissedWarnings((prev) =>
+      reconcileDismissedWarnings(prev, snapshot?.warnings ?? []),
+    );
+  }, [snapshot?.warnings]);
 
   const topCodex = useMemo(() => {
     if (!snapshot) return [];
@@ -348,6 +360,39 @@ export function TrayPopover({
     }
   };
 
+  const safeAlertText = alertText ? redactSensitiveUiText(alertText).trim() : "";
+  const visibleWarnings = useMemo(
+    () =>
+      filterVisibleWarnings(
+        snapshot?.warnings ?? [],
+        dismissedWarnings,
+        safeAlertText || null,
+      ),
+    [snapshot?.warnings, dismissedWarnings, safeAlertText],
+  );
+  const activeTrayAlert = safeAlertText || visibleWarnings[0] || null;
+  const isWarningBanner = !safeAlertText && Boolean(visibleWarnings[0]);
+
+  const handleDismissTrayAlert = () => {
+    if (safeAlertText) {
+      if (snapshot?.warnings.length) {
+        setDismissedWarnings((prev) =>
+          collectDismissedOnAlertClose(prev, safeAlertText, snapshot.warnings),
+        );
+      }
+      setAlertText(null);
+      return;
+    }
+    const warning = visibleWarnings[0];
+    if (warning) {
+      setDismissedWarnings((prev) => {
+        const next = new Set(prev);
+        next.add(warning);
+        return next;
+      });
+    }
+  };
+
   const proxyStartMode = snapshot
     ? shouldShowProxyStartButton(snapshot.proxyStatus)
     : true;
@@ -392,16 +437,19 @@ export function TrayPopover({
         </span>
       </header>
 
-      {alertText ? (
-        <div className="tray-alert" role="alert">
-          <span className="alert-banner-text">
-            {redactSensitiveUiText(alertText)}
-          </span>
+      {activeTrayAlert ? (
+        <div
+          className={`tray-alert ${isWarningBanner ? "tray-alert--warning" : ""}`}
+          role="alert"
+          data-testid="tray-alert-banner"
+        >
+          <span className="alert-banner-text">{activeTrayAlert}</span>
           <button
             type="button"
             className="icon-btn icon-btn--ghost"
+            data-testid="tray-alert-close-btn"
             aria-label="Dismiss tray alert"
-            onClick={() => setAlertText(null)}
+            onClick={handleDismissTrayAlert}
           >
             <X size={12} />
           </button>

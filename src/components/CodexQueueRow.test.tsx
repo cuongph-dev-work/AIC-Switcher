@@ -48,15 +48,18 @@ function renderRow(
 ): string {
   const proxyConfig: ProxyConfig = {
     bindHost: "127.0.0.1",
+    allowLan: false,
     port: 8783,
     maxBodyBytes: 67_108_864,
     failoverRemainingPct: options?.failoverRemainingPct ?? 5,
     keyPrefix: "aisw_",
     keyLast4: "9c12",
+    extraKeys: [],
   };
   const proxyStatus: ProxyStatus = {
     state: options?.proxyState ?? "running",
     baseUrl: "http://127.0.0.1:8783/v1",
+    lanBaseUrls: [],
     servingAccountId: "cdx_1",
     servingAccountName: "Machine Default",
     error: null,
@@ -170,15 +173,18 @@ describe("CodexQueueRow Option 01B stacked quota & email", () => {
       totalCodexCount: 1,
       proxyConfig: {
         bindHost: "127.0.0.1",
+        allowLan: false,
         port: 8783,
         maxBodyBytes: 67_108_864,
         failoverRemainingPct: 5,
         keyPrefix: "aisw_",
         keyLast4: "9c12",
+        extraKeys: [],
       },
       proxyStatus: {
         state: "running",
         baseUrl: "http://127.0.0.1:8783/v1",
+        lanBaseUrls: [],
         servingAccountId: "cdx_1",
         servingAccountName: "Machine Default",
         error: null,

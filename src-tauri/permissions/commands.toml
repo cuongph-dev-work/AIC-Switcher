@@ -6,17 +6,20 @@ commands.allow = [
   "import_default_codex_account", "start_codex_login", "cancel_codex_login",
   "reorder_codex_queue", "set_codex_pool_enabled", "set_codex_weekly_lock", "prime_codex_now",
   "rename_account", "delete_account", "start_codex_proxy", "stop_codex_proxy",
-  "set_proxy_failover_threshold", "reveal_proxy_api_key", "rotate_proxy_api_key",
+  "set_proxy_failover_threshold",
   "swap_antigravity_account", "start_antigravity_login", "cancel_antigravity_login",
-  "detect_cli_setups", "update_app_settings", "scan_orphan_profile_dirs",
+  "detect_cli_setups", "scan_orphan_profile_dirs",
   "delete_orphan_profile_dir", "window_control", "update_cli_tool"
 ]
 
 [[permission]]
 identifier = "ops-commands"
-description = "Operations administration and private telemetry, main webview only."
+description = "Operations administration, proxy secrets/settings, and private telemetry, main webview only."
 commands.allow = [
   "get_today", "save_schedule", "run_diagnostics", "prepare_assistance", "get_usage",
   "get_switch_detail", "clear_telemetry", "export_usage", "retry_wakeup",
+  "reveal_proxy_api_key", "rotate_proxy_api_key", "update_app_settings",
+  "create_proxy_api_key", "reveal_proxy_extra_key", "set_proxy_extra_key_enabled",
+  "rename_proxy_extra_key", "delete_proxy_extra_key",
   "get_antigravity_login_status"
 ]

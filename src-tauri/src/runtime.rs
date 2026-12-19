@@ -1,21 +1,24 @@
 use crate::models::{
     compute_enabled_pool_count, compute_initials, compute_stored_enabled_pool_count,
-    derive_snapshot_agy_state, AccountState, AntigravityAccount, AppEventSink, AppSnapshot,
-    CodexAccount, ErrorCode, ErrorPayload, FailoverEvent, FailoverReason, OrphanSummary,
-    ProxyServerState, ProxyStatus, StartCodexLoginMode, StoredCodexAccount, ToolId,
-    DEFAULT_PROXY_BIND_HOST,
+    derive_snapshot_agy_state, normalize_rfc3339_utc, AccountState, AntigravityAccount,
+    AppEventSink, AppSnapshot, CodexAccount, ErrorCode, ErrorPayload, FailoverEvent,
+    FailoverReason, OrphanSummary, ProxyServerState, ProxyStatus, StartCodexLoginMode,
+    StoredCodexAccount, ToolId, DEFAULT_PROXY_BIND_HOST, LAN_PROXY_BIND_HOST, MSG22_CORRUPT_STATE,
 };
 use crate::platform;
-use crate::platform::vault::zeroize_string;
+use crate::platform::vault::{sha256_secret, zeroize_string};
 use crate::store::{Store, StoredState};
+use crate::win_lan::{format_lan_base_urls, sort_and_dedup_lan_ips};
 use axum::body::Bytes;
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use futures_util::StreamExt;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::fmt;
+use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, AtomicU8, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::{watch, Notify};
 use uuid::Uuid;
 
@@ -54,13 +57,167 @@ impl Default for EndpointConfig {
     }
 }
 
+const RATE_LIMIT_MAX_TRACKED_IPS: usize = 256;
+const RATE_LIMIT_WINDOW: Duration = Duration::from_secs(60);
+const RATE_LIMIT_MAX_FAILURES: usize = 30;
+
+#[derive(Clone, Default)]
+pub struct ValidKeyHashes {
+    pub primary_hash: Option<[u8; 32]>,
+    pub extra_hashes: Vec<(String, [u8; 32])>,
+}
+
+#[derive(Default)]
+pub struct ProxyKeyRamState {
+    pub api_key_secret: String,
+    pub valid_key_hashes: ValidKeyHashes,
+}
+
+impl Drop for ProxyKeyRamState {
+    fn drop(&mut self) {
+        zeroize_string(&mut self.api_key_secret);
+        self.valid_key_hashes.primary_hash = None;
+        self.valid_key_hashes.extra_hashes.clear();
+    }
+}
+
+impl fmt::Debug for ProxyKeyRamState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ProxyKeyRamState")
+            .field("api_key_secret", &"[REDACTED]")
+            .field(
+                "has_primary_hash",
+                &self.valid_key_hashes.primary_hash.is_some(),
+            )
+            .field("extra_hash_count", &self.valid_key_hashes.extra_hashes.len())
+            .finish()
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ProxyIntent {
+    pub desired: bool,
+    pub epoch: u64,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct WarningFlags {
+    pub corrupt_state_warning: bool,
+    pub proxy_key_warning: bool,
+    pub agy_key_warning: bool,
+    pub extra_key_warning: bool,
+}
+
+#[derive(Clone)]
+pub struct LanRuntimeState {
+    pub allow_lan: bool,
+    pub port: u16,
+    pub allowed_lan_ips: Vec<Ipv4Addr>,
+    pub lan_base_urls: Vec<String>,
+    pub last_scan: Option<Instant>,
+}
+
+impl fmt::Debug for LanRuntimeState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LanRuntimeState")
+            .field("allow_lan", &self.allow_lan)
+            .field("port", &self.port)
+            .field("allowed_lan_ip_count", &self.allowed_lan_ips.len())
+            .field("lan_base_urls", &"[REDACTED]")
+            .field("has_last_scan", &self.last_scan.is_some())
+            .finish()
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum RateLimitedAuthOutcome<T> {
+    Allowed(T),
+    Unauthorized,
+    RateLimited { retry_after_secs: u64 },
+}
+
+#[derive(Default)]
+pub struct LanRateLimiter {
+    entries: HashMap<Ipv4Addr, VecDeque<Instant>>,
+}
+
+impl LanRateLimiter {
+    fn evict_for_insert(&mut self, now: Instant) {
+        self.entries.retain(|_, queue| {
+            while queue
+                .front()
+                .is_some_and(|&ts| now.saturating_duration_since(ts) >= RATE_LIMIT_WINDOW)
+            {
+                queue.pop_front();
+            }
+            !queue.is_empty()
+        });
+        while self.entries.len() >= RATE_LIMIT_MAX_TRACKED_IPS {
+            let Some(oldest_ip) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, queue)| queue.back().copied())
+                .map(|(ip, _)| *ip)
+            else {
+                break;
+            };
+            self.entries.remove(&oldest_ip);
+        }
+    }
+
+    pub fn check_and_verify<F, T>(
+        &mut self,
+        peer: Ipv4Addr,
+        now: Instant,
+        verify_fn: F,
+    ) -> RateLimitedAuthOutcome<T>
+    where
+        F: FnOnce() -> Option<T>,
+    {
+        if let Some(queue) = self.entries.get_mut(&peer) {
+            while queue
+                .front()
+                .is_some_and(|&ts| now.saturating_duration_since(ts) >= RATE_LIMIT_WINDOW)
+            {
+                queue.pop_front();
+            }
+            if queue.len() >= RATE_LIMIT_MAX_FAILURES {
+                let oldest = queue.front().copied().unwrap_or(now);
+                let elapsed = now.saturating_duration_since(oldest);
+                let remaining = RATE_LIMIT_WINDOW.saturating_sub(elapsed);
+                let retry_after_secs = remaining
+                    .as_millis()
+                    .div_ceil(1000)
+                    .clamp(1, RATE_LIMIT_WINDOW.as_secs() as u128)
+                    as u64;
+                return RateLimitedAuthOutcome::RateLimited { retry_after_secs };
+            }
+            if queue.is_empty() {
+                self.entries.remove(&peer);
+            }
+        }
+
+        if let Some(matched) = verify_fn() {
+            return RateLimitedAuthOutcome::Allowed(matched);
+        }
+
+        if !self.entries.contains_key(&peer) && self.entries.len() >= RATE_LIMIT_MAX_TRACKED_IPS {
+            self.evict_for_insert(now);
+        }
+        self.entries.entry(peer).or_default().push_back(now);
+        RateLimitedAuthOutcome::Unauthorized
+    }
+}
+
 pub struct ProxyRuntimeState {
     pub(crate) quota_reads: Arc<crate::quota::coordination::QuotaReads>,
-    pub(crate) proxy_desired: AtomicBool,
+    pub(crate) proxy_intent: Mutex<ProxyIntent>,
     pub telemetry: OnceLock<Arc<crate::telemetry::Telemetry>>,
-    pub port: AtomicU16,
+    pub lan_state: RwLock<LanRuntimeState>,
+    pub lan_scan_throttle_lock: tokio::sync::Mutex<()>,
     pub max_body_bytes: AtomicUsize,
-    pub api_key_secret: RwLock<String>,
+    pub key_ram: RwLock<ProxyKeyRamState>,
+    pub rate_limiter: Mutex<LanRateLimiter>,
     pub failover_remaining_pct: AtomicU8,
     pub enabled_pool_count: AtomicUsize,
     pub minimize_to_tray_on_close: AtomicBool,
@@ -71,10 +228,12 @@ pub struct ProxyRuntimeState {
     pub cooldowns: Mutex<HashMap<String, DateTime<Utc>>>,
     pub errored_until: Mutex<HashMap<String, DateTime<Utc>>>,
     pub last_used_ram: Mutex<HashMap<String, String>>,
+    pub extra_key_last_used: Mutex<HashMap<String, DateTime<Utc>>>,
     pub model_registry: Mutex<Vec<String>>,
     pub orphan_summary: Mutex<OrphanSummary>,
-    pub startup_warnings: Mutex<Vec<String>>,
+    pub warning_flags: Mutex<WarningFlags>,
     pub endpoints: EndpointConfig,
+    flush_mutex: Mutex<()>,
     shutdown_tx: watch::Sender<bool>,
     pending_usage_count: AtomicUsize,
     usage_done_notify: Notify,
@@ -83,13 +242,31 @@ pub struct ProxyRuntimeState {
 impl ProxyRuntimeState {
     pub fn from_stored(state: &StoredState, secret: String) -> Self {
         let (shutdown_tx, _) = watch::channel(false);
+        let primary_hash = (!secret.is_empty()).then(|| sha256_secret(&secret));
         Self {
             quota_reads: Arc::new(crate::quota::coordination::QuotaReads::default()),
-            proxy_desired: AtomicBool::new(state.settings.auto_start_proxy),
+            proxy_intent: Mutex::new(ProxyIntent {
+                desired: state.settings.auto_start_proxy,
+                epoch: 0,
+            }),
             telemetry: OnceLock::new(),
-            port: AtomicU16::new(state.proxy_config.port),
+            lan_state: RwLock::new(LanRuntimeState {
+                allow_lan: state.proxy_config.allow_lan,
+                port: state.proxy_config.port,
+                allowed_lan_ips: Vec::new(),
+                lan_base_urls: Vec::new(),
+                last_scan: None,
+            }),
+            lan_scan_throttle_lock: tokio::sync::Mutex::new(()),
             max_body_bytes: AtomicUsize::new(state.proxy_config.max_body_bytes as usize),
-            api_key_secret: RwLock::new(secret),
+            key_ram: RwLock::new(ProxyKeyRamState {
+                api_key_secret: secret,
+                valid_key_hashes: ValidKeyHashes {
+                    primary_hash,
+                    extra_hashes: Vec::new(),
+                },
+            }),
+            rate_limiter: Mutex::new(LanRateLimiter::default()),
             failover_remaining_pct: AtomicU8::new(state.proxy_config.failover_remaining_pct),
             enabled_pool_count: AtomicUsize::new(compute_stored_enabled_pool_count(
                 &state.codex_accounts,
@@ -102,10 +279,12 @@ impl ProxyRuntimeState {
             cooldowns: Mutex::new(HashMap::new()),
             errored_until: Mutex::new(HashMap::new()),
             last_used_ram: Mutex::new(HashMap::new()),
+            extra_key_last_used: Mutex::new(HashMap::new()),
             model_registry: Mutex::new(state.model_registry.models.clone()),
             orphan_summary: Mutex::new(OrphanSummary::default()),
-            startup_warnings: Mutex::new(Vec::new()),
+            warning_flags: Mutex::new(WarningFlags::default()),
             endpoints: EndpointConfig::default(),
+            flush_mutex: Mutex::new(()),
             shutdown_tx,
             pending_usage_count: AtomicUsize::new(0),
             usage_done_notify: Notify::new(),
@@ -120,19 +299,261 @@ impl ProxyRuntimeState {
         self.shutdown_tx.subscribe()
     }
 
-    pub fn set_api_key_secret(&self, new_secret: String) {
-        let mut guard = self.api_key_secret.write().unwrap_or_else(|e| e.into_inner());
-        zeroize_string(&mut guard);
-        *guard = new_secret;
+    pub fn set_running_keys(
+        &self,
+        secret: String,
+        primary_hash: [u8; 32],
+        extra_hashes: Vec<(String, [u8; 32])>,
+    ) {
+        let mut guard = self.key_ram.write().unwrap_or_else(|e| e.into_inner());
+        zeroize_string(&mut guard.api_key_secret);
+        guard.api_key_secret = secret;
+        guard.valid_key_hashes.primary_hash = Some(primary_hash);
+        guard.valid_key_hashes.extra_hashes = extra_hashes;
+    }
+
+    pub fn clear_key_ram(&self) {
+        let mut guard = self.key_ram.write().unwrap_or_else(|e| e.into_inner());
+        zeroize_string(&mut guard.api_key_secret);
+        guard.valid_key_hashes.primary_hash = None;
+        guard.valid_key_hashes.extra_hashes.clear();
+    }
+
+    pub fn update_primary_key_in_ram(&self, secret: String, primary_hash: [u8; 32]) {
+        let mut guard = self.key_ram.write().unwrap_or_else(|e| e.into_inner());
+        zeroize_string(&mut guard.api_key_secret);
+        guard.api_key_secret = secret;
+        guard.valid_key_hashes.primary_hash = Some(primary_hash);
+    }
+
+    pub fn upsert_extra_key_hash(&self, key_id: &str, hash: [u8; 32]) {
+        let mut guard = self.key_ram.write().unwrap_or_else(|e| e.into_inner());
+        if guard.api_key_secret.is_empty() && guard.valid_key_hashes.primary_hash.is_none() {
+            return;
+        }
+        if let Some((_, existing_hash)) = guard
+            .valid_key_hashes
+            .extra_hashes
+            .iter_mut()
+            .find(|(id, _)| id == key_id)
+        {
+            *existing_hash = hash;
+        } else {
+            guard
+                .valid_key_hashes
+                .extra_hashes
+                .push((key_id.to_string(), hash));
+        }
+    }
+
+    pub fn remove_extra_key_hash(&self, key_id: &str) {
+        let mut guard = self.key_ram.write().unwrap_or_else(|e| e.into_inner());
+        guard
+            .valid_key_hashes
+            .extra_hashes
+            .retain(|(id, _)| id != key_id);
+    }
+
+    pub fn snapshot_valid_key_hashes(&self) -> ValidKeyHashes {
+        self.key_ram
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .valid_key_hashes
+            .clone()
+    }
+
+    pub fn read_primary_secret_for_diagnostics(&self) -> String {
+        self.key_ram
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .api_key_secret
+            .clone()
+    }
+
+    #[cfg(test)]
+    pub fn set_api_key_secret_for_test(&self, new_secret: String) {
+        if new_secret.is_empty() {
+            self.clear_key_ram();
+        } else {
+            let hash = sha256_secret(&new_secret);
+            self.update_primary_key_in_ram(new_secret, hash);
+        }
+    }
+
+    pub fn init_proxy_intent(&self, desired: bool) {
+        let mut guard = self
+            .proxy_intent
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.desired = desired;
+        guard.epoch = 0;
+    }
+
+    pub fn set_proxy_intent(&self, desired: bool) -> u64 {
+        let mut guard = self
+            .proxy_intent
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.desired = desired;
+        guard.epoch = guard.epoch.wrapping_add(1);
+        guard.epoch
+    }
+
+    pub fn current_proxy_intent(&self) -> ProxyIntent {
+        *self
+            .proxy_intent
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub fn is_proxy_desired(&self) -> bool {
+        self.proxy_intent
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .desired
+    }
+
+    pub fn matches_proxy_intent(&self, expected_desired: bool, expected_epoch: u64) -> bool {
+        let guard = self
+            .proxy_intent
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.desired == expected_desired && guard.epoch == expected_epoch
+    }
+
+    pub fn current_status_state(&self) -> ProxyServerState {
+        *self
+            .status_state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
     }
 
     pub fn is_running(&self) -> bool {
-        *self.status_state.lock().unwrap_or_else(|e| e.into_inner()) == ProxyServerState::Running
+        self.current_status_state() == ProxyServerState::Running
     }
 
     pub fn set_status(&self, state: ProxyServerState, error: Option<String>) {
         *self.status_state.lock().unwrap_or_else(|e| e.into_inner()) = state;
         *self.status_error.lock().unwrap_or_else(|e| e.into_inner()) = error;
+    }
+
+    pub fn set_warning_flags<R>(&self, update: impl FnOnce(&mut WarningFlags) -> R) -> R {
+        let mut guard = self
+            .warning_flags
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        update(&mut guard)
+    }
+
+    pub fn warning_flags_snapshot(&self) -> WarningFlags {
+        *self
+            .warning_flags
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub fn collect_warnings(&self, extra_warnings: &[String]) -> Vec<String> {
+        let flags = self.warning_flags_snapshot();
+        let mut out = Vec::new();
+        if flags.corrupt_state_warning {
+            out.push(MSG22_CORRUPT_STATE.to_string());
+        }
+        if flags.proxy_key_warning || flags.agy_key_warning {
+            out.push(platform::credential_store_error_message().to_string());
+        }
+        if flags.extra_key_warning {
+            out.push(platform::extra_keys_warning_message().to_string());
+        }
+        for w in extra_warnings {
+            if !out.contains(w) {
+                out.push(w.clone());
+            }
+        }
+        out
+    }
+
+    pub fn lan_snapshot(&self) -> LanRuntimeState {
+        self.lan_state
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    pub fn current_port(&self) -> u16 {
+        self.lan_state
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .port
+    }
+
+    pub fn current_lan_target(&self) -> (bool, u16) {
+        let guard = self.lan_state.read().unwrap_or_else(|e| e.into_inner());
+        (guard.allow_lan, guard.port)
+    }
+
+    pub fn set_lan_state_force(
+        &self,
+        allow_lan: bool,
+        port: u16,
+        ips: Vec<Ipv4Addr>,
+        last_scan: Option<Instant>,
+    ) -> bool {
+        let sorted = if allow_lan {
+            sort_and_dedup_lan_ips(ips)
+        } else {
+            Vec::new()
+        };
+        let urls = if allow_lan {
+            format_lan_base_urls(&sorted, port)
+        } else {
+            Vec::new()
+        };
+        let mut guard = self.lan_state.write().unwrap_or_else(|e| e.into_inner());
+        let changed = guard.lan_base_urls != urls || guard.allow_lan != allow_lan || guard.port != port;
+        guard.allow_lan = allow_lan;
+        guard.port = port;
+        guard.allowed_lan_ips = sorted;
+        guard.lan_base_urls = urls;
+        guard.last_scan = if allow_lan { last_scan } else { None };
+        changed
+    }
+
+    pub fn update_lan_scan_if_fresh(
+        &self,
+        scanned_port: u16,
+        ips: Vec<Ipv4Addr>,
+        scan_started_at: Instant,
+    ) -> bool {
+        let sorted = sort_and_dedup_lan_ips(ips);
+        let urls = format_lan_base_urls(&sorted, scanned_port);
+        let mut guard = self.lan_state.write().unwrap_or_else(|e| e.into_inner());
+        if !guard.allow_lan
+            || guard.port != scanned_port
+            || guard
+                .last_scan
+                .is_some_and(|prev| scan_started_at < prev)
+        {
+            return false;
+        }
+        let urls_changed = guard.lan_base_urls != urls;
+        guard.allowed_lan_ips = sorted;
+        guard.lan_base_urls = urls;
+        guard.last_scan = Some(scan_started_at);
+        urls_changed
+    }
+
+    pub fn record_extra_key_last_used(&self, key_id: &str, ts: DateTime<Utc>) {
+        self.extra_key_last_used
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(key_id.to_string(), ts);
+    }
+
+    pub fn remove_extra_key_last_used(&self, key_id: &str) {
+        self.extra_key_last_used
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(key_id);
     }
 
     pub fn serving_id(&self) -> Option<String> {
@@ -224,30 +645,152 @@ impl ProxyRuntimeState {
     }
 
     pub fn flush_last_used_to_store(&self, store: &Store) -> anyhow::Result<bool> {
-        let pending = {
-            let mut guard = self.last_used_ram.lock().unwrap_or_else(|e| e.into_inner());
-            if guard.is_empty() {
-                return Ok(false);
-            }
-            std::mem::take(&mut *guard)
-        };
-        let res = store.update_state(|state| {
+        let _flush_guard = self.flush_mutex.lock().unwrap_or_else(|e| e.into_inner());
+        let pending_codex = self
+            .last_used_ram
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let pending_extra = self
+            .extra_key_last_used
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if pending_codex.is_empty() && pending_extra.is_empty() {
+            return Ok(false);
+        }
+
+        let pending_codex_parsed: HashMap<String, (String, Option<DateTime<Utc>>)> = pending_codex
+            .iter()
+            .map(|(k, raw)| {
+                let parsed = DateTime::parse_from_rfc3339(raw)
+                    .ok()
+                    .map(|dt| dt.with_timezone(&Utc));
+                (k.clone(), (raw.clone(), parsed))
+            })
+            .collect();
+        let mut removed_codex: Vec<String> = Vec::new();
+        let mut removed_extra: Vec<String> = Vec::new();
+
+        let res = store.update_state_if_changed(|state| {
             let mut changed = false;
+
+            let mut existing_codex = HashSet::with_capacity(state.codex_accounts.len());
             for acc in &mut state.codex_accounts {
-                if let Some(ts) = pending.get(&acc.id) {
-                    acc.last_used_at = Some(ts.clone());
-                    changed = true;
+                existing_codex.insert(acc.id.clone());
+                if let Some((flushed_raw, flushed_dt_opt)) = pending_codex_parsed.get(&acc.id) {
+                    let should_update = match (
+                        acc.last_used_at
+                            .as_deref()
+                            .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+                            .map(|dt| dt.with_timezone(&Utc)),
+                        flushed_dt_opt,
+                    ) {
+                        (_, Some(new_dt)) => {
+                            acc.last_used_at.is_none()
+                                || acc
+                                    .last_used_at
+                                    .as_deref()
+                                    .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+                                    .map(|dt| dt.with_timezone(&Utc))
+                                    .is_none_or(|old_dt| *new_dt > old_dt)
+                        }
+                        (None, None) => acc.last_used_at.as_ref() != Some(flushed_raw),
+                        (Some(_), None) => false,
+                    };
+                    if should_update {
+                        acc.last_used_at = Some(flushed_raw.clone());
+                        changed = true;
+                    }
                 }
             }
-            Ok(changed)
+            for id in pending_codex_parsed.keys() {
+                if !existing_codex.contains(id) {
+                    removed_codex.push(id.clone());
+                }
+            }
+
+            let mut existing_extra = HashSet::with_capacity(state.proxy_config.extra_keys.len());
+            for key in &mut state.proxy_config.extra_keys {
+                existing_extra.insert(key.id.clone());
+                if let Some(&flushed_dt) = pending_extra.get(&key.id) {
+                    let stored_dt = key
+                        .last_used_at
+                        .as_deref()
+                        .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+                        .map(|dt| dt.with_timezone(&Utc));
+                    if stored_dt.is_none_or(|old_dt| flushed_dt > old_dt) {
+                        key.last_used_at = Some(flushed_dt.to_rfc3339());
+                        changed = true;
+                    }
+                }
+            }
+            for id in pending_extra.keys() {
+                if !existing_extra.contains(id) {
+                    removed_extra.push(id.clone());
+                }
+            }
+
+            Ok((changed, ()))
         });
-        if res.is_err() {
-            let mut guard = self.last_used_ram.lock().unwrap_or_else(|e| e.into_inner());
-            for (k, v) in pending {
-                guard.entry(k).or_insert(v);
+
+        // Always prune IDs confirmed removed from state.json, regardless of disk write result.
+        if !removed_codex.is_empty() {
+            let mut guard = self
+                .last_used_ram
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            for id in &removed_codex {
+                guard.remove(id);
             }
         }
-        res
+        if !removed_extra.is_empty() {
+            let mut guard = self
+                .extra_key_last_used
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            for id in &removed_extra {
+                guard.remove(id);
+            }
+        }
+
+        match res {
+            Ok((changed, ())) => {
+                if !pending_codex_parsed.is_empty() {
+                    let mut guard = self
+                        .last_used_ram
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    for (id, (flushed_raw, flushed_dt_opt)) in &pending_codex_parsed {
+                        let should_remove = guard.get(id).is_some_and(|ram_raw| {
+                            let ram_dt = DateTime::parse_from_rfc3339(ram_raw)
+                                .ok()
+                                .map(|dt| dt.with_timezone(&Utc));
+                            match (ram_dt, flushed_dt_opt) {
+                                (Some(r), Some(f)) => r <= *f,
+                                _ => ram_raw == flushed_raw,
+                            }
+                        });
+                        if should_remove {
+                            guard.remove(id);
+                        }
+                    }
+                }
+                if !pending_extra.is_empty() {
+                    let mut guard = self
+                        .extra_key_last_used
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    for (id, flushed_dt) in &pending_extra {
+                        if guard.get(id).is_some_and(|ram_dt| *ram_dt <= *flushed_dt) {
+                            guard.remove(id);
+                        }
+                    }
+                }
+                Ok(changed)
+            }
+            Err(err) => Err(err),
+        }
     }
 
     pub fn begin_usage_write(self: &Arc<Self>) -> UsageWriteGuard {
@@ -275,8 +818,10 @@ impl ProxyRuntimeState {
 
 impl Drop for ProxyRuntimeState {
     fn drop(&mut self) {
-        if let Ok(mut guard) = self.api_key_secret.write() {
-            zeroize_string(&mut guard);
+        if let Ok(mut guard) = self.key_ram.write() {
+            zeroize_string(&mut guard.api_key_secret);
+            guard.valid_key_hashes.primary_hash = None;
+            guard.valid_key_hashes.extra_hashes.clear();
         }
     }
 }
@@ -527,14 +1072,12 @@ pub fn build_app_snapshot(
     extra_warnings: Vec<String>,
 ) -> AppSnapshot {
     let now = Utc::now();
-    let proxy_state = *runtime
-        .status_state
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+    let proxy_state = runtime.current_status_state();
     let proxy_running = proxy_state == ProxyServerState::Running;
     let serving_id = runtime.serving_id();
     let failover_pct = runtime.failover_remaining_pct.load(Ordering::Acquire);
-    let port = runtime.port.load(Ordering::Acquire);
+    let lan = runtime.lan_snapshot();
+    let port = lan.port;
     let max_body_bytes = runtime.max_body_bytes.load(Ordering::Acquire) as u64;
     let cooldowns = runtime
         .cooldowns
@@ -613,14 +1156,41 @@ pub fn build_app_snapshot(
     });
 
     let mut proxy_config = state.proxy_config.clone();
-    proxy_config.bind_host = DEFAULT_PROXY_BIND_HOST.to_string();
+    proxy_config.allow_lan = lan.allow_lan;
+    proxy_config.bind_host = if lan.allow_lan {
+        LAN_PROXY_BIND_HOST.to_string()
+    } else {
+        DEFAULT_PROXY_BIND_HOST.to_string()
+    };
     proxy_config.port = port;
     proxy_config.max_body_bytes = max_body_bytes;
     proxy_config.failover_remaining_pct = failover_pct;
+    let extra_ram = runtime
+        .extra_key_last_used
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    for key in &mut proxy_config.extra_keys {
+        let stored_dt = normalize_rfc3339_utc(key.last_used_at.as_deref())
+            .and_then(|s| DateTime::parse_from_rfc3339(&s).ok())
+            .map(|dt| dt.with_timezone(&Utc));
+        let best = match (stored_dt, extra_ram.get(&key.id).copied()) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        };
+        key.last_used_at = best.map(|dt| dt.to_rfc3339());
+    }
 
     let proxy_status = ProxyStatus {
         state: proxy_state,
         base_url: format!("http://{DEFAULT_PROXY_BIND_HOST}:{port}/v1"),
+        lan_base_urls: if lan.allow_lan {
+            lan.lan_base_urls
+        } else {
+            Vec::new()
+        },
         serving_account_id: if proxy_running { serving_id } else { None },
         serving_account_name: if proxy_running {
             serving_account_name
@@ -630,16 +1200,7 @@ pub fn build_app_snapshot(
         error: status_error,
     };
 
-    let mut warnings = runtime
-        .startup_warnings
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .clone();
-    for w in extra_warnings {
-        if !warnings.contains(&w) {
-            warnings.push(w);
-        }
-    }
+    let warnings = runtime.collect_warnings(&extra_warnings);
 
     AppSnapshot {
         codex_accounts,
@@ -983,4 +1544,152 @@ pub async fn drain_response_bounded(
         .await
         .map_err(|failure| failure.error)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::models::ProxyApiKeyMeta;
+    use chrono::TimeZone;
+
+    #[test]
+    fn lan_rate_limiter_enforces_30_failures_window_and_256_ip_cap() {
+        let mut limiter = LanRateLimiter::default();
+        let t0 = Instant::now();
+        let peer1 = Ipv4Addr::new(192, 168, 1, 10);
+
+        for _ in 0..30 {
+            assert_eq!(
+                limiter.check_and_verify(peer1, t0, || None::<()>),
+                RateLimitedAuthOutcome::Unauthorized
+            );
+        }
+
+        // 31st attempt inside 60s window is blocked with Retry-After in 1..=60.
+        match limiter.check_and_verify(peer1, t0 + Duration::from_secs(5), || Some(())) {
+            RateLimitedAuthOutcome::RateLimited { retry_after_secs } => {
+                assert_eq!(retry_after_secs, 55);
+            }
+            other => panic!("expected RateLimited, got {other:?}"),
+        }
+
+        // Valid auth on a peer with < 30 failures must never increment failure counter.
+        let peer_ok = Ipv4Addr::new(192, 168, 1, 11);
+        for _ in 0..40 {
+            assert_eq!(
+                limiter.check_and_verify(peer_ok, t0, || Some("ok")),
+                RateLimitedAuthOutcome::Allowed("ok")
+            );
+        }
+
+        // Window expires at >= 60s.
+        assert_eq!(
+            limiter.check_and_verify(peer1, t0 + Duration::from_secs(60), || Some("ok")),
+            RateLimitedAuthOutcome::Allowed("ok")
+        );
+
+        // Exceeding 256 IPs evicts the oldest tracked IP.
+        let mut cap_limiter = LanRateLimiter::default();
+        let base = Instant::now();
+        for i in 0..256u16 {
+            let ip = Ipv4Addr::new(10, (i / 256) as u8, (i % 256) as u8, 1);
+            assert_eq!(
+                cap_limiter.check_and_verify(ip, base + Duration::from_millis(u64::from(i)), || {
+                    None::<()>
+                }),
+                RateLimitedAuthOutcome::Unauthorized
+            );
+        }
+        assert_eq!(cap_limiter.entries.len(), 256);
+        let extra_ip = Ipv4Addr::new(172, 16, 0, 1);
+        assert_eq!(
+            cap_limiter.check_and_verify(extra_ip, base + Duration::from_secs(1), || None::<()>),
+            RateLimitedAuthOutcome::Unauthorized
+        );
+        assert_eq!(cap_limiter.entries.len(), 256);
+        assert!(!cap_limiter.entries.contains_key(&Ipv4Addr::new(10, 0, 0, 1)));
+        assert!(cap_limiter.entries.contains_key(&extra_ip));
+    }
+
+    #[test]
+    fn lan_runtime_state_ignores_stale_scans_and_warning_flags_dedup() {
+        let mut state = StoredState::default();
+        state.proxy_config.allow_lan = true;
+        state.proxy_config.port = 8783;
+        let rt = ProxyRuntimeState::from_stored(&state, String::new());
+
+        let t1 = Instant::now();
+        let t2 = t1 + Duration::from_secs(2);
+        assert!(rt.update_lan_scan_if_fresh(8783, vec![Ipv4Addr::new(192, 168, 1, 50)], t2));
+        // Older scan finishing late must not overwrite newer t2 scan.
+        assert!(!rt.update_lan_scan_if_fresh(8783, vec![Ipv4Addr::new(10, 0, 0, 5)], t1));
+        // Mismatched port must not overwrite.
+        assert!(!rt.update_lan_scan_if_fresh(9999, vec![Ipv4Addr::new(10, 0, 0, 5)], t2 + Duration::from_secs(1)));
+        assert_eq!(
+            rt.lan_snapshot().lan_base_urls,
+            vec!["http://192.168.1.50:8783/v1".to_string()]
+        );
+
+        rt.set_warning_flags(|w| {
+            w.corrupt_state_warning = true;
+            w.proxy_key_warning = true;
+            w.agy_key_warning = true;
+            w.extra_key_warning = true;
+        });
+        let w = rt.collect_warnings(&[platform::credential_store_error_message().to_string()]);
+        assert_eq!(
+            w,
+            vec![
+                MSG22_CORRUPT_STATE.to_string(),
+                platform::credential_store_error_message().to_string(),
+                platform::extra_keys_warning_message().to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn flush_last_used_is_monotonic_and_never_resurrects_deleted_extra_keys() {
+        let dir = std::env::temp_dir().join(format!("aisw-rt-flush-{}", Uuid::new_v4()));
+        let store = Store::for_test(dir.clone()).unwrap();
+        let ts_old = Utc.with_ymd_and_hms(2026, 12, 18, 1, 0, 0).unwrap();
+        let ts_newer = Utc.with_ymd_and_hms(2026, 12, 18, 2, 0, 0).unwrap();
+        let ts_stale = Utc.with_ymd_and_hms(2026, 12, 18, 0, 30, 0).unwrap();
+
+        let mut st = StoredState::default();
+        st.proxy_config.extra_keys = vec![ProxyApiKeyMeta {
+            id: "pkey_11112222".into(),
+            name: "Active".into(),
+            key_prefix: "aisw_".into(),
+            key_last4: "Ab12".into(),
+            enabled: true,
+            created_at: ts_old.to_rfc3339(),
+            last_used_at: Some(ts_old.to_rfc3339()),
+        }];
+        store.save_state(&st).unwrap();
+
+        let rt = ProxyRuntimeState::from_stored(&st, String::new());
+        // Deleted key in RAM + active key with newer timestamp -> flush writes active, prunes deleted.
+        rt.record_extra_key_last_used("pkey_11112222", ts_newer);
+        rt.record_extra_key_last_used("pkey_deadbeef", ts_newer);
+        assert!(rt.flush_last_used_to_store(&store).unwrap());
+
+        let reloaded = store.load_state_resilient().unwrap().state;
+        assert_eq!(reloaded.proxy_config.extra_keys.len(), 1);
+        assert_eq!(
+            reloaded.proxy_config.extra_keys[0].last_used_at,
+            Some(ts_newer.to_rfc3339())
+        );
+        assert!(rt.extra_key_last_used.lock().unwrap().is_empty());
+
+        // Stale RAM timestamp must NOT regress disk lastUsedAt.
+        rt.record_extra_key_last_used("pkey_11112222", ts_stale);
+        assert!(!rt.flush_last_used_to_store(&store).unwrap());
+        let after_stale = store.load_state_resilient().unwrap().state;
+        assert_eq!(
+            after_stale.proxy_config.extra_keys[0].last_used_at,
+            Some(ts_newer.to_rfc3339())
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

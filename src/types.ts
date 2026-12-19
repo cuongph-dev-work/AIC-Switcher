@@ -127,18 +127,31 @@ export interface AntigravityAccount {
   lastUsedAt: string | null;
 }
 
+export interface ProxyApiKeyMeta {
+  id: string;
+  name: string;
+  keyPrefix: string;
+  keyLast4: string;
+  enabled: boolean;
+  createdAt: string;
+  lastUsedAt: string | null;
+}
+
 export interface ProxyConfig {
-  bindHost: string;
+  bindHost: "127.0.0.1" | "0.0.0.0";
+  allowLan: boolean;
   port: number;
   maxBodyBytes: number;
   failoverRemainingPct: FailoverThreshold;
   keyPrefix: string;
   keyLast4: string;
+  extraKeys: ProxyApiKeyMeta[];
 }
 
 export interface ProxyStatus {
   state: ProxyServerState;
   baseUrl: string;
+  lanBaseUrls: string[];
   servingAccountId: string | null;
   servingAccountName: string | null;
   error: string | null;
@@ -344,6 +357,30 @@ export interface RotateProxyKeyResponse {
   snapshot: AppSnapshot;
 }
 
+export interface CreateProxyKeyRequest {
+  name: string;
+}
+
+export interface CreateProxyKeyResponse {
+  key: ProxyApiKeyMeta;
+  secret: string;
+  snapshot: AppSnapshot;
+}
+
+export interface ProxyKeyIdRequest {
+  keyId: string;
+}
+
+export interface SetProxyKeyEnabledRequest {
+  keyId: string;
+  enabled: boolean;
+}
+
+export interface RenameProxyKeyRequest {
+  keyId: string;
+  name: string;
+}
+
 export interface SwapAntigravityRequest {
   accountId: string;
 }
@@ -363,6 +400,7 @@ export interface UpdateSettingsRequest {
   agyBinaryPatch?: BinaryPathPatch;
   proxyPort?: number;
   proxyMaxBodyMb?: number;
+  allowLan?: boolean;
   autoStartProxy?: boolean;
   autoRefreshCodexOauth?: boolean;
   launchOnStartup?: boolean;

@@ -13,13 +13,16 @@ use crate::refresh::{
 };
 use crate::runtime::{
     apply_codex_upstream_headers, build_no_redirect_http_client, eligible_codex_accounts,
-    emit_snapshot_and_tray, parse_retry_after_secs, persist_codex_needs_login,
-    read_response_bytes_bounded, resolve_codex_config_dir, AppLocks, CodexForwardHeaders,
+    emit_latest_snapshot_and_tray_async, emit_snapshot_and_tray, parse_retry_after_secs,
+    persist_codex_needs_login, read_response_bytes_bounded, resolve_codex_config_dir, AppLocks,
+    CodexForwardHeaders, RateLimitedAuthOutcome, ValidKeyHashes,
 };
 use crate::store::{Store, StoredState};
+use crate::win_lan::{is_rfc1918_ipv4, scan_active_lan_ipv4s, unwrap_ipv4_peer};
+use crate::platform::vault::sha256_secret;
 use axum::body::{Body, Bytes};
-use axum::extract::{DefaultBodyLimit, Request, State};
-use axum::http::{header, HeaderMap, HeaderName, HeaderValue, StatusCode};
+use axum::extract::{ConnectInfo, DefaultBodyLimit, Request, State};
+use axum::http::{header, HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -38,6 +41,7 @@ use std::time::Duration;
 use subtle::ConstantTimeEq;
 use tokio::net::TcpListener;
 use tokio::sync::{oneshot, watch};
+use tower::ServiceExt as _;
 use zstd::stream::read::Decoder as ZstdDecoder;
 
 const DEFAULT_FALLBACK_MODELS: &[&str] = &[
@@ -50,6 +54,111 @@ const DEFAULT_FALLBACK_MODELS: &[&str] = &[
 
 const MAX_NON_STREAM_BUFFER_BYTES: usize = 67_108_864; // 64 MB
 const MAX_SSE_BUFFER_BYTES: usize = 16 * 1024 * 1024; // 16 MB
+const MAX_LOOPBACK_CONNECTIONS: usize = 128;
+const MAX_NON_LOOPBACK_CONNECTIONS: usize = 64;
+const MAX_NON_LOOPBACK_PER_IP_CONNECTIONS: usize = 8;
+const HTTP_HEADER_READ_TIMEOUT: Duration = Duration::from_secs(10);
+const BODY_CHUNK_READ_TIMEOUT: Duration = Duration::from_secs(30);
+const BODY_TOTAL_READ_TIMEOUT: Duration = Duration::from_secs(120);
+const MAX_AFFINITY_KEY_BYTES: usize = 256;
+
+#[derive(Clone, Copy)]
+struct ProxyServerLimits {
+    max_loopback: usize,
+    max_non_loopback: usize,
+    max_non_loopback_per_ip: usize,
+    header_read_timeout: Duration,
+}
+
+impl Default for ProxyServerLimits {
+    fn default() -> Self {
+        Self {
+            max_loopback: MAX_LOOPBACK_CONNECTIONS,
+            max_non_loopback: MAX_NON_LOOPBACK_CONNECTIONS,
+            max_non_loopback_per_ip: MAX_NON_LOOPBACK_PER_IP_CONNECTIONS,
+            header_read_timeout: HTTP_HEADER_READ_TIMEOUT,
+        }
+    }
+}
+
+#[derive(Default)]
+struct ConnLimiterInner {
+    loopback_active: usize,
+    non_loopback_active: usize,
+    non_loopback_per_ip: HashMap<std::net::IpAddr, usize>,
+}
+
+#[derive(Clone)]
+struct ConnectionLimiter {
+    limits: ProxyServerLimits,
+    inner: Arc<std::sync::Mutex<ConnLimiterInner>>,
+}
+
+struct ConnPermit {
+    inner: Arc<std::sync::Mutex<ConnLimiterInner>>,
+    ip: std::net::IpAddr,
+    is_loopback: bool,
+}
+
+impl Drop for ConnPermit {
+    fn drop(&mut self) {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if self.is_loopback {
+            guard.loopback_active = guard.loopback_active.saturating_sub(1);
+        } else {
+            guard.non_loopback_active = guard.non_loopback_active.saturating_sub(1);
+            if let Some(count) = guard.non_loopback_per_ip.get_mut(&self.ip) {
+                if *count <= 1 {
+                    guard.non_loopback_per_ip.remove(&self.ip);
+                } else {
+                    *count -= 1;
+                }
+            }
+        }
+    }
+}
+
+impl ConnectionLimiter {
+    fn new(limits: ProxyServerLimits) -> Self {
+        Self {
+            limits,
+            inner: Arc::new(std::sync::Mutex::new(ConnLimiterInner::default())),
+        }
+    }
+
+    fn try_acquire(&self, peer_addr: SocketAddr) -> Option<ConnPermit> {
+        let canonical_ip = unwrap_ipv4_peer(peer_addr.ip())
+            .map(std::net::IpAddr::V4)
+            .unwrap_or_else(|| peer_addr.ip());
+        let is_loopback = canonical_ip == std::net::IpAddr::V4(Ipv4Addr::LOCALHOST);
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if is_loopback {
+            if guard.loopback_active >= self.limits.max_loopback {
+                return None;
+            }
+            guard.loopback_active += 1;
+        } else {
+            if guard.non_loopback_active >= self.limits.max_non_loopback {
+                return None;
+            }
+            let per_ip = guard
+                .non_loopback_per_ip
+                .get(&canonical_ip)
+                .copied()
+                .unwrap_or(0);
+            if per_ip >= self.limits.max_non_loopback_per_ip {
+                return None;
+            }
+            guard.non_loopback_active += 1;
+            *guard.non_loopback_per_ip.entry(canonical_ip).or_insert(0) += 1;
+        }
+        Some(ConnPermit {
+            inner: Arc::clone(&self.inner),
+            ip: canonical_ip,
+            is_loopback,
+        })
+    }
+}
 
 #[derive(Clone)]
 pub struct ProxyRouterState {
@@ -102,32 +211,159 @@ pub struct ProxyServerHandle {
 }
 
 impl ProxyServerHandle {
-    pub(crate) fn owns_loopback(&self, port: u16) -> bool {
-        self.address.is_some_and(|address| {
-            address.ip() == std::net::IpAddr::V4(Ipv4Addr::LOCALHOST) && address.port() == port
-        }) && self.join_handle.as_ref().is_some_and(|handle| !handle.is_finished())
+    pub(crate) fn bound_config(&self) -> Option<(bool, u16)> {
+        if !self
+            .join_handle
+            .as_ref()
+            .is_some_and(|handle| !handle.is_finished())
+        {
+            return None;
+        }
+        self.address.map(|addr| {
+            let allow_lan = addr.ip() == std::net::IpAddr::V4(Ipv4Addr::UNSPECIFIED);
+            (allow_lan, addr.port())
+        })
     }
-    pub async fn bind_loopback(port: u16) -> Result<TcpListener, ErrorPayload> {
-        let addr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port));
-        TcpListener::bind(addr).await.map_err(|_| {
+
+    pub(crate) fn owns_listener(&self, port: u16, allow_lan: bool) -> bool {
+        let expected_ip = if allow_lan {
+            std::net::IpAddr::V4(Ipv4Addr::UNSPECIFIED)
+        } else {
+            std::net::IpAddr::V4(Ipv4Addr::LOCALHOST)
+        };
+        self.address
+            .is_some_and(|address| address.ip() == expected_ip && address.port() == port)
+            && self.join_handle.as_ref().is_some_and(|handle| !handle.is_finished())
+    }
+
+    pub async fn bind_for_mode(port: u16, allow_lan: bool) -> Result<TcpListener, ErrorPayload> {
+        let host = if allow_lan {
+            Ipv4Addr::UNSPECIFIED
+        } else {
+            Ipv4Addr::LOCALHOST
+        };
+        let addr = SocketAddr::V4(SocketAddrV4::new(host, port));
+        let conflict_err = || {
             ErrorPayload::new(
                 ErrorCode::ErrConflict,
                 format!("Cổng {port} đang được tiến trình khác sử dụng. Hãy chọn cổng khác trong Settings."),
             )
-        })
+        };
+        let socket = tokio::net::TcpSocket::new_v4().map_err(|_| conflict_err())?;
+        #[cfg(windows)]
+        {
+            use std::os::windows::io::AsRawSocket;
+            use windows_sys::Win32::Networking::WinSock::{
+                setsockopt, SOL_SOCKET, SO_EXCLUSIVEADDRUSE,
+            };
+            let exclusive: i32 = 1;
+            let rc = unsafe {
+                setsockopt(
+                    socket.as_raw_socket() as usize,
+                    SOL_SOCKET,
+                    SO_EXCLUSIVEADDRUSE,
+                    (&exclusive as *const i32).cast::<u8>(),
+                    std::mem::size_of::<i32>() as i32,
+                )
+            };
+            if rc != 0 {
+                return Err(conflict_err());
+            }
+        }
+        socket.bind(addr).map_err(|_| conflict_err())?;
+        socket.listen(1024).map_err(|_| conflict_err())
+    }
+
+    pub async fn bind_loopback(port: u16) -> Result<TcpListener, ErrorPayload> {
+        Self::bind_for_mode(port, false).await
     }
 
     pub fn spawn_with_listener(listener: TcpListener, state: ProxyRouterState) -> Self {
+        Self::spawn_with_listener_limits(listener, state, ProxyServerLimits::default())
+    }
+
+    fn spawn_with_listener_limits(
+        listener: TcpListener,
+        state: ProxyRouterState,
+        limits: ProxyServerLimits,
+    ) -> Self {
         let address = listener.local_addr().ok();
         let stream_cancel_tx = state.stream_cancel_tx.clone();
-        let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+        let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
         let router = build_router(state);
+        let limiter = ConnectionLimiter::new(limits);
         let join_handle = tokio::spawn(async move {
-            let _ = axum::serve(listener, router)
-                .with_graceful_shutdown(async move {
-                    let _ = shutdown_rx.await;
-                })
-                .await;
+            let (conn_shutdown_tx, _) = watch::channel(false);
+            let mut conn_tasks = tokio::task::JoinSet::new();
+            loop {
+                while conn_tasks.try_join_next().is_some() {}
+                tokio::select! {
+                    biased;
+                    _ = &mut shutdown_rx => break,
+                    accepted = listener.accept() => {
+                        match accepted {
+                            Ok((stream, remote_addr)) => {
+                                let Some(permit) = limiter.try_acquire(remote_addr) else {
+                                    drop(stream);
+                                    continue;
+                                };
+                                let _ = stream.set_nodelay(true);
+                                let router_clone = router.clone();
+                                let mut conn_cancel = conn_shutdown_tx.subscribe();
+                                let header_read_timeout = limits.header_read_timeout;
+                                conn_tasks.spawn(async move {
+                                    let _permit = permit;
+                                    let io = hyper_util::rt::TokioIo::new(stream);
+                                    let service = hyper::service::service_fn(
+                                        move |mut req: hyper::Request<hyper::body::Incoming>| {
+                                            let router_inner = router_clone.clone();
+                                            req.extensions_mut().insert(ConnectInfo(remote_addr));
+                                            let axum_req: axum::extract::Request =
+                                                req.map(Body::new);
+                                            async move {
+                                                Ok::<_, std::convert::Infallible>(
+                                                    router_inner
+                                                        .oneshot(axum_req)
+                                                        .await
+                                                        .into_response(),
+                                                )
+                                            }
+                                        },
+                                    );
+                                    let conn = hyper::server::conn::http1::Builder::new()
+                                        .timer(hyper_util::rt::TokioTimer::new())
+                                        .header_read_timeout(header_read_timeout)
+                                        .serve_connection(io, service);
+                                    let mut pinned = std::pin::pin!(conn);
+                                    tokio::select! {
+                                        biased;
+                                        _ = &mut pinned => {}
+                                        _ = conn_cancel.changed() => {
+                                            pinned.as_mut().graceful_shutdown();
+                                            let _ = tokio::time::timeout(
+                                                Duration::from_millis(500),
+                                                &mut pinned,
+                                            )
+                                            .await;
+                                        }
+                                    }
+                                });
+                            }
+                            Err(_) => {
+                                tokio::time::sleep(Duration::from_millis(20)).await;
+                            }
+                        }
+                    }
+                }
+            }
+            drop(listener);
+            let _ = conn_shutdown_tx.send(true);
+            let _ = tokio::time::timeout(Duration::from_millis(1200), async {
+                while conn_tasks.join_next().await.is_some() {}
+            })
+            .await;
+            conn_tasks.abort_all();
+            while conn_tasks.join_next().await.is_some() {}
         });
         Self {
             address,
@@ -169,7 +405,7 @@ pub fn build_router(state: ProxyRouterState) -> Router {
         .layer(DefaultBodyLimit::disable())
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
-            check_host_middleware,
+            proxy_security_gate_middleware,
         ))
         .with_state(state)
 }
@@ -180,94 +416,286 @@ fn openai_error_response(code: ErrorCode, message: impl Into<String>) -> Respons
     (status, Json(payload.to_openai_error_json())).into_response()
 }
 
+fn openai_rate_limited_response(retry_after_secs: u64) -> Response {
+    let mut resp = openai_error_response(
+        ErrorCode::ErrRateLimited,
+        "Too many failed authentication attempts from this peer IP",
+    );
+    if let Ok(val) = HeaderValue::from_str(&retry_after_secs.clamp(1, 60).to_string()) {
+        resp.headers_mut().insert(header::RETRY_AFTER, val);
+    }
+    resp
+}
+
 async fn not_found_handler() -> Response {
     openai_error_response(ErrorCode::ErrNotFound, "Route not found")
 }
 
-async fn check_host_middleware(
+fn parse_rfc1918_host_with_port(host_str: &str, expected_port: u16) -> Option<Ipv4Addr> {
+    let (ip_part, port_part) = host_str.split_once(':')?;
+    if port_part != expected_port.to_string() {
+        return None;
+    }
+    let ip = ip_part.parse::<Ipv4Addr>().ok()?;
+    is_rfc1918_ipv4(ip).then_some(ip)
+}
+
+fn is_loopback_host(host_str: &str, port: u16) -> bool {
+    let expected_ip = format!("127.0.0.1:{port}");
+    let expected_localhost = format!("localhost:{port}");
+    host_str == expected_ip || host_str.eq_ignore_ascii_case(&expected_localhost)
+}
+
+fn extract_candidate_token_hash(headers: &HeaderMap) -> Option<[u8; 32]> {
+    let auth_headers: Vec<_> = headers.get_all(header::AUTHORIZATION).iter().collect();
+    let x_api_keys: Vec<_> = headers.get_all("x-api-key").iter().collect();
+    if auth_headers.len() > 1 || x_api_keys.len() > 1 {
+        return None;
+    }
+
+    if let Some(auth_val) = auth_headers.first() {
+        let raw = auth_val.to_str().ok()?;
+        let token = raw.strip_prefix("Bearer ").map(str::trim).filter(|s| !s.is_empty())?;
+        return Some(sha256_secret(token));
+    }
+
+    if let Some(key_val) = x_api_keys.first() {
+        let token = key_val.to_str().ok()?.trim();
+        if !token.is_empty() {
+            return Some(sha256_secret(token));
+        }
+    }
+
+    None
+}
+
+fn verify_hashes_ct(
+    candidate_hash: Option<[u8; 32]>,
+    valid_hashes: &ValidKeyHashes,
+) -> Option<Option<String>> {
+    let has_candidate = u8::from(candidate_hash.is_some());
+    let probe = candidate_hash.unwrap_or([0u8; 32]);
+
+    let primary_hit = match valid_hashes.primary_hash {
+        Some(ref primary) => probe.ct_eq(primary).unwrap_u8() & has_candidate,
+        None => {
+            let dummy = [0u8; 32];
+            let _ = probe.ct_eq(&dummy);
+            0u8
+        }
+    };
+
+    let mut matched_extra: Option<String> = None;
+    for (key_id, extra_hash) in &valid_hashes.extra_hashes {
+        let eq = probe.ct_eq(extra_hash).unwrap_u8() & has_candidate;
+        if eq == 1 && primary_hit == 0 && matched_extra.is_none() {
+            matched_extra = Some(key_id.clone());
+        }
+    }
+
+    if has_candidate == 0 {
+        return None;
+    }
+    if primary_hit == 1 {
+        Some(None)
+    } else {
+        matched_extra.map(Some)
+    }
+}
+
+async fn validate_lan_host_with_throttled_scan(
+    state: &ProxyRouterState,
+    host_ip: Ipv4Addr,
+    expected_port: u16,
+) -> bool {
+    let mut emit_change = false;
+    let allowed = {
+        let _throttle_guard = state.runtime.lan_scan_throttle_lock.lock().await;
+        let fresh_lan = state.runtime.lan_snapshot();
+        if !fresh_lan.allow_lan || fresh_lan.port != expected_port {
+            false
+        } else if fresh_lan.allowed_lan_ips.contains(&host_ip) {
+            true
+        } else {
+            let now = std::time::Instant::now();
+            let can_scan = fresh_lan
+                .last_scan
+                .is_none_or(|prev| now.saturating_duration_since(prev) >= Duration::from_secs(30));
+            if !can_scan {
+                false
+            } else {
+                let scan_started_at = std::time::Instant::now();
+                let scanned_ips = tokio::task::spawn_blocking(scan_active_lan_ipv4s)
+                    .await
+                    .unwrap_or_default();
+                emit_change = state.runtime.update_lan_scan_if_fresh(
+                    fresh_lan.port,
+                    scanned_ips,
+                    scan_started_at,
+                );
+                let post_scan = state.runtime.lan_snapshot();
+                post_scan.allow_lan
+                    && post_scan.port == expected_port
+                    && post_scan.allowed_lan_ips.contains(&host_ip)
+            }
+        }
+    };
+
+    // Always emit outside both `lan_state` and `lan_scan_throttle_lock`.
+    if emit_change {
+        emit_latest_snapshot_and_tray_async(&state.store, &state.runtime, state.sink.as_ref())
+            .await;
+    }
+    allowed
+}
+
+async fn enforce_proxy_security_gate(
+    peer_addr: SocketAddr,
+    state: &ProxyRouterState,
+    method: &Method,
+    path: &str,
+    headers: &HeaderMap,
+) -> Option<Response> {
+    let lan = state.runtime.lan_snapshot();
+
+    // Step 1: Enforce raw TCP peer IP allowlist (ignoring X-Forwarded-For / Forwarded).
+    let Some(peer_ip) = unwrap_ipv4_peer(peer_addr.ip()) else {
+        return Some(openai_error_response(
+            ErrorCode::ErrUnauthorized,
+            "Peer address is not allowed",
+        ));
+    };
+    let peer_allowed = if lan.allow_lan {
+        peer_ip == Ipv4Addr::LOCALHOST || is_rfc1918_ipv4(peer_ip)
+    } else {
+        peer_ip == Ipv4Addr::LOCALHOST
+    };
+    if !peer_allowed {
+        return Some(openai_error_response(
+            ErrorCode::ErrUnauthorized,
+            "Peer IP is not allowed",
+        ));
+    }
+
+    // Step 2: Single Host header check (DNS rebinding guard) + throttled 30s LAN adapter rescan.
+    let hosts: Vec<_> = headers.get_all(header::HOST).iter().collect();
+    if hosts.len() != 1 {
+        return Some(openai_error_response(
+            ErrorCode::ErrUnauthorized,
+            "Invalid or missing Host header",
+        ));
+    }
+    let Ok(host_str) = hosts[0].to_str() else {
+        return Some(openai_error_response(
+            ErrorCode::ErrUnauthorized,
+            "Invalid Host header",
+        ));
+    };
+
+    let host_allowed = if is_loopback_host(host_str, lan.port) {
+        true
+    } else if lan.allow_lan {
+        match parse_rfc1918_host_with_port(host_str, lan.port) {
+            Some(host_ip) if lan.allowed_lan_ips.contains(&host_ip) => true,
+            Some(host_ip) => validate_lan_host_with_throttled_scan(state, host_ip, lan.port).await,
+            None => false,
+        }
+    } else {
+        false
+    };
+    if !host_allowed {
+        return Some(openai_error_response(
+            ErrorCode::ErrUnauthorized,
+            "Host header does not match an allowed proxy endpoint",
+        ));
+    }
+
+    // Step 3 & Step 4: Loopback GET /health exemption; non-loopback rate limit + constant-time multi-key SHA-256 auth.
+    let is_loopback_health =
+        *method == Method::GET && path == "/health" && peer_ip == Ipv4Addr::LOCALHOST;
+
+    if !is_loopback_health {
+        let candidate_hash = extract_candidate_token_hash(headers);
+        let valid_hashes = state.runtime.snapshot_valid_key_hashes();
+
+        if peer_ip == Ipv4Addr::LOCALHOST {
+            match verify_hashes_ct(candidate_hash, &valid_hashes) {
+                Some(Some(key_id)) => {
+                    state.runtime.record_extra_key_last_used(&key_id, Utc::now());
+                }
+                Some(None) => {}
+                None => {
+                    return Some(openai_error_response(
+                        ErrorCode::ErrUnauthorized,
+                        "Missing or invalid API key",
+                    ));
+                }
+            }
+        } else {
+            let outcome = {
+                let mut limiter = state
+                    .runtime
+                    .rate_limiter
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                limiter.check_and_verify(peer_ip, std::time::Instant::now(), || {
+                    verify_hashes_ct(candidate_hash, &valid_hashes)
+                })
+            };
+            match outcome {
+                RateLimitedAuthOutcome::RateLimited { retry_after_secs } => {
+                    return Some(openai_rate_limited_response(retry_after_secs));
+                }
+                RateLimitedAuthOutcome::Unauthorized => {
+                    return Some(openai_error_response(
+                        ErrorCode::ErrUnauthorized,
+                        "Missing or invalid API key",
+                    ));
+                }
+                RateLimitedAuthOutcome::Allowed(Some(key_id)) => {
+                    state.runtime.record_extra_key_last_used(&key_id, Utc::now());
+                }
+                RateLimitedAuthOutcome::Allowed(None) => {}
+            }
+        }
+    }
+
+    None
+}
+
+async fn proxy_security_gate_middleware(
+    ConnectInfo(peer_addr): ConnectInfo<SocketAddr>,
     State(state): State<ProxyRouterState>,
     req: Request,
     next: Next,
 ) -> Response {
-    let hosts: Vec<_> = req.headers().get_all(header::HOST).iter().collect();
-    if hosts.len() != 1 {
-        return openai_error_response(ErrorCode::ErrUnauthorized, "Invalid or missing Host header");
-    }
-    let Ok(host_str) = hosts[0].to_str() else {
-        return openai_error_response(ErrorCode::ErrUnauthorized, "Invalid Host header");
-    };
-    let port = state.runtime.port.load(Ordering::Acquire);
-    let expected_ip = format!("127.0.0.1:{port}");
-    let expected_localhost = format!("localhost:{port}");
-    if host_str != expected_ip && !host_str.eq_ignore_ascii_case(&expected_localhost) {
-        return openai_error_response(
-            ErrorCode::ErrUnauthorized,
-            "Host header must target loopback proxy port",
-        );
-    }
-    next.run(req).await
-}
-
-fn verify_proxy_auth(runtime: &ProxyRuntimeState, headers: &HeaderMap) -> Result<(), ErrorPayload> {
-    let auth_headers: Vec<_> = headers.get_all(header::AUTHORIZATION).iter().collect();
-    let x_api_keys: Vec<_> = headers.get_all("x-api-key").iter().collect();
-    if auth_headers.len() > 1 || x_api_keys.len() > 1 {
-        return Err(ErrorPayload::new(
-            ErrorCode::ErrUnauthorized,
-            "Duplicate authentication headers are not allowed",
-        ));
+    if let Some(mut rejection) = enforce_proxy_security_gate(
+        peer_addr,
+        &state,
+        req.method(),
+        req.uri().path(),
+        req.headers(),
+    )
+    .await
+    {
+        rejection
+            .headers_mut()
+            .insert(header::CONNECTION, HeaderValue::from_static("close"));
+        return rejection;
     }
 
-    let expected_guard = runtime
-        .api_key_secret
-        .read()
-        .unwrap_or_else(|e| e.into_inner());
-    if expected_guard.is_empty() {
-        return Err(ErrorPayload::new(
-            ErrorCode::ErrUnauthorized,
-            "Proxy API key is not initialized",
-        ));
+    let mut response = next.run(req).await;
+    // Strip all CORS headers across every proxy route and error response.
+    let cors_headers: Vec<HeaderName> = response
+        .headers()
+        .keys()
+        .filter(|name| name.as_str().to_ascii_lowercase().starts_with("access-control-"))
+        .cloned()
+        .collect();
+    for header_name in cors_headers {
+        response.headers_mut().remove(header_name);
     }
-
-    if let Some(auth_val) = auth_headers.first() {
-        let Ok(raw) = auth_val.to_str() else {
-            return Err(ErrorPayload::new(
-                ErrorCode::ErrUnauthorized,
-                "Invalid Authorization header",
-            ));
-        };
-        let Some(token) = raw.strip_prefix("Bearer ").map(str::trim).filter(|s| !s.is_empty()) else {
-            return Err(ErrorPayload::new(
-                ErrorCode::ErrUnauthorized,
-                "Authorization header must use Bearer scheme",
-            ));
-        };
-        if bool::from(token.as_bytes().ct_eq(expected_guard.as_bytes())) {
-            return Ok(());
-        }
-        return Err(ErrorPayload::new(
-            ErrorCode::ErrUnauthorized,
-            "Invalid Bearer token",
-        ));
-    }
-
-    if let Some(key_val) = x_api_keys.first() {
-        let Ok(raw) = key_val.to_str() else {
-            return Err(ErrorPayload::new(
-                ErrorCode::ErrUnauthorized,
-                "Invalid x-api-key header",
-            ));
-        };
-        let token = raw.trim();
-        if !token.is_empty() && bool::from(token.as_bytes().ct_eq(expected_guard.as_bytes())) {
-            return Ok(());
-        }
-    }
-
-    Err(ErrorPayload::new(
-        ErrorCode::ErrUnauthorized,
-        "Missing or invalid API key",
-    ))
+    response
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -378,6 +806,7 @@ fn decompress_bounded(
 async fn read_and_decode_json_body(
     runtime: &ProxyRuntimeState,
     decompress_semaphore: &tokio::sync::Semaphore,
+    stream_cancel_tx: &watch::Sender<bool>,
     headers: &HeaderMap,
     body: Body,
 ) -> Result<(Value, Vec<u8>), ErrorPayload> {
@@ -407,9 +836,38 @@ async fn read_and_decode_json_body(
         }
     }
 
+    let mut cancel_rx = stream_cancel_tx.subscribe();
+    let deadline = tokio::time::Instant::now() + BODY_TOTAL_READ_TIMEOUT;
     let mut stream = body.into_data_stream();
     let mut compressed = Vec::new();
-    while let Some(chunk_res) = stream.next().await {
+    loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            return Err(ErrorPayload::new(
+                ErrorCode::ErrValidation,
+                "Timed out reading request body",
+            ));
+        }
+        let wait = remaining.min(BODY_CHUNK_READ_TIMEOUT);
+        let next_chunk = tokio::select! {
+            biased;
+            changed = cancel_rx.changed() => {
+                if changed.is_err() || *cancel_rx.borrow() {
+                    return Err(ErrorPayload::new(
+                        ErrorCode::ErrUpstream,
+                        "Proxy shutting down while reading request body",
+                    ));
+                }
+                continue;
+            }
+            res = tokio::time::timeout(wait, stream.next()) => res,
+        };
+        let Some(chunk_res) = next_chunk.map_err(|_| {
+            ErrorPayload::new(ErrorCode::ErrValidation, "Timed out reading request body")
+        })?
+        else {
+            break;
+        };
         let chunk = chunk_res.map_err(|_| {
             ErrorPayload::new(ErrorCode::ErrValidation, "Failed reading request body")
         })?;
@@ -491,11 +949,7 @@ async fn health_handler(State(state): State<ProxyRouterState>) -> Response {
     .into_response()
 }
 
-async fn models_handler(State(state): State<ProxyRouterState>, headers: HeaderMap) -> Response {
-    if let Err(err) = verify_proxy_auth(&state.runtime, &headers) {
-        return openai_error_response(err.code, err.message);
-    }
-
+async fn models_handler(State(state): State<ProxyRouterState>) -> Response {
     let cached = state
         .runtime
         .model_registry
@@ -556,6 +1010,20 @@ async fn codex_responses_handler(
     handle_codex_inference(state, headers, body, ClientProtocol::OpenAiResponses).await
 }
 
+fn bound_session_key(raw: &str) -> String {
+    if raw.len() <= MAX_AFFINITY_KEY_BYTES {
+        return raw.to_string();
+    }
+    let digest = Sha256::digest(raw.as_bytes());
+    let mut hex = String::with_capacity(7 + 64);
+    hex.push_str("sha256:");
+    for byte in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{byte:02x}");
+    }
+    hex
+}
+
 pub fn extract_session_id(headers: &HeaderMap, body: &Value, raw_bytes: &[u8]) -> String {
     if let Some(pck) = body
         .get("prompt_cache_key")
@@ -563,7 +1031,7 @@ pub fn extract_session_id(headers: &HeaderMap, body: &Value, raw_bytes: &[u8]) -
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        return pck.to_string();
+        return bound_session_key(pck);
     }
     for name in [
         "session_id",
@@ -577,7 +1045,7 @@ pub fn extract_session_id(headers: &HeaderMap, body: &Value, raw_bytes: &[u8]) -
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            return val.to_string();
+            return bound_session_key(val);
         }
     }
     if let Some(meta_sid) = body
@@ -587,7 +1055,7 @@ pub fn extract_session_id(headers: &HeaderMap, body: &Value, raw_bytes: &[u8]) -
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        return meta_sid.to_string();
+        return bound_session_key(meta_sid);
     }
 
     let mut hasher = Sha256::new();
@@ -1585,13 +2053,11 @@ async fn handle_codex_inference(
     body: Body,
     protocol: ClientProtocol,
 ) -> Response {
-    if let Err(err) = verify_proxy_auth(&state.runtime, &headers) {
-        return openai_error_response(err.code, err.message);
-    }
     let admission = TraceAdmission::begin(&state.runtime);
     let (raw_body, raw_bytes) = match read_and_decode_json_body(
         &state.runtime,
         &state.decompress_semaphore,
+        &state.stream_cancel_tx,
         &headers,
         body,
     )
@@ -2379,10 +2845,6 @@ async fn handle_wham_metadata(
     headers: HeaderMap,
     endpoint: WhamEndpoint,
 ) -> Response {
-    if let Err(err) = verify_proxy_auth(&state.runtime, &headers) {
-        return openai_error_response(err.code, err.message);
-    }
-
     let telemetry_job = state
         .runtime
         .telemetry
@@ -2760,7 +3222,7 @@ mod tests {
         let listener = ProxyServerHandle::bind_loopback(0).await.unwrap();
         let bound_port = listener.local_addr().unwrap().port();
         let runtime = ProxyRuntimeState::from_stored(&state, secret.to_string());
-        runtime.port.store(bound_port, Ordering::Release);
+        runtime.set_lan_state_force(false, bound_port, Vec::new(), None);
         runtime.set_status(ProxyServerState::Running, None);
         if let Some(first) = state.codex_accounts.first() {
             runtime.set_serving_id(Some(first.id.clone()));
@@ -2803,7 +3265,7 @@ mod tests {
         let listener = ProxyServerHandle::bind_loopback(0).await.unwrap();
         let bound_port = listener.local_addr().unwrap().port();
         let mut runtime = ProxyRuntimeState::from_stored(&state, secret.to_string());
-        runtime.port.store(bound_port, Ordering::Release);
+        runtime.set_lan_state_force(false, bound_port, Vec::new(), None);
         runtime.set_status(ProxyServerState::Running, None);
         if let Some(first) = state.codex_accounts.first() {
             runtime.set_serving_id(Some(first.id.clone()));
@@ -4071,6 +4533,506 @@ mod tests {
         assert_eq!(health.serving_account_id.as_deref(), Some("cdx_1"));
         handle.stop().await;
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn lan_security_gate_enforces_multi_key_host_and_cors_and_binds_all_interfaces() {
+        let dir = std::env::temp_dir().join(format!("aisw-proxy-lan-gate-{}", Uuid::new_v4()));
+        let store = Store::for_test(dir.clone()).unwrap();
+        let mut state = StoredState::default();
+        state.proxy_config.allow_lan = true;
+        store.save_state(&state).unwrap();
+
+        let listener = ProxyServerHandle::bind_for_mode(0, true).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let primary = format!("aisw_{}", "Aa11Bb22Cc33Dd44Ee55Ff66Gg77Hh88");
+        let extra = format!("aisw_{}", "Zz99Yy88Xx77Ww66Vv55Uu44Tt33Ss22");
+        let runtime = Arc::new(ProxyRuntimeState::from_stored(&state, primary.clone()));
+        let lan_ip = Ipv4Addr::new(192, 168, 88, 99);
+        runtime.set_lan_state_force(true, port, vec![lan_ip], Some(std::time::Instant::now()));
+        runtime.set_running_keys(
+            primary.clone(),
+            sha256_secret(&primary),
+            vec![("pkey_a1b2c3d4".to_string(), sha256_secret(&extra))],
+        );
+        runtime.set_status(ProxyServerState::Running, None);
+
+        let sink = Arc::new(TestSink::default());
+        let store_dir = dir.clone();
+        let router_state = ProxyRouterState::new(
+            store,
+            Arc::clone(&runtime),
+            Arc::new(AppLocks::default()),
+            sink,
+        )
+        .unwrap();
+        let mut handle = ProxyServerHandle::spawn_with_listener(listener, router_state.clone());
+        assert!(handle.owns_listener(port, true));
+        assert!(!handle.owns_listener(port, false));
+
+        let client = reqwest::Client::new();
+        // Loopback GET /health remains key-free even when allow_lan == true.
+        let health_ok = client
+            .get(format!("http://127.0.0.1:{port}/health"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(health_ok.status(), StatusCode::OK);
+
+        // Both Primary Key and enabled Extra Key authenticate and record extra_key_last_used.
+        let primary_models = client
+            .get(format!("http://127.0.0.1:{port}/v1/models"))
+            .bearer_auth(&primary)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(primary_models.status(), StatusCode::OK);
+        assert!(runtime.extra_key_last_used.lock().unwrap().is_empty());
+
+        let extra_models = client
+            .get(format!("http://127.0.0.1:{port}/v1/models"))
+            .header("x-api-key", &extra)
+            .header("Host", format!("{lan_ip}:{port}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(extra_models.status(), StatusCode::OK);
+        assert!(extra_models
+            .headers()
+            .get("access-control-allow-origin")
+            .is_none());
+        assert!(runtime
+            .extra_key_last_used
+            .lock()
+            .unwrap()
+            .contains_key("pkey_a1b2c3d4"));
+
+        // Unknown route with wrong key returns 401 BEFORE 404 fallback.
+        let unauth_unknown = client
+            .get(format!("http://127.0.0.1:{port}/unknown/route"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(unauth_unknown.status(), StatusCode::UNAUTHORIZED);
+
+        // Authenticated unknown route returns 404.
+        let auth_unknown = client
+            .get(format!("http://127.0.0.1:{port}/unknown/route"))
+            .bearer_auth(&extra)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(auth_unknown.status(), StatusCode::NOT_FOUND);
+
+        // Removing extra key hash from RAM immediately revokes it (401).
+        runtime.remove_extra_key_hash("pkey_a1b2c3d4");
+        let revoked = client
+            .get(format!("http://127.0.0.1:{port}/v1/models"))
+            .bearer_auth(&extra)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(revoked.status(), StatusCode::UNAUTHORIZED);
+
+        // Verify RFC1918 & Host parsing helpers directly.
+        assert_eq!(
+            parse_rfc1918_host_with_port(&format!("10.1.2.3:{port}"), port),
+            Some(Ipv4Addr::new(10, 1, 2, 3))
+        );
+        assert_eq!(
+            parse_rfc1918_host_with_port(&format!("169.254.1.1:{port}"), port),
+            None
+        );
+        assert_eq!(
+            parse_rfc1918_host_with_port(&format!("evil.local:{port}"), port),
+            None
+        );
+        assert_eq!(
+            parse_rfc1918_host_with_port(&format!("192.168.1.5:+{port}"), port),
+            None
+        );
+        assert_eq!(
+            parse_rfc1918_host_with_port(&format!("192.168.1.5:0{port}"), port),
+            None
+        );
+
+        // Non-loopback peer IP gate checks: RFC 1918 + ::ffff:RFC1918 allowed; spoofing X-Forwarded-For,
+        // link-local, CGNAT, public IPv4, pure IPv6 rejected; LAN /health requires key; 31st failure -> 429.
+        let mut valid_headers = HeaderMap::new();
+        valid_headers.insert(header::HOST, HeaderValue::from_str(&format!("{lan_ip}:{port}")).unwrap());
+        let mut unauth_headers = valid_headers.clone();
+        unauth_headers.insert("x-forwarded-for", HeaderValue::from_static("127.0.0.1"));
+
+        // Non-loopback GET /health WITHOUT API key must be rejected (401)!
+        let lan_peer: SocketAddr = "192.168.88.50:41234".parse().unwrap();
+        let health_no_key = enforce_proxy_security_gate(
+            lan_peer,
+            &router_state,
+            &Method::GET,
+            "/health",
+            &unauth_headers,
+        )
+        .await
+        .unwrap();
+        assert_eq!(health_no_key.status(), StatusCode::UNAUTHORIZED);
+
+        // IPv4-mapped IPv6 peer with Primary Key passes LAN /health.
+        let mut authed_headers = valid_headers.clone();
+        authed_headers.insert(
+            header::AUTHORIZATION,
+            HeaderValue::from_str(&format!("Bearer {primary}")).unwrap(),
+        );
+        let mapped_lan_peer: SocketAddr = "[::ffff:10.0.0.8]:50000".parse().unwrap();
+        assert!(enforce_proxy_security_gate(
+            mapped_lan_peer,
+            &router_state,
+            &Method::GET,
+            "/health",
+            &authed_headers,
+        )
+        .await
+        .is_none());
+
+        // Rejected peer IPs even with X-Forwarded-For: 127.0.0.1 and valid API key:
+        for bad_peer in [
+            "169.254.1.5:1000",
+            "100.64.1.1:1000",
+            "8.8.8.8:1000",
+            "[::1]:1000",
+        ] {
+            let mut spoofed = authed_headers.clone();
+            spoofed.insert("x-forwarded-for", HeaderValue::from_static("127.0.0.1"));
+            let resp = enforce_proxy_security_gate(
+                bad_peer.parse().unwrap(),
+                &router_state,
+                &Method::GET,
+                "/v1/models",
+                &spoofed,
+            )
+            .await
+            .unwrap();
+            assert_eq!(resp.status(), StatusCode::UNAUTHORIZED, "bad_peer={bad_peer}");
+        }
+
+        // Rate limiter across middleware boundary: 30 bad attempts -> 401, 31st -> 429 + Retry-After.
+        let brute_peer: SocketAddr = "172.16.5.4:22222".parse().unwrap();
+        let mut bad_auth_headers = valid_headers.clone();
+        bad_auth_headers.insert(header::AUTHORIZATION, HeaderValue::from_static("Bearer wrong"));
+        for _ in 0..30 {
+            let r = enforce_proxy_security_gate(
+                brute_peer,
+                &router_state,
+                &Method::GET,
+                "/v1/models",
+                &bad_auth_headers,
+            )
+            .await
+            .unwrap();
+            assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
+        }
+        let blocked = enforce_proxy_security_gate(
+            brute_peer,
+            &router_state,
+            &Method::GET,
+            "/v1/models",
+            &authed_headers,
+        )
+        .await
+        .unwrap();
+        assert_eq!(blocked.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert!(blocked.headers().get(header::RETRY_AFTER).is_some());
+
+        // Loopback GET /health remains exempt even without key despite LAN brute-force lock.
+        let loopback_peer: SocketAddr = "127.0.0.1:51000".parse().unwrap();
+        assert!(enforce_proxy_security_gate(
+            loopback_peer,
+            &router_state,
+            &Method::GET,
+            "/health",
+            &unauth_headers,
+        )
+        .await
+        .is_none());
+
+        // Non-loopback peer is rejected when allow_lan is disabled.
+        runtime.set_lan_state_force(false, port, Vec::new(), None);
+        let rejected_when_off = enforce_proxy_security_gate(
+            "10.0.0.8:51000".parse().unwrap(),
+            &router_state,
+            &Method::GET,
+            "/v1/models",
+            &authed_headers,
+        )
+        .await
+        .unwrap();
+        assert_eq!(rejected_when_off.status(), StatusCode::UNAUTHORIZED);
+
+        handle.stop().await;
+        let _ = std::fs::remove_dir_all(&store_dir);
+    }
+
+    #[tokio::test]
+    async fn bind_for_mode_enforces_exclusive_port_ownership_between_lan_and_loopback() {
+        // 1. Hold 0.0.0.0:{port} via bind_for_mode -> foreign 127.0.0.1:{port} bind must fail on Windows.
+        // Unix std::net::TcpListener::bind sets SO_REUSEADDR, allowing more-specific 127.0.0.1 beside 0.0.0.0 on Darwin.
+        #[cfg(windows)]
+        {
+            let lan_listener = ProxyServerHandle::bind_for_mode(0, true).await.unwrap();
+            let lan_port = lan_listener.local_addr().unwrap().port();
+            assert!(
+                std::net::TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], lan_port))).is_err(),
+                "SO_EXCLUSIVEADDRUSE on 0.0.0.0:{lan_port} must block co-binding 127.0.0.1:{lan_port}"
+            );
+            drop(lan_listener);
+        }
+
+        // 2. Hold 127.0.0.1:{port} via bind_for_mode -> foreign 127.0.0.1:{port} and exclusive 0.0.0.0:{port} must fail.
+        let lb_listener = ProxyServerHandle::bind_for_mode(0, false).await.unwrap();
+        let lb_port = lb_listener.local_addr().unwrap().port();
+        assert!(
+            std::net::TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], lb_port))).is_err(),
+            "SO_EXCLUSIVEADDRUSE on 127.0.0.1:{lb_port} must block co-binding 127.0.0.1:{lb_port}"
+        );
+        let err_exclusive_lan = ProxyServerHandle::bind_for_mode(lb_port, true)
+            .await
+            .unwrap_err();
+        assert_eq!(err_exclusive_lan.code, ErrorCode::ErrConflict);
+        drop(lb_listener);
+
+        // 3. Reverse: foreign 127.0.0.1:{port} occupied first -> bind_for_mode(port, true) returns ErrConflict.
+        let foreign = std::net::TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0))).unwrap();
+        let conflict_port = foreign.local_addr().unwrap().port();
+        let err = ProxyServerHandle::bind_for_mode(conflict_port, true)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::ErrConflict);
+        drop(foreign);
+    }
+
+    #[tokio::test]
+    async fn slowloris_header_timeout_and_non_loopback_conn_cap_preserve_loopback() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        // 1. Unit test ConnectionLimiter isolation, per-IP cap, IPv4-mapped IPv6 equivalence, and Drop cleanup.
+        let limiter = ConnectionLimiter::new(ProxyServerLimits {
+            max_loopback: 1,
+            max_non_loopback: 3,
+            max_non_loopback_per_ip: 2,
+            header_read_timeout: Duration::from_secs(1),
+        });
+        let lan1_v4: SocketAddr = "192.168.1.10:1001".parse().unwrap();
+        let lan1_v6_mapped: SocketAddr = "[::ffff:192.168.1.10]:1002".parse().unwrap();
+        let lan1_third: SocketAddr = "192.168.1.10:1003".parse().unwrap();
+        let lan2: SocketAddr = "10.0.0.20:2001".parse().unwrap();
+        let lan3: SocketAddr = "172.16.0.30:3001".parse().unwrap();
+
+        let p1 = limiter.try_acquire(lan1_v4).unwrap();
+        let p2 = limiter.try_acquire(lan1_v6_mapped).unwrap();
+        assert!(
+            limiter.try_acquire(lan1_third).is_none(),
+            "per-IP cap must reject 3rd concurrent socket from same LAN peer (including ::ffff:)"
+        );
+        let p3 = limiter.try_acquire(lan2).unwrap();
+        assert!(
+            limiter.try_acquire(lan3).is_none(),
+            "global non-loopback cap must reject 4th LAN connection"
+        );
+        // Loopback still acquires cleanly from its isolated pool while LAN pool is 100% saturated!
+        let lb = limiter
+            .try_acquire("127.0.0.1:4001".parse().unwrap())
+            .unwrap();
+        assert!(limiter.try_acquire("127.0.0.1:4002".parse().unwrap()).is_none());
+        drop(p1);
+        drop(p2);
+        drop(p3);
+        drop(lb);
+        assert!(limiter.inner.lock().unwrap().non_loopback_per_ip.is_empty());
+        assert!(limiter.try_acquire(lan3).is_some());
+
+        // 2. Live HTTP/1 Slowloris timeout closes incomplete header connection quickly without starving /health.
+        let store_dir = std::env::temp_dir().join(format!("aisw-slowloris-{}", Uuid::new_v4()));
+        let store = Store::for_test(store_dir.clone()).unwrap();
+        let mut st = StoredState::default();
+        let listener = ProxyServerHandle::bind_loopback(0).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        st.proxy_config.port = port;
+        let runtime = Arc::new(ProxyRuntimeState::from_stored(&st, "aisw_test".into()));
+        runtime.set_running_keys("aisw_test".into(), sha256_secret("aisw_test"), vec![]);
+        runtime.set_lan_state_force(false, port, Vec::new(), None);
+        runtime.set_status(ProxyServerState::Running, None);
+        let router_state = ProxyRouterState::new(
+            store,
+            Arc::clone(&runtime),
+            Arc::new(AppLocks::default()),
+            Arc::new(crate::models::NoopEventSink),
+        )
+        .unwrap();
+        let mut handle = ProxyServerHandle::spawn_with_listener_limits(
+            listener,
+            router_state,
+            ProxyServerLimits {
+                max_loopback: 16,
+                max_non_loopback: 8,
+                max_non_loopback_per_ip: 4,
+                header_read_timeout: Duration::from_millis(250),
+            },
+        );
+
+        let mut slow_sock = tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .unwrap();
+        slow_sock
+            .write_all(b"GET /v1/models HTTP/1.1\r\nHost: 127.0.0.1")
+            .await
+            .unwrap();
+
+        // /health on loopback works immediately while slowloris socket sits open
+        let client = reqwest::Client::new();
+        let health_resp = client
+            .get(format!("http://127.0.0.1:{port}/health"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(health_resp.status(), reqwest::StatusCode::OK);
+
+        // Slowloris socket must be closed by server within 2s (well above 250ms header timeout)
+        let mut buf = [0u8; 64];
+        let eof_res = tokio::time::timeout(Duration::from_secs(2), slow_sock.read(&mut buf))
+            .await
+            .expect("server should close Slowloris socket on header timeout");
+        assert_eq!(eof_res.unwrap(), 0);
+
+        handle.stop().await;
+        let _ = std::fs::remove_dir_all(&store_dir);
+    }
+
+    #[tokio::test]
+    async fn lan_security_gate_rejections_send_connection_close_and_atomic_burst_rate_limit() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let store_dir =
+            std::env::temp_dir().join(format!("aisw-conn-close-burst-{}", Uuid::new_v4()));
+        let store = Store::for_test(store_dir.clone()).unwrap();
+        let mut st = StoredState::default();
+        let listener = ProxyServerHandle::bind_loopback(0).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        st.proxy_config.port = port;
+        let runtime = Arc::new(ProxyRuntimeState::from_stored(&st, "aisw_valid".into()));
+        runtime.set_running_keys("aisw_valid".into(), sha256_secret("aisw_valid"), vec![]);
+        let lan_host_ip: Ipv4Addr = "192.168.100.1".parse().unwrap();
+        runtime.set_lan_state_force(true, port, vec![lan_host_ip], None);
+        runtime.set_status(ProxyServerState::Running, None);
+        let router_state = ProxyRouterState::new(
+            store,
+            Arc::clone(&runtime),
+            Arc::new(AppLocks::default()),
+            Arc::new(crate::models::NoopEventSink),
+        )
+        .unwrap();
+        let router = build_router(router_state.clone());
+
+        // 1. Live HTTP/1 401 rejection sends `Connection: close` and closes socket immediately.
+        let mut handle = ProxyServerHandle::spawn_with_listener_limits(
+            listener,
+            router_state,
+            ProxyServerLimits {
+                max_loopback: 16,
+                max_non_loopback: 64,
+                max_non_loopback_per_ip: MAX_NON_LOOPBACK_PER_IP_CONNECTIONS,
+                header_read_timeout: Duration::from_secs(10),
+            },
+        );
+        let mut sock = tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .unwrap();
+        let req_raw = format!(
+            "GET /v1/models HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer invalid\r\n\r\n"
+        );
+        sock.write_all(req_raw.as_bytes()).await.unwrap();
+        let mut resp_bytes = Vec::new();
+        let read_res = tokio::time::timeout(Duration::from_secs(2), sock.read_to_end(&mut resp_bytes))
+            .await
+            .expect("401 rejection must close TCP connection without waiting for header timeout");
+        assert!(read_res.is_ok());
+        let resp_text = String::from_utf8_lossy(&resp_bytes);
+        assert!(resp_text.starts_with("HTTP/1.1 401 "), "got: {resp_text}");
+        assert!(
+            resp_text.to_ascii_lowercase().contains("\r\nconnection: close\r\n"),
+            "missing Connection: close on 401 response: {resp_text}"
+        );
+        handle.stop().await;
+
+        // 2. Bounded-pool concurrent burst (40 bad requests, <= 4 concurrent <= 8 per-IP cap) yields <= 30x401 and >= 10x429, all with Connection: close.
+        let lan_peer: SocketAddr = "192.168.100.50:40000".parse().unwrap();
+        let sem = Arc::new(tokio::sync::Semaphore::new(4));
+        let mut tasks = tokio::task::JoinSet::new();
+        for _ in 0..40 {
+            let r = router.clone();
+            let s = Arc::clone(&sem);
+            tasks.spawn(async move {
+                let _permit = s.acquire_owned().await.unwrap();
+                let mut req = axum::http::Request::builder()
+                    .method("GET")
+                    .uri("/v1/models")
+                    .header(header::HOST, format!("{lan_host_ip}:{port}"))
+                    .header(header::AUTHORIZATION, "Bearer invalid")
+                    .body(Body::empty())
+                    .unwrap();
+                req.extensions_mut().insert(ConnectInfo(lan_peer));
+                r.oneshot(req).await.unwrap()
+            });
+        }
+        let mut count_401 = 0usize;
+        let mut count_429 = 0usize;
+        while let Some(res) = tasks.join_next().await {
+            let resp = res.unwrap();
+            assert_eq!(
+                resp.headers()
+                    .get(header::CONNECTION)
+                    .and_then(|v| v.to_str().ok()),
+                Some("close"),
+                "security gate rejection must carry Connection: close"
+            );
+            match resp.status() {
+                StatusCode::UNAUTHORIZED => count_401 += 1,
+                StatusCode::TOO_MANY_REQUESTS => {
+                    let retry_after: u64 = resp
+                        .headers()
+                        .get(header::RETRY_AFTER)
+                        .and_then(|v| v.to_str().ok())
+                        .and_then(|s| s.parse().ok())
+                        .unwrap_or(0);
+                    assert!((1..=60).contains(&retry_after));
+                    count_429 += 1;
+                }
+                other => panic!("unexpected status in burst test: {other}"),
+            }
+        }
+        assert!(count_401 <= 30, "expected <= 30x401, got {count_401}");
+        assert!(count_429 >= 10, "expected >= 10x429, got {count_429}");
+        assert_eq!(count_401 + count_429, 40);
+
+        // 3. Per-IP Slowloris cap drops the 9th concurrent socket while loopback stays unaffected.
+        let limiter = ConnectionLimiter::new(ProxyServerLimits::default());
+        let mut permits = Vec::new();
+        for i in 0..MAX_NON_LOOPBACK_PER_IP_CONNECTIONS {
+            let peer: SocketAddr = format!("192.168.100.60:{}", 50_000 + i).parse().unwrap();
+            permits.push(limiter.try_acquire(peer).expect("within per-IP cap"));
+        }
+        assert!(
+            limiter
+                .try_acquire("192.168.100.60:59999".parse().unwrap())
+                .is_none(),
+            "9th concurrent socket from same LAN IP must be rejected"
+        );
+        assert!(
+            limiter
+                .try_acquire("127.0.0.1:59999".parse().unwrap())
+                .is_some(),
+            "loopback must stay unaffected when a LAN IP hits its cap"
+        );
+        drop(permits);
+        let _ = std::fs::remove_dir_all(&store_dir);
     }
 }
 

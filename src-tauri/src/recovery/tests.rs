@@ -90,7 +90,7 @@ async fn manual_stop_does_not_probe_a_foreign_listener_or_bind() {
             .is_err()
     );
     assert!(controller.proxy_handle.read().await.is_none());
-    assert!(!controller.runtime.proxy_desired.load(Ordering::Acquire));
+    assert!(!controller.runtime.is_proxy_desired());
     drop(controller);
     std::fs::remove_dir_all(dir).unwrap();
 }
@@ -100,10 +100,7 @@ async fn foreign_port_is_terminal_and_never_receives_a_key() {
     let foreign = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let (mut controller, dir) = fixture(foreign.local_addr().unwrap().port());
     Arc::get_mut(&mut controller).unwrap().vault_backend = Arc::new(FakeVault);
-    controller
-        .runtime
-        .proxy_desired
-        .store(true, Ordering::Release);
+    controller.runtime.set_proxy_intent(true);
     let mut bind = true;
     assert!(proxy_health(&controller, &mut bind).await == Health::Terminal);
     assert!(!bind);
@@ -119,21 +116,23 @@ async fn foreign_port_is_terminal_and_never_receives_a_key() {
 
 struct FakeVault;
 impl crate::app_state::ProxyKeyVaultBackend for FakeVault {
-    fn load_or_init(&self, _: &Store) -> Result<crate::platform::vault::ProxyKeyLoaded, ErrorPayload> {
-        Ok(crate::platform::vault::ProxyKeyLoaded {
-            secret: "synthetic-key".into(),
-            key_prefix: "synthetic".into(),
-            key_last4: "-key".into(),
-        })
-    }
     fn read(&self, _: &Store) -> Result<String, ErrorPayload> {
         Ok("synthetic-key".into())
     }
-    fn rotate(&self, _: &Store) -> Result<crate::platform::vault::RotatedProxyKey, ErrorPayload> {
-        unreachable!()
-    }
-    fn restore(&self, _: &Store, _: Option<&[u8]>) -> Result<(), ErrorPayload> {
-        unreachable!()
+    fn load_keys_for_start(
+        &self,
+        _: &Store,
+        _: bool,
+        _: &[crate::models::ProxyApiKeyMeta],
+    ) -> Result<crate::platform::vault::StartProxyKeysOutcome, ErrorPayload> {
+        Ok(crate::platform::vault::StartProxyKeysOutcome {
+            primary_secret: "synthetic-key".into(),
+            primary_hash: crate::platform::vault::sha256_secret("synthetic-key"),
+            primary_key_prefix: "synthetic".into(),
+            primary_key_last4: "-key".into(),
+            extra_hashes: Vec::new(),
+            extra_key_warning: false,
+        })
     }
 }
 
@@ -339,26 +338,22 @@ async fn latest_stop_wins_while_recovery_is_waiting_for_the_vault() {
         release: Arc<(Mutex<bool>, std::sync::Condvar)>,
     }
     impl crate::app_state::ProxyKeyVaultBackend for GateVault {
-        fn load_or_init(
+        fn read(&self, store: &Store) -> Result<String, ErrorPayload> {
+            FakeVault.read(store)
+        }
+        fn load_keys_for_start(
             &self,
             store: &Store,
-        ) -> Result<crate::platform::vault::ProxyKeyLoaded, ErrorPayload> {
+            allow_init_primary: bool,
+            extra_keys: &[crate::models::ProxyApiKeyMeta],
+        ) -> Result<crate::platform::vault::StartProxyKeysOutcome, ErrorPayload> {
             self.entered.notify_one();
             let (lock, wake) = &*self.release;
             let guard = lock.lock().unwrap();
             let _guard = wake
                 .wait_timeout_while(guard, Duration::from_secs(5), |released| !*released)
                 .unwrap();
-            FakeVault.load_or_init(store)
-        }
-        fn read(&self, store: &Store) -> Result<String, ErrorPayload> {
-            FakeVault.read(store)
-        }
-        fn rotate(&self, store: &Store) -> Result<crate::platform::vault::RotatedProxyKey, ErrorPayload> {
-            FakeVault.rotate(store)
-        }
-        fn restore(&self, store: &Store, bytes: Option<&[u8]>) -> Result<(), ErrorPayload> {
-            FakeVault.restore(store, bytes)
+            FakeVault.load_keys_for_start(store, allow_init_primary, extra_keys)
         }
     }
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -371,20 +366,17 @@ async fn latest_stop_wins_while_recovery_is_waiting_for_the_vault() {
         entered: entered.clone(),
         release: release.clone(),
     });
-    controller
-        .runtime
-        .proxy_desired
-        .store(true, Ordering::Release);
+    let recover_epoch = controller.runtime.set_proxy_intent(true);
     let job = controller.clone();
     let recovering = tokio::spawn(async move {
-        job.recover_proxy_listener().await.unwrap();
+        job.recover_proxy_listener(recover_epoch).await.unwrap();
     });
     entered.notified().await;
     let job = controller.clone();
     let stopping = tokio::spawn(async move {
         job.stop_codex_proxy().await.unwrap();
     });
-    while controller.runtime.proxy_desired.load(Ordering::Acquire) {
+    while controller.runtime.is_proxy_desired() {
         tokio::task::yield_now().await;
     }
     *release.0.lock().unwrap() = true;

@@ -51,7 +51,21 @@ export const MESSAGES = {
   MSG30: "Đang có tác vụ cập nhật CLI khác cho công cụ này, vui lòng đợi hoàn tất.",
   MSG31: "Đã cập nhật {toolName} CLI thành công ({version}).",
   MSG32: "Không thể cập nhật CLI ({detail}).",
+  MSG33: "Tên API key phải từ 1 đến 64 ký tự và không được để trống.",
+  MSG34: "Đã đạt giới hạn tối đa 20 API key phụ. Hãy xóa bớt key cũ trước khi tạo thêm.",
+  MSG35:
+    "Không thể đọc kho khóa phụ (proxy-keys.dpapi). Key chính vẫn hoạt động; hãy kiểm tra quyền phiên Windows, xóa mục key thiếu trong hộp thoại Keys nếu có, hoặc sao lưu/xóa tệp kho phụ rồi khởi động lại ứng dụng.",
+  MSG36: "Đã tạo API key mới ({keyName}).",
+  MSG37: "Đã đổi tên API key thành {keyName}.",
+  MSG38: "Đã xóa API key ({keyName}).",
+  MSG39: "Đã sao chép LAN Endpoint vào clipboard.",
+  MSG40: "Không thể lưu cấu hình cục bộ ({detail}). Mọi thay đổi chưa lưu đã được hoàn tác.",
+  MSG41:
+    "Không thể lưu cấu hình cục bộ và hoàn tác hoàn toàn thay đổi ({detail}). Vui lòng kiểm tra lại trạng thái Proxy và Settings.",
 } as const;
+
+export const LOCAL_CONFIG_SAVE_FALLBACK =
+  "Không thể lưu cấu hình cục bộ. Mọi thay đổi chưa lưu đã được hoàn tác.";
 
 export type MessageId = keyof typeof MESSAGES;
 
@@ -70,6 +84,11 @@ export type OperationContext =
   | "proxy_toggle"
   | "proxy_failover"
   | "proxy_key"
+  | "proxy_key_create"
+  | "proxy_key_reveal"
+  | "proxy_key_toggle"
+  | "proxy_key_rename"
+  | "proxy_key_delete"
   | "agy_swap"
   | "agy_login"
   | "agy_login_done"
@@ -84,6 +103,7 @@ export type OperationContext =
 export interface MessageParams {
   port?: number;
   accountName?: string;
+  keyName?: string;
   email?: string;
   detail?: string;
   toolName?: string;
@@ -118,6 +138,10 @@ export function formatMsg(id: MessageId, params?: MessageParams): string {
     const nameText = redactSensitiveUiText(params.accountName);
     text = text.replace("{accountName}", () => nameText);
   }
+  if (params.keyName !== undefined) {
+    const keyText = redactSensitiveUiText(params.keyName);
+    text = text.replace("{keyName}", () => keyText);
+  }
   if (params.email !== undefined) {
     const emailText = redactSensitiveUiText(params.email);
     text = text.replace("{email}", () => emailText);
@@ -140,6 +164,10 @@ export function formatMsg(id: MessageId, params?: MessageParams): string {
 
 export function getDefaultUpstreamError(): string {
   return formatMsg("MSG19", { detail: DEFAULT_ERROR_DETAIL });
+}
+
+export function formatLocalConfigUpstreamError(rawMessage: string): string {
+  return redactSensitiveUiText(rawMessage).trim() || LOCAL_CONFIG_SAVE_FALLBACK;
 }
 
 export function formatPrimeNowError(rawMessage: string): string {
@@ -286,6 +314,39 @@ export function mapErrorToMessage(
     case "proxy_key":
       if (err.code === "ERR_NOT_FOUND") return MESSAGES.MSG20;
       if (err.code === "ERR_CREDENTIAL_STORE") return credMsg;
+      if (err.code === "ERR_UPSTREAM") return formatLocalConfigUpstreamError(err.message);
+      break;
+
+    case "proxy_key_create":
+      if (err.code === "ERR_VALIDATION") return MESSAGES.MSG33;
+      if (err.code === "ERR_CONFLICT") return MESSAGES.MSG34;
+      if (err.code === "ERR_CREDENTIAL_STORE") return credMsg;
+      if (err.code === "ERR_UPSTREAM") return formatLocalConfigUpstreamError(err.message);
+      break;
+
+    case "proxy_key_reveal":
+      if (err.code === "ERR_NOT_FOUND" || err.code === "ERR_VALIDATION") return MESSAGES.MSG20;
+      if (err.code === "ERR_CREDENTIAL_STORE") return credMsg;
+      break;
+
+    case "proxy_key_toggle":
+      if (err.code === "ERR_NOT_FOUND" || err.code === "ERR_VALIDATION") return MESSAGES.MSG20;
+      if (err.code === "ERR_CREDENTIAL_STORE") return credMsg;
+      if (err.code === "ERR_UPSTREAM") return formatLocalConfigUpstreamError(err.message);
+      break;
+
+    case "proxy_key_rename":
+      if (err.code === "ERR_NOT_FOUND") return MESSAGES.MSG20;
+      if (err.code === "ERR_VALIDATION") {
+        return safeMessage === MESSAGES.MSG20 ? MESSAGES.MSG20 : MESSAGES.MSG33;
+      }
+      if (err.code === "ERR_UPSTREAM") return formatLocalConfigUpstreamError(err.message);
+      break;
+
+    case "proxy_key_delete":
+      if (err.code === "ERR_NOT_FOUND" || err.code === "ERR_VALIDATION") return MESSAGES.MSG20;
+      if (err.code === "ERR_CREDENTIAL_STORE") return credMsg;
+      if (err.code === "ERR_UPSTREAM") return formatLocalConfigUpstreamError(err.message);
       break;
 
     case "agy_swap":
@@ -313,6 +374,9 @@ export function mapErrorToMessage(
       if (err.code === "ERR_VALIDATION" || err.code === "ERR_CLI_MISSING") {
         return MESSAGES.MSG15;
       }
+      if (err.code === "ERR_UPSTREAM") {
+        return formatLocalConfigUpstreamError(err.message);
+      }
       break;
 
     case "settings_cli_update":
@@ -337,10 +401,16 @@ export function mapErrorToMessage(
       if (err.code === "ERR_CONFLICT") {
         return formatMsg("MSG07", { port: params?.port ?? DEFAULT_PROXY_PORT });
       }
+      if (err.code === "ERR_UPSTREAM") {
+        return formatLocalConfigUpstreamError(err.message);
+      }
       break;
 
     case "settings_proxy_max_body":
       if (err.code === "ERR_VALIDATION") return MESSAGES.MSG29;
+      if (err.code === "ERR_UPSTREAM") {
+        return formatLocalConfigUpstreamError(err.message);
+      }
       break;
 
     case "settings_general":
@@ -348,6 +418,9 @@ export function mapErrorToMessage(
         return formatMsg("MSG07", { port: params?.port ?? DEFAULT_PROXY_PORT });
       }
       if (err.code === "ERR_CLI_MISSING") return MESSAGES.MSG15;
+      if (err.code === "ERR_UPSTREAM") {
+        return formatLocalConfigUpstreamError(err.message);
+      }
       break;
 
     case "orphan_delete":
@@ -391,10 +464,58 @@ export function formatFailoverToast(event: FailoverEvent): string {
 export function filterVisibleWarnings(
   warnings: readonly string[],
   dismissedWarnings: ReadonlySet<string>,
+  activeAlertMessage?: string | null,
 ): string[] {
-  return warnings
-    .map((w) => redactSensitiveUiText(w))
-    .filter((w) => w.trim().length > 0 && !dismissedWarnings.has(w));
+  const redactedActive = activeAlertMessage
+    ? redactSensitiveUiText(activeAlertMessage)
+    : null;
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const raw of warnings) {
+    const clean = redactSensitiveUiText(raw);
+    if (!clean.trim() || seen.has(clean)) continue;
+    seen.add(clean);
+    if (dismissedWarnings.has(clean) || clean === redactedActive) continue;
+    out.push(clean);
+  }
+  return out;
+}
+
+export function reconcileDismissedWarnings(
+  prevDismissed: Set<string>,
+  nextWarnings: readonly string[],
+): Set<string> {
+  if (prevDismissed.size === 0) {
+    return prevDismissed;
+  }
+  const activeSet = new Set(nextWarnings.map((w) => redactSensitiveUiText(w)));
+  let changed = false;
+  const next = new Set<string>();
+  for (const entry of prevDismissed) {
+    if (activeSet.has(entry)) {
+      next.add(entry);
+    } else {
+      changed = true;
+    }
+  }
+  return changed ? next : prevDismissed;
+}
+
+export function collectDismissedOnAlertClose(
+  prevDismissed: ReadonlySet<string>,
+  closingMessage: string | null | undefined,
+  snapshotWarnings: readonly string[],
+): Set<string> {
+  if (!closingMessage) {
+    return new Set(prevDismissed);
+  }
+  const redactedClosing = redactSensitiveUiText(closingMessage);
+  const activeSet = new Set(snapshotWarnings.map((w) => redactSensitiveUiText(w)));
+  const next = new Set(prevDismissed);
+  if (activeSet.has(redactedClosing)) {
+    next.add(redactedClosing);
+  }
+  return next;
 }
 
 export function shouldShowProxyStartButton(

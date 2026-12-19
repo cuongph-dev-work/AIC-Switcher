@@ -164,7 +164,7 @@ async fn spawn_isolated_proxy(
     let listener = ProxyServerHandle::bind_loopback(0).await.unwrap();
     let bound_port = listener.local_addr().unwrap().port();
     let mut runtime = ProxyRuntimeState::from_stored(state, secret.to_string());
-    runtime.port.store(bound_port, Ordering::Release);
+    runtime.set_lan_state_force(false, bound_port, Vec::new(), None);
     runtime.set_status(ProxyServerState::Running, None);
     if let Some(first) = state.codex_accounts.first() {
         runtime.set_serving_id(Some(first.id.clone()));

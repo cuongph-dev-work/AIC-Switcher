@@ -1,11 +1,21 @@
-use crate::models::{ErrorCode, ErrorPayload, DEFAULT_KEY_PREFIX, MSG20_NOT_FOUND};
+use crate::models::{ErrorCode, ErrorPayload, ProxyApiKeyMeta};
+pub use crate::platform::proxy_vault::{
+    generate_proxy_key_id, generate_strict_proxy_secret, sha256_secret, BootKeysSyncOutcome,
+    CreateExtraKeyTxOutcome, DeleteExtraKeyTxOutcome, ExtraKeyStoreFile,
+    RotatePrimaryKeyTxOutcome, StartProxyKeysOutcome, VaultTxFailure,
+};
+use crate::platform::proxy_vault::{
+    create_extra_key_tx_default, delete_extra_key_tx_default, load_extra_key_hash_locked_with,
+    load_keys_for_start_locked_with, read_extra_keys_store_strict_with, read_proxy_key_with,
+    recompute_extra_key_warning_locked_with, reveal_extra_key_locked_with,
+    rotate_primary_key_tx_default, sync_boot_state_and_keys_tx_with, ProxyKeyBackend,
+};
 pub use crate::platform::types::{
     zeroize_bytes, zeroize_string, zeroize_vec, ProxyKeyLoaded, RotatedProxyKey,
     WinCredentialRecord,
 };
 use crate::platform::types::{
-    cred_err, extract_key_last4, generate_proxy_secret, is_valid_proxy_secret,
-    KEYCHAIN_PROXY_KEY_ACCOUNT, KEYCHAIN_SERVICE,
+    cred_err, KEYCHAIN_PROXY_EXTRA_KEYS_ACCOUNT, KEYCHAIN_PROXY_KEY_ACCOUNT, KEYCHAIN_SERVICE,
 };
 use crate::store::Store;
 use std::collections::HashMap;
@@ -16,10 +26,10 @@ const ERR_SEC_ITEM_NOT_FOUND: i32 = -25300;
 const MSG_AGY_UNSUPPORTED: &str =
     "Antigravity credential storage is not supported on macOS (manual mode only).";
 
-static PROXY_KEY_LOCK: Mutex<()> = Mutex::new(());
+type TestKeychainMap = HashMap<(PathBuf, &'static str), Vec<u8>>;
 
-fn test_keychain_store() -> &'static Mutex<HashMap<PathBuf, Vec<u8>>> {
-    static MAP: OnceLock<Mutex<HashMap<PathBuf, Vec<u8>>>> = OnceLock::new();
+fn test_keychain_store() -> &'static Mutex<TestKeychainMap> {
+    static MAP: OnceLock<Mutex<TestKeychainMap>> = OnceLock::new();
     MAP.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
@@ -49,7 +59,7 @@ fn is_test_keychain_locked(root: &Path) -> bool {
         .unwrap_or(false)
 }
 
-fn keychain_get(store: &Store) -> Result<Option<Vec<u8>>, ErrorPayload> {
+fn keychain_get(store: &Store, account: &'static str) -> Result<Option<Vec<u8>>, ErrorPayload> {
     if store.is_test() {
         if is_test_keychain_locked(store.root()) {
             return Err(cred_err());
@@ -57,20 +67,21 @@ fn keychain_get(store: &Store) -> Result<Option<Vec<u8>>, ErrorPayload> {
         let guard = test_keychain_store()
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        return Ok(guard.get(store.root()).cloned());
+        return Ok(guard.get(&(store.root().to_path_buf(), account)).cloned());
     }
 
-    match security_framework::passwords::get_generic_password(
-        KEYCHAIN_SERVICE,
-        KEYCHAIN_PROXY_KEY_ACCOUNT,
-    ) {
+    match security_framework::passwords::get_generic_password(KEYCHAIN_SERVICE, account) {
         Ok(bytes) => Ok(Some(bytes)),
         Err(err) if err.code() == ERR_SEC_ITEM_NOT_FOUND => Ok(None),
         Err(_) => Err(cred_err()),
     }
 }
 
-fn keychain_set(store: &Store, bytes: &[u8]) -> Result<(), ErrorPayload> {
+fn keychain_set(
+    store: &Store,
+    account: &'static str,
+    bytes: &[u8],
+) -> Result<(), ErrorPayload> {
     if store.is_test() {
         if is_test_keychain_locked(store.root()) {
             return Err(cred_err());
@@ -78,21 +89,18 @@ fn keychain_set(store: &Store, bytes: &[u8]) -> Result<(), ErrorPayload> {
         let mut guard = test_keychain_store()
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        if let Some(mut prev) = guard.insert(store.root().to_path_buf(), bytes.to_vec()) {
+        if let Some(mut prev) = guard.insert((store.root().to_path_buf(), account), bytes.to_vec())
+        {
             zeroize_vec(&mut prev);
         }
         return Ok(());
     }
 
-    security_framework::passwords::set_generic_password(
-        KEYCHAIN_SERVICE,
-        KEYCHAIN_PROXY_KEY_ACCOUNT,
-        bytes,
-    )
-    .map_err(|_| cred_err())
+    security_framework::passwords::set_generic_password(KEYCHAIN_SERVICE, account, bytes)
+        .map_err(|_| cred_err())
 }
 
-fn keychain_delete(store: &Store) -> Result<(), ErrorPayload> {
+fn keychain_delete(store: &Store, account: &'static str) -> Result<(), ErrorPayload> {
     if store.is_test() {
         if is_test_keychain_locked(store.root()) {
             return Err(cred_err());
@@ -100,91 +108,145 @@ fn keychain_delete(store: &Store) -> Result<(), ErrorPayload> {
         let mut guard = test_keychain_store()
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        if let Some(mut prev) = guard.remove(store.root()) {
+        if let Some(mut prev) = guard.remove(&(store.root().to_path_buf(), account)) {
             zeroize_vec(&mut prev);
         }
         return Ok(());
     }
 
-    match security_framework::passwords::delete_generic_password(
-        KEYCHAIN_SERVICE,
-        KEYCHAIN_PROXY_KEY_ACCOUNT,
-    ) {
+    match security_framework::passwords::delete_generic_password(KEYCHAIN_SERVICE, account) {
         Ok(()) => Ok(()),
         Err(err) if err.code() == ERR_SEC_ITEM_NOT_FOUND => Ok(()),
         Err(_) => Err(cred_err()),
     }
 }
 
-fn parse_secret_bytes(mut plain: Vec<u8>) -> Result<String, ErrorPayload> {
-    let utf8_res = std::str::from_utf8(&plain)
-        .map(str::to_string)
-        .map_err(|_| cred_err());
-    zeroize_vec(&mut plain);
-    let mut secret = utf8_res?;
-    if !is_valid_proxy_secret(&secret) {
-        zeroize_string(&mut secret);
-        return Err(cred_err());
+struct MacKeychainBackend;
+
+impl ProxyKeyBackend for MacKeychainBackend {
+    fn read_primary_raw(&self, store: &Store) -> Result<Option<Vec<u8>>, ErrorPayload> {
+        keychain_get(store, KEYCHAIN_PROXY_KEY_ACCOUNT)
     }
-    Ok(secret)
+
+    fn write_primary_plain(&self, store: &Store, plain: &[u8]) -> Result<(), ErrorPayload> {
+        keychain_set(store, KEYCHAIN_PROXY_KEY_ACCOUNT, plain)
+    }
+
+    fn decrypt_primary_raw(&self, raw: &[u8]) -> Result<Vec<u8>, ErrorPayload> {
+        Ok(raw.to_vec())
+    }
+
+    fn restore_primary_raw(&self, store: &Store, prev: Option<&[u8]>) -> Result<(), ErrorPayload> {
+        match prev {
+            Some(bytes) => keychain_set(store, KEYCHAIN_PROXY_KEY_ACCOUNT, bytes),
+            None => keychain_delete(store, KEYCHAIN_PROXY_KEY_ACCOUNT),
+        }
+    }
+
+    fn read_extra_raw(&self, store: &Store) -> Result<Option<Vec<u8>>, ErrorPayload> {
+        keychain_get(store, KEYCHAIN_PROXY_EXTRA_KEYS_ACCOUNT)
+    }
+
+    fn write_extra_plain(&self, store: &Store, plain: &[u8]) -> Result<(), ErrorPayload> {
+        keychain_set(store, KEYCHAIN_PROXY_EXTRA_KEYS_ACCOUNT, plain)
+    }
+
+    fn decrypt_extra_raw(&self, raw: &[u8]) -> Result<Vec<u8>, ErrorPayload> {
+        Ok(raw.to_vec())
+    }
+
+    fn restore_extra_raw(&self, store: &Store, prev: Option<&[u8]>) -> Result<(), ErrorPayload> {
+        match prev {
+            Some(bytes) => keychain_set(store, KEYCHAIN_PROXY_EXTRA_KEYS_ACCOUNT, bytes),
+            None => keychain_delete(store, KEYCHAIN_PROXY_EXTRA_KEYS_ACCOUNT),
+        }
+    }
 }
 
+pub fn read_extra_keys_store_strict(raw: &[u8]) -> Result<ExtraKeyStoreFile, ErrorPayload> {
+    read_extra_keys_store_strict_with(&MacKeychainBackend, raw)
+}
+
+#[cfg(test)]
 pub fn load_or_init_proxy_key(store: &Store) -> Result<ProxyKeyLoaded, ErrorPayload> {
-    let _guard = PROXY_KEY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let secret = match keychain_get(store)? {
-        Some(bytes) => parse_secret_bytes(bytes)?,
-        None => {
-            let mut secret = generate_proxy_secret();
-            if let Err(err) = keychain_set(store, secret.as_bytes()) {
-                zeroize_string(&mut secret);
-                return Err(err);
-            }
-            secret
-        }
-    };
-    Ok(ProxyKeyLoaded {
-        key_last4: extract_key_last4(&secret),
-        key_prefix: DEFAULT_KEY_PREFIX.to_string(),
-        secret,
-    })
+    crate::platform::proxy_vault::load_or_init_proxy_key_with(&MacKeychainBackend, store)
+}
+
+pub fn sync_boot_state_and_keys_tx(
+    store: &Store,
+    allow_create_primary: bool,
+) -> Result<BootKeysSyncOutcome, ErrorPayload> {
+    sync_boot_state_and_keys_tx_with(&MacKeychainBackend, store, allow_create_primary)
+}
+
+pub fn load_keys_for_start_locked(
+    store: &Store,
+    allow_init_primary: bool,
+    configured_extra_keys: &[ProxyApiKeyMeta],
+) -> Result<StartProxyKeysOutcome, ErrorPayload> {
+    load_keys_for_start_locked_with(
+        &MacKeychainBackend,
+        store,
+        allow_init_primary,
+        configured_extra_keys,
+    )
+}
+
+pub fn recompute_extra_key_warning_locked(
+    store: &Store,
+    configured_extra_keys: &[ProxyApiKeyMeta],
+) -> bool {
+    recompute_extra_key_warning_locked_with(&MacKeychainBackend, store, configured_extra_keys)
 }
 
 pub fn read_proxy_key(store: &Store) -> Result<String, ErrorPayload> {
-    let _guard = PROXY_KEY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    match keychain_get(store)? {
-        Some(bytes) => parse_secret_bytes(bytes),
-        None => Err(ErrorPayload::new(ErrorCode::ErrNotFound, MSG20_NOT_FOUND)),
-    }
+    read_proxy_key_with(&MacKeychainBackend, store)
 }
 
+#[cfg(test)]
 pub fn rotate_proxy_key(store: &Store) -> Result<RotatedProxyKey, ErrorPayload> {
-    let _guard = PROXY_KEY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let mut previous_cipher_bytes = keychain_get(store)?;
-    let mut secret = generate_proxy_secret();
-    if let Err(err) = keychain_set(store, secret.as_bytes()) {
-        zeroize_string(&mut secret);
-        if let Some(ref mut prev) = previous_cipher_bytes {
-            zeroize_vec(prev);
-        }
-        return Err(err);
-    }
-    Ok(RotatedProxyKey {
-        key_last4: extract_key_last4(&secret),
-        key_prefix: DEFAULT_KEY_PREFIX.to_string(),
-        secret,
-        previous_cipher_bytes,
-    })
+    crate::platform::proxy_vault::rotate_proxy_key_with(&MacKeychainBackend, store)
 }
 
+#[cfg(test)]
 pub fn restore_proxy_key_bytes(
     store: &Store,
     previous_cipher_bytes: Option<&[u8]>,
 ) -> Result<(), ErrorPayload> {
-    let _guard = PROXY_KEY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    match previous_cipher_bytes {
-        Some(bytes) => keychain_set(store, bytes),
-        None => keychain_delete(store),
-    }
+    crate::platform::proxy_vault::restore_proxy_key_bytes_with(
+        &MacKeychainBackend,
+        store,
+        previous_cipher_bytes,
+    )
+}
+
+pub fn rotate_primary_key_tx(store: &Store) -> Result<RotatePrimaryKeyTxOutcome, VaultTxFailure> {
+    rotate_primary_key_tx_default(&MacKeychainBackend, store)
+}
+
+pub fn create_extra_key_tx(
+    store: &Store,
+    clean_name: &str,
+) -> Result<CreateExtraKeyTxOutcome, VaultTxFailure> {
+    create_extra_key_tx_default(&MacKeychainBackend, store, clean_name)
+}
+
+pub fn delete_extra_key_tx(
+    store: &Store,
+    key_id: &str,
+) -> Result<DeleteExtraKeyTxOutcome, VaultTxFailure> {
+    delete_extra_key_tx_default(&MacKeychainBackend, store, key_id)
+}
+
+pub fn reveal_extra_key_locked(store: &Store, key_id: &str) -> Result<String, ErrorPayload> {
+    reveal_extra_key_locked_with(&MacKeychainBackend, store, key_id)
+}
+
+pub fn load_extra_key_hash_locked(
+    store: &Store,
+    key_id: &str,
+) -> Result<[u8; 32], ErrorPayload> {
+    load_extra_key_hash_locked_with(&MacKeychainBackend, store, key_id)
 }
 
 pub fn cred_read_antigravity() -> Result<Option<WinCredentialRecord>, ErrorPayload> {
@@ -232,6 +294,8 @@ pub fn load_agy_cred_dpapi(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::models::is_valid_strict_proxy_secret;
+    use crate::platform::proxy_vault::{create_extra_key_tx_with, CreateStateErr};
     use crate::platform::types::MSG_MACOS_KEYCHAIN_ERR;
     use std::fs;
     use uuid::Uuid;
@@ -263,8 +327,80 @@ mod tests {
         assert_eq!(read_proxy_key(&store).unwrap(), init.secret);
 
         restore_proxy_key_bytes(&store, None).unwrap();
-        assert_eq!(read_proxy_key(&store).unwrap_err().code, ErrorCode::ErrNotFound);
+        assert_eq!(
+            read_proxy_key(&store).unwrap_err().code,
+            ErrorCode::ErrNotFound
+        );
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn keychain_extra_keys_crud_rollback_and_isolation_from_primary() {
+        let (dir, store) = temp_store("extra-crud");
+        let boot = sync_boot_state_and_keys_tx(&store, true).unwrap();
+        assert!(boot.proxy_key_ok);
+        assert!(!boot.extra_key_warning);
+        let primary = read_proxy_key(&store).unwrap();
+
+        let created = create_extra_key_tx(&store, "Office Mac").unwrap();
+        assert!(is_valid_strict_proxy_secret(&created.secret));
+        assert!(!store.proxy_keys_path().exists());
+        assert_eq!(read_proxy_key(&store).unwrap(), primary);
+        assert_eq!(
+            reveal_extra_key_locked(&store, &created.key.id).unwrap(),
+            created.secret
+        );
+        assert_eq!(
+            load_extra_key_hash_locked(&store, &created.key.id).unwrap(),
+            created.key_hash
+        );
+
+        let started = load_keys_for_start_locked(
+            &store,
+            false,
+            &created.snapshot_state.proxy_config.extra_keys,
+        )
+        .unwrap();
+        assert_eq!(started.extra_hashes.len(), 1);
+        assert!(!started.extra_key_warning);
+
+        // State write error cleanly rolls back Keychain extra keys store.
+        let before = keychain_get(&store, KEYCHAIN_PROXY_EXTRA_KEYS_ACCOUNT)
+            .unwrap()
+            .unwrap();
+        let rb_err =
+            create_extra_key_tx_with(&MacKeychainBackend, &store, "Rollback", &|_, _| {
+                Err(CreateStateErr::Io("disk full".into()))
+            })
+            .unwrap_err();
+        assert!(!rb_err.double_fault);
+        assert_eq!(rb_err.error.code, ErrorCode::ErrUpstream);
+        assert_eq!(
+            keychain_get(&store, KEYCHAIN_PROXY_EXTRA_KEYS_ACCOUNT)
+                .unwrap()
+                .unwrap(),
+            before
+        );
+
+        // Locked keychain fails closed without creating plaintext files.
+        set_test_keychain_locked(&store, true);
+        let locked_err = create_extra_key_tx(&store, "Locked").unwrap_err();
+        assert_eq!(locked_err.error.code, ErrorCode::ErrCredentialStore);
+        assert!(!store.proxy_keys_path().exists());
+        set_test_keychain_locked(&store, false);
+
+        let deleted = delete_extra_key_tx(&store, &created.key.id).unwrap();
+        assert!(deleted.snapshot_state.proxy_config.extra_keys.is_empty());
+        assert_eq!(
+            reveal_extra_key_locked(&store, &created.key.id)
+                .unwrap_err()
+                .code,
+            ErrorCode::ErrNotFound
+        );
+
+        let _ = keychain_delete(&store, KEYCHAIN_PROXY_KEY_ACCOUNT);
+        let _ = keychain_delete(&store, KEYCHAIN_PROXY_EXTRA_KEYS_ACCOUNT);
         let _ = fs::remove_dir_all(&dir);
     }
 

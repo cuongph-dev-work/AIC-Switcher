@@ -7,7 +7,7 @@ Tài liệu đặc tả 7 màn hình và panel của ứng dụng desktop **AI S
 | Bộ màn hình | `UI-WIN-01` (`Codex Proxy & Pool`), `UI-WIN-02` (`Antigravity Saved Sessions`), `UI-WIN-03` (`Settings — CLI & Windows`), `UI-WIN-04` (`Windows System Tray Popover`), `UI-WIN-05` (`Today`), `UI-WIN-06` (`Diagnostics`), `UI-WIN-07` (`Usage`) |
 | Nền tảng / Kích thước | Windows Desktop (Tauri WebView2) · Cửa sổ chính không viền `900×620` (`minWidth: 820`, `minHeight: 560`) · Tray Popover `316×412`. UI-WIN-05..07 thu về một cột khi vùng nội dung còn `375px`; không đổi giới hạn cửa sổ desktop. |
 | Quyền truy cập | `Local Desktop User` (ứng dụng cục bộ 1 người dùng trên phiên Windows hiện hành; không có đa tenant hay phân quyền RBAC từ xa) |
-| IPC / API liên quan | Tauri IPC `CMD-01`..`CMD-36` và Local HTTP Proxy `API-PROXY-01`..`API-PROXY-07` |
+| IPC / API liên quan | Tauri IPC `CMD-01`..`CMD-41` và Local HTTP Proxy `API-PROXY-01`..`API-PROXY-07` |
 
 ---
 
@@ -195,7 +195,7 @@ Tài liệu đặc tả 7 màn hình và panel của ứng dụng desktop **AI S
 | STT | Tên logic | Loại | `data-testid` | Lệnh / Trường | Quy tắc / Ghi chú |
 |---|---|---|---|---|---|
 | 1 | Nút dò lại CLIs | Secondary Button | `settings-redetect-cli-btn` | `CMD-22` | Nằm ở header nhóm `CLI executables` |
-| 2 | Hàng Codex / AGY CLI | Path + Badge + Buttons | `settings-{codex\|agy}-outdated-badge`, `settings-update-{codex\|agy}-btn`, `settings-browse-{codex\|agy}-btn`, `settings-reset-{codex\|agy}-btn` | `CMD-23`, `CMD-27` | Hiện pill cảnh báo cam `Update v{latestVersion}` (`settings-{codex\|agy}-outdated-badge`) khi `detected && updateAvailable && latestVersion`; nút `Update` (`settings-update-{codex\|agy}-btn`) gọi `CMD-27` (`btn--primary` khi `updateAvailable`, `disabled` khi `!detected` hoặc hàng đang bận, đổi nhãn `Updating...` khi chạy); `Browse` (`*.exe;*.cmd;*.bat`) gửi `{ action: "manual", path }` (`MSG15` nếu sai); nút `Auto` gửi `{ action: "auto" }` |
+| 2 | Hàng Codex / AGY CLI | Path + Badge + Buttons | `settings-{codex\|agy}-outdated-badge`, `settings-update-{codex\|agy}-btn`, `settings-browse-{codex\|agy}-btn`, `settings-reset-{codex\|agy}-btn` | `CMD-23`, `CMD-27` | Hiện pill cảnh báo cam `Update v{latestVersion}` (`settings-{codex\|agy}-outdated-badge`) khi `detected && updateAvailable && latestVersion`. Nút `Update` gọi `CMD-27` (đổi nhãn `Updating...` khi chạy): với **Codex** (`settings-update-codex-btn`), chỉ hiển thị (kèm `btn--primary`) khi `detected && updateAvailable` (hoặc đang `Updating...`) và ẩn hoàn toàn khi chưa phát hiện hoặc đã ở bản mới nhất (`!updateAvailable`); với **Antigravity** (`settings-update-agy-btn`), vẫn giữ hiển thị nút `Update` (do `agy` chưa hỗ trợ kiểm tra phiên bản từ xa), `disabled` khi `!detected` hoặc hàng đang bận. `Browse` (`*.exe;*.cmd;*.bat`) gửi `{ action: "manual", path }` (`MSG15` nếu sai); nút `Auto` gửi `{ action: "auto" }` |
 | 3 | Ô Proxy Port & Nút Apply | Input + Button | `settings-proxy-port-input`, `settings-proxy-port-apply-btn` | `proxyConfig.port`, `CMD-23` | Nhập cổng `1024..65535`; nút `Apply` bị **`disabled`** khi input rỗng/sai phạm vi (`MSG14` gắn `role="alert"`) hoặc bằng giá trị đang lưu (nhấn `Enter` chỉ gửi `CMD-23` khi nút `Apply` đang bật). Nếu `CMD-23` trả `ERR_CONFLICT` (cổng đang bị tiến trình khác chiếm), giữ nguyên cổng cũ trên Proxy và hiện `MSG07` gắn `role="alert"` cạnh input. |
 | 4 | Ô Max Request Body (MB) & Nút Apply | Input + Button | `settings-proxy-max-body-input`, `settings-proxy-max-body-apply-btn` | `proxyConfig.maxBodyBytes`, `CMD-23` (`proxyMaxBodyMb`) | Nhập số nguyên `2..256` (mặc định `64` MB, phụ đề `Supports gzip / zstd · 2–256 MB`); nút `Apply` bị **`disabled`** khi input rỗng/sai phạm vi (`MSG29` gắn `role="alert"`) hoặc bằng giá trị đang lưu (nhấn `Enter` chỉ gửi `CMD-23` khi nút `Apply` đang bật). Cập nhật nóng giới hạn RAM của Proxy mà không cần khởi động lại socket. |
 | 5 | 4 Toggle Switches | Switches | `settings-autostart-proxy-toggle`, `settings-autorefresh-oauth-toggle`, `settings-windows-startup-toggle`, `settings-minimize-tray-toggle` | `CMD-23` | Lưu ngay khi gạt; **`Auto-start proxy` mặc định `ON` (`true`)**, `Auto-refresh` mặc định `ON` (`true`, kèm giải thích chỉ áp dụng profile cô lập). |
@@ -412,4 +412,187 @@ sequenceDiagram
     Backend-->>Main: ErrorPayload
     Main-->>User: Hiện lỗi và giữ form nếu còn quyền
   end
+```
+
+---
+
+## 8. Mở Port LAN & Quản lý Nhiều API Key (CR 18/12/2026)
+
+Bổ sung ngày 18/12/2026 theo Change Request đã duyệt (kế thừa và mở rộng [UI Mục 1–6](#0-quy-ước-thiết-kế-bố-cục-dùng-chung--bảng-ánh-xạ-dữ-liệu)) cho luồng bật/tắt truy cập LAN trong Settings (`UI-WIN-03`), hiển thị chỉ báo/URL LAN và quản lý danh sách API key phụ trong `ProxyControlDeck` (`UI-WIN-01` + `ProxyKeysModal`).
+
+> Mọi `data-testid`, quy tắc kiểm tra và mã thông báo **`MSG33..MSG41`** dưới đây khớp 1-1 với [API Mục 5](api.md#5-mở-port-lan--quản-lý-nhiều-api-key-cmd-3741-option-k2--cr-18122026) và [Worker Mục 6](worker.md#6-recovery-lan--đồng-bộ-lastusedat-nhiều-api-key-cr-18122026).
+
+### 8.0. Ranh giới Hiển thị theo Cửa sổ & Thông báo Lỗi Hiện có
+
+| Màn hình | Thành phần Bổ sung / Cập nhật | Ranh giới quyền & Phản hồi lỗi |
+|---|---|---|
+| `UI-WIN-03` (`Settings`) | Switch `Allow LAN access`, banner cảnh báo HTTP/Firewall, danh sách `LAN endpoints` + nút sao chép | Chỉ có tại cửa sổ `main` (gọi `CMD-23`). Toàn bộ các thao tác `CMD-23` trên `UI-WIN-03` (Port, Max Body, CLI Browse/Auto, 4 Switch cũ và `Allow LAN`) khi gặp **`ERR_UPSTREAM`** luôn hiển thị trực tiếp `redactSensitiveUiText(error.message)` từ `ErrorPayload` đã được Backend dựng sẵn **`MSG40`** hoặc **`MSG41`** kèm `{detail}` khử thông tin nhạy cảm (không ánh xạ tĩnh theo `ERR_UPSTREAM` hay `MSG19`; chỉ fallback chuỗi mặc định `"Không thể lưu cấu hình cục bộ. Mọi thay đổi chưa lưu đã được hoàn tác."` — không hiện placeholder `{detail}` hay ngoặc rỗng `()` — nếu `error.message` rỗng; hiển thị tại `role="alert"` cạnh form hoặc `global-alert-banner`). |
+| `UI-WIN-01` (`Codex` + `ProxyKeysModal`) | Badge `LAN`, dòng LAN endpoint + Copy, nút `Keys` mở modal quản lý nhiều API Key | Chỉ có tại cửa sổ `main` (gọi `CMD-14`, `CMD-15`, `CMD-17`, `CMD-18`, `CMD-37..41`). `AppSnapshot.warnings[]` chứa **chuỗi thông báo tiếng Việt đầy đủ** (`MESSAGES.MSG35`, đồng bộ quy ước `MSG17`/`MSG22`). **Thứ tự ưu tiên, chống lặp cảnh báo, `data-testid` & đóng cảnh báo trên `AppShell`:** lỗi thao tác vừa gọi (`activeAlert`, ví dụ `CMD-14` trả `MSG07`/`MSG17`) luôn chiếm ưu tiên ở banner chính (`role="alert"`, `data-testid="global-alert-banner"`, nút đóng `data-testid="global-alert-close-btn"`); danh sách `visibleWarnings` lọc bỏ cả các cảnh báo đã đóng lẫn phần tử trùng `activeAlert` (`!dismissedWarnings.has(w) && w !== activeAlert`) để không hiển thị lặp cùng lúc một thông báo (ví dụ `MSG17` vừa ở `activeAlert` vừa ở `AppSnapshot.warnings`). Nếu `activeAlert == null`, `visibleWarnings[0]` hiển thị tại `global-alert-banner` với nút đóng `global-alert-close-btn`. Các cảnh báo phụ còn lại (`activeAlert ? visibleWarnings : visibleWarnings.slice(1)`) hiển thị ngay bên dưới theo từng hàng riêng gắn `role="alert"`, **`data-testid="global-warning-banner-{index}"`** (`{index}` từ `0`) và nút đóng riêng **`data-testid="global-warning-close-{index}-btn"`** (`aria-label="Dismiss startup warning"`); khi bấm `global-alert-close-btn` đóng `activeAlert`, nếu nội dung `activeAlert` trùng một phần tử trong `AppSnapshot.warnings` thì tự ghi luôn chuỗi đó vào `dismissedWarnings` rồi mới đôn phần tử đầu tiên của `visibleWarnings` lên `global-alert-banner`. Bấm nút đóng bất kỳ cảnh báo nào lưu chuỗi đó vào `dismissedWarnings` để các `snapshot-changed` nền tiếp theo không tự bật lại; khi `AppSnapshot.warnings` mới không còn chứa chuỗi đó thì tự ẩn ngay và xóa khỏi `dismissedWarnings` (cho phép cảnh báo lại nếu tái phát). `CMD-17` (`codex-copy-key-btn` ngoài Patchbay hoặc `proxy-key-primary-copy-btn` trong modal): `ERR_CREDENTIAL_STORE` → `MSG17`, `ERR_NOT_FOUND` → `MSG20`. `CMD-18` (`codex-rotate-key-modal`): thành công đóng modal và phát toast `MSG23`; khi gặp `ERR_CREDENTIAL_STORE` hiển thị `MSG17` (fallback cố định `MSG17` nếu `error.message` rỗng), khi gặp `ERR_UPSTREAM` hiển thị trực tiếp `redactSensitiveUiText(error.message)` (`MSG40`, fallback chuỗi mặc định `"Không thể lưu cấu hình cục bộ. Mọi thay đổi chưa lưu đã được hoàn tác."` nếu rỗng), **giữ `codex-rotate-key-modal` mở** và hiện lỗi tại vùng `role="alert"` ngay trong modal (chỉ fallback lên `global-alert-banner` nếu màn hình đã unmount); đồng thời hiển thị chú thích ngay trong `codex-rotate-key-modal` rằng xoay khóa chính chỉ thay thế Primary Key và giữ nguyên hoạt động của các API key phụ. |
+| `UI-WIN-04` (`Tray Popover`) | **Giữ nguyên bố cục thu gọn:** giữ nút `Start` / `Stop` Proxy (`CMD-14` / `CMD-15`) chạy theo trạng thái `allowLan` đã lưu; tuyệt đối **không** hiển thị switch `Allow LAN`, LAN URL hay bất kỳ thao tác xem/tạo/xoay/xóa key (`CMD-17`, `CMD-18`, `CMD-23`, `CMD-37..41` đều khóa `main`-only). | **Banner cảnh báo trên Tray (`role="alert"`, `data-testid="tray-alert-banner"`, nút đóng `data-testid="tray-alert-close-btn"`, `aria-label="Dismiss tray alert"`):** lỗi thao tác vừa gọi từ Tray (`alertText` từ `CMD-14`: `ERR_CONFLICT` → `MSG07`, `ERR_CREDENTIAL_STORE` → `MSG17`) hiển thị ưu tiên tại `tray-alert-banner` (khi bấm `tray-alert-close-btn` đóng `alertText`, nếu `alertText` trùng một phần tử trong `AppSnapshot.warnings` thì đồng thời lưu chuỗi đó vào `dismissedWarnings` để không bị bấm đóng 2 lần liên tiếp). Khi `alertText == null`, hiển thị cảnh báo chưa đóng đầu tiên trong `AppSnapshot.warnings` (bao quát thống nhất **`MSG35`, `MSG17`, `MSG22`** lúc mở Tray, qua `snapshot-changed` hay từ `CMD-14`); bấm `tray-alert-close-btn` lưu chuỗi đó vào `dismissedWarnings` của phiên Tray (không tự bật lại qua `snapshot-changed` nền; tự ẩn & xóa khỏi `dismissedWarnings` khi biến mất khỏi snapshot mới). |
+
+### 8.1. Cập nhật `UI-WIN-03` — Settings (`settings-screen-root`)
+
+Bổ sung ngay bên dưới các cài đặt Port và Max Request Body trong nhóm **Codex Local Proxy**:
+
+#### I. Danh mục Thành phần Bổ sung (`UI-WIN-03`)
+
+| STT | Tên logic | Loại | `data-testid` | Lệnh / Trường | Quy tắc / Ghi chú |
+|---|---|---|---|---|---|
+| 1 | Switch Cho phép truy cập LAN | Switch | `settings-allow-lan-toggle` | `proxyConfig.allowLan`, `CMD-23` | `role="switch"`, `aria-checked={proxyConfig.allowLan}`, mặc định `false` (`OFF`). Khi gạt, khóa switch tạm thời tới khi `CMD-23` trả kết quả; giữ nguyên trạng thái cũ kèm `role="alert"` (`MSG07`, `MSG40` hoặc `MSG41`) nếu rebind/lưu đĩa thất bại. |
+| 2 | Banner cảnh báo bảo mật LAN | Alert Info / Warning | `settings-lan-warning-banner` | `proxyConfig.allowLan` | Chỉ hiển thị khi `proxyConfig.allowLan == true`. Nội dung cảnh báo rõ: Proxy chạy qua **HTTP không mã hóa trên mạng nội bộ** (chỉ nhận IP dải RFC 1918 + bắt buộc API key cả với `/health`), và người dùng cần cho phép cổng `{port}` trên **Windows Defender Firewall** nếu thiết bị khác trong LAN không kết nối được. |
+| 3 | Danh sách LAN Endpoints & Nút Copy | List + Copy Buttons | `settings-lan-urls`, `settings-lan-url-copy-{index}-btn`, `settings-lan-urls-empty` | `proxyStatus.lanBaseUrls` | Chỉ hiển thị khi `proxyConfig.allowLan == true`. Nếu `lanBaseUrls.length > 0`, liệt kê từng `http://{ip}:{port}/v1` chữ `mono` kèm nút `Copy` (`settings-lan-url-copy-{index}-btn` với `{index}` đánh số từ `0`, `aria-label="Copy LAN endpoint {url}"`) ghi clipboard và hiện toast **`MSG39`**. Nếu `lanBaseUrls.length == 0`, hiện `settings-lan-urls-empty`: *"Không tìm thấy địa chỉ mạng nội bộ (RFC 1918) đang hoạt động trên máy."* |
+
+#### II. Hành vi, Bàn phím & Responsive (`UI-WIN-03`)
+- `Tab` đi tuần tự qua `settings-allow-lan-toggle` → các nút `settings-lan-url-copy-{index}-btn` (nếu hiện).
+- Nếu người dùng gạt `Allow LAN` khi đang sửa ô Proxy Port chưa Apply: giữ nguyên hành vi tách biệt (`CMD-23` chỉ gửi `{ allowLan: nextValue }`, dùng cổng đang lưu hiện tại).
+- Mọi URL LAN dài, banner cảnh báo và hàng điều khiển phải tự xuống dòng/rút gọn gọn gàng (`overflow-wrap: anywhere` / `min-width: 0`), **không tràn ngang tại `minWidth: 820px` lẫn khung hẹp `375px`**.
+
+### 8.2. Cập nhật `UI-WIN-01` — `ProxyControlDeck` & Modal `ProxyKeysModal`
+
+#### I. Mở rộng `ProxyControlDeck` (`codex-screen-root`)
+
+| STT | Tên logic | Loại | `data-testid` | Lệnh / Trường | Quy tắc / Ghi chú |
+|---|---|---|---|---|---|
+| 1 | Badge Chế độ LAN | Pill Badge | `codex-proxy-lan-badge` | `proxyConfig.allowLan`, `proxyStatus.state` | Hiển thị pill gọn `LAN` cạnh nhãn trạng thái Proxy **bất cứ khi nào `proxyConfig.allowLan == true`** ở cả 3 trạng thái (`running` nền nhấn xanh nhẹ; `stopped` / `errored` màu trung tính). |
+| 2 | Dòng LAN Endpoint trên Patchbay | Value + Icon Button | `codex-lan-endpoint-value`, `codex-copy-lan-endpoint-btn` | `proxyStatus.lanBaseUrls[0]` | Chỉ hiển thị khi `proxyConfig.allowLan == true && proxyStatus.lanBaseUrls.length > 0`. Hiển thị `lanBaseUrls[0]` (kèm nhãn `+{N} more` với **`N = lanBaseUrls.length - 1`**, ví dụ 2 địa chỉ LAN hiển thị `+1 more`, hover tooltip liệt kê toàn bộ danh sách) và nút `Copy` (`aria-label="Copy LAN endpoint"`) ghi `lanBaseUrls[0]` vào clipboard + toast **`MSG39`**. |
+| 3 | Nút Quản lý Danh sách Key | Secondary Button | `codex-manage-keys-btn` | `proxyConfig.extraKeys` | Nằm ngay cạnh nhóm `API key` trên Patchbay Strip. Nhãn cố định **`Keys ({1 + proxyConfig.extraKeys.length})`** (ví dụ `Keys (1)` khi chưa có key phụ). Bấm mở modal `codex-proxy-keys-modal`. |
+
+#### II. Modal Mới: `ProxyKeysModal` (`codex-proxy-keys-modal`)
+
+- **Loại:** Dialog (`role="dialog"`, `aria-modal="true"`, `focus trap`), root `data-testid="codex-proxy-keys-modal"`.
+- **Thứ tự hiển thị danh sách:** Primary Key luôn đứng cố định đầu tiên (`proxy-key-primary-row`), bên dưới là danh sách `extraKeys[]` theo thứ tự tạo tăng dần từ cũ đến mới (`createdAt` / thứ tự mảng trong `state.json`).
+- **Trạng thái màn hình Modal:** Bình thường (Primary Key + `0..20` key phụ), Đang tạo/lưu/xóa từng hàng (busy cục bộ), Vừa tạo key mới (hiển thị `proxy-key-created-banner` kèm `secret` vừa sinh để bấm Copy ngay), Lỗi (`codex-proxy-keys-alert` gắn `role="alert"`), Đạt trần `20` key phụ (`proxy-key-limit-hint` cố định hiển thị `MSG34` và `proxy-key-create-btn` bị `disabled` nhãn `Limit 20/20 reached`). **Khi đóng modal (bằng nút đóng, `Esc` hoặc chuyển sang `Rotate`), tự động đặt lại toàn bộ state tạm thời của modal (`codex-proxy-keys-alert`, `proxy-key-created-banner`, mọi chế độ sửa tên/xác nhận xóa inline và text chưa submit trong `proxy-key-name-input`) để mỗi lần mở lại luôn bắt đầu sạch.**
+
+##### Danh mục Thành phần trong `ProxyKeysModal`
+
+| STT | Tên logic | Loại | `data-testid` | Lệnh / Trường | Quy tắc / Ghi chú |
+|---|---|---|---|---|---|
+| 1 | Đóng Modal | Button | `codex-proxy-keys-close-btn` | — | Đóng modal (`aria-label="Close proxy keys manager"`), bị `disabled` trong lúc đang có thao tác ghi chờ IPC (đồng nhất với `Esc`), trả focus về `codex-manage-keys-btn`. Khi nhấn `Esc`: thực hiện theo quy tắc bàn phím (hủy sửa tên/xác nhận xóa inline trước; chỉ đóng modal khi không ở chế độ inline và không có thao tác ghi đang chạy). |
+| 2 | Vùng Báo lỗi Modal | Inline Alert | `codex-proxy-keys-alert` | — | Gắn `role="alert"`, hiển thị ngay khi thao tác tạo/xem/bật-tắt/đổi tên/xóa gặp lỗi (`MSG17`, `MSG20`, `MSG33`, `MSG34`, và `MSG40` lấy từ `redactSensitiveUiText(error.message)` khi nhận `ERR_UPSTREAM`, fallback chuỗi mặc định `"Không thể lưu cấu hình cục bộ. Mọi thay đổi chưa lưu đã được hoàn tác."` nếu `error.message` rỗng). |
+| 3 | Hàng Primary Key (Chính) | Read-only Row + Buttons | `proxy-key-primary-row`, `proxy-key-primary-copy-btn`, `proxy-key-primary-rotate-btn` | `proxyConfig.keyPrefix`, `proxyConfig.keyLast4`, `CMD-17`, `CMD-18` | Gắn pill `Primary`, hiển thị chuỗi che `aisw_••••{keyLast4}`. Nút Copy (`aria-label="Copy primary API key"`) gắn **`modalSessionId` (mã phiên mở modal tăng đơn điệu)** gọi `CMD-17`: thành công ghi clipboard + toast `MSG06`, lỗi `ERR_CREDENTIAL_STORE` / `ERR_NOT_FOUND` hiện `MSG17` / `MSG20` tại `codex-proxy-keys-alert` — **nếu modal đã đóng/unmount hoặc đã chuyển sang `modalSessionId` mới trước khi `CMD-17` trả về thì hủy bỏ TOÀN BỘ tác dụng phụ (không ghi clipboard, không toast `MSG06` và không ghi lỗi vào `codex-proxy-keys-alert` của phiên mới)** *(nút `codex-copy-key-btn` ngoài Patchbay vẫn chạy bình thường ở phạm vi màn hình Codex)*. Nút Rotate (`aria-label="Rotate primary API key"`, khóa `disabled` trong lúc đang có thao tác ghi chờ IPC đồng nhất với `codex-proxy-keys-close-btn`) đóng `ProxyKeysModal` rồi mở `codex-rotate-key-modal` (`CMD-18`), hoàn tất hoặc hủy xoay khóa trả focus về `codex-manage-keys-btn`. Không thể tắt hay xóa Primary Key. |
+| 4 | Form Tạo Key Phụ Mới & Gợi ý Giới hạn | Input + Button + Limit Hint | `proxy-key-name-input`, `proxy-key-create-btn`, `proxy-key-limit-hint` | `CreateProxyKeyRequest`, `CMD-37` | Ô `proxy-key-name-input` **luôn giữ bật** (kể cả khi `20/20`) để không gãy focus; giữ nguyên text người dùng đang gõ nếu nhận `snapshot-changed` nền. Khi `proxyConfig.extraKeys.length >= 20`, `proxy-key-limit-hint` hiển thị cố định `MSG34` ngay bên dưới form và `proxy-key-create-btn` bị `disabled` với nhãn `Limit 20/20 reached`; đồng thời `proxy-key-create-btn` cũng bị `disabled` trong lúc `CMD-37` đang pending (chống double-submit khi còn 19/20). **Thứ tự ưu tiên khi submit (bấm Create hoặc nhấn `Enter` trong `proxy-key-name-input`):** (1) Nếu `CMD-37` đang pending → bỏ qua; (2) Kiểm tra `extraKeys.length >= 20` trước → chặn gửi `CMD-37` và hiển thị `MSG34` tại `codex-proxy-keys-alert`; (3) Nếu `< 20`, kiểm tra `name` không chứa ký tự điều khiển trước `trim()` và độ dài `1..=64` sau `trim()` (sai hiện `MSG33` tại `codex-proxy-keys-alert`); (4) Hợp lệ thì gọi `CMD-37`, thành công xóa trắng `proxy-key-name-input`, mở `proxy-key-created-banner` và phát toast **`MSG36`**. |
+| 5 | Banner Key Vừa Tạo | Inline Highlight Box | `proxy-key-created-banner`, `proxy-key-created-copy-btn` | `CreateProxyKeyResponse.secret`, `CreateProxyKeyResponse.key.id` | Hiển thị tạm thời trong modal ngay sau `CMD-37` thành công (nếu tạo thêm key thứ hai khi modal đang mở thì thay thế bằng `secret` mới nhất): hiện tên key (tự cập nhật theo `proxyConfig.extraKeys` nếu đổi tên trong lúc modal còn mở), nguyên văn `secret` mới tạo chữ `mono` và nút Copy ngay (`aria-label="Copy created API key"`, `MSG06`). Tự động xóa khỏi state UI bất cứ khi nào đóng modal **hoặc** `createdKey.id` không còn trong `snapshot.proxyConfig.extraKeys`. |
+| 6 | Trạng thái Rỗng Key Phụ | Empty Hint | `proxy-key-extra-empty` | `proxyConfig.extraKeys.length == 0` | Hiển thị ngắn gọn: *"Chưa có API key phụ nào. Bạn có thể tạo key riêng cho từng thiết bị truy cập qua LAN."* |
+| 7 | Hàng Key Phụ (`{id}`) | Row + Controls | `proxy-key-row-{id}` | `ProxyApiKeyMeta` | Hiển thị `name` (hoặc ô sửa tên khi đang rename), pill `Disabled` nếu `!enabled`, chuỗi che `aisw_••••{keyLast4}`, nhãn `Last used` (hợp nhất từ RAM `build_app_snapshot`, định dạng tương đối/UTC hoặc `Never`). |
+| 8 | Nút Sao chép Key Phụ | Icon Button | `proxy-key-copy-{id}-btn` | `CMD-38` | `aria-label="Copy API key {name}"`; gắn **`modalSessionId` (mã phiên mở modal tăng đơn điệu)** gọi qua IPC `main`-only (`reveal_proxy_extra_key`); thành công ghi clipboard + toast `MSG06`, lỗi `ERR_CREDENTIAL_STORE` / `ERR_NOT_FOUND` hiện `MSG17` / `MSG20` tại `codex-proxy-keys-alert` — **nếu modal đã đóng/unmount hoặc đã chuyển sang `modalSessionId` mới trước khi `CMD-38` trả về thì hủy bỏ TOÀN BỘ tác dụng phụ (không ghi clipboard, không toast `MSG06` và không ghi lỗi vào `codex-proxy-keys-alert` của phiên mới)**. |
+| 9 | Switch Bật/Tắt Key Phụ | Switch | `proxy-key-toggle-{id}-btn` | `CMD-39` | `role="switch"`, `aria-checked={key.enabled}`, `aria-label="Toggle API key {name}"`. **Khóa `disabled` `proxy-key-toggle-{id}-btn` trong suốt thời gian hàng `{id}` đang mở chế độ sửa tên inline (`CMD-40`) hoặc xác nhận xóa inline (`Delete?` / `CMD-41`)**; đồng thời khi `CMD-39` đang pending trên hàng `{id}`, **khóa đồng bộ cả switch `toggle`, nút `rename` và nút `delete` trên hàng `{id}`** (loại trừ hoàn toàn việc chạy đồng thời `CMD-39` và thao tác inline trên cùng một hàng); lỗi hiện `MSG17`/`MSG20` hoặc `redactSensitiveUiText(error.message)` (`ERR_UPSTREAM` → `MSG40`) tại `codex-proxy-keys-alert`. Tắt không xóa key và giữ nguyên metadata để bật lại sau. |
+| 10 | Đổi Tên Key Phụ (Inline) | Button + Input + Save/Cancel | `proxy-key-rename-{id}-btn`, `proxy-key-rename-{id}-input`, `proxy-key-rename-{id}-save-btn`, `proxy-key-rename-{id}-cancel-btn` | `CMD-40` | Bấm Edit (`aria-label="Rename API key {name}"`) chuyển hàng sang chế độ sửa tên inline *(chỉ kích hoạt khi `CMD-39` không pending trên hàng `{id}` và không có thao tác ghi inline `CMD-40`/`CMD-41` nào đang pending; tự đóng chế độ sửa/xóa inline ở hàng khác nếu đang mở)*, **khóa `disabled` (hoặc ẩn) đồng thời cả `proxy-key-toggle-{id}-btn` VÀ `proxy-key-delete-{id}-btn` trên hàng `{id}` trong suốt thời gian sửa tên inline**, focus sẵn vào input, giữ nguyên text đang sửa khi nhận `snapshot-changed` nền, hỗ trợ `Enter` lưu / `Esc` hủy. **Kiểm tra client-side `MSG33` trước khi gọi IPC:** khi bấm Save / nhấn `Enter`, kiểm tra `name` phía client trước (không chứa ký tự điều khiển trước `trim()`, độ dài `1..=64` sau `trim()`); nếu sai thì **không gọi IPC `CMD-40`**, hiện `MSG33` tại `codex-proxy-keys-alert`, giữ nguyên input inline và đặt focus về `proxy-key-rename-{id}-input`. Khi hợp lệ mới gọi `CMD-40` (khóa đồng bộ `proxy-key-rename-{id}-save-btn`, `proxy-key-rename-{id}-cancel-btn`, input cùng nút `copy` nếu đang hiển thị, **đồng thời khóa `disabled` toàn bộ nút mở chế độ inline `proxy-key-rename-*-btn` & `proxy-key-delete-*-btn` trên tất cả các hàng khác** và bỏ qua `Esc` hủy inline trong lúc `CMD-40` đang pending, đồng bộ với `codex-proxy-keys-close-btn` và `proxy-key-primary-rotate-btn`). **Thành công đóng ô sửa inline, mở khóa lại các nút trên hàng `{id}` (kể cả `toggle` và `delete`) + các hàng khác, trả focus về `proxy-key-rename-{id}-btn` và phát toast `MSG37`.** **Xử lý khi `CMD-40` trả lỗi:** (a) Gặp `ERR_VALIDATION` (`MSG33` phòng vệ từ Backend) hoặc `ERR_UPSTREAM` (`redactSensitiveUiText(error.message)` / `MSG40`): hiển thị lỗi tại `codex-proxy-keys-alert`, **giữ nguyên input inline**, mở khóa lại `input`/`save-btn`/`cancel-btn`/`copy` trên hàng `{id}` (giữ **`proxy-key-toggle-{id}-btn` và `proxy-key-delete-{id}-btn` vẫn `disabled`/ẩn** do còn ở chế độ inline) cùng nút `Edit`/`Trash` các hàng khác và **đặt lại focus vào `proxy-key-rename-{id}-input`** để sửa/bấm `Esc` ngay; (b) Gặp `ERR_NOT_FOUND` (`MSG20`): hiển thị `MSG20` tại `codex-proxy-keys-alert`, **đóng chế độ sửa tên inline trên hàng `{id}`**, mở khóa các nút (kể cả `toggle`, `delete` và nút inline hàng khác) và trả focus về `proxy-key-rename-{id}-btn` (hoặc tự trả focus về `proxy-key-name-input` ngay khi hàng `{id}` bị gỡ khỏi `snapshot.proxyConfig.extraKeys`). |
+| 11 | Xóa Key Phụ (2 bước) | Button + Confirm/Cancel | `proxy-key-delete-{id}-btn`, `proxy-key-delete-{id}-confirm-btn`, `proxy-key-delete-{id}-cancel-btn` | `CMD-41` | Bấm Trash (`aria-label="Delete API key {name}"`) hiện xác nhận inline `Delete?` ngay trên hàng `{id}` *(chỉ kích hoạt khi `CMD-39` không pending trên hàng `{id}` và không có thao tác ghi inline `CMD-40`/`CMD-41` nào đang pending; tự đóng chế độ inline ở hàng khác nếu đang mở)*, **khóa `disabled` (hoặc ẩn) đồng thời cả `proxy-key-toggle-{id}-btn` VÀ `proxy-key-rename-{id}-btn` trên hàng `{id}` trong suốt thời gian mở xác nhận `Delete?`**, và đặt focus ban đầu vào `proxy-key-delete-{id}-cancel-btn` để `Esc` luôn hoạt động tin cậy; bấm Confirm mới gọi `CMD-41` (khóa **toàn bộ nút thao tác trên hàng `{id}`**: `confirm-btn`, `cancel-btn`, `toggle`, `rename`, `copy`, **đồng thời khóa (`disabled`) toàn bộ nút mở chế độ inline (`proxy-key-rename-*-btn` và `proxy-key-delete-*-btn`) trên tất cả các hàng khác** và bỏ qua `Esc` hủy inline trong lúc `CMD-41` đang pending, đồng bộ với `codex-proxy-keys-close-btn` và `proxy-key-primary-rotate-btn`). Thành công xóa khỏi danh sách, mở khóa lại nút inline các hàng khác, dọn `proxy-key-created-banner` nếu trùng `id`, **trả focus về `proxy-key-name-input`** (tránh rớt focus ra `document.body` khi hàng `{id}` bị gỡ khỏi DOM) và phát toast **`MSG38`**. **Xử lý khi `CMD-41` trả lỗi:** (a) Gặp `ERR_CREDENTIAL_STORE` (`MSG17`) hoặc `ERR_UPSTREAM` (`redactSensitiveUiText(error.message)` / `MSG40`): hiển thị lỗi tại `codex-proxy-keys-alert`, **giữ nguyên hộp xác nhận inline `Delete?` trên hàng `{id}`**, mở khóa lại `confirm-btn`/`cancel-btn`/`copy` trên hàng `{id}` (giữ **`proxy-key-toggle-{id}-btn` và `proxy-key-rename-{id}-btn` vẫn `disabled`/ẩn** do hàng vẫn mở xác nhận `Delete?`) cùng các nút inline hàng khác và **đặt focus về `proxy-key-delete-{id}-cancel-btn`** (bấm `Esc` hủy hoặc `Tab` sang `Confirm` thử lại); (b) Gặp `ERR_NOT_FOUND` (`MSG20`): hiển thị `MSG20` tại `codex-proxy-keys-alert`, **đóng chế độ xác nhận inline `Delete?` trên hàng `{id}`**, mở khóa các nút (kể cả `toggle`, `rename` và nút inline hàng khác) và trả focus về `proxy-key-delete-{id}-btn` (hoặc tự trả focus về `proxy-key-name-input` ngay khi hàng `{id}` bị gỡ khỏi `snapshot.proxyConfig.extraKeys`). |
+
+##### Quy tắc Kiểm tra Hợp lệ (`UI-WIN-01` Mở rộng)
+
+| STT | Trường | Quy tắc | Mã lỗi | Thông báo hiển thị |
+|---|---|---|---|---|
+| 1 | Số lượng `extraKeys` trước/khi submit `CMD-37` | `proxyConfig.extraKeys.length < 20` *(ưu tiên trên UI trước `MSG33` để báo chạm trần ngay; khi gọi IPC `CMD-37` trực tiếp Backend validate `name` `MSG33` fail-fast trước khi khóa đĩa kiểm tra `< 20`)* | `MSG34` | Đã đạt giới hạn tối đa 20 API key phụ. Hãy xóa bớt key cũ trước khi tạo thêm. |
+| 2 | `proxy-key-name-input` / `proxy-key-rename-{id}-input` | Kiểm tra không chứa `\r`, `\n`, `\0` hoặc ký tự điều khiển **trước** `trim()`, sau `trim()` có độ dài từ `1..=64` ký tự Unicode scalar | `MSG33` | Tên API key phải từ 1 đến 64 ký tự và không được để trống. |
+
+##### Quy tắc Bàn phím, `aria-label` & Responsive (`ProxyKeysModal` & `ProxyControlDeck`)
+- **Patchbay Strip (`ProxyControlDeck`):** `Tab` đi qua `codex-copy-endpoint-btn` → `codex-copy-lan-endpoint-btn` (nếu hiện) → `codex-copy-key-btn` → `codex-rotate-key-btn` → `codex-manage-keys-btn`. Chuỗi `codex-lan-endpoint-value` dùng `min-width: 0` + rút gọn/xuống dòng an toàn để không tràn ngang ở `minWidth: 820px` lẫn khung hẹp `375px`.
+- **Focus khởi tạo khi mở `ProxyKeysModal`:** luôn đặt vào `proxy-key-name-input`.
+- `Tab` / `Shift+Tab` luân chuyển khép kín trong `codex-proxy-keys-modal`.
+- Khi đang sửa tên inline (`proxy-key-rename-{id}-input`) hoặc mở xác nhận xóa inline (`proxy-key-delete-{id}-confirm-btn`), nhấn `Esc` (khi `CMD-40`/`CMD-41` **không** pending) ưu tiên hủy thao tác inline trên hàng và trả focus về nút kích hoạt hàng (`proxy-key-rename-{id}-btn` hoặc `proxy-key-delete-{id}-btn`); khi hàng `{id}` bị xóa (do **`CMD-41` xóa thành công** hoặc bị gỡ khỏi `snapshot.proxyConfig.extraKeys` qua `snapshot-changed` nền trong lúc đang sửa tên/xác nhận xóa inline) → tự hủy chế độ inline (nếu có) và **trả focus về `proxy-key-name-input`**. Nhấn `Esc` khi không ở chế độ inline và không đang bận ghi sẽ đóng modal và trả focus về `codex-manage-keys-btn`.
+- Nội dung `ProxyKeysModal` (form tạo key, banner secret `mono`, từng hàng `proxy-key-row-{id}`) tự xuống dòng sạch ở `375px` và `minWidth: 820px`; mọi lỗi gắn `role="alert"`.
+
+### 8.3. Bảng Thông báo Mới (`MSG33..MSG41`)
+
+| Mã thông báo | Loại | Mã lỗi Backend ánh xạ (`ERR_*`) | Nội dung hiển thị chuẩn |
+|---|---|---|---|
+| `MSG33` | Lỗi form | `ERR_VALIDATION` | Tên API key phải từ 1 đến 64 ký tự và không được để trống. |
+| `MSG34` | Cảnh báo | `ERR_CONFLICT` | Đã đạt giới hạn tối đa 20 API key phụ. Hãy xóa bớt key cũ trước khi tạo thêm. |
+| `MSG35` | Cảnh báo hệ thống | `ERR_CREDENTIAL_STORE` (`AppSnapshot.warnings[]`, lưu chuỗi đầy đủ) | Không thể đọc kho khóa phụ (proxy-keys.dpapi). Key chính vẫn hoạt động; hãy kiểm tra quyền phiên Windows, xóa mục key thiếu trong hộp thoại Keys nếu có, hoặc sao lưu/xóa tệp kho phụ rồi khởi động lại ứng dụng. |
+| `MSG36` | Thành công | — | Đã tạo API key mới ({keyName}). |
+| `MSG37` | Thành công | — | Đã đổi tên API key thành {keyName}. |
+| `MSG38` | Thành công | — | Đã xóa API key ({keyName}). |
+| `MSG39` | Thành công | — | Đã sao chép LAN Endpoint vào clipboard. |
+| `MSG40` | Lỗi hệ thống | `ERR_UPSTREAM` | Không thể lưu cấu hình cục bộ ({detail}). Mọi thay đổi chưa lưu đã được hoàn tác. *(Backend khử thông tin nhạy cảm / đường dẫn OS trong `{detail}` và dựng sẵn vào `ErrorPayload.message`; Frontend render trực tiếp `redactSensitiveUiText(error.message)` với bộ mẫu đồng bộ Rust/TypeScript — ghi chú: `(?i)` là cú pháp Rust `regex`, phía TypeScript **bắt buộc dùng cờ `/i` của ECMAScript `RegExp`**, tuyệt đối không viết inline `(?i)` gây `SyntaxError` trên WebView2 — che `aisw_[A-Za-z0-9]+`, `Bearer <token>` không phân biệt hoa/thường, JWT `eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+`, và đường dẫn profile Windows có hoặc không có khoảng trắng trong tên user ví dụ `(?:\\\\\?\\)?[A-Za-z]:[/\\]Users[/\\][^\r\n]+`; fallback câu cố định `"Không thể lưu cấu hình cục bộ. Mọi thay đổi chưa lưu đã được hoàn tác."` khi `error.message` rỗng, không map tĩnh theo `ErrorCode`)* |
+| `MSG41` | Lỗi hệ thống | `ERR_UPSTREAM` | Không thể lưu cấu hình cục bộ và hoàn tác hoàn toàn thay đổi ({detail}). Vui lòng kiểm tra lại trạng thái Proxy và Settings. *(Backend dựng sẵn vào `ErrorPayload.message`; Frontend render trực tiếp `redactSensitiveUiText(error.message)` với cùng bộ mẫu khử nhạy cảm như `MSG40`; nếu `error.message` rỗng dùng chung câu fallback cố định duy nhất của `ERR_UPSTREAM` tại Mục 8.0 / `MSG40` vì hai mã dùng chung `ErrorCode::ErrUpstream`)* |
+
+*(Lưu ý đồng bộ với [API Mục 5](api.md#5-mở-port-lan--quản-lý-nhiều-api-key-cmd-3741-option-k2--cr-18122026): lỗi xung đột cổng dùng lại `MSG07`; sao chép key dùng lại `MSG06`; lỗi DPAPI dùng lại `MSG17`; thiếu key dùng lại `MSG20`.)*
+
+### 8.4. Sơ đồ Tuần tự UI (`UI-WIN-03` & `UI-WIN-01`)
+
+```mermaid
+sequenceDiagram
+    participant U as Desktop User
+    participant Set as Settings (UI-WIN-03)
+    participant Deck as ProxyControlDeck & Modal (UI-WIN-01)
+    participant IPC as Backend IPC (main-only)
+
+    U->>Set: Gạt Allow LAN access = ON
+    Set->>Set: Khóa switch tạm thời
+    Set->>IPC: CMD-23 update_app_settings({ allowLan: true })
+    alt Bind LAN hoặc lưu đĩa thất bại
+        IPC-->>Set: ERR_CONFLICT (MSG07) hoặc ERR_UPSTREAM (MSG40 / MSG41)
+        Set->>Set: Giữ switch OFF & hiện role="alert" MSG07 / MSG40 / MSG41
+    else Thành công
+        IPC-->>Set: AppSnapshot (allowLan=true, lanBaseUrls=[http://192.168.x.x:8783/v1])
+        Set->>Set: Hiện settings-lan-warning-banner & danh sách nút Copy LAN URL
+        U->>Set: Bấm settings-lan-url-copy-{index}-btn
+        Set->>Set: Ghi clipboard URL & phát toast MSG39
+    end
+
+    U->>Deck: Bấm Keys -> Nhập "MacBook LAN" -> Create / Enter
+    alt Đã đủ 20/20 key (ưu tiên trước validate tên)
+        Deck->>Deck: Hiện MSG34 tại codex-proxy-keys-alert (không gọi IPC)
+    else Sai tên (MSG33)
+        Deck->>Deck: Hiện MSG33 tại codex-proxy-keys-alert
+    else Hợp lệ
+        Deck->>IPC: CMD-37 create_proxy_api_key({ name: "MacBook LAN" })
+        alt Kho hỏng hoặc chạm trần / lỗi lưu
+            IPC-->>Deck: ERR_VALIDATION (MSG33 phòng vệ) / ERR_CREDENTIAL_STORE (MSG17) / ERR_CONFLICT (MSG34) / ERR_UPSTREAM (MSG40)
+            Deck->>Deck: Hiện codex-proxy-keys-alert (role="alert")
+        else Thành công
+            IPC-->>Deck: CreateProxyKeyResponse { key, secret, snapshot }
+            Deck->>Deck: Xóa trắng input, hiện proxy-key-created-banner & phát toast MSG36
+        end
+    end
+
+    U->>Deck: Bấm Copy trên hàng key phụ
+    Deck->>IPC: CMD-38 reveal_proxy_extra_key({ keyId }) (gắn modalSessionId)
+    alt Thành công (còn mở & khớp modalSessionId)
+        IPC-->>Deck: { secret }
+        Deck->>Deck: Ghi clipboard & phát toast MSG06
+    else Kho hỏng / thiếu secret (còn mở & khớp modalSessionId)
+        IPC-->>Deck: ERR_CREDENTIAL_STORE (MSG17) / ERR_NOT_FOUND (MSG20)
+        Deck->>Deck: Hiện codex-proxy-keys-alert (role="alert")
+    end
+
+    U->>Deck: Bấm Edit -> Đổi tên -> Save / Enter
+    alt Sai tên (validate client MSG33)
+        Deck->>Deck: Hiện MSG33 tại codex-proxy-keys-alert, giữ nguyên input inline & focus proxy-key-rename-{id}-input (không gọi IPC)
+    else Hợp lệ
+        Deck->>IPC: CMD-40 rename_proxy_extra_key({ keyId, name })
+        alt Thành công
+            IPC-->>Deck: AppSnapshot
+            Deck->>Deck: Đóng ô sửa inline, mở khóa nút (kể cả toggle & delete), trả focus proxy-key-rename-{id}-btn & phát toast MSG37
+        else Lỗi tên hoặc lỗi lưu (MSG33 phòng vệ / MSG40)
+            IPC-->>Deck: ERR_VALIDATION (MSG33) / ERR_UPSTREAM (MSG40 qua error.message)
+            Deck->>Deck: Giữ nguyên input inline (mở khóa input/save/cancel & giữ toggle/delete disabled), trả focus proxy-key-rename-{id}-input & hiện codex-proxy-keys-alert (role="alert")
+        else Thiếu key (ERR_NOT_FOUND MSG20)
+            IPC-->>Deck: ERR_NOT_FOUND (MSG20)
+            Deck->>Deck: Đóng ô sửa inline, mở khóa nút (kể cả toggle & delete), trả focus proxy-key-rename-{id}-btn (hoặc proxy-key-name-input khi hàng rời snapshot) & hiện MSG20 tại codex-proxy-keys-alert (role="alert")
+        end
+    end
+
+    U->>Deck: Gạt Switch Disable trên hàng key phụ
+    Deck->>IPC: CMD-39 set_proxy_extra_key_enabled({ keyId, enabled: false })
+    alt Thành công
+        IPC-->>Deck: AppSnapshot -> mở khóa hàng & cập nhật trạng thái Disabled
+    else Thiếu key / kho hỏng / lỗi lưu
+        IPC-->>Deck: ERR_NOT_FOUND (MSG20) / ERR_CREDENTIAL_STORE (MSG17) / ERR_UPSTREAM (MSG40)
+        Deck->>Deck: Giữ trạng thái cũ & hiện codex-proxy-keys-alert (role="alert")
+    end
+
+    U->>Deck: Bấm Delete -> Confirm xóa key phụ (khóa hàng + khóa Edit/Trash hàng khác)
+    Deck->>IPC: CMD-41 delete_proxy_extra_key({ keyId })
+    alt Thành công
+        IPC-->>Deck: AppSnapshot
+        Deck->>Deck: Xóa hàng, dọn banner (nếu trùng id), trả focus proxy-key-name-input & phát toast MSG38
+    else Kho hỏng / lỗi lưu (MSG17 / MSG40)
+        IPC-->>Deck: ERR_CREDENTIAL_STORE (MSG17) / ERR_UPSTREAM (MSG40)
+        Deck->>Deck: Giữ nguyên xác nhận inline Delete?, mở khóa confirm/cancel (giữ toggle & rename disabled), trả focus proxy-key-delete-{id}-cancel-btn & hiện codex-proxy-keys-alert (role="alert")
+    else Thiếu key (ERR_NOT_FOUND MSG20)
+        IPC-->>Deck: ERR_NOT_FOUND (MSG20)
+        Deck->>Deck: Đóng xác nhận inline, mở khóa nút (kể cả toggle & rename), trả focus proxy-key-delete-{id}-btn (hoặc proxy-key-name-input khi hàng rời snapshot) & hiện MSG20 tại codex-proxy-keys-alert (role="alert")
+    end
 ```
