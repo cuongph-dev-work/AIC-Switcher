@@ -6768,16 +6768,52 @@ function isSoftWindowsDelimiter(ch: string): boolean {
   );
 }
 
-function isConsumedColonPrefixAtFloor(
+function isConsumedColonPrefixBefore(
   input: string,
+  sepPos: number,
   floor: number,
   cursor: number,
 ): boolean {
-  if (floor !== cursor || floor <= 0 || input[floor] !== ":") {
+  if (
+    floor !== cursor ||
+    floor <= 0 ||
+    sepPos <= floor ||
+    input[sepPos - 1] !== ":"
+  ) {
     return false;
   }
-  const prev = input[floor - 1];
-  return isUriSchemeChar(prev) || prev === "_";
+  let q = sepPos - 1;
+  while (q > floor && input[q - 1] === ":") {
+    q -= 1;
+  }
+  return q === floor;
+}
+
+function isLowercaseUrlAfterPreservedMarker(
+  input: string,
+  markerPos: number,
+  matchStart: number,
+  skippedUrlSchemeStart: number,
+  hasBackslashAfter: boolean,
+  sawBackslashSinceMatch: boolean,
+): boolean {
+  if (
+    skippedUrlSchemeStart < 0 ||
+    hasBackslashAfter ||
+    sawBackslashSinceMatch ||
+    input.slice(matchStart, matchStart + 5) !== "users"
+  ) {
+    return false;
+  }
+  const marker = matchPreservedMarker(input, markerPos);
+  if (!marker) {
+    return false;
+  }
+  const afterMarker = markerPos + marker.length;
+  return (
+    afterMarker === skippedUrlSchemeStart &&
+    input[afterMarker] === BACKSLASH_CHAR
+  );
 }
 
 function resolveWindowsUsersPathStart(
@@ -6847,17 +6883,30 @@ function resolveWindowsUsersPathStart(
         }
         if (
           (candidateStart === null || candidateIsWeak) &&
-          !(skippedUrlSchemeStart >= 0 && matchPreservedMarker(input, p + 1) !== null)
+          !isLowercaseUrlAfterPreservedMarker(
+            input,
+            p + 1,
+            matchStart,
+            skippedUrlSchemeStart,
+            hasBackslashAfter,
+            sawBackslashSinceMatch,
+          )
         ) {
           candidateStart = matchStart;
           candidateIsWeak = false;
         }
       }
       if (
-        runStart === floor + 1 &&
-        isConsumedColonPrefixAtFloor(input, floor, cursor) &&
+        isConsumedColonPrefixBefore(input, runStart, floor, cursor) &&
         (candidateStart === null || candidateIsWeak) &&
-        !(skippedUrlSchemeStart >= 0 && matchPreservedMarker(input, p + 1) !== null)
+        !isLowercaseUrlAfterPreservedMarker(
+          input,
+          p + 1,
+          matchStart,
+          skippedUrlSchemeStart,
+          hasBackslashAfter,
+          sawBackslashSinceMatch,
+        )
       ) {
         candidateStart = matchStart;
         candidateIsWeak = false;
@@ -6992,9 +7041,11 @@ function resolveWindowsUsersPathStart(
           continue;
         }
         if (
-          p === floor + 1 &&
-          isConsumedColonPrefixAtFloor(input, floor, cursor) &&
-          (afterSlashes === matchStart || sawBackslashSinceMatch)
+          isConsumedColonPrefixBefore(input, p, floor, cursor) &&
+          (afterSlashes === matchStart ||
+            afterSlashes > p + 2 ||
+            sawBackslashSinceMatch ||
+            input.slice(matchStart, matchStart + 5) !== "users")
         ) {
           if (candidateStart === null || candidateIsWeak) {
             candidateStart = matchStart;
@@ -7032,17 +7083,30 @@ function resolveWindowsUsersPathStart(
         }
         if (
           (candidateStart === null || candidateIsWeak) &&
-          !(skippedUrlSchemeStart >= 0 && matchPreservedMarker(input, p + 1) !== null)
+          !isLowercaseUrlAfterPreservedMarker(
+            input,
+            p + 1,
+            matchStart,
+            skippedUrlSchemeStart,
+            hasBackslashAfter,
+            sawBackslashSinceMatch,
+          )
         ) {
           candidateStart = matchStart;
           candidateIsWeak = false;
         }
       }
       if (
-        p === floor + 1 &&
-        isConsumedColonPrefixAtFloor(input, floor, cursor) &&
+        isConsumedColonPrefixBefore(input, p, floor, cursor) &&
         (candidateStart === null || candidateIsWeak) &&
-        !(skippedUrlSchemeStart >= 0 && matchPreservedMarker(input, p + 1) !== null)
+        !isLowercaseUrlAfterPreservedMarker(
+          input,
+          p + 1,
+          matchStart,
+          skippedUrlSchemeStart,
+          hasBackslashAfter,
+          sawBackslashSinceMatch,
+        )
       ) {
         candidateStart = matchStart;
         candidateIsWeak = false;
@@ -7066,7 +7130,9 @@ function resolveWindowsUsersPathStart(
       }
       if (
         hasAnyEscapedWsBefore(input, p) &&
-        (candidateStart === null || candidateIsWeak)
+        (candidateStart === null ||
+          candidateIsWeak ||
+          candidateStart === matchStart)
       ) {
         candidateStart = p;
         candidateIsWeak = false;

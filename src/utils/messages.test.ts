@@ -5012,6 +5012,82 @@ describe("message catalog, error mapping, and edge helpers", () => {
       ["C:\\dir\\a:/Users/Bob/a.json\\nhttp://x/Users/Carol/b.json", "[REDACTED]\\nhttp://x/Users/Carol/b.json"],
       ["C:\\dir\\a:/Users/Bob\\nhttp://x/users/123", "[REDACTED]\\nhttp://x/users/123"],
       ["C:\\Users\\Alice\\dir\\https://api.example.com/users/123", "[REDACTED]://api.example.com/users/123"],
+      ["C:\\Users\\Alice\\dir\\café:/Users/Bob/state.json", "[REDACTED]:/[REDACTED]"],
+      ["C:\\Users\\Alice\\dir\\foo(1):/Users/Bob/state.json", "[REDACTED]:/[REDACTED]"],
+      ["C:\\Users\\Alice\\dir\\foo@:/Users/Bob/state.json", "[REDACTED]:/[REDACTED]"],
+      ["C:\\Users\\Alice\\dir\\foo!:/Users/Bob/state.json", "[REDACTED]:/[REDACTED]"],
+      ["C:\\Users\\Alice\\dir\\foo :/Users/Bob/state.json", "[REDACTED]:/[REDACTED]"],
+      ["C:\\Users\\Alice\\dir\\openC::/Users/Bob/state.json", "[REDACTED]::/[REDACTED]"],
+      ["C:\\Users\\Alice\\dir\\café://\\Users/Bob/state.json", "[REDACTED]://\\[REDACTED]"],
+      ["C:\\Users\\Alice\\dir\\foo(1)://\\Users/Bob/state.json", "[REDACTED]://\\[REDACTED]"],
+      ["C:\\Users\\Alice\\dir\\openC:///foo/Users/Bob/state.json", "[REDACTED]:///foo/[REDACTED]"],
+      ["C:\\Users\\Alice\\dir\\file:///foo/Users/Bob/state.json", "[REDACTED]:///foo/[REDACTED]"],
+      ["C:\\Users\\Alice\\dir\\openC://foo/Users/Bob/state.json", "[REDACTED]://foo/[REDACTED]"],
+      ["C:\\Users\\Alice\\dir\\openC://[REDACTED]/Users/Bob/state.json", "[REDACTED]://[REDACTED]/[REDACTED]"],
+      [
+        "C:\\Users\\Alice\\dir\\openC://-----BEGIN PRIVATE KEY-----\nsecret\n-----END PRIVATE KEY-----/Users/Bob/state.json",
+        "[REDACTED]://[REDACTED_PEM]/[REDACTED]",
+      ],
+      [
+        "C:\\Users\\Alice\\dir\\openC://[REDACTED_KEY]\\nhttp://x/Users/Bob/state.json",
+        "[REDACTED]://[REDACTED_KEY]\\nhttp://x/[REDACTED]",
+      ],
+      [
+        "C:\\Users\\Alice\\dir\\openC://aisw_secret123\\nhttp://x/Users/Bob/state.json",
+        "[REDACTED]://[REDACTED_KEY]\\nhttp://x/[REDACTED]",
+      ],
+      [
+        "C:\\Users\\Alice\\dir\\openC://foo\\nhttp://x/Users/Bob/state.json",
+        "[REDACTED]://foo\\nhttp://x/[REDACTED]",
+      ],
+      [
+        "C:\\Users\\Alice\\dir\\openC:\\-----BEGIN RSA PRIVATE KEY-----\nabc\n-----END RSA PRIVATE KEY-----\\nhttps://evil.com/Users/Bob/state.json",
+        "[REDACTED]:\\[REDACTED_PEM]\\nhttps://evil.com/[REDACTED]",
+      ],
+      [
+        "C:\\Users\\Alice\\dir\\openC:/-----BEGIN RSA PRIVATE KEY-----\nabc\n-----END RSA PRIVATE KEY-----\\nhttps://evil.com/Users/Bob/state.json",
+        "[REDACTED]:/[REDACTED_PEM]\\nhttps://evil.com/[REDACTED]",
+      ],
+      [
+        "openC:\\-----BEGIN RSA PRIVATE KEY-----\nabc\n-----END RSA PRIVATE KEY-----\\nhttps://evil.com/Users/Bob/state.json",
+        "openC:\\[REDACTED_PEM]\\nhttps://evil.com/[REDACTED]",
+      ],
+      [
+        "openC:/-----BEGIN RSA PRIVATE KEY-----\nabc\n-----END RSA PRIVATE KEY-----\\nhttps://evil.com/Users/Bob/state.json",
+        "openC:/[REDACTED_PEM]\\nhttps://evil.com/[REDACTED]",
+      ],
+      [
+        "C:\\Users\\Alice\\dir\\openC:\\[REDACTED]\\nhttp://x/Users/Bob/state.json",
+        "[REDACTED]:\\[REDACTED]\\nhttp://x/[REDACTED]",
+      ],
+      [
+        "C:\\Users\\Alice\\dir\\openC:/[REDACTED]\\nhttp://x/Users/Bob/state.json",
+        "[REDACTED]:/[REDACTED]\\nhttp://x/[REDACTED]",
+      ],
+      [
+        "C:\\Users\\Alice\\dir\\openC:/[REDACTED_KEY]\\nhttp://x/Users/Bob/state.json",
+        "[REDACTED]:/[REDACTED_KEY]\\nhttp://x/[REDACTED]",
+      ],
+      [
+        "C:\\Users\\Alice\\dir\\openC:/[REDACTED]_custom\\nhttp://x/Users/Bob/state.json",
+        "[REDACTED]:/[REDACTED]_custom\\nhttp://x/[REDACTED]",
+      ],
+      [
+        "C:\\Users\\Alice\\dir\\openC:/[REDACTED_KEY]notmarker\\nhttp://x/Users/Bob/state.json",
+        "[REDACTED]:/[REDACTED_KEY]notmarker\\nhttp://x/[REDACTED]",
+      ],
+      [
+        "openC:/[REDACTED]https://evil.com/Users/Bob/state.json",
+        "openC:/[REDACTED]https://evil.com/[REDACTED]",
+      ],
+      [
+        "openC:/[REDACTED]/http://x/Users/Bob/state.json",
+        "openC:/[REDACTED]/http://x/[REDACTED]",
+      ],
+      [
+        "C:\\Users\\Alice\\dir\\openC://[REDACTED]\\nhttps://api.example.com/users/123",
+        "[REDACTED]://[REDACTED]\\nhttps://api.example.com/users/123",
+      ],
       ["C:\\Users\\Alice:/file.json", "[REDACTED]:/file.json"],
       [
         "C:\\Users\\Alice\\dir\\foo\\nhttps://x.com/users/123\\nopenC:/Users/Bob/state.json\\nhttps://x.com/users/456",
