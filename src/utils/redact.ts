@@ -6641,9 +6641,6 @@ function findWindowsUserPathEnd(
         if (sepPos < tokenStart) {
           return sepPos;
         }
-        if (tokenStart > bodyStart) {
-          return tokenStart;
-        }
       }
       break;
     }
@@ -6800,14 +6797,6 @@ function resolveWindowsUsersPathStart(
     if (WINDOWS_USERS_BACK_STOP_CHARS.has(ch)) {
       break;
     }
-    if (
-      skippedUrlSchemeStart >= 0 &&
-      ch === "]" &&
-      p + 1 >= REDACT_MARKER.length &&
-      input.startsWith(REDACT_MARKER, p - REDACT_MARKER.length + 1)
-    ) {
-      break;
-    }
     if (ch === BACKSLASH_CHAR) {
       let runStart = p;
       while (runStart > floor && input[runStart - 1] === BACKSLASH_CHAR) {
@@ -6842,6 +6831,17 @@ function resolveWindowsUsersPathStart(
           candidateStart = matchStart;
           candidateIsWeak = false;
         }
+      }
+      if (
+        runStart === floor + 1 &&
+        input[floor] === ":" &&
+        floor === cursor &&
+        floor > 0 &&
+        isAsciiAlphaCode(input.charCodeAt(floor - 1)) &&
+        (candidateStart === null || candidateIsWeak)
+      ) {
+        candidateStart = matchStart;
+        candidateIsWeak = false;
       }
       const isEscWsBeforeUrl =
         skippedUrlSchemeStart >= 0 &&
@@ -6994,10 +6994,24 @@ function resolveWindowsUsersPathStart(
         ) {
           return drivePos;
         }
-        if (candidateStart === null || candidateIsWeak) {
+        if (
+          (candidateStart === null || candidateIsWeak) &&
+          !(skippedUrlSchemeStart >= 0 && input.startsWith(REDACT_MARKER, p + 1))
+        ) {
           candidateStart = matchStart;
           candidateIsWeak = false;
         }
+      }
+      if (
+        p === floor + 1 &&
+        input[floor] === ":" &&
+        floor === cursor &&
+        floor > 0 &&
+        isAsciiAlphaCode(input.charCodeAt(floor - 1)) &&
+        (candidateStart === null || candidateIsWeak)
+      ) {
+        candidateStart = matchStart;
+        candidateIsWeak = false;
       }
       if (p > floor && input[p - 1] === ".") {
         const dotStart =
