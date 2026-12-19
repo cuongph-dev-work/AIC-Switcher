@@ -4852,6 +4852,70 @@ describe("message catalog, error mapping, and edge helpers", () => {
       ["C:\\dir\\(https://example.com/Users/Alice/state.json)", "[REDACTED])"],
       ["C:\\dir\\((https://example.com/Users/Alice/state.json))", "[REDACTED]))"],
       ["path:\\\\srv\\share\\(https://example.com/Users/Alice/state.json)", "path:[REDACTED])"],
+      ["C:///Users/Alice/state.json", "[REDACTED]"],
+      ["C:////Users/Alice/state.json", "[REDACTED]"],
+      ["error:C:///Users/Alice/state.json", "error:[REDACTED]"],
+      ["file:///C:///Users/Alice/state.json", "file:///[REDACTED]"],
+      ["C://\\Users/Alice/state.json", "[REDACTED]"],
+      ["error:C://\\Users/Alice/state.json", "error:[REDACTED]"],
+      ["file:///C://\\Users/Alice/state.json", "file:///[REDACTED]"],
+      ["C://a\\Users/Alice/state.json", "[REDACTED]"],
+      ["foo\\n(C:///Users/Alice/state.json)", "foo\\n([REDACTED])"],
+      ["foo\\n(C://\\Users/Alice/state.json)", "foo\\n([REDACTED])"],
+      ["openC://\\Users/Alice/state.json", "openC://\\[REDACTED]"],
+      ["https://example.com/a\\Users/Alice/state.json", "https://example.com/a\\[REDACTED]"],
+      ["https://example.com/\\Users/Alice/state.json", "https://example.com/\\[REDACTED]"],
+      [
+        "https://foo.example/a\\nhttps://api.example.com/users/123",
+        "https://foo.example/a\\nhttps://api.example.com/users/123",
+      ],
+      [
+        "C:\\dir\\foo\\nhttps://api.example.com/users/123\\nopenC:/Users/Bob/state.json",
+        "[REDACTED][REDACTED]",
+      ],
+      [
+        "\\\\srv\\share\\foo\\nhttps://api.example.com/users/123\\nopenC:/Users/Bob/state.json",
+        "[REDACTED][REDACTED]",
+      ],
+      [
+        "C:\\dir\\foo\\nhttps://api.example.com/users/123 openC:/Users/Bob/state.json",
+        "[REDACTED] openC:/[REDACTED]",
+      ],
+      [
+        "C:\\dir\\foo\\nhttps://example.com/users/123\\npath:/Users/Bob/state.json",
+        "[REDACTED][REDACTED]",
+      ],
+      [
+        "C:\\dir\\foo\\nhttps://api.example.com/users/123\\r\\nopenC:/Users/Bob/state.json",
+        "[REDACTED][REDACTED]",
+      ],
+      [
+        "C:\\dir\\foo\\nhttps://api.example.com/users/123\\nopen_C:/Users/Bob/state.json",
+        "[REDACTED][REDACTED]",
+      ],
+      [
+        "C:\\dir\\foo\\nhttps://api.example.com/users/123\\nopenC:\\Users\\Bob\\state.json",
+        "[REDACTED][REDACTED]",
+      ],
+      [
+        "C:\\dir\\foo\\nhttps://api.example.com/users/123(openC:/Users/Bob/state.json)",
+        "[REDACTED](openC:/[REDACTED])",
+      ],
+      [
+        '{"p":"C:\\\\dir\\\\foo\\\\nhttps://api.example.com/users/123\\\\nopenC:/Users/Bob/state.json"}',
+        '{"p":"[REDACTED][REDACTED]"}',
+      ],
+      [
+        "C:\\dir\\foo\\nhttps://api.example.com/users/123\\nhttps://evil.com/Users/Alice/state.json",
+        "[REDACTED]\\nhttps://evil.com/Users/Alice/state.json",
+      ],
+      ["C:\\Users\\Alice\\file.json\\nopenC:/Users/Bob/state.json", "[REDACTED][REDACTED]"],
+      [
+        "C:\\Users\\Alice\\file.json\\nhttps://evil.com/Users/Bob/state.json",
+        "[REDACTED]\\nhttps://evil.com/Users/Bob/state.json",
+      ],
+      ["\\\\fileserver\\a:///Users/Alice/state.json", "[REDACTED]"],
+      ["\\\\?\\C:///Users/Alice/state.json", "[REDACTED]"],
       ["(https://api.example.com/users/123)", "(https://api.example.com/users/123)"],
       ["see ((https://api.example.com/users/123))", "see ((https://api.example.com/users/123))"],
       [

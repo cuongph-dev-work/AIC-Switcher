@@ -6610,6 +6610,40 @@ function findWindowsUserPathEnd(
       return j;
     }
     const ch = input[j];
+    if (
+      ch === ":" &&
+      pendingSpaceBreak === -1 &&
+      j + 1 < input.length &&
+      (input[j + 1] === "/" || input[j + 1] === BACKSLASH_CHAR)
+    ) {
+      // Avoid swallowing a trailing label/scheme before `:/` or `:\` (e.g. `\nopenC:/Users/...`,
+      // ` path:/Users/...`, `\nhttps://...`) so the following match still sees its prefix.
+      let tokenStart = j;
+      while (
+        tokenStart > bodyStart &&
+        (isUriSchemeChar(input[tokenStart - 1]) || input[tokenStart - 1] === "_") &&
+        !hasAnyEscapedWsBefore(input, tokenStart)
+      ) {
+        tokenStart -= 1;
+      }
+      if (tokenStart < j) {
+        let sepPos = tokenStart;
+        while (sepPos > bodyStart && input[sepPos - 1] === "(") {
+          sepPos -= 1;
+        }
+        const escStart = escapedWsPrefixStart(input, sepPos);
+        if (escStart < sepPos && escStart >= bodyStart) {
+          return escStart;
+        }
+        if (sepPos > bodyStart && input[sepPos - 1] === " ") {
+          return sepPos - 1;
+        }
+        if (sepPos < tokenStart) {
+          return sepPos;
+        }
+      }
+      break;
+    }
     if (isAsciiControlChar(ch) || WINDOWS_PATH_HARD_STOP_CHARS.has(ch)) {
       break;
     }
@@ -6756,6 +6790,7 @@ function resolveWindowsUsersPathStart(
   let candidateIsWeak = prevCh === "_";
   let fallbackSlashStart = matchStart - 1;
   let skippedUrlSchemeStart = -1;
+  let sawBackslashSinceMatch = false;
   let p = matchStart - 1;
   while (p >= floor) {
     const ch = input[p];
@@ -6806,6 +6841,7 @@ function resolveWindowsUsersPathStart(
         p = runStart - 1;
         continue;
       }
+      sawBackslashSinceMatch = true;
       if (
         (runLen === 1 || doubledBsAfter) &&
         runStart > floor &&
@@ -6880,8 +6916,18 @@ function resolveWindowsUsersPathStart(
         const schemeLen = p - 1 - schemeStart;
         const startsAlpha =
           schemeLen >= 1 && isAsciiAlphaCode(input.charCodeAt(schemeStart));
+        let afterSlashes = p + 2;
+        while (
+          afterSlashes < matchStart &&
+          (input[afterSlashes] === "/" || input[afterSlashes] === BACKSLASH_CHAR)
+        ) {
+          afterSlashes += 1;
+        }
         const isDriveDoubleSlash =
-          schemeLen === 1 && startsAlpha && p + 2 === matchStart;
+          schemeLen === 1 &&
+          startsAlpha &&
+          (schemeStart === 0 || input[schemeStart - 1] !== BACKSLASH_CHAR) &&
+          (afterSlashes === matchStart || sawBackslashSinceMatch);
         if (startsAlpha && !isDriveDoubleSlash) {
           let openParenStart = schemeStart;
           while (openParenStart > floor && input[openParenStart - 1] === "(") {
@@ -6890,10 +6936,11 @@ function resolveWindowsUsersPathStart(
           const rawUrlBoundary =
             openParenStart <= floor ||
             isWindowsUsersBoundaryBefore(input[openParenStart - 1]);
-          if (!hasBackslashAfter && candidateIsWeak) {
+          const hasBackslashInPath = hasBackslashAfter || sawBackslashSinceMatch;
+          if (!hasBackslashInPath && candidateIsWeak) {
             candidateStart = null;
             candidateIsWeak = false;
-          } else if (hasBackslashAfter && candidateStart === null) {
+          } else if (hasBackslashInPath && candidateStart === null) {
             candidateStart = matchStart;
             candidateIsWeak = false;
           }
